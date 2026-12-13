@@ -1,0 +1,1875 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Home,
+  Layers,
+  Heart,
+  Newspaper,
+  User,
+  Headphones,
+  Bell,
+  ArrowUpCircle,
+  ArrowDownCircle,
+  FileText,
+  Landmark,
+  KeyRound,
+  LogOut,
+  AlertTriangle,
+  X,
+  Gift,
+  Send,
+  Download,
+  UserPlus,
+  Package,
+  Ticket,
+  Globe,
+  CheckCircle2,
+  Play,
+  Users,
+  MessageSquare,
+} from 'lucide-react';
+import { apiFetch, formatBdt, setCustomerToken } from '../api.ts';
+import { auth } from '../firebase.ts';
+import {
+  fetchMemberFromFirestore,
+  syncFirebasePassword,
+  syncMemberSnapshotToFirestore,
+} from '../lib/firebaseMemberSync.ts';
+import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
+import {
+  DailyLedgerEntry,
+  NotificationItem,
+  OrderRecord,
+  PaymentAccount,
+  PaymentChangeRequest,
+  Product,
+  TopupRequest,
+  TransactionRecord,
+  UserProfile,
+  WithdrawRequest,
+} from '../types.ts';
+import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
+import { readSavedMemberCreds, saveMemberCreds } from './AuthViews.tsx';
+import { SupportCenter } from './SupportCenter.tsx';
+import {
+  AppDownloadView,
+  ChangePasswordView,
+  FundLedgerView,
+  LinkPaymentAccountView,
+  MyProductsView,
+  NewsFeedView,
+  SubPageHeader,
+  TeamAndInviteView,
+  TopupFlowView,
+  WithdrawFlowView,
+} from './CustomerSubViews.tsx';
+
+type CustomerTab = 'home' | 'products' | 'team' | 'news' | 'profile';
+type SubPage =
+  | null
+  | 'app_download'
+  | 'live_chat'
+  | 'invite'
+  | 'my_products'
+  | 'topup'
+  | 'topup_cashier'
+  | 'topup_pending'
+  | 'topup_history'
+  | 'withdraw'
+  | 'withdraw_history'
+  | 'transactions'
+  | 'link_payment'
+  | 'password';
+
+interface CustomerAppProps {
+  initialUser: UserProfile;
+  onLogout: () => void;
+  onOpenAdminPortal?: () => void;
+}
+
+const WEEKLY_MILESTONES = [
+  { count: 3, reward: 280 },
+  { count: 5, reward: 500 },
+  { count: 10, reward: 1000 },
+  { count: 16, reward: 1500 },
+  { count: 25, reward: 2500 },
+];
+
+export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: CustomerAppProps) {
+  const [tab, setTab] = useState<CustomerTab>('home');
+  const [subPage, setSubPage] = useState<SubPage>(null);
+  const [lang, setLang] = useState<'bn' | 'en'>('bn');
+
+  const [user, setUser] = useState<UserProfile>(initialUser);
+  const [settings, setSettings] = useState<Record<string, string>>({});
+  const [configVersion, setConfigVersion] = useState<string>('');
+  const [products, setProducts] = useState<Product[]>([]);
+  const [paymentAccounts, setPaymentAccounts] = useState<PaymentAccount[]>([]);
+  const [paymentChangeRequests, setPaymentChangeRequests] = useState<PaymentChangeRequest[]>([]);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [, setDailyLedgers] = useState<DailyLedgerEntry[]>([]);
+  const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
+  const [topups, setTopups] = useState<TopupRequest[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawRequest[]>([]);
+  const [referrals, setReferrals] = useState<any[]>([]);
+  const [teamTiers, setTeamTiers] = useState<{
+    B: any[];
+    C: any[];
+    D: any[];
+    percents: { B: number; C: number; D: number };
+  }>({ B: [], C: [], D: [], percents: { B: 15, C: 7, D: 4 } });
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [todayReceived, setTodayReceived] = useState(0);
+  const [yesterdayReceived, setYesterdayReceived] = useState(0);
+  const [weeklySalary, setWeeklySalary] = useState<{
+    weekKey: string;
+    weeklyInviteCount: number;
+    claimedTiers: number[];
+  }>({ weekKey: '', weeklyInviteCount: 0, claimedTiers: [] });
+  const [productPurchaseCounts, setProductPurchaseCounts] = useState<Record<number, number>>({});
+  const [supportUnreadCount, setSupportUnreadCount] = useState(0);
+
+  const [nowMs, setNowMs] = useState(Date.now());
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedText, setCopiedText] = useState('');
+
+  // Modals
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [noticesModalOpen, setNoticesModalOpen] = useState(false);
+  const [telegramModalOpen, setTelegramModalOpen] = useState(false);
+  const [bonusModalOpen, setBonusModalOpen] = useState(false);
+  const [orderModalProduct, setOrderModalProduct] = useState<Product | null>(null);
+  const [orderQty, setOrderQty] = useState(1);
+
+  // Product Category Filter
+  const [productCategory, setProductCategory] = useState('সব ফল');
+
+  // Top-up form + auto-rotating single merchant number (bKash & Nagad Only)
+  const [topupAmount, setTopupAmount] = useState('950');
+  const [topupChannel, setTopupChannel] = useState<'bkash' | 'nagad'>('bkash');
+  const [topupTrxId, setTopupTrxId] = useState('');
+  const [activePendingTopup, setActivePendingTopup] = useState<TopupRequest | null>(null);
+  const [editTrxInput, setEditTrxInput] = useState('');
+  const [activeDepositNumbers, setActiveDepositNumbers] = useState<{
+    bkash: string;
+    nagad: string;
+  }>({ bkash: '', nagad: '' });
+
+  // Withdraw form
+  const [withdrawAmount, setWithdrawAmount] = useState('');
+
+  // Link Payment form (bKash & Nagad Only, Zero OTP)
+  const [payMethod, setPayMethod] = useState<'bkash' | 'nagad'>('bkash');
+  const [payHolder, setPayHolder] = useState('');
+  const [payNumber, setPayNumber] = useState('');
+
+  // Change Password form (Zero OTP)
+  const [curPass, setCurPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+
+  const [busy, setBusy] = useState(false);
+
+  const showToast = useCallback((type: 'ok' | 'err', text: string) => {
+    setToast({ type, text });
+    setTimeout(() => setToast(null), 4500);
+  }, []);
+
+  const lastConfigVersionRef = useRef<string>('');
+
+  const loadActiveTopupNumbers = useCallback(async (rotate = false) => {
+    try {
+      const res = await apiFetch<{
+        bkash?: string;
+        nagad?: string;
+        bkashEnabled?: boolean;
+        nagadEnabled?: boolean;
+        activeNumbers?: { bkash: string; nagad: string };
+      }>(`/api/topups/active-numbers${rotate ? '?rotate=1' : ''}`);
+      let next = res.activeNumbers || {
+        bkash: res.bkash || '',
+        nagad: res.nagad || '',
+      };
+      let bkashOk = res.bkashEnabled !== false && Boolean(next.bkash);
+      let nagadOk = res.nagadEnabled !== false && Boolean(next.nagad);
+
+      // Verify against Cloud Firestore mirror if server values were missing
+      if (!next.bkash && !next.nagad) {
+        const fsChannels = await fetchPaymentChannelsFromFirestore().catch(() => null);
+        if (fsChannels) {
+          const bkActive = fsChannels.bkash_enabled
+            ? fsChannels.bkash_entries.filter((e) => e.enabled)
+            : [];
+          const ngActive = fsChannels.nagad_enabled
+            ? fsChannels.nagad_entries.filter((e) => e.enabled)
+            : [];
+          const bkPick = bkActive.find((e) => e.isPrimary)?.number || bkActive[0]?.number || '';
+          const ngPick = ngActive.find((e) => e.isPrimary)?.number || ngActive[0]?.number || '';
+          if (bkPick || ngPick) {
+            next = { bkash: next.bkash || bkPick, nagad: next.nagad || ngPick };
+            bkashOk = fsChannels.bkash_enabled && Boolean(next.bkash);
+            nagadOk = fsChannels.nagad_enabled && Boolean(next.nagad);
+          }
+        }
+      }
+
+      setActiveDepositNumbers(next);
+      setTopupChannel((prev) => {
+        if (prev === 'bkash' && !bkashOk && nagadOk) return 'nagad';
+        if (prev === 'nagad' && !nagadOk && bkashOk) return 'bkash';
+        return prev;
+      });
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const loadLiveConfig = useCallback(async () => {
+    try {
+      const cfg = await apiFetch<{
+        configVersion: string;
+        settings: Record<string, string>;
+        products: Product[];
+      }>('/api/config/live', {}, null);
+      setSettings(cfg.settings);
+      setBrandLogoUrl(cfg.settings?.custom_logo_url || '');
+      setProducts(cfg.products);
+      setConfigVersion((prev) => (prev !== cfg.configVersion ? cfg.configVersion : prev));
+      if (lastConfigVersionRef.current !== cfg.configVersion) {
+        lastConfigVersionRef.current = cfg.configVersion;
+        loadActiveTopupNumbers(false);
+      }
+    } catch {
+      // preserve session gracefully
+    }
+  }, [loadActiveTopupNumbers]);
+
+  const loadMe = useCallback(async () => {
+    try {
+      const data = await apiFetch<any>('/api/me');
+      setUser(data.user);
+      setPaymentAccounts(data.paymentAccounts || []);
+      setPaymentChangeRequests(data.paymentChangeRequests || []);
+      setOrders(data.orders || []);
+      setDailyLedgers(data.dailyLedgers || []);
+      setTransactions(data.transactions || []);
+      setTopups(data.topups || []);
+      setWithdrawals(data.withdrawals || []);
+      setReferrals(data.referrals || []);
+      if (data.teamTiers) {
+        setTeamTiers(data.teamTiers);
+      }
+      setNotifications(data.notifications || []);
+      setTodayReceived(Number(data.todayReceived || 0));
+      setYesterdayReceived(Number(data.yesterdayReceived || 0));
+      if (data.weeklySalary) {
+        setWeeklySalary(data.weeklySalary);
+      }
+      setProductPurchaseCounts(data.productPurchaseCounts || {});
+      setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
+
+      if (data.user && data.user.role === 'member' && auth.currentUser) {
+        const fbUid = auth.currentUser.uid;
+        syncMemberSnapshotToFirestore(fbUid, data.user, data.orders || []).catch(() => {});
+        fetchMemberFromFirestore(fbUid)
+          .then((fbDoc) => {
+            if (fbDoc && fbDoc.status === 'suspended' && data.user.status !== 'suspended') {
+              setUser((prev) => ({ ...prev, status: 'suspended' }));
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // preserve session gracefully
+    }
+  }, []);
+
+  useEffect(() => {
+    loadLiveConfig();
+    loadMe();
+    const refreshAll = () => {
+      loadLiveConfig();
+      loadMe();
+    };
+    const poll = setInterval(refreshAll, 2000);
+    const onFocus = () => refreshAll();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshAll();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(poll);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadLiveConfig, loadMe]);
+
+  useEffect(() => {
+    if (subPage === 'topup' || subPage === 'topup_cashier') {
+      loadActiveTopupNumbers(false);
+    }
+  }, [subPage, loadActiveTopupNumbers]);
+
+  useEffect(() => {
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
+
+  function copyValue(val: string) {
+    navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedText(val);
+    showToast('ok', 'অনুলিপি (Copy) করা হয়েছে!');
+    setTimeout(() => setCopiedText(''), 2000);
+  }
+
+  async function handleConfirmOrder() {
+    if (!orderModalProduct || busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/orders', {
+        method: 'POST',
+        body: JSON.stringify({ productId: orderModalProduct.id, quantity: orderQty }),
+      });
+      showToast('ok', res.message);
+      setOrderModalProduct(null);
+      setOrderQty(1);
+      await loadMe();
+      await loadLiveConfig();
+      setSubPage('my_products');
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClaimOrder(orderId: number) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/orders/${orderId}/claim`, {
+        method: 'POST',
+      });
+      showToast('ok', res.message);
+      await loadMe();
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClaimWeeklySalary(tierCount: number) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/weekly-salary/claim', {
+        method: 'POST',
+        body: JSON.stringify({ tierCount }),
+      });
+      showToast('ok', res.message);
+      await loadMe();
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTopupSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      const submittedWalletNumber = activeDepositNumbers[topupChannel] || '';
+      const res = await apiFetch<{ topup: TopupRequest }>('/api/topups', {
+        method: 'POST',
+        body: JSON.stringify({
+          amount: Number(topupAmount),
+          channel: topupChannel,
+          trxId: topupTrxId,
+          submittedWalletNumber,
+        }),
+      });
+      setActivePendingTopup(res.topup);
+      setEditTrxInput(res.topup.trx_id);
+      setTopupTrxId('');
+      setSubPage('topup_pending');
+      await loadMe();
+      await loadActiveTopupNumbers(false);
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUpdatePendingTrx() {
+    if (!activePendingTopup || !editTrxInput.trim() || busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ topup: TopupRequest }>(
+        `/api/topups/${activePendingTopup.id}/trx`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ trxId: editTrxInput.trim() }),
+        }
+      );
+      setActivePendingTopup(res.topup);
+      showToast('ok', 'ট্রানজ্যাকশন আইডি সংশোধন করা হয়েছে।');
+      await loadMe();
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleWithdrawSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/withdrawals', {
+        method: 'POST',
+        body: JSON.stringify({
+          amount: Number(withdrawAmount),
+          paymentAccountId: primaryPayAccount?.id,
+        }),
+      });
+      showToast('ok', res.message);
+      setWithdrawAmount('');
+      setSubPage('withdraw_history');
+      await loadMe();
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSavePaymentAccount(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/payment-accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          method: payMethod,
+          accountHolder: payHolder,
+          accountNumber: payNumber,
+        }),
+      });
+      showToast('ok', res.message);
+      setSubPage(null);
+      setTab('profile');
+      await loadMe();
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: curPass,
+          newPassword: newPass,
+        }),
+      });
+      const saved = readSavedMemberCreds();
+      if (saved && saved.phone === user.phone) {
+        saveMemberCreds(user.phone, newPass);
+      }
+      await syncFirebasePassword(newPass);
+      showToast('ok', res.message);
+      setCurPass('');
+      setNewPass('');
+      setSubPage(null);
+      setTab('profile');
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const primaryPayAccount = paymentAccounts[0] || null;
+  const unreadCount = notifications.filter((n) => n.is_read === 0).length;
+  const referralBonusAmt = Number(settings.referral_bonus_amount || 120);
+  const feePercent = Number(settings.withdraw_fee_percent || 9);
+  const withdrawTimeLabel = settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা';
+  const minWithdraw = Number(settings.min_withdraw || 200);
+  const siteBaseUrl = (settings.site_base_url || 'https://fruvella.xyz').replace(/\/+$/, '');
+  const inviteLink = `${siteBaseUrl}/?ref=${user.referral_code}`;
+
+  const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);
+  const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 7);
+  const tierDPct = Number(settings.referral_tier_d_percent ?? teamTiers.percents?.D ?? 4);
+  const bonusBasis = settings.referral_bonus_basis || 'daily_return';
+  const getProductReferralTotals = (p: Product, qty = 1) => {
+    const unitReturn =
+      Number(p.total_return || 0) > 0
+        ? Number(p.total_return)
+        : Number(p.daily_return) * Math.max(1, Number(p.cycle_days || 1));
+    const baseAmt = (bonusBasis === 'product_price' ? Number(p.price) : unitReturn) * qty;
+    return {
+      b: Math.round(baseAmt * (tierBPct / 100) * 100) / 100,
+      c: Math.round(baseAmt * (tierCPct / 100) * 100) / 100,
+      d: Math.round(baseAmt * (tierDPct / 100) * 100) / 100,
+    };
+  };
+
+  const categories = ['সব ফল', ...Array.from(new Set(products.map((p) => p.category)))];
+  const filteredProducts =
+    productCategory === 'সব ফল'
+      ? products
+      : products.filter((p) => p.category === productCategory);
+
+  const isBn = lang === 'bn';
+
+  const navItems: Array<{ id: CustomerTab; label: string; icon: React.ReactNode }> = [
+    {
+      id: 'home',
+      label: isBn ? 'প্রথম পাতা' : 'Home',
+      icon: <Home className="w-5 h-5" />,
+    },
+    {
+      id: 'products',
+      label: isBn ? 'পণ্য' : 'Products',
+      icon: <Layers className="w-5 h-5" />,
+    },
+    {
+      id: 'team',
+      label: isBn ? 'আমার দল' : 'My Team',
+      icon: <Heart className="w-5 h-5" />,
+    },
+    {
+      id: 'news',
+      label: isBn ? 'সংবাদ' : 'News',
+      icon: <Newspaper className="w-5 h-5" />,
+    },
+    {
+      id: 'profile',
+      label: isBn ? 'আমার' : 'Mine',
+      icon: <User className="w-5 h-5" />,
+    },
+  ];
+
+  // Progress bar percentage for Weekly Salary
+  const weekCount = weeklySalary.weeklyInviteCount || 0;
+  const salaryProgressPct = Math.min(100, Math.round((weekCount / 25) * 100));
+
+  if (settings.maintenance_mode === 'true') {
+    return (
+      <div className="min-h-screen bg-slate-200/80 flex justify-center">
+        <div className="w-full max-w-[460px] min-h-screen bg-white text-slate-900 shadow-2xl flex flex-col items-center justify-center p-6 text-center space-y-5">
+          <FruvellaLogo size="md" />
+          <div className="w-14 h-14 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center">
+            <AlertTriangle className="w-7 h-7" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-xl font-extrabold text-[#C8102E]">সিস্টেম রক্ষণাবেক্ষণ চলছে</h1>
+            <p className="text-sm text-slate-700 leading-relaxed">
+              {settings.maintenance_message ||
+                'FRUVELLA অ্যাপের মানোন্নয়ন কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'}
+            </p>
+          </div>
+          <div className="w-full space-y-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => loadLiveConfig()}
+              className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
+            >
+              পুনরায় যাচাই করুন
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                window.location.search = '?portal=admin';
+              }}
+              className="w-full py-2.5 rounded-full bg-slate-900 text-amber-300 font-bold text-xs"
+            >
+              অ্যাডমিন প্যানেল খুলুন
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCustomerToken(null);
+                onLogout();
+              }}
+              className="w-full py-2.5 rounded-full bg-slate-100 text-slate-700 font-bold text-xs"
+            >
+              লগআউট
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const ordersEnabled = settings.orders_enabled !== 'false';
+  const withdrawEnabled = settings.withdraw_enabled !== 'false';
+  const weeklySalaryEnabled = settings.weekly_salary_enabled !== 'false';
+
+  return (
+    <div className="min-h-screen bg-slate-200/80 flex justify-center" data-cfg={configVersion}>
+      <div className="w-full max-w-[460px] min-h-screen bg-[#F4F5F7] text-slate-900 shadow-2xl relative flex flex-col pb-20">
+        {/* Top Crimson App Bar on Primary Tabs (hidden when inside SubPage that renders its own < ফেরত header) */}
+        {!subPage && tab !== 'profile' && (
+          <header className="sticky top-0 z-20 bg-[#C8102E] text-white h-14 px-4 flex items-center justify-between gap-3 shadow-sm">
+            <FruvellaLogo size="sm" light />
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  setNoticesModalOpen(true);
+                  await apiFetch('/api/notifications/read-all', { method: 'POST' }).catch(() => {});
+                  loadMe();
+                }}
+                aria-label="বিজ্ঞপ্তি"
+                className="relative p-2 rounded-full bg-white/15 hover:bg-white/25 text-white min-h-[36px] min-w-[36px] flex items-center justify-center"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold flex items-center justify-center">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLang((p) => (p === 'bn' ? 'en' : 'bn'))}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white text-slate-900 text-xs font-bold shadow-sm"
+              >
+                <Globe className="w-3.5 h-3.5 text-[#C8102E]" />
+                {isBn ? 'বাংলা ▾' : 'English ▾'}
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Suspension banner if suspended */}
+        {user.status === 'suspended' && (
+          <div className="px-4 pt-3">
+            <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-800">
+              <AlertTriangle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+              <span>
+                আপনার অ্যাকাউন্ট সাময়িকভাবে স্থগিত ({user.suspension_reason || 'যাচাইকরণ পর্যালোচনা'})। আইডি: {user.member_code}।
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Toast Notification */}
+        {toast && (
+          <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-[380px]">
+            <div
+              className={`px-4 py-3 rounded-2xl shadow-xl text-xs sm:text-sm font-bold flex items-center justify-between gap-2 ${
+                toast.type === 'ok'
+                  ? 'bg-[#0A0A0C]/90 text-white'
+                  : 'bg-[#C8102E] text-white'
+              }`}
+            >
+              <span>{toast.text}</span>
+              <button type="button" onClick={() => setToast(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================================================================ */}
+        {/* SUB-PAGES (App Download, Direct Live Chat, Topup, Withdraw, etc.) */}
+        {/* ================================================================ */}
+        {subPage === 'app_download' && <AppDownloadView onBack={() => setSubPage(null)} />}
+
+        {subPage === 'live_chat' && (() => {
+          let quickTopics: string[] | undefined;
+          try {
+            const parsed = JSON.parse(settings.support_quick_topics || '[]');
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              quickTopics = parsed.map(String);
+            }
+          } catch {
+            // use SupportCenter defaults
+          }
+          return (
+            <div className="min-h-[82vh] bg-[#F4F5F7]">
+              <SubPageHeader title="গ্রাহক সেবা" onBack={() => setSubPage(null)} />
+              <div className="p-3">
+                <SupportCenter mode="customer" hidePasswordResetTab={true} quickTopics={quickTopics} />
+              </div>
+            </div>
+          );
+        })()}
+
+        {subPage === 'invite' && (
+          <TeamAndInviteView
+            user={user}
+            referrals={referrals}
+            teamTiers={teamTiers}
+            referralBonusAmt={referralBonusAmt}
+            inviteLink={inviteLink}
+            copiedText={copiedText}
+            onCopy={copyValue}
+            onBack={() => setSubPage(null)}
+            showBackHeader
+          />
+        )}
+
+        {subPage === 'my_products' && (
+          <MyProductsView
+            orders={orders}
+            products={products}
+            todayReceived={todayReceived}
+            receivedAmount={user.received_amount}
+            nowMs={nowMs}
+            busy={busy}
+            onClaimOrder={handleClaimOrder}
+            onGoToProducts={() => {
+              setSubPage(null);
+              setTab('products');
+            }}
+            onBack={() => {
+              setSubPage(null);
+              setTab('profile');
+            }}
+          />
+        )}
+
+        {(subPage === 'topup' ||
+          subPage === 'topup_cashier' ||
+          subPage === 'topup_pending' ||
+          subPage === 'topup_history') && (
+          <TopupFlowView
+            subView={
+              subPage === 'topup_cashier'
+                ? 'cashier'
+                : subPage === 'topup_pending'
+                ? 'pending'
+                : subPage === 'topup_history'
+                ? 'history'
+                : 'topup'
+            }
+            setSubView={(v) =>
+              setSubPage(
+                v === 'cashier'
+                  ? 'topup_cashier'
+                  : v === 'pending'
+                  ? 'topup_pending'
+                  : v === 'history'
+                  ? 'topup_history'
+                  : 'topup'
+              )
+            }
+            topupAmount={topupAmount}
+            setTopupAmount={setTopupAmount}
+            topupChannel={topupChannel}
+            setTopupChannel={setTopupChannel}
+            topupTrxId={topupTrxId}
+            setTopupTrxId={setTopupTrxId}
+            activeDepositNumbers={activeDepositNumbers}
+            settings={settings}
+            activePendingTopup={activePendingTopup}
+            setActivePendingTopup={setActivePendingTopup}
+            editTrxInput={editTrxInput}
+            setEditTrxInput={setEditTrxInput}
+            topups={topups}
+            busy={busy}
+            onCopy={copyValue}
+            onSubmitTopup={handleTopupSubmit}
+            onUpdateTrx={handleUpdatePendingTrx}
+            onRotateNumbers={() => loadActiveTopupNumbers(true)}
+            onBackToAccount={() => {
+              setSubPage(null);
+              setTab('profile');
+            }}
+            onBackToHome={() => {
+              setSubPage(null);
+              setTab('home');
+            }}
+          />
+        )}
+
+        {(subPage === 'withdraw' || subPage === 'withdraw_history') && (
+          <WithdrawFlowView
+            subView={subPage === 'withdraw_history' ? 'history' : 'withdraw'}
+            setSubView={(v) => setSubPage(v === 'history' ? 'withdraw_history' : 'withdraw')}
+            user={user}
+            primaryPayAccount={primaryPayAccount}
+            withdrawAmount={withdrawAmount}
+            setWithdrawAmount={setWithdrawAmount}
+            feePercent={feePercent}
+            withdrawTimeLabel={withdrawTimeLabel}
+            minWithdraw={minWithdraw}
+            withdrawals={withdrawals}
+            busy={busy}
+            withdrawEnabled={withdrawEnabled}
+            onCopy={copyValue}
+            onSubmitWithdraw={handleWithdrawSubmit}
+            onGoToLinkPayment={() => setSubPage('link_payment')}
+            onBackToAccount={() => {
+              setSubPage(null);
+              setTab('profile');
+            }}
+          />
+        )}
+
+        {subPage === 'transactions' && (
+          <FundLedgerView
+            transactions={transactions}
+            onBack={() => {
+              setSubPage(null);
+              setTab('profile');
+            }}
+          />
+        )}
+
+        {subPage === 'link_payment' && (
+          <LinkPaymentAccountView
+            payMethod={payMethod}
+            setPayMethod={setPayMethod}
+            payHolder={payHolder}
+            setPayHolder={setPayHolder}
+            payNumber={payNumber}
+            setPayNumber={setPayNumber}
+            pendingRequests={paymentChangeRequests}
+            busy={busy}
+            onSubmit={handleSavePaymentAccount}
+            onBack={() => {
+              setSubPage(null);
+              setTab('profile');
+            }}
+          />
+        )}
+
+        {subPage === 'password' && (
+          <ChangePasswordView
+            userPhone={user.phone}
+            curPass={curPass}
+            setCurPass={setCurPass}
+            newPass={newPass}
+            setNewPass={setNewPass}
+            busy={busy}
+            onSubmit={handleChangePassword}
+            onBack={() => {
+              setSubPage(null);
+              setTab('profile');
+            }}
+          />
+        )}
+
+        {/* ================================================================ */}
+        {/* MAIN 5 TABS (Matching Screenshots 09-04-41 .. 09-07-00)          */}
+        {/* ================================================================ */}
+        {!subPage && (
+          <main className="w-full">
+            {/* 1. HOME TAB ("প্রথম পাতা") */}
+            {tab === 'home' && (
+              <div className="px-4 py-4 space-y-4">
+                {/* Hero FRUVELLA Collection Banner (Pure FRUVELLA Branding) */}
+                <div className="rounded-2xl overflow-hidden shadow-sm border border-amber-200/80 bg-gradient-to-b from-[#FFF7E6] to-[#FDE8D7] relative">
+                  <div className="relative h-48 sm:h-56">
+                    <img
+                      src="/src/assets/images/fruvella_hero_banner_1796899496597.jpg"
+                      alt="FRUVELLA প্রিমিয়াম ফল সংগ্রহ"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/30 to-black/15 p-4 flex flex-col justify-between">
+                      <div className="text-center">
+                        <span className="inline-block px-4 py-0.5 rounded-full bg-[#C8102E] text-white text-xs font-extrabold tracking-wide shadow">
+                          FRUVELLA
+                        </span>
+                        <h2 className="text-white font-extrabold text-lg sm:text-xl mt-1 drop-shadow">
+                          FRUVELLA প্রিমিয়াম ফল সংগ্রহ
+                        </h2>
+                      </div>
+                      <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                        {products.slice(0, 4).map((fp) => (
+                          <button
+                            key={fp.id}
+                            type="button"
+                            onClick={() => {
+                              setOrderModalProduct(fp);
+                              setOrderQty(1);
+                            }}
+                            className="px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-300 to-amber-500 text-slate-950 font-extrabold text-[10px] sm:text-xs shadow"
+                          >
+                            {fp.logo_badge || fp.name_bn.split(' ')[0]}-{fp.price}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Dark Charcoal 4-Icon Quick Action Bar (#0A0A0C matching screenshot 09-04-41) */}
+                <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-3 shadow-sm">
+                  <button
+                    type="button"
+                    onClick={() => setTelegramModalOpen(true)}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] flex items-center justify-center">
+                      <Send className="w-5 h-5 text-white" />
+                    </div>
+                    <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
+                      টেলিগ্রাম
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('invite')}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] flex items-center justify-center">
+                      <UserPlus className="w-5 h-5 text-white" />
+                    </div>
+                    <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
+                      বন্ধুদের আমন্ত্রণ
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('app_download')}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] flex items-center justify-center">
+                      <Download className="w-5 h-5 text-white" />
+                    </div>
+                    <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
+                      অ্যাপ ডাউনলোড
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('live_chat')}
+                    className="relative flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
+                  >
+                    <div className="relative w-11 h-11 rounded-full bg-[#C8102E] flex items-center justify-center">
+                      <Headphones className="w-5 h-5 text-white" />
+                      {supportUnreadCount > 0 && (
+                        <span className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold flex items-center justify-center">
+                          {supportUnreadCount}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
+                      গ্রাহক পরিষেবা
+                    </span>
+                  </button>
+                </div>
+
+                {/* Weekly Salary & Rules Card (Exact layout matching 09-04-41) */}
+                <div className="rounded-2xl overflow-hidden shadow-sm">
+                  {/* Split Header Tabs */}
+                  <div className="flex items-stretch">
+                    <div className="w-[42%] bg-[#C8102E] text-white py-2.5 px-4 font-bold text-sm sm:text-base underline underline-offset-4 text-center">
+                      Weekly Salary
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setRulesModalOpen(true)}
+                      className="w-[34%] bg-[#0A0A0C] hover:bg-slate-800 text-white py-2.5 px-4 font-bold text-sm sm:text-base text-center transition-colors rounded-tr-2xl"
+                    >
+                      নিয়ম
+                    </button>
+                    <div className="flex-1 bg-[#F4F5F7]" />
+                  </div>
+
+                  {/* Crimson Weekly Salary Body */}
+                  <div className="bg-[#C8102E] text-white px-3 sm:px-5 py-4 space-y-4">
+                    <div className="flex justify-center">
+                      <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#0A0A0C] text-white text-xs sm:text-sm font-bold shadow">
+                        <span className="px-2 py-0.5 rounded-full bg-[#C8102E] text-[10px] font-extrabold">
+                          FRUVELLA
+                        </span>
+                        <span>এই সপ্তাহের আমন্ত্রণ {weekCount} মানুষ</span>
+                      </div>
+                    </div>
+
+                    {/* 5 Milestones Row */}
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-5 gap-1 text-center text-[11px] sm:text-xs font-bold">
+                        {WEEKLY_MILESTONES.map((m) => (
+                          <div key={m.count}>{m.count} মানুষ</div>
+                        ))}
+                      </div>
+
+                      {/* Progress Bar */}
+                      <div className="h-3.5 rounded-full bg-white/95 overflow-hidden p-0.5">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-500 transition-all duration-300"
+                          style={{ width: `${Math.max(4, salaryProgressPct)}%` }}
+                        />
+                      </div>
+
+                      {/* Gold Reward Badges & Claim Buttons */}
+                      {!weeklySalaryEnabled && (
+                        <div className="text-center text-xs font-bold bg-black/30 text-amber-200 rounded-xl py-1.5 px-3">
+                          সাপ্তাহিক বেতন দাবি অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।
+                        </div>
+                      )}
+                      <div className="grid grid-cols-5 gap-1.5 text-center pt-1">
+                        {WEEKLY_MILESTONES.map((m) => {
+                          const unlocked = weekCount >= m.count;
+                          const claimed = weeklySalary.claimedTiers.includes(m.count);
+                          return (
+                            <div key={m.count} className="flex flex-col items-center gap-1.5">
+                              <div className="w-full py-1 px-1 rounded-full bg-gradient-to-r from-amber-300 via-yellow-400 to-amber-500 text-slate-950 font-extrabold text-[11px] sm:text-xs font-mono-num shadow-sm border border-amber-100">
+                                ৳{m.reward}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy || claimed || !unlocked || !weeklySalaryEnabled}
+                                onClick={() => handleClaimWeeklySalary(m.count)}
+                                className={`w-full py-1.5 rounded-lg text-[10px] sm:text-[11px] font-bold transition-colors ${
+                                  claimed
+                                    ? 'bg-emerald-700 text-white'
+                                    : unlocked && weeklySalaryEnabled
+                                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                                    : 'bg-[#991B1B] text-white/80 opacity-90'
+                                }`}
+                              >
+                                {claimed ? 'গৃহীত' : !weeklySalaryEnabled ? 'বন্ধ' : 'গ্রহণ করুন'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* FRUVELLA Fresh Video/Showcase Banner (matches 09-04-44 top media) */}
+                <div className="rounded-2xl overflow-hidden bg-[#0A0A0C] text-white relative h-44 sm:h-52 shadow-sm">
+                  <img
+                    src="/src/assets/images/fruit_crown_melon_1796899501475.jpg"
+                    alt="FRUVELLA তাজা সংগ্রহ"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover opacity-55"
+                  />
+                  <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setTab('products')}
+                      className="w-12 h-12 rounded-full bg-white/90 text-slate-950 flex items-center justify-center shadow-lg hover:scale-105 transition-transform mb-2"
+                      aria-label="পণ্য দেখুন"
+                    >
+                      <Play className="w-5 h-5 fill-current ml-0.5" />
+                    </button>
+                    <p className="font-bold text-base sm:text-lg text-white drop-shadow">
+                      সবসময় তাজা ও নিরাপদ · Always Fresh FRUVELLA
+                    </p>
+                  </div>
+                </div>
+
+                {/* "কাজ" (Tasks) 2x2 Grid matching screenshot 09-04-44 */}
+                <div className="space-y-2.5 pt-1">
+                  <h2 className="font-bold text-base text-slate-900">কাজ</h2>
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setTab('news')}
+                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
+                    >
+                      <div className="h-32 bg-gradient-to-br from-[#C8102E] to-[#7F1D1D] text-white p-3 flex flex-col items-center justify-center text-center">
+                        <MessageSquare className="w-7 h-7 text-amber-300 mb-1.5" />
+                        <p className="text-[11px] font-extrabold leading-tight">
+                          CONTENT CREATORS WANTED
+                        </p>
+                        <p className="text-[10px] text-rose-100 mt-1">Partner with FRUVELLA</p>
+                      </div>
+                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
+                        FRUVELLA সহযোগিতার জন্য বাংলাদেশে ব্লগার খুঁজছে
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSubPage('invite')}
+                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
+                    >
+                      <div className="h-32 bg-amber-50 p-3 flex flex-col items-center justify-center text-center">
+                        <Users className="w-10 h-10 text-[#C8102E] mb-1.5" />
+                        <p className="text-xs font-bold text-slate-900">আমন্ত্রণ বোনাস</p>
+                        <p className="text-[11px] text-[#C8102E] font-mono-num font-bold">
+                          +৳{referralBonusAmt} প্রতি সদস্য
+                        </p>
+                      </div>
+                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
+                        দৈনিক আমন্ত্রণমূলক কাজ
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setTab('profile')}
+                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
+                    >
+                      <div className="h-32 bg-[#C8102E] p-3 flex flex-col items-center justify-center text-center">
+                        <FruvellaAppleLogo size="md" light />
+                        <span className="text-white font-extrabold text-xs mt-1.5">FRUVELLA</span>
+                      </div>
+                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
+                        প্রকৃত সদস্যের আইডি যাচাইকরণ
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setTab('news')}
+                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
+                    >
+                      <div className="h-32 bg-slate-50 p-3 flex flex-col items-center justify-center text-center">
+                        <img
+                          src="/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg"
+                          alt="FRUVELLA মতামত"
+                          referrerPolicy="no-referrer"
+                          className="w-20 h-20 rounded-xl object-cover shadow-sm"
+                        />
+                      </div>
+                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
+                        FRUVELLA সম্পর্কে আপনার মতামত প্রকাশ করুন।
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                <footer className="py-4 text-center text-xs text-slate-500">
+                  © ২০২৬ FRUVELLA (ফ্রুভেলা)
+                </footer>
+              </div>
+            )}
+
+            {/* 2. PRODUCTS TAB ("পণ্য") */}
+            {tab === 'products' && (
+              <div className="space-y-4 px-4 py-4">
+                {/* Horizontal Category Pills */}
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  {categories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setProductCategory(cat)}
+                      className={`px-4 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
+                        productCategory === cat
+                          ? 'bg-[#0A0A0C] text-white shadow-sm'
+                          : 'bg-white border border-slate-200 text-slate-800'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Product Cards matching 09-05-53 + live auto-written fields above logo */}
+                <div className="grid grid-cols-1 gap-4">
+                  {filteredProducts.map((p) => {
+                    const bought = Number(productPurchaseCounts[p.id] || 0);
+                    const maxPerUser = Number(p.max_per_user || 5);
+                    const totalReturn = Number(
+                      p.total_return || p.daily_return * (p.cycle_days || 1)
+                    );
+                    const limitReached = bought >= maxPerUser;
+                    const outOfStock =
+                      p.stock_qty <= 0 || p.availability_status === 'out_of_stock';
+
+                    return (
+                      <div
+                        key={p.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          setOrderModalProduct(p);
+                          setOrderQty(1);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setOrderModalProduct(p);
+                            setOrderQty(1);
+                          }
+                        }}
+                        className="rounded-2xl bg-white border border-slate-200 shadow-sm hover:border-[#C8102E]/50 transition-all overflow-hidden cursor-pointer flex flex-col justify-between"
+                      >
+                        {/* Auto-written Admin summary strip directly above logo */}
+                        <div className="bg-[#0A0A0C] text-white px-3.5 py-2 flex flex-wrap items-center justify-between gap-1 text-[11px] font-semibold">
+                          <span className="text-amber-300 font-bold">
+                            ★ {p.logo_badge || p.name_bn}
+                          </span>
+                          <span className="font-mono-num">
+                            মেয়াদ {p.cycle_days || 1} দিন · আমন্ত্রণ ৳{p.invite_bonus || 0} · আপলোড ৳
+                            {p.upload_bonus || 0}
+                          </span>
+                        </div>
+
+                        <div className="p-4 space-y-3.5">
+                          <div className="flex items-start gap-3.5">
+                            <div className="relative shrink-0">
+                              <FruitVisual
+                                imageKey={p.image_key}
+                                customImageUrl={p.custom_image_url}
+                                nameBn={p.name_bn}
+                                className="w-28 h-28 rounded-2xl"
+                              />
+                              <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
+                                {p.logo_badge || 'FRUVELLA'}
+                              </span>
+                            </div>
+
+                            <div className="flex-1 min-w-0 space-y-1.5 text-xs sm:text-sm">
+                              <div className="flex items-start justify-between gap-2">
+                                <h2 className="font-bold text-slate-900 text-sm sm:text-base leading-snug truncate">
+                                  {p.name_bn}
+                                </h2>
+                                <span className="px-2.5 py-1 rounded-full bg-[#C8102E] text-white text-[11px] font-bold font-mono-num shrink-0">
+                                  দাম: {formatBdt(p.price)}
+                                </span>
+                              </div>
+
+                              <div className="flex justify-between text-slate-600">
+                                <span>মেয়াদ</span>
+                                <span className="font-mono-num font-bold text-slate-900">
+                                  {p.cycle_days || 1} দিন
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-slate-600">
+                                <span>প্রত্যেক ২৪ ঘণ্টায়</span>
+                                <span className="font-mono-num font-bold text-slate-900">
+                                  {formatBdt(p.daily_return)}
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-slate-600">
+                                <span>মোট রাজস্ব</span>
+                                <span className="font-mono-num font-bold text-[#C8102E]">
+                                  {formatBdt(totalReturn)}
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-slate-600">
+                                <span>ক্রয় সীমা</span>
+                                <span className="font-mono-num font-bold text-slate-900">
+                                  {bought}/{maxPerUser}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {(() => {
+                            const tierBonus = getProductReferralTotals(p, 1);
+                            return (
+                              <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                                <span className="font-bold text-amber-950 shrink-0">মোট পাবেন:</span>
+                                <span className="font-mono-num font-bold text-[#C8102E] text-right">
+                                  B {tierBPct}% ({formatBdt(tierBonus.b)}) · C {tierCPct}% ({formatBdt(tierBonus.c)}) · D {tierDPct}% ({formatBdt(tierBonus.d)})
+                                </span>
+                              </div>
+                            );
+                          })()}
+
+                          <button
+                            type="button"
+                            disabled={outOfStock || limitReached || !ordersEnabled}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOrderModalProduct(p);
+                              setOrderQty(1);
+                            }}
+                            className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:bg-slate-300 text-white font-bold text-sm transition-colors min-h-[44px]"
+                          >
+                            {!ordersEnabled
+                              ? 'পণ্য ক্রয় সাময়িকভাবে বন্ধ'
+                              : outOfStock
+                              ? 'স্টক শেষ'
+                              : limitReached
+                              ? `সর্বোচ্চ ক্রয় সীমা (${maxPerUser}টি) পূর্ণ`
+                              : 'এখনই কিনুন'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 3. MY TEAM TAB ("আমার দল") */}
+            {tab === 'team' && (
+              <TeamAndInviteView
+                user={user}
+                referrals={referrals}
+                teamTiers={teamTiers}
+                referralBonusAmt={referralBonusAmt}
+                inviteLink={inviteLink}
+                copiedText={copiedText}
+                onCopy={copyValue}
+                onBack={() => setTab('home')}
+              />
+            )}
+
+            {/* 4. NEWS TAB ("সংবাদ") */}
+            {tab === 'news' && (
+              <NewsFeedView
+                notifications={notifications}
+                announcement={settings.app_announcement}
+              />
+            )}
+
+            {/* 5. PROFILE / MY ACCOUNT TAB ("আমার" matching 09-07-00) */}
+            {tab === 'profile' && (
+              <div className="px-4 py-5 space-y-4">
+                {/* Profile Top Identity Row */}
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-16 h-16 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm shrink-0">
+                      <FruvellaAppleLogo size="md" light />
+                    </div>
+                    <div>
+                      <p className="font-bold text-lg text-slate-900 font-mono-num">
+                        880{user.phone.replace(/^0/, '')}
+                      </p>
+                      <p className="text-xs sm:text-sm text-slate-600 font-mono-num">
+                        ID: {user.member_code} · {user.name}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setLang((p) => (p === 'bn' ? 'en' : 'bn'))}
+                    className="px-3 py-1.5 rounded-full bg-white border border-slate-200 text-xs font-bold text-slate-800 shrink-0"
+                  >
+                    {isBn ? 'বাংলা ▾' : 'English ▾'}
+                  </button>
+                </div>
+
+                {/* 3 Quick Action Bar: টপ আপ | প্রত্যাহার | তহবিলের বিবরণ */}
+                <div className="rounded-2xl bg-slate-200/75 py-4 px-2 grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadActiveTopupNumbers(true);
+                      setSubPage('topup');
+                    }}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/60 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                      <ArrowUpCircle className="w-6 h-6" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-800">টপ আপ</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('withdraw')}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/60 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                      <ArrowDownCircle className="w-6 h-6" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-800">প্রত্যাহার</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('transactions')}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/60 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                      <FileText className="w-6 h-6" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-800">তহবিলের বিবরণ</span>
+                  </button>
+                </div>
+
+                {/* 2x3 Crimson Stat Grid matching screenshot 09-07-00 */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
+                    <p className="text-xs text-rose-100">টপ-আপ ওয়ালেট</p>
+                    <p className="text-xl font-bold font-mono-num">
+                      {formatBdt(user.topup_wallet_balance)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
+                    <p className="text-xs text-rose-100">ব্যালেন্স ওয়ালেট</p>
+                    <p className="text-xl font-bold font-mono-num">
+                      {formatBdt(user.wallet_balance)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
+                    <p className="text-xs text-rose-100">মোট রাজস্ব</p>
+                    <p className="text-xl font-bold font-mono-num">
+                      {formatBdt(user.received_amount)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
+                    <p className="text-xs text-rose-100">দলের আয়</p>
+                    <p className="text-xl font-bold font-mono-num">
+                      {formatBdt(user.referral_bonus_total)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
+                    <p className="text-xs text-rose-100">আজকের আয়</p>
+                    <p className="text-xl font-bold font-mono-num">{formatBdt(todayReceived)}</p>
+                  </div>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
+                    <p className="text-xs text-rose-100">গতকালের লাভ</p>
+                    <p className="text-xl font-bold font-mono-num">{formatBdt(yesterdayReceived)}</p>
+                  </div>
+                </div>
+
+                {/* Crimson Menu Card matching screenshot 09-07-00 */}
+                <div className="rounded-2xl bg-[#C8102E] text-white divide-y divide-dotted divide-white/30 overflow-hidden shadow-sm">
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('my_products')}
+                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                  >
+                    <Package className="w-5 h-5 shrink-0" />
+                    <span>আমার পণ্য</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBonusModalOpen(true)}
+                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                  >
+                    <Gift className="w-5 h-5 shrink-0" />
+                    <span>বোনাস ও পুরস্কার</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBonusModalOpen(true)}
+                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                  >
+                    <Ticket className="w-5 h-5 shrink-0" />
+                    <span>কুপন</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('link_payment')}
+                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                  >
+                    <Landmark className="w-5 h-5 shrink-0" />
+                    <span>পেমেন্ট অ্যাকাউন্ট (bKash / Nagad)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('password')}
+                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                  >
+                    <KeyRound className="w-5 h-5 shrink-0" />
+                    <span>পাসওয়ার্ড</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomerToken(null);
+                    onLogout();
+                  }}
+                  className="w-full py-3 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-bold text-sm inline-flex items-center justify-center gap-2 hover:bg-rose-50"
+                >
+                  <LogOut className="w-4 h-4" />
+                  লগআউট
+                </button>
+              </div>
+            )}
+          </main>
+        )}
+
+        {onOpenAdminPortal && (
+          <div className="px-4 pt-1 pb-2 flex justify-end">
+            <button
+              type="button"
+              onClick={onOpenAdminPortal}
+              className="text-[11px] font-medium text-slate-400 hover:text-[#C8102E] px-2 py-1 rounded transition-colors"
+              title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
+            >
+              Admin App
+            </button>
+          </div>
+        )}
+
+        {/* Fixed 5-Tab Bottom Navigation Bar constrained to Member App width */}
+        <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-5 h-16">
+          {navItems.map((item) => {
+            const active = tab === item.id && !subPage;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSubPage(null);
+                  setTab(item.id);
+                }}
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[48px] transition-colors ${
+                  active ? 'text-[#C8102E]' : 'text-slate-500'
+                }`}
+              >
+                {item.icon}
+                <span className="text-[11px] font-bold whitespace-nowrap">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      {/* ================================================================== */}
+      {/* MODALS                                                             */}
+      {/* ================================================================== */}
+
+      {/* Product Detail & Direct Order Modal */}
+      {orderModalProduct && (() => {
+        const p = orderModalProduct;
+        const bought = Number(productPurchaseCounts[p.id] || 0);
+        const maxPerUser = Number(p.max_per_user || 5);
+        const remainingAllowance = Math.max(0, maxPerUser - bought);
+        const maxAllowedQty = Math.min(p.stock_qty, remainingAllowance);
+        const totalReturnUnit = Number(p.total_return || p.daily_return * (p.cycle_days || 1));
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl">
+              <div className="bg-[#C8102E] text-white px-5 py-3.5 flex items-center justify-between text-xs font-bold">
+                <span>
+                  মেয়াদ: {p.cycle_days || 1} দিন · দাম: {formatBdt(p.price)} · মোট: {formatBdt(totalReturnUnit)}
+                </span>
+                <button type="button" onClick={() => setOrderModalProduct(null)}>
+                  <X className="w-5 h-5 text-white" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+                <div className="flex items-center gap-4 p-3.5 rounded-2xl bg-[#F4F5F7] border border-slate-200">
+                  <FruitVisual
+                    imageKey={p.image_key}
+                    customImageUrl={p.custom_image_url}
+                    nameBn={p.name_bn}
+                    className="w-20 h-20 rounded-2xl"
+                  />
+                  <div>
+                    <h3 className="font-bold text-lg text-slate-900">{p.name_bn}</h3>
+                    <p className="text-xs text-slate-500">
+                      {p.origin_country} · {p.weight_label}
+                    </p>
+                    <p className="text-sm font-bold text-[#C8102E] font-mono-num mt-0.5">
+                      দাম: {formatBdt(p.price)}
+                    </p>
+                  </div>
+                </div>
+
+                {p.description_bn && (
+                  <p className="text-xs text-slate-600 leading-relaxed">{p.description_bn}</p>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs bg-slate-50 border border-slate-200 rounded-2xl p-3.5">
+                  <div>
+                    <span className="text-slate-500">মেয়াদ</span>
+                    <p className="font-bold font-mono-num text-slate-900">{p.cycle_days || 1} দিন</p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">প্রতি ২৪ ঘণ্টায়</span>
+                    <p className="font-bold font-mono-num text-emerald-700">{formatBdt(p.daily_return)}</p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">মোট প্রাপ্তি</span>
+                    <p className="font-bold font-mono-num text-[#C8102E]">{formatBdt(totalReturnUnit)}</p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ক্রয় সীমা</span>
+                    <p className="font-bold font-mono-num text-slate-900">
+                      {bought}/{maxPerUser} (বাকি {remainingAllowance}টি)
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">আমন্ত্রণ বোনাস</span>
+                    <p className="font-bold font-mono-num text-orange-600">
+                      {formatBdt(p.invite_bonus || 0)}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">আপলোড বোনাস</span>
+                    <p className="font-bold font-mono-num text-emerald-700">
+                      {formatBdt(p.upload_bonus || 0)}
+                    </p>
+                  </div>
+                </div>
+
+                {remainingAllowance > 0 && (
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="font-semibold text-slate-700">পরিমাণ</span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setOrderQty((q) => Math.max(1, q - 1))}
+                        className="w-9 h-9 rounded-xl bg-slate-100 font-bold"
+                      >
+                        -
+                      </button>
+                      <span className="font-mono-num font-bold w-6 text-center">{orderQty}</span>
+                      <button
+                        type="button"
+                        onClick={() => setOrderQty((q) => Math.min(Math.max(1, maxAllowedQty), q + 1))}
+                        className="w-9 h-9 rounded-xl bg-slate-100 font-bold"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs space-y-1.5">
+                  <div className="flex justify-between">
+                    <span>মোট মূল্য:</span>
+                    <strong className="font-mono-num text-slate-900">{formatBdt(p.price * orderQty)}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>আপনার উপলব্ধ ব্যালেন্স:</span>
+                    <strong className="font-mono-num text-emerald-800">
+                      {formatBdt(user.topup_wallet_balance + user.wallet_balance)}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>তাৎক্ষণিক আপলোড বোনাস:</span>
+                    <strong className="text-[#C8102E] font-mono-num">
+                      +{formatBdt((p.upload_bonus || 0) * orderQty)}
+                    </strong>
+                  </div>
+                  {(() => {
+                    const tierModalBonus = getProductReferralTotals(p, orderQty);
+                    return (
+                      <div className="flex justify-between items-center gap-2 pt-1 border-t border-amber-200/80">
+                        <span>রেফার বোনাস (মোট পাবেন):</span>
+                        <strong className="font-mono-num text-[#C8102E] text-right">
+                          B {tierBPct}% ({formatBdt(tierModalBonus.b)}) · C {tierCPct}% ({formatBdt(tierModalBonus.c)}) · D {tierDPct}% ({formatBdt(tierModalBonus.d)})
+                        </strong>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {!ordersEnabled ? (
+                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
+                    অ্যাডমিনের নির্দেশনায় নতুন পণ্য ক্রয় সাময়িকভাবে বন্ধ রয়েছে।
+                  </div>
+                ) : remainingAllowance <= 0 ? (
+                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
+                    আপনি এই পণ্যটি সর্বোচ্চ {maxPerUser}টি ইতিমধ্যে কিনেছেন।
+                  </div>
+                ) : user.topup_wallet_balance + user.wallet_balance < p.price * orderQty ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOrderModalProduct(null);
+                      loadActiveTopupNumbers(true);
+                      setSubPage('topup');
+                    }}
+                    className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm"
+                  >
+                    ব্যালেন্স কম — টপ আপ করুন
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleConfirmOrder}
+                    className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm min-h-[46px]"
+                  >
+                    {busy ? 'সংগ্রহ হচ্ছে...' : 'ক্রয় নিশ্চিত করুন'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Weekly Salary Rules Modal (Matches screenshot 09-05-38, 100% FRUVELLA branded) */}
+      {rulesModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto">
+            <h3 className="text-center font-bold text-lg text-slate-900">নিয়ম</h3>
+
+            <div className="rounded-2xl bg-gradient-to-b from-[#DC2626] via-[#B91C1C] to-[#991B1B] text-white p-5 space-y-4 text-center">
+              <div className="inline-block px-3.5 py-1 rounded-full bg-white text-[#C8102E] font-extrabold text-xs">
+                FRUVELLA
+              </div>
+              <div>
+                <h4 className="text-2xl font-extrabold text-amber-300">সাপ্তাহিক বেতন</h4>
+                <p className="text-xs font-bold text-white/95 mt-1">পুরস্কার একসঙ্গে যোগ হবে!</p>
+              </div>
+
+              <div className="space-y-1.5 text-xs sm:text-sm font-bold">
+                {WEEKLY_MILESTONES.map((m) => (
+                  <div
+                    key={m.count}
+                    className="rounded-full bg-[#FFF7E6] text-[#7F1D1D] px-4 py-2 flex items-center justify-between"
+                  >
+                    <span>{m.count} জন</span>
+                    <span>→</span>
+                    <span className="font-mono-num">{formatBdt(m.reward)}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="rounded-xl bg-black/25 p-3 text-xs space-y-1">
+                <p className="font-bold text-amber-300">প্রতি সপ্তাহে</p>
+                <p>সোমবার 00:00 থেকে রবিবার 23:59 পর্যন্ত</p>
+              </div>
+
+              <div className="rounded-xl bg-[#FFF7E6] text-slate-900 p-3 text-[11px] text-left leading-relaxed">
+                দ্রষ্টব্য: FRUVELLA-তে একজন ব্যক্তি কেবল একটিই অ্যাকাউন্ট রাখতে পারবেন। ২৪ ঘণ্টা পূর্ণ
+                হলে পণ্যের অর্থ ও সাপ্তাহিক বোনাস সংগ্রহ করুন। উইথড্র ফি {feePercent}% এবং সময়{' '}
+                {withdrawTimeLabel}।
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setRulesModalOpen(false)}
+              className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
+            >
+              বন্ধ
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Telegram / Official Channel Info Modal */}
+      {telegramModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white rounded-3xl p-6 space-y-4 text-center">
+            <div className="w-12 h-12 rounded-full bg-[#C8102E] text-white mx-auto flex items-center justify-center">
+              <Send className="w-6 h-6" />
+            </div>
+            <h3 className="font-bold text-lg text-slate-900">FRUVELLA অফিসিয়াল তথ্য ও টেলিগ্রাম</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              সর্বশেষ আপডেট ও অফিসিয়াল নোটিশের জন্য অ্যাপের সংবাদ বিভাগে নজর রাখুন।
+            </p>
+            <button
+              type="button"
+              onClick={() => setTelegramModalOpen(false)}
+              className="w-full py-2.5 rounded-full bg-[#C8102E] text-white font-bold text-xs"
+            >
+              বন্ধ
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bonus, Login Bonus & Bonus History Modal */}
+      {bonusModalOpen && (() => {
+        const bonusHistory = transactions.filter((tx) =>
+          ['login_bonus', 'referral_bonus', 'product_bonus', 'weekly_salary'].includes(tx.type)
+        );
+        return (
+          <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white rounded-3xl p-6 space-y-4 max-h-[85vh] flex flex-col">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-base text-slate-900">বোনাস ও পুরস্কার বিবরণ</h3>
+                <button type="button" onClick={() => setBonusModalOpen(false)}>
+                  <X className="w-5 h-5 text-slate-500" />
+                </button>
+              </div>
+              <div className="space-y-2.5 text-sm overflow-y-auto pr-1">
+                <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex justify-between items-center">
+                  <span className="text-slate-800 font-semibold">প্রোমোশনাল লগইন বোনাস</span>
+                  <strong className="font-mono-num text-emerald-700">
+                    {user.login_bonus_awarded === 1
+                      ? `${formatBdt(Number(settings.login_bonus_amount || 200))} (গৃহীত)`
+                      : settings.login_bonus_enabled === 'false'
+                      ? 'বন্ধ রয়েছে'
+                      : formatBdt(Number(settings.login_bonus_amount || 200))}
+                  </strong>
+                </div>
+                <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 flex justify-between">
+                  <span className="text-slate-700">মোট আমন্ত্রণ বোনাস</span>
+                  <strong className="font-mono-num text-[#C8102E]">
+                    {formatBdt(user.referral_bonus_total)}
+                  </strong>
+                </div>
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex justify-between">
+                  <span className="text-slate-700">মোট আপলোড / পণ্য বোনাস</span>
+                  <strong className="font-mono-num text-emerald-700">
+                    {formatBdt(user.product_bonus_total)}
+                  </strong>
+                </div>
+                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex justify-between">
+                  <span className="text-slate-700">এই সপ্তাহের আমন্ত্রণ</span>
+                  <strong className="font-mono-num text-slate-900">{weekCount} জন</strong>
+                </div>
+
+                <div className="pt-2">
+                  <h4 className="font-bold text-xs text-slate-700 mb-2">বোনাস ইতিহাস</h4>
+                  {bonusHistory.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-3 bg-slate-50 rounded-xl">
+                      এখনো কোনো বোনাস লেনদেন নেই।
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 px-3">
+                      {bonusHistory.slice(0, 15).map((tx) => (
+                        <div key={tx.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-700 truncate">{tx.description_bn}</span>
+                          <span className="font-mono-num font-bold text-emerald-700 shrink-0">
+                            +{formatBdt(tx.amount)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBonusModalOpen(false)}
+                className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm shrink-0"
+              >
+                বন্ধ করুন
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Notices Modal */}
+      {noticesModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white rounded-3xl p-6 space-y-4 max-h-[80vh] flex flex-col">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-lg text-slate-900">অফিসিয়াল বিজ্ঞপ্তি</h3>
+              <button type="button" onClick={() => setNoticesModalOpen(false)}>
+                <X className="w-5 h-5 text-slate-500" />
+              </button>
+            </div>
+            <div className="overflow-y-auto space-y-3 pr-1">
+              {notifications.length === 0 ? (
+                <p className="text-xs text-slate-500 py-6 text-center">কোনো নতুন বিজ্ঞপ্তি নেই।</p>
+              ) : (
+                notifications.map((n) => (
+                  <div key={n.id} className="p-4 rounded-2xl bg-[#F4F5F7] border border-slate-200 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-bold text-sm text-[#C8102E]">{n.title_bn}</p>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    </div>
+                    <p className="text-xs text-slate-700 leading-relaxed">{n.body_bn}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

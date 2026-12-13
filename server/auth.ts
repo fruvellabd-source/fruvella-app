@@ -1,0 +1,397 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import type { Request, Response, NextFunction } from 'express';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { db, getSetting } from './db.ts';
+
+let firebaseProjectId = '';
+try {
+  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(cfgPath)) {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (
+      parsed?.projectId &&
+      parsed.projectId !== 'remixed-project-id' &&
+      parsed.firestoreDatabaseId !== 'remixed-firestore-database-id'
+    ) {
+      firebaseProjectId = String(parsed.projectId);
+    }
+  }
+} catch {
+  firebaseProjectId = '';
+}
+
+function getFirebaseAdminAuth() {
+  if (!firebaseProjectId) return null;
+  const app = getApps().length ? getApp() : initializeApp({ projectId: firebaseProjectId });
+  return getAuth(app);
+}
+
+export async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email?: string; email_verified?: boolean } | null> {
+  if (!idToken || typeof idToken !== 'string') return null;
+  const adminAuth = getFirebaseAdminAuth();
+  if (!adminAuth) return null;
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!decoded?.uid) return null;
+    return {
+      uid: decoded.uid,
+      email: decoded.email,
+      email_verified: decoded.email_verified,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  return (
+    process.env.SESSION_SECRET ||
+    getSetting('persisted_session_secret', '') ||
+    EPHEMERAL_FALLBACK_SECRET
+  );
+}
+
+export function normalizeBdPhone(raw: string): string | null {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('8801') && digits.length === 13) {
+    return '0' + digits.slice(3);
+  }
+  if (digits.startsWith('01') && digits.length === 11) {
+    return digits;
+  }
+  if (digits.startsWith('1') && digits.length === 10) {
+    return '0' + digits;
+  }
+  return null;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const original = Buffer.from(originalHex, 'hex');
+  if (derived.length !== original.length) return false;
+  return crypto.timingSafeEqual(derived, original);
+}
+
+export function hashOtp(code: string): string {
+  return crypto.createHash('sha256').update(code).digest('hex');
+}
+
+export interface SessionPayload {
+  userId: number;
+  role: 'member' | 'agent' | 'admin';
+  memberCode: string;
+  exp: number;
+}
+
+export function signSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
+  const full: SessionPayload = {
+    ...payload,
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 30, // 30 days persistent session
+  };
+  const data = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(data)
+    .digest('base64url');
+  return `${data}.${sig}`;
+}
+
+export function verifySessionToken(token: string): SessionPayload | null {
+  try {
+    const [data, sig] = token.split('.');
+    if (!data || !sig) return null;
+    const expected = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(data)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as SessionPayload;
+    if (!parsed.exp || parsed.exp < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function parseCookie(req: Request, name: string): string {
+  const cookieHeader = req.headers.cookie || '';
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+export function setSessionCookie(res: Response, cookieName: string, token: string, maxAgeSec = 60 * 60 * 24 * 30) {
+  const cookieValue = encodeURIComponent(token);
+  // Emit HttpOnly; Secure; SameSite=None; Partitioned for iframe compatibility and persistent sessions
+  res.append(
+    'Set-Cookie',
+    `${cookieName}=${cookieValue}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+export function clearSessionCookie(res: Response, cookieName: string) {
+  res.append(
+    'Set-Cookie',
+    `${cookieName}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return true;
+  if (req.headers['x-requested-with'] === 'FRUVELLA') return true;
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export interface AuthenticatedRequest extends Request {
+  authUser?: {
+    id: number;
+    firebase_uid?: string | null;
+    member_code: string;
+    name: string;
+    phone: string;
+    role: 'member' | 'agent' | 'admin';
+    status: string;
+    must_change_password?: number;
+    admin_permissions?: string | null;
+  };
+}
+
+export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  let token = bearerToken;
+  let usedCookie = false;
+
+  if (!token) {
+    const isAdminRoute = req.path.startsWith('/api/admin');
+    const isSupportDesk = req.path.startsWith('/api/support-desk');
+    if (isAdminRoute) {
+      token = parseCookie(req, 'fruvella_admin_session');
+    } else if (isSupportDesk) {
+      token =
+        parseCookie(req, 'fruvella_admin_session') ||
+        parseCookie(req, 'fruvella_agent_session');
+    } else {
+      token = parseCookie(req, 'fruvella_session');
+    }
+    if (token) usedCookie = true;
+  }
+
+  if (usedCookie && !verifyCsrfForCookieMutation(req)) {
+    return res.status(403).json({ error: 'নিরাপত্তা যাচাই (CSRF) ব্যর্থ হয়েছে।' });
+  }
+
+  if (!token) {
+    return res.status(401).json({ error: 'অনুগ্রহ করে প্রথমে লগইন করুন।' });
+  }
+
+  const decoded = verifySessionToken(token);
+  if (!decoded) {
+    return res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।' });
+  }
+
+  if (decoded.userId === 0 && decoded.role === 'admin') {
+    const adminPhone = getSetting('admin_phone', 'ADMIN') || 'ADMIN';
+    const adminFbUid = getSetting('admin_firebase_uid', '') || null;
+    req.authUser = {
+      id: 0,
+      firebase_uid: adminFbUid,
+      member_code: 'ADMIN-ROOT',
+      name: 'FRUVELLA প্রধান অ্যাডমিন',
+      phone: adminPhone,
+      role: 'admin',
+      status: 'active',
+      must_change_password: 0,
+      admin_permissions: '*',
+    };
+    return next();
+  }
+
+  const user = db
+    .prepare(
+      `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions FROM users WHERE id = ?`
+    )
+    .get(decoded.userId) as AuthenticatedRequest['authUser'] | undefined;
+
+  if (!user) {
+    return res.status(401).json({ error: 'সদস্য অ্যাকাউন্ট খুঁজে পাওয়া যায়নি।' });
+  }
+
+  if (decoded.role === 'admin' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'এই অ্যাডমিন অ্যাক্সেসটি বাতিল করা হয়েছে।' });
+  }
+
+  if (user.role === 'admin' && user.status === 'suspended') {
+    return res.status(403).json({ error: 'এই অ্যাডমিন অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
+  }
+
+  req.authUser = user;
+  return next();
+}
+
+export function requirePasswordChanged(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (req.authUser && req.authUser.must_change_password === 1) {
+    return res.status(423).json({
+      error: 'পাসওয়ার্ড পরিবর্তন সম্পন্ন না করা পর্যন্ত এই অংশে প্রবেশ করা যাবে না।',
+      mustChangePassword: true,
+    });
+  }
+  return next();
+}
+
+export function requireActiveMember(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser) {
+    return res.status(401).json({ error: 'অনুগ্রহ করে প্রথমে লগইন করুন।' });
+  }
+  if (req.authUser.must_change_password === 1) {
+    return res.status(423).json({
+      error: 'আগে নতুন পাসওয়ার্ড সেট করুন।',
+      mustChangePassword: true,
+    });
+  }
+  if (req.authUser.status === 'suspended') {
+    return res.status(403).json({
+      error:
+        'আপনার অ্যাকাউন্ট সাময়িকভাবে স্থগিত রয়েছে। সহায়তা কেন্দ্রে যোগাযোগ করুন।',
+    });
+  }
+  return next();
+}
+
+export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || req.authUser.role !== 'admin') {
+    return res.status(403).json({ error: 'এই কাজের জন্য অ্যাডমিন অনুমতি প্রয়োজন।' });
+  }
+  return next();
+}
+
+export function hasAdminPermission(user: AuthenticatedRequest['authUser'], permission: string): boolean {
+  if (!user || user.role !== 'admin') return false;
+  if (user.id === 0 || user.admin_permissions === '*') return true;
+  if (!user.admin_permissions) return false;
+  const check = (arr: string[]) =>
+    arr.includes('*') ||
+    arr.includes(permission) ||
+    (permission === 'otp_reset' && arr.includes('otps'));
+  try {
+    const parsed = JSON.parse(user.admin_permissions);
+    if (Array.isArray(parsed)) {
+      return check(parsed.map(String));
+    }
+  } catch {
+    return check(
+      user.admin_permissions
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+  }
+  return false;
+}
+
+export function requireAdminPermission(permission: string) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!hasAdminPermission(req.authUser, permission)) {
+      return res.status(403).json({ error: `এই কাজের জন্য (${permission}) অ্যাডমিন অনুমতি প্রয়োজন।` });
+    }
+    return next();
+  };
+}
+
+export function requireAgentOrAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || (req.authUser.role !== 'admin' && req.authUser.role !== 'agent')) {
+    return res.status(403).json({ error: 'এই কাজের জন্য এজেন্ট অথবা অ্যাডমিন অনুমতি প্রয়োজন।' });
+  }
+  return next();
+}
+
+export function isAdminConfigured(): {
+  hasEnvPasscode: boolean;
+  hasClaimedHash: boolean;
+  hasRecoveryCode: boolean;
+  hasAdminPhone: boolean;
+  registrationLocked: boolean;
+} {
+  const envPasscode = (process.env.FRUVELLA_ADMIN_PASSCODE || '').trim();
+  const claimedHash = getSetting('admin_password_hash', '');
+  const recoveryHash = getSetting('admin_recovery_code_hash', '');
+  const envSecret = (process.env.FRUVELLA_ADMIN_SECRET_CODE || '').trim();
+  const adminPhone = getSetting('admin_phone', '').trim();
+  const registrationLocked =
+    getSetting('admin_claimed', '') === 'true' ||
+    (claimedHash.length > 0 && adminPhone.length > 0);
+
+  return {
+    hasEnvPasscode: envPasscode.length > 0,
+    hasClaimedHash: claimedHash.length > 0,
+    hasRecoveryCode: recoveryHash.length > 0 || envSecret.length > 0,
+    hasAdminPhone: adminPhone.length > 0,
+    registrationLocked,
+  };
+}
+
+export function verifyAdminPasscode(passcode: string): boolean {
+  const claimedHash = getSetting('admin_password_hash', '');
+  if (claimedHash) {
+    return verifyPassword(passcode, claimedHash);
+  }
+  const envPasscode = (process.env.FRUVELLA_ADMIN_PASSCODE || '').trim();
+  if (envPasscode.length > 0) {
+    const a = Buffer.from(passcode);
+    const b = Buffer.from(envPasscode);
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+  return false;
+}
+
+export function verifyAdminRecoveryCode(secretCode: string): boolean {
+  const recoveryHash = getSetting('admin_recovery_code_hash', '');
+  if (recoveryHash) {
+    return verifyPassword(secretCode, recoveryHash);
+  }
+  const envSecret = (process.env.FRUVELLA_ADMIN_SECRET_CODE || '').trim();
+  if (envSecret.length > 0) {
+    const a = Buffer.from(secretCode);
+    const b = Buffer.from(envSecret);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  return false;
+}

@@ -1,0 +1,708 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Smartphone,
+  Lock,
+  ShieldCheck,
+  ArrowLeft,
+  Info,
+  Gift,
+  RefreshCw,
+  Headphones,
+  Globe,
+  Trash2,
+} from 'lucide-react';
+import { apiFetch, setCustomerToken } from '../api.ts';
+import {
+  enrollLegacyFirebaseMember,
+  fetchMemberFromFirestore,
+  fetchOrdersFromFirestore,
+  normalizeBdPhoneClient,
+  registerFirebaseMember,
+  signInFirebaseMember,
+  syncMemberSnapshotToFirestore,
+} from '../lib/firebaseMemberSync.ts';
+import { UserProfile } from '../types.ts';
+import { FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
+import { SupportCenter } from './SupportCenter.tsx';
+
+export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
+
+export function readSavedMemberCreds(): { phone: string; password: string } | null {
+  try {
+    const raw = localStorage.getItem(SAVED_MEMBER_CREDS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.phone === 'string' && typeof parsed.password === 'string') {
+      return { phone: parsed.phone, password: parsed.password };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function saveMemberCreds(phone: string, password: string) {
+  try {
+    localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone, password }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearSavedMemberCreds() {
+  try {
+    localStorage.removeItem(SAVED_MEMBER_CREDS_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+interface AuthViewsProps {
+  initialInviteCode?: string;
+  onAuthenticated: (user: UserProfile, token: string) => void;
+  onOpenAdminPortal: () => void;
+}
+
+type AuthScreen = 'login' | 'register' | 'support_reset';
+
+export function AuthViews({
+  initialInviteCode = '',
+  onAuthenticated,
+  onOpenAdminPortal,
+}: AuthViewsProps) {
+  // First screen matches Login layout (or Register directly if referral link is used)
+  const [screen, setScreen] = useState<AuthScreen>(initialInviteCode ? 'register' : 'login');
+  const [lang, setLang] = useState<'bn' | 'en'>('bn');
+  const [infoOpen, setInfoOpen] = useState(false);
+
+  // Login state — auto-prefilled from saved member credentials so Logout keeps them ready
+  const savedInit = readSavedMemberCreds();
+  const [loginPhone, setLoginPhone] = useState(savedInit?.phone || '');
+  const [loginPassword, setLoginPassword] = useState(savedInit?.password || '');
+  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone || savedInit?.password));
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaCode, setCaptchaCode] = useState('');
+  const [captchaInput, setCaptchaInput] = useState('');
+
+  // Register state (ZERO SMS OTP — Instant Active Login + ৳200 Login Bonus)
+  const [regName, setRegName] = useState('');
+  const [regPhone, setRegPhone] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regInvite, setRegInvite] = useState(initialInviteCode);
+  const [referralPreview, setReferralPreview] = useState<{
+    checkedCode: string;
+    valid: boolean;
+    referrerName?: string;
+    isAdminCode?: boolean;
+  } | null>(null);
+  const [supportInitialTab, setSupportInitialTab] = useState<'ai' | 'agent' | 'password'>('ai');
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+  const [liveSettings, setLiveSettings] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    const clean = regInvite.trim();
+    if (clean.length < 3) {
+      setReferralPreview(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      apiFetch<{ valid: boolean; referrerName?: string; isAdminCode?: boolean }>(
+        `/api/auth/referral-preview/${encodeURIComponent(clean)}`,
+        {},
+        null
+      )
+        .then((res) => setReferralPreview({ checkedCode: clean, ...res }))
+        .catch(() => setReferralPreview(null));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [regInvite]);
+
+  async function loadCaptcha() {
+    try {
+      const data = await apiFetch<{ token: string; code: string }>('/api/auth/captcha', {}, null);
+      setCaptchaToken(data.token);
+      setCaptchaCode(data.code);
+      setCaptchaInput('');
+    } catch {
+      // ignore initial retry
+    }
+  }
+
+  useEffect(() => {
+    apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
+      .then((cfg) => {
+        if (cfg.settings) {
+          setLiveSettings(cfg.settings);
+          setBrandLogoUrl(cfg.settings.custom_logo_url || '');
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (screen === 'login') {
+      loadCaptcha();
+      const saved = readSavedMemberCreds();
+      if (saved && !loginPhone && !loginPassword && !hasSavedCreds) {
+        setLoginPhone(saved.phone);
+        setLoginPassword(saved.password);
+        setHasSavedCreds(true);
+      }
+    }
+  }, [screen]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccessMsg('');
+    setLoading(true);
+    try {
+      const normPhone = normalizeBdPhoneClient(loginPhone);
+      if (!normPhone || !loginPassword) {
+        throw new Error('মোবাইল নম্বর এবং পাসওয়ার্ড দিন।');
+      }
+
+      // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
+      let fbRes: { uid: string | null; idToken: string | null; needsEnroll: boolean } = {
+        uid: null,
+        idToken: null,
+        needsEnroll: false,
+      };
+      let firestoreProfile = null;
+      let firestoreOrders: any[] = [];
+      try {
+        fbRes = await signInFirebaseMember(normPhone, loginPassword);
+        if (fbRes.uid) {
+          [firestoreProfile, firestoreOrders] = await Promise.all([
+            fetchMemberFromFirestore(fbRes.uid).catch(() => null),
+            fetchOrdersFromFirestore(fbRes.uid).catch(() => []),
+          ]);
+        }
+      } catch {
+        // Proceed cleanly to server verification; never lose legacy SQLite login access
+      }
+
+      const res = await apiFetch<{ token: string; user: UserProfile }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            phone: loginPhone,
+            password: loginPassword,
+            captchaToken,
+            captchaAnswer: captchaInput,
+            firebaseIdToken: fbRes.idToken || undefined,
+            firestoreProfile: firestoreProfile || undefined,
+            firestoreOrders: firestoreOrders.length > 0 ? firestoreOrders : undefined,
+          }),
+        },
+        null
+      );
+
+      let activeUid = fbRes.uid;
+      if (!activeUid && fbRes.needsEnroll && res.user.role === 'member') {
+        const enrolled = await enrollLegacyFirebaseMember(res.user.phone || normPhone, loginPassword);
+        if (enrolled) {
+          activeUid = enrolled.uid;
+          await apiFetch(
+            '/api/auth/firebase-session',
+            {
+              method: 'POST',
+              body: JSON.stringify({ firebaseIdToken: enrolled.idToken }),
+            },
+            null
+          ).catch(() => {});
+        }
+      }
+
+      if (activeUid && res.user.role === 'member') {
+        await syncMemberSnapshotToFirestore(activeUid, res.user).catch(() => {});
+        const fbStatusDoc = await fetchMemberFromFirestore(activeUid).catch(() => null);
+        if (fbStatusDoc && !res.user.firebase_uid) {
+          res.user.firebase_uid = activeUid;
+        }
+      }
+
+      saveMemberCreds(res.user.phone || loginPhone, loginPassword);
+      setHasSavedCreds(true);
+      setCustomerToken(res.token);
+      onAuthenticated(res.user, res.token);
+    } catch (err: any) {
+      setError(err.message);
+      loadCaptcha();
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleRegister(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccessMsg('');
+    setLoading(true);
+    let createdFirebaseUser: import('firebase/auth').User | null = null;
+    try {
+      const cleanName = regName.trim();
+      const cleanPhone = normalizeBdPhoneClient(regPhone);
+      const cleanInvite = regInvite.trim();
+
+      if (cleanName.length < 2) {
+        throw new Error('অনুগ্রহ করে আপনার সঠিক নাম লিখুন।');
+      }
+      if (!cleanPhone) {
+        throw new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।');
+      }
+      if (!regPassword || regPassword.length < 6) {
+        throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+      }
+      if (!cleanInvite) {
+        throw new Error('রেফার কোড ছাড়া নতুন অ্যাকাউন্ট খোলা যাবে না। অনুগ্রহ করে সঠিক রেফার কোড দিন।');
+      }
+
+      // Check duplicate mobile number & referral validity BEFORE provisioning Firebase Auth user
+      const phoneCheck = await apiFetch<{ valid: boolean; exists: boolean }>(
+        `/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`,
+        {},
+        null
+      );
+      if (phoneCheck.exists) {
+        throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
+      }
+
+      const refCheck = await apiFetch<{ valid: boolean; reason?: string }>(
+        `/api/auth/referral-preview/${encodeURIComponent(cleanInvite)}`,
+        {},
+        null
+      );
+      if (!refCheck.valid) {
+        throw new Error(
+          refCheck.reason || 'ভুল, মেয়াদোত্তীর্ণ বা বাতিল রেফার কোড দিয়ে নিবন্ধন করা যাবে না।'
+        );
+      }
+
+      // Create permanent Firebase Auth user (anchored by permanent UID when Email/Password provider is active)
+      let fbUid = '';
+      let fbToken = '';
+      try {
+        const fbCreated = await registerFirebaseMember(cleanPhone, regPassword);
+        createdFirebaseUser = fbCreated.user;
+        fbUid = fbCreated.uid;
+        fbToken = fbCreated.idToken;
+      } catch (fbErr: any) {
+        const code = String(fbErr?.code || '');
+        if (code === 'auth/email-already-in-use') {
+          throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে Firebase অ্যাকাউন্ট আছে। অনুগ্রহ করে লগইন করুন।');
+        }
+        if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+          console.warn('Firebase Email/Password provider not yet enabled in Firebase Console; using server session.');
+        } else {
+          throw new Error(fbErr?.message || 'Firebase অ্যাকাউন্ট তৈরি করা যায়নি। আবার চেষ্টা করুন।');
+        }
+      }
+
+      const res = await apiFetch<{ token: string; user: UserProfile }>(
+        '/api/auth/register',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: cleanName,
+            phone: cleanPhone,
+            password: regPassword,
+            inviteCode: cleanInvite,
+            firebaseIdToken: fbToken || undefined,
+          }),
+        },
+        null
+      );
+
+      if (fbUid) {
+        await syncMemberSnapshotToFirestore(fbUid, res.user);
+      }
+
+      saveMemberCreds(res.user.phone || cleanPhone, regPassword);
+      setHasSavedCreds(true);
+      setCustomerToken(res.token);
+      onAuthenticated(res.user, res.token);
+    } catch (err: any) {
+      if (createdFirebaseUser) {
+        await createdFirebaseUser.delete().catch(() => {});
+      }
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleClearSavedCreds() {
+    clearSavedMemberCreds();
+    setLoginPhone('');
+    setLoginPassword('');
+    setHasSavedCreds(false);
+    setSuccessMsg(
+      lang === 'bn'
+        ? 'সংরক্ষিত নম্বর ও পাসওয়ার্ড মুছে ফেলা হয়েছে। এখন অন্য আইডি দিয়ে লগইন করতে পারেন।'
+        : 'Saved credentials cleared. You can now log in with another ID.'
+    );
+  }
+
+  if (screen === 'support_reset') {
+    return (
+      <div className="min-h-screen bg-slate-200/80 flex justify-center">
+        <div className="w-full max-w-[460px] min-h-screen bg-gradient-to-br from-[#F0FDF4] via-[#FFFBEB] to-[#FEF3C7] p-3 flex flex-col justify-center shadow-2xl">
+          <SupportCenter
+            mode="guest"
+            initialSubMode={supportInitialTab}
+            defaultPhone={loginPhone}
+            onBackToLogin={(prefillPhone) => {
+              if (prefillPhone) setLoginPhone(prefillPhone);
+              setScreen('login');
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const isBn = lang === 'bn';
+
+  return (
+    <div className="min-h-screen bg-slate-200/80 flex justify-center">
+      <div className="w-full max-w-[460px] min-h-screen relative overflow-x-hidden flex flex-col justify-between bg-[#1F2421] shadow-2xl">
+        {/* Atmospheric FRUVELLA backdrop matching reference layout */}
+        <img
+          src="/src/assets/images/fruvella_hero_banner_1796899496597.jpg"
+          alt=""
+          aria-hidden="true"
+          className="absolute inset-0 w-full h-full object-cover opacity-45"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-black/45 to-black/75" />
+
+        {/* Top info & language pill */}
+        <header className="relative z-10 w-full px-4 pt-4 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => setInfoOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/95 text-slate-900 text-xs font-bold shadow-sm hover:bg-rose-50 transition-colors"
+          >
+            <Info className="w-3.5 h-3.5 text-[#C8102E]" />
+            {isBn ? 'প্রয়োজনীয় তথ্য' : 'Guidelines'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLang((prev) => (prev === 'bn' ? 'en' : 'bn'))}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white text-slate-900 text-xs font-bold shadow-sm hover:bg-rose-50 transition-colors"
+          >
+            <Globe className="w-3.5 h-3.5 text-slate-700" />
+            {isBn ? 'বাংলা ▾' : 'English ▾'}
+          </button>
+        </header>
+
+        {/* Main Centered Auth Card */}
+        <main className="relative z-10 flex-1 w-full px-5 py-6 flex flex-col items-center justify-center">
+          {infoOpen && (
+            <div className="w-full mb-4 rounded-2xl bg-white border border-rose-200 p-4 space-y-2 text-xs text-slate-800 shadow-lg">
+              <div className="flex items-center justify-between">
+                <h2 className="font-bold text-[#C8102E]">FRUVELLA ব্যবহারের নিয়ম ও নিরাপত্তা</h2>
+                <button
+                  type="button"
+                  onClick={() => setInfoOpen(false)}
+                  className="font-bold text-[#C8102E] underline"
+                >
+                  বন্ধ করুন
+                </button>
+              </div>
+              <ul className="space-y-1 list-disc pl-4 leading-relaxed">
+                <li>একটি মোবাইল নম্বর দিয়ে কেবল একটিই FRUVELLA অ্যাকাউন্ট খোলা যায়।</li>
+                <li>নতুন অ্যাকাউন্ট খুলতে বৈধ রেফার কোড আবশ্যক। কোড না থাকলে লগইন পাতার গ্রাহক সেবায় যোগাযোগ করুন।</li>
+                <li>প্রথমবার নিবন্ধনে ২০০ টাকা প্রোমোশনাল বোনাস পাওয়া যায়।</li>
+                <li>ভুল পাসওয়ার্ডে অ্যাকাউন্ট কখনো বাতিল বা লক হয় না; পাসওয়ার্ড ভুলে গেলে লগইন পাতার গ্রাহক সেবা থেকে সহায়তা নিন।</li>
+              </ul>
+            </div>
+          )}
+
+          {/* Centered FRUVELLA Brand Logo */}
+          <div className="mb-6 text-center">
+            <div className="inline-flex flex-col items-center">
+              <FruvellaLogo size="lg" light />
+            </div>
+          </div>
+
+          {/* LOGIN SCREEN */}
+          {screen === 'login' && (
+            <form onSubmit={handleLogin} className="w-full space-y-3.5">
+              {error && (
+                <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">
+                  {error}
+                </div>
+              )}
+              {successMsg && (
+                <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-medium">
+                  {successMsg}
+                </div>
+              )}
+
+              {/* +880 Phone input */}
+              <div className="flex items-center gap-2.5 bg-white rounded-full px-4 py-3 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
+                <Smartphone className="w-5 h-5 text-slate-800 shrink-0" />
+                <span className="text-sm font-bold text-slate-800 shrink-0">+ 880</span>
+                <input
+                  type="tel"
+                  required
+                  value={loginPhone}
+                  onChange={(e) => setLoginPhone(e.target.value)}
+                  placeholder={isBn ? '01XXXXXXXXX' : '1XXXXXXXXX'}
+                  className="w-full bg-[#EFF4FF] rounded-lg px-2.5 py-1 text-sm font-mono-num text-slate-900 focus:outline-none"
+                />
+              </div>
+
+              {/* Password input */}
+              <div className="flex items-center gap-2.5 bg-white rounded-full px-4 py-3 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
+                <Lock className="w-5 h-5 text-slate-800 shrink-0" />
+                <input
+                  type="password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder={isBn ? 'পাসওয়ার্ড দিন' : 'Password'}
+                  className="w-full bg-[#EFF4FF] rounded-lg px-2.5 py-1 text-sm text-slate-900 focus:outline-none"
+                />
+              </div>
+
+              {/* Captcha row */}
+              <div className="flex items-center gap-2 bg-white rounded-full pl-4 pr-2 py-2 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
+                <ShieldCheck className="w-5 h-5 text-slate-800 shrink-0" />
+                <input
+                  type="text"
+                  required
+                  value={captchaInput}
+                  onChange={(e) => setCaptchaInput(e.target.value)}
+                  placeholder={isBn ? 'ক্যাপচা কোড' : 'Verification code'}
+                  className="w-full bg-transparent text-sm font-mono-num text-slate-900 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={loadCaptcha}
+                  title="নতুন কোড নিন"
+                  className="relative shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-slate-50 via-white to-emerald-50 border border-slate-200 text-emerald-700 font-mono-num font-extrabold tracking-widest text-base select-none overflow-hidden"
+                >
+                  <span className="italic -skew-x-12 line-through decoration-rose-400/50">{captchaCode || '....'}</span>
+                  <RefreshCw className="w-3.5 h-3.5 text-[#C8102E]" />
+                </button>
+              </div>
+
+              {/* Primary Login CTA button */}
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-base shadow-md transition-all min-h-[48px]"
+              >
+                {loading
+                  ? isBn
+                    ? 'যাচাই হচ্ছে...'
+                    : 'Signing in...'
+                  : isBn
+                  ? 'লগইন করুন'
+                  : 'Sign in'}
+              </button>
+
+              {/* Forgot password & Sign up links */}
+              <div className="flex items-center justify-between text-xs sm:text-sm font-semibold text-white px-1 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError('');
+                    setSupportInitialTab('password');
+                    setScreen('support_reset');
+                  }}
+                  className="hover:text-rose-200 underline-offset-4 hover:underline"
+                >
+                  {isBn ? 'পাসওয়ার্ড ভুলে গেছেন?' : 'Forgot password'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError('');
+                    setScreen('register');
+                  }}
+                  className="text-white hover:text-rose-200 underline-offset-4 hover:underline"
+                >
+                  {isBn ? 'নিবন্ধন করুন' : 'Sign up'}
+                </button>
+              </div>
+
+              {(hasSavedCreds || loginPhone || loginPassword) && (
+                <div className="pt-1 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={handleClearSavedCreds}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 text-[11px] font-semibold text-amber-100 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {isBn
+                      ? 'সংরক্ষিত তথ্য মুছুন / অন্য আইডি দিয়ে লগইন করুন'
+                      : 'Clear saved login / Use another ID'}
+                  </button>
+                </div>
+              )}
+            </form>
+          )}
+
+          {/* REGISTER SCREEN — Mandatory Referral Code Required (No SMS OTP) */}
+          {screen === 'register' && (
+            <form
+              onSubmit={handleRegister}
+              className="w-full rounded-3xl bg-white shadow-xl border border-emerald-100 p-5 space-y-3.5"
+            >
+              <div className="flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => setScreen('login')}
+                  className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-emerald-800"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  লগইনে ফিরুন
+                </button>
+                <span className="text-sm font-bold text-emerald-800">নতুন সদস্য নিবন্ধন</span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-emerald-950 font-medium">
+                নতুন অ্যাকাউন্ট খুলতে বৈধ রেফার কোড প্রদান বাধ্যতামূলক।
+              </div>
+
+              {(liveSettings.maintenance_mode === 'true' ||
+                liveSettings.registration_enabled === 'false') && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-bold">
+                  {liveSettings.maintenance_mode === 'true'
+                    ? liveSettings.maintenance_message ||
+                      'সিস্টেম রক্ষণাবেক্ষণ চলছে। সাময়িকভাবে নিবন্ধন বন্ধ রয়েছে।'
+                    : 'অ্যাডমিনের নির্দেশনায় নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'}
+                </div>
+              )}
+
+              {error && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">আপনার পূর্ণ নাম</label>
+                <input
+                  type="text"
+                  required
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  placeholder="উদাহরণ: মোঃ তানভীর আহমেদ"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  মোবাইল নম্বর (প্রতি নম্বরে ১টি অ্যাকাউন্ট)
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={regPhone}
+                  onChange={(e) => setRegPhone(e.target.value)}
+                  placeholder="01XXXXXXXXX"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={regPassword}
+                  onChange={(e) => setRegPassword(e.target.value)}
+                  placeholder="নিরাপদ পাসওয়ার্ড"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  রেফার কোড <span className="text-[#C8102E]">(বাধ্যতামূলক)</span>
+                </label>
+                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 focus-within:border-[#C8102E]">
+                  <Gift className="w-4 h-4 text-[#C8102E] shrink-0" />
+                  <input
+                    type="text"
+                    required
+                    value={regInvite}
+                    onChange={(e) => setRegInvite(e.target.value)}
+                    placeholder="রেফার কোড লিখুন"
+                    className="w-full text-sm font-mono-num focus:outline-none"
+                  />
+                </div>
+                {referralPreview && (
+                  <p
+                    className={`mt-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg ${
+                      referralPreview.valid
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-red-50 text-red-700 border border-red-200'
+                    }`}
+                  >
+                    {referralPreview.valid
+                      ? `যাচাইকৃত রেফারেল কোড (${referralPreview.referrerName || 'সক্রিয়'})`
+                      : 'এই রেফার কোডটি সঠিক নয় বা মেয়াদোত্তীর্ণ। সঠিক কোড ছাড়া নিবন্ধন করা যাবে না।'}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  loading ||
+                  !regInvite.trim() ||
+                  liveSettings.maintenance_mode === 'true' ||
+                  liveSettings.registration_enabled === 'false'
+                }
+                className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm transition-colors"
+              >
+                {loading ? 'নিবন্ধন হচ্ছে...' : 'অ্যাকাউন্ট তৈরি করুন'}
+              </button>
+            </form>
+          )}
+
+          {/* Customer Support button ONLY on pre-login login page */}
+          {screen === 'login' && (
+            <div className="w-full mt-6 pt-5 border-t border-white/20 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSupportInitialTab('ai');
+                  setScreen('support_reset');
+                }}
+                className="w-full py-3.5 px-4 rounded-2xl bg-emerald-950/75 hover:bg-emerald-950 border border-emerald-400/40 text-white font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shadow-sm transition-colors"
+              >
+                <Headphones className="w-4 h-4 text-amber-300" />
+                গ্রাহক সেবা
+              </button>
+            </div>
+          )}
+        </main>
+
+        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between gap-2 text-xs text-emerald-100/80">
+          <span>© ২০২৬ FRUVELLA (ফ্রুভেলা) · নিরাপদ প্ল্যাটফর্ম</span>
+          <button
+            type="button"
+            onClick={onOpenAdminPortal}
+            className="text-[11px] font-semibold text-amber-200/80 hover:text-amber-200 underline-offset-2 hover:underline px-1.5 py-0.5 rounded transition-colors shrink-0"
+            title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
+          >
+            Admin App
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}

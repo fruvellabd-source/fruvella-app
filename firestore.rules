@@ -1,0 +1,479 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPhone(phone) {
+      return phone is string && phone.size() >= 11 && phone.size() <= 15 && phone.matches('^01[0-9]{9}$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'fruvella.bd@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isAdminAuthEmail() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.matches('^admin\\.01[0-9]{9}@auth\\.fruvella\\.app$');
+    }
+
+    // --- Validation Blueprints (Create + Update) ---
+    function isValidMemberProfile(data, uid) {
+      return data.keys().hasAll([
+          'uid',
+          'member_code',
+          'name',
+          'phone',
+          'role',
+          'status',
+          'referral_code',
+          'wallet_balance',
+          'topup_wallet_balance',
+          'pending_amount',
+          'received_amount',
+          'referral_bonus_total',
+          'product_bonus_total',
+          'login_bonus_awarded',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'member_code',
+          'name',
+          'phone',
+          'role',
+          'status',
+          'suspension_reason',
+          'referral_code',
+          'referred_by_code',
+          'referred_by_admin',
+          'wallet_balance',
+          'topup_wallet_balance',
+          'pending_amount',
+          'received_amount',
+          'referral_bonus_total',
+          'product_bonus_total',
+          'login_bonus_awarded',
+          'is_migrated',
+          'legacy_member_id',
+          'migration_verified',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        data.member_code is string &&
+        data.member_code.size() >= 3 &&
+        data.member_code.size() <= 32 &&
+        data.member_code.matches('^[A-Z0-9_\\-]+$') &&
+        data.name is string &&
+        data.name.size() >= 2 &&
+        data.name.size() <= 120 &&
+        isValidPhone(data.phone) &&
+        data.role == 'member' &&
+        data.status in ['active', 'suspended'] &&
+        (!('suspension_reason' in data) || (data.suspension_reason is string && data.suspension_reason.size() <= 300)) &&
+        data.referral_code is string &&
+        data.referral_code.size() >= 3 &&
+        data.referral_code.size() <= 32 &&
+        data.referral_code.matches('^[A-Z0-9_\\-]+$') &&
+        (!('referred_by_code' in data) || (data.referred_by_code is string && data.referred_by_code.size() <= 32)) &&
+        (!('referred_by_admin' in data) || data.referred_by_admin is bool) &&
+        data.wallet_balance is number && data.wallet_balance >= 0 && data.wallet_balance <= 100000000 &&
+        data.topup_wallet_balance is number && data.topup_wallet_balance >= 0 && data.topup_wallet_balance <= 100000000 &&
+        data.pending_amount is number && data.pending_amount >= 0 && data.pending_amount <= 100000000 &&
+        data.received_amount is number && data.received_amount >= 0 && data.received_amount <= 100000000 &&
+        data.referral_bonus_total is number && data.referral_bonus_total >= 0 && data.referral_bonus_total <= 100000000 &&
+        data.product_bonus_total is number && data.product_bonus_total >= 0 && data.product_bonus_total <= 100000000 &&
+        data.login_bonus_awarded is bool &&
+        (!('is_migrated' in data) || data.is_migrated is bool) &&
+        (!('legacy_member_id' in data) || (data.legacy_member_id is string && data.legacy_member_id.size() <= 64)) &&
+        (!('migration_verified' in data) || data.migration_verified is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPhoneIndex(data, phoneId) {
+      return data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidPhone(data.phone) &&
+        data.phone == phoneId &&
+        data.member_code is string &&
+        data.member_code.size() >= 3 &&
+        data.member_code.size() <= 32 &&
+        data.member_code.matches('^[A-Z0-9_\\-]+$') &&
+        data.status in ['active', 'suspended'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMemberOrderSnapshot(data, uid, orderNumber) {
+      return data.keys().hasAll([
+          'uid',
+          'order_number',
+          'product_id',
+          'product_name_bn',
+          'product_price',
+          'quantity',
+          'total_amount',
+          'daily_payout_amount',
+          'total_days',
+          'days_claimed',
+          'status',
+          'ordered_at',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'order_number',
+          'product_id',
+          'product_name_bn',
+          'product_price',
+          'quantity',
+          'total_amount',
+          'daily_payout_amount',
+          'total_days',
+          'days_claimed',
+          'status',
+          'ordered_at',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        data.order_number is string &&
+        data.order_number.size() >= 3 &&
+        data.order_number.size() <= 48 &&
+        data.order_number.matches('^[A-Z0-9_\\-]+$') &&
+        data.order_number == orderNumber &&
+        data.product_id is number &&
+        data.product_name_bn is string &&
+        data.product_name_bn.size() >= 1 &&
+        data.product_name_bn.size() <= 160 &&
+        data.product_price is number && data.product_price >= 0 &&
+        data.quantity is number && data.quantity >= 1 && data.quantity <= 1000 &&
+        data.total_amount is number && data.total_amount >= 0 &&
+        data.daily_payout_amount is number && data.daily_payout_amount >= 0 &&
+        data.total_days is number && data.total_days >= 1 && data.total_days <= 3650 &&
+        data.days_claimed is number && data.days_claimed >= 0 && data.days_claimed <= 3650 &&
+        data.status in [
+          'waiting_24h',
+          'claim_window_open',
+          'claim_pending_payout',
+          'paused',
+          'completed',
+          'missed_window',
+          'cancelled',
+          'refunded'
+        ] &&
+        data.ordered_at is string &&
+        data.ordered_at.size() >= 4 &&
+        data.ordered_at.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminDoc(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        data.email is string &&
+        data.email.size() >= 5 &&
+        data.email.size() <= 160 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminLock(data) {
+      return data.keys().hasAll(['locked', 'lockedAt']) &&
+        data.keys().hasOnly(['locked', 'lockedAt']) &&
+        data.locked == true &&
+        data.lockedAt is timestamp;
+    }
+
+    function isValidAdminPrimary(data) {
+      return data.keys().hasAll(['uid', 'phone', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'phone', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidPhone(data.phone) &&
+        data.email is string &&
+        data.email.size() >= 5 &&
+        data.email.size() <= 160 &&
+        data.role == 'admin' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentChannelsConfig(data) {
+      return data.keys().hasAll([
+          'bkash_enabled',
+          'nagad_enabled',
+          'bkash_selection_mode',
+          'nagad_selection_mode',
+          'bkash_entries',
+          'nagad_entries',
+          'config_version',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'bkash_enabled',
+          'nagad_enabled',
+          'bkash_selection_mode',
+          'nagad_selection_mode',
+          'bkash_entries',
+          'nagad_entries',
+          'config_version',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.bkash_enabled is bool &&
+        data.nagad_enabled is bool &&
+        data.bkash_selection_mode in ['rotate', 'primary'] &&
+        data.nagad_selection_mode in ['rotate', 'primary'] &&
+        data.bkash_entries is list &&
+        data.bkash_entries.size() <= 25 &&
+        (data.bkash_entries.size() == 0 || data.bkash_entries[0] is map) &&
+        data.nagad_entries is list &&
+        data.nagad_entries.size() <= 25 &&
+        (data.nagad_entries.size() == 0 || data.nagad_entries[0] is map) &&
+        data.config_version is string &&
+        data.config_version.size() >= 1 &&
+        data.config_version.size() <= 48 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /admins/{uid} ---
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) &&
+        isValidAdminDoc(incoming(), uid) &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(uid) &&
+            isAdminAuthEmail() &&
+            !exists(/databases/$(database)/documents/admin_registry/lock) &&
+            !exists(/databases/$(database)/documents/admin_registry/primary) &&
+            existsAfter(/databases/$(database)/documents/admin_registry/lock) &&
+            existsAfter(/databases/$(database)/documents/admin_registry/primary) &&
+            getAfter(/databases/$(database)/documents/admin_registry/primary).data.uid == uid
+          )
+        );
+      allow update: if false;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // --- Singleton Admin Registration Lock & Primary Admin Identity ---
+    match /admin_registry/lock {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isAdminAuthEmail() &&
+        isValidAdminLock(incoming()) &&
+        incoming().lockedAt == request.time &&
+        !exists(/databases/$(database)/documents/admin_registry/lock) &&
+        !exists(/databases/$(database)/documents/admin_registry/primary) &&
+        existsAfter(/databases/$(database)/documents/admin_registry/primary) &&
+        getAfter(/databases/$(database)/documents/admin_registry/primary).data.uid == request.auth.uid &&
+        existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+      allow update, delete: if false;
+    }
+
+    match /admin_registry/primary {
+      allow get: if isSignedIn() && (isOwner(existing().uid) || isAdmin());
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isAdminAuthEmail() &&
+        isValidAdminPrimary(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        request.auth.token.email == ('admin.' + incoming().phone + '@auth.fruvella.app') &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        !exists(/databases/$(database)/documents/admin_registry/lock) &&
+        !exists(/databases/$(database)/documents/admin_registry/primary) &&
+        existsAfter(/databases/$(database)/documents/admin_registry/lock) &&
+        existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+      allow update: if isSignedIn() &&
+        isAdmin() &&
+        isValidAdminPrimary(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'email', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // --- Singleton Live Payment Channels Config ---
+    match /public_config/payment_channels {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+        isAdmin() &&
+        isValidPaymentChannelsConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // --- Collection: /phone_index/{phoneId} ---
+    match /phone_index/{phoneId} {
+      allow get: if isValidPhone(phoneId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidPhone(phoneId) &&
+        isSignedIn() &&
+        isValidPhoneIndex(incoming(), phoneId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        !exists(/databases/$(database)/documents/phone_index/$(phoneId));
+      allow update: if isValidPhone(phoneId) &&
+        isSignedIn() &&
+        isValidPhoneIndex(incoming(), phoneId) &&
+        incoming().uid == existing().uid &&
+        incoming().phone == existing().phone &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().uid == request.auth.uid &&
+            existing().status == 'active' &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidPhone(phoneId) && isAdmin();
+    }
+
+    // --- Collection: /members/{uid} ---
+    match /members/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isValidId(uid) &&
+        isOwner(uid) &&
+        isValidMemberProfile(incoming(), uid) &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/phone_index/$(incoming().phone)) &&
+        getAfter(/databases/$(database)/documents/phone_index/$(incoming().phone)).data.uid == request.auth.uid;
+
+      allow update: if isValidId(uid) &&
+        isSignedIn() &&
+        isValidMemberProfile(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().phone == existing().phone &&
+        incoming().member_code == existing().member_code &&
+        incoming().referral_code == existing().referral_code &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(uid) &&
+            (existing().status != 'suspended' || incoming().status == 'suspended') &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'status',
+              'suspension_reason',
+              'wallet_balance',
+              'topup_wallet_balance',
+              'pending_amount',
+              'received_amount',
+              'referral_bonus_total',
+              'product_bonus_total',
+              'login_bonus_awarded',
+              'is_migrated',
+              'legacy_member_id',
+              'migration_verified',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(uid) && isAdmin();
+
+      // --- Subcollection: /members/{uid}/orders/{orderNumber} (Master Gate) ---
+      match /orders/{orderNumber} {
+        allow get: if isValidId(uid) && isValidId(orderNumber) && (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+
+        allow create: if isValidId(uid) && isValidId(orderNumber) &&
+          (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid)) &&
+          get(/databases/$(database)/documents/members/$(uid)).data.uid == uid &&
+          isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(uid) && isValidId(orderNumber) &&
+          (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid)) &&
+          isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
+          incoming().uid == existing().uid &&
+          incoming().order_number == existing().order_number &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (
+              existing().status != 'completed' &&
+              existing().status != 'cancelled' &&
+              existing().status != 'refunded' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'days_claimed',
+                'status',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isValidId(uid) && isValidId(orderNumber) && isAdmin();
+      }
+    }
+
+    // --- Collection: /test/connection (Startup connectivity probe) ---
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow write: if false;
+    }
+  }
+}

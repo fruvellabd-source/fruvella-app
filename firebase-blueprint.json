@@ -1,0 +1,458 @@
+{
+  "entities": {
+    "MemberProfile": {
+      "title": "MemberProfile",
+      "description": "Permanent FRUVELLA member identity and account snapshot anchored by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Immutable Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "member_code": {
+          "type": "string",
+          "description": "Permanent FRUVELLA Member ID (e.g. FRV-XXXXXX).",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Member display name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Normalized 11-digit Bangladesh mobile number.",
+          "minLength": 11,
+          "maxLength": 15,
+          "pattern": "^01[0-9]{9}$"
+        },
+        "role": {
+          "type": "string",
+          "description": "Role enforced as member for self-service documents.",
+          "enum": ["member"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Authoritative member account status.",
+          "enum": ["active", "suspended"]
+        },
+        "suspension_reason": {
+          "type": "string",
+          "description": "Optional reason when suspended.",
+          "maxLength": 300
+        },
+        "referral_code": {
+          "type": "string",
+          "description": "Member's unique shareable referral code.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "referred_by_code": {
+          "type": "string",
+          "description": "Invite/referral code used during registration.",
+          "maxLength": 32
+        },
+        "referred_by_admin": {
+          "type": "boolean",
+          "description": "Whether registered using an official admin referral code."
+        },
+        "wallet_balance": {
+          "type": "number",
+          "description": "Current main wallet balance in BDT."
+        },
+        "topup_wallet_balance": {
+          "type": "number",
+          "description": "Current top-up wallet balance in BDT."
+        },
+        "pending_amount": {
+          "type": "number",
+          "description": "Current pending payout amount in BDT."
+        },
+        "received_amount": {
+          "type": "number",
+          "description": "Cumulative received payout amount in BDT."
+        },
+        "referral_bonus_total": {
+          "type": "number",
+          "description": "Cumulative referral bonus earned in BDT."
+        },
+        "product_bonus_total": {
+          "type": "number",
+          "description": "Cumulative product bonus earned in BDT."
+        },
+        "login_bonus_awarded": {
+          "type": "boolean",
+          "description": "Whether one-time login bonus was awarded."
+        },
+        "is_migrated": {
+          "type": "boolean",
+          "description": "Whether account was migrated from legacy records."
+        },
+        "legacy_member_id": {
+          "type": "string",
+          "description": "Optional legacy member ID.",
+          "maxLength": 64
+        },
+        "migration_verified": {
+          "type": "boolean",
+          "description": "Whether legacy migration has been verified."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when member record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when member record was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "member_code",
+        "name",
+        "phone",
+        "role",
+        "status",
+        "referral_code",
+        "wallet_balance",
+        "topup_wallet_balance",
+        "pending_amount",
+        "received_amount",
+        "referral_bonus_total",
+        "product_bonus_total",
+        "login_bonus_awarded",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PhoneIndex": {
+      "title": "PhoneIndex",
+      "description": "Unique index keyed by normalized mobile number preventing duplicate member accounts.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this phone number.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "phone": {
+          "type": "string",
+          "description": "Normalized 11-digit Bangladesh mobile number matching document ID.",
+          "minLength": 11,
+          "maxLength": 15,
+          "pattern": "^01[0-9]{9}$"
+        },
+        "member_code": {
+          "type": "string",
+          "description": "Member ID bound to this phone number.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Account status mirrored for duplicate/status enforcement.",
+          "enum": ["active", "suspended"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "phone", "member_code", "status", "createdAt", "updatedAt"]
+    },
+    "MemberOrderSnapshot": {
+      "title": "MemberOrderSnapshot",
+      "description": "Permanent order snapshot stored under /members/{uid}/orders/{orderNumber}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Parent member UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "order_number": {
+          "type": "string",
+          "description": "Unique FRUVELLA order number matching document ID.",
+          "minLength": 3,
+          "maxLength": 48,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "product_id": {
+          "type": "number",
+          "description": "Product catalog numeric ID."
+        },
+        "product_name_bn": {
+          "type": "string",
+          "description": "Product title in Bengali.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "product_price": {
+          "type": "number",
+          "description": "Unit product price in BDT."
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Purchased quantity."
+        },
+        "total_amount": {
+          "type": "number",
+          "description": "Total order price in BDT."
+        },
+        "daily_payout_amount": {
+          "type": "number",
+          "description": "Scheduled daily return amount in BDT."
+        },
+        "total_days": {
+          "type": "number",
+          "description": "Total validity days."
+        },
+        "days_claimed": {
+          "type": "number",
+          "description": "Number of days already claimed."
+        },
+        "status": {
+          "type": "string",
+          "description": "Current order lifecycle state.",
+          "enum": [
+            "waiting_24h",
+            "claim_window_open",
+            "claim_pending_payout",
+            "paused",
+            "completed",
+            "missed_window",
+            "cancelled",
+            "refunded"
+          ]
+        },
+        "ordered_at": {
+          "type": "string",
+          "description": "ISO timestamp when order was placed.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "order_number",
+        "product_id",
+        "product_name_bn",
+        "product_price",
+        "quantity",
+        "total_amount",
+        "daily_payout_amount",
+        "total_days",
+        "days_claimed",
+        "status",
+        "ordered_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminDoc": {
+      "title": "AdminDoc",
+      "description": "Authorized admin UID registry document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Admin Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Admin email.",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AdminLockDoc": {
+      "title": "AdminLockDoc",
+      "description": "Permanent write-once sentinel locking FRUVELLA Admin registration forever after first completion.",
+      "type": "object",
+      "properties": {
+        "locked": {
+          "type": "boolean",
+          "description": "Must be true once first Admin completes registration."
+        },
+        "lockedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when Admin registration permanently locked."
+        }
+      },
+      "required": ["locked", "lockedAt"]
+    },
+    "AdminPrimaryDoc": {
+      "title": "AdminPrimaryDoc",
+      "description": "Primary authorized FRUVELLA Admin identity bound atomically with permanent lock.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Primary Admin Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "phone": {
+          "type": "string",
+          "description": "Authorized Admin 11-digit mobile number.",
+          "minLength": 11,
+          "maxLength": 15,
+          "pattern": "^01[0-9]{9}$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Admin Firebase Auth email.",
+          "minLength": 5,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "description": "Immutable admin role.",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "phone", "email", "role", "createdAt", "updatedAt"]
+    },
+    "PaymentChannelsConfig": {
+      "title": "PaymentChannelsConfig",
+      "description": "Live bKash and Nagad deposit channel settings mirrored cleanly via native maps/lists.",
+      "type": "object",
+      "properties": {
+        "bkash_enabled": {
+          "type": "boolean",
+          "description": "Whether bKash deposit channel is active."
+        },
+        "nagad_enabled": {
+          "type": "boolean",
+          "description": "Whether Nagad deposit channel is active."
+        },
+        "bkash_selection_mode": {
+          "type": "string",
+          "description": "Active bKash number mode.",
+          "enum": ["rotate", "primary"]
+        },
+        "nagad_selection_mode": {
+          "type": "string",
+          "description": "Active Nagad number mode.",
+          "enum": ["rotate", "primary"]
+        },
+        "bkash_entries": {
+          "type": "array",
+          "description": "Bounded list (max 25) of bKash merchant objects."
+        },
+        "nagad_entries": {
+          "type": "array",
+          "description": "Bounded list (max 25) of Nagad merchant objects."
+        },
+        "config_version": {
+          "type": "string",
+          "description": "Monotonic config version string.",
+          "maxLength": 48
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID that applied the latest change.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "bkash_enabled",
+        "nagad_enabled",
+        "bkash_selection_mode",
+        "nagad_selection_mode",
+        "bkash_entries",
+        "nagad_entries",
+        "config_version",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/members/{uid}": {
+      "schema": { "$ref": "#/entities/MemberProfile" },
+      "description": "Permanent member records keyed by immutable Firebase Auth UID."
+    },
+    "/phone_index/{phoneId}": {
+      "schema": { "$ref": "#/entities/PhoneIndex" },
+      "description": "Mobile number uniqueness index ensuring one permanent account per mobile number."
+    },
+    "/members/{uid}/orders/{orderNumber}": {
+      "schema": { "$ref": "#/entities/MemberOrderSnapshot" },
+      "description": "Permanent per-member order snapshots synced from FRUVELLA."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminDoc" },
+      "description": "Explicit admin allowlist documents."
+    },
+    "/admin_registry/lock": {
+      "schema": { "$ref": "#/entities/AdminLockDoc" },
+      "description": "Immutable write-once sentinel document enforcing one-time Admin registration."
+    },
+    "/admin_registry/primary": {
+      "schema": { "$ref": "#/entities/AdminPrimaryDoc" },
+      "description": "Primary Admin identity document linked atomically with /admin_registry/lock."
+    },
+    "/public_config/payment_channels": {
+      "schema": { "$ref": "#/entities/PaymentChannelsConfig" },
+      "description": "Live bKash & Nagad deposit channel configuration readable by signed-in members and writable only by Admin."
+    }
+  }
+}

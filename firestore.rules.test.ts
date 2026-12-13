@@ -1,0 +1,43 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+// Phase 0 Structural & Invariant Verification against firebase-blueprint.json & firestore.rules
+const blueprint = JSON.parse(fs.readFileSync('./firebase-blueprint.json', 'utf8'));
+const rulesText = fs.readFileSync('./firestore.rules', 'utf8');
+
+const requiredCollections = [
+  '/members/{uid}',
+  '/phone_index/{phoneId}',
+  '/members/{uid}/orders/{orderNumber}',
+  '/admins/{uid}',
+  '/admin_registry/lock',
+  '/admin_registry/primary',
+  '/public_config/payment_channels',
+];
+for (const col of requiredCollections) {
+  assert.ok(blueprint.firestore[col], `Blueprint missing collection ${col}`);
+}
+
+assert.ok(rulesText.includes("rules_version = '2';"), 'Rules must specify rules_version = 2');
+assert.ok(rulesText.includes('match /{document=**} {\n      allow read, write: if false;'), 'Missing global default-deny catch-all');
+assert.ok(rulesText.includes('email_verified == true'), 'Admin email rule must enforce email_verified == true');
+assert.ok(rulesText.includes('isValidMemberProfile(incoming(), uid)'), 'Member rule must enforce isValidMemberProfile');
+assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/phone_index/$(phoneId))'), 'Phone index must prevent duplicates');
+assert.ok(rulesText.includes('existsAfter(/databases/$(database)/documents/phone_index/$(incoming().phone))'), 'Member create must require atomic phone_index write');
+assert.ok(rulesText.includes('match /admin_registry/lock'), 'Missing /admin_registry/lock match block');
+assert.ok(rulesText.includes('allow update, delete: if false;'), 'Admin lock must permanently forbid update and delete');
+assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/admin_registry/lock)'), 'Admin lock and primary must enforce one-time creation');
+assert.ok(rulesText.includes('isValidPaymentChannelsConfig(incoming())'), 'Payment channels must validate schema & bounds');
+assert.ok(rulesText.includes('data.bkash_entries.size() <= 25'), 'bKash entries array must be bounded');
+assert.ok(rulesText.includes('data.nagad_entries.size() <= 25'), 'Nagad entries array must be bounded');
+
+// Verify Dirty Dozen payload invariants match blueprint constraints
+const memberSchema = blueprint.entities.MemberProfile;
+assert.equal(memberSchema.properties.role.enum[0], 'member');
+assert.equal(memberSchema.properties.phone.pattern, '^01[0-9]{9}$');
+assert.equal(memberSchema.properties.name.maxLength, 120);
+assert.equal(memberSchema.properties.uid.maxLength, 128);
+assert.equal(blueprint.entities.AdminPrimaryDoc.properties.role.enum[0], 'admin');
+assert.equal(blueprint.entities.AdminPrimaryDoc.properties.phone.pattern, '^01[0-9]{9}$');
+
+console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');

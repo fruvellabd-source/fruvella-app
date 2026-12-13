@@ -1,0 +1,1635 @@
+import React, { useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Clock,
+  CheckCircle2,
+  Edit3,
+  Gift,
+  ShieldCheck,
+  Smartphone,
+  Wallet,
+  Building2,
+  Newspaper,
+  X,
+} from 'lucide-react';
+import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
+import {
+  DailyLedgerEntry,
+  NotificationItem,
+  OrderRecord,
+  PaymentAccount,
+  PaymentChangeRequest,
+  Product,
+  TopupRequest,
+  TransactionRecord,
+  UserProfile,
+  WithdrawRequest,
+} from '../types.ts';
+import { FruitVisual, FruvellaLogo } from './FruitVisual.tsx';
+
+export function SubPageHeader({
+  title,
+  onBack,
+  rightAction,
+  crimson = false,
+}: {
+  title: string;
+  onBack: () => void;
+  rightAction?: React.ReactNode;
+  crimson?: boolean;
+}) {
+  return (
+    <div
+      className={`sticky top-0 z-20 h-14 px-4 flex items-center justify-between border-b ${
+        crimson
+          ? 'bg-[#C8102E] text-white border-[#A50D26]'
+          : 'bg-white text-slate-900 border-slate-200'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={onBack}
+        className={`inline-flex items-center gap-1 text-sm font-semibold min-h-[40px] ${
+          crimson ? 'text-white hover:text-rose-100' : 'text-slate-700 hover:text-[#C8102E]'
+        }`}
+      >
+        <ChevronLeft className="w-4 h-4" />
+        ফেরত
+      </button>
+      <h1 className="font-bold text-base truncate">{title}</h1>
+      <div className="min-w-[48px] flex justify-end">{rightAction}</div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 1. APP DOWNLOAD VIEW — EXACT USER WORDING ONLY
+ * ========================================================================== */
+export function AppDownloadView({ onBack }: { onBack: () => void }) {
+  return (
+    <div className="min-h-[82vh] bg-white flex flex-col">
+      <div className="px-4 pt-3">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 hover:text-[#C8102E] min-h-[36px]"
+        >
+          <ChevronLeft className="w-4 h-4" />
+          ফেরত
+        </button>
+      </div>
+      <div className="flex-1 flex items-center justify-center p-6 sm:p-10">
+        <p className="max-w-xl text-center text-xl sm:text-2xl font-bold leading-relaxed text-slate-900">
+          আমরা আন্তরিকভাবে দুঃখিত, এই সাইটটি একদম নতুন তাই অ্যাপের কাজ এখনো সম্পূর্ণ হয় নাই। তাই
+          আন্তরিকভাবে দুঃখিত, খুব শীঘ্রই অ্যাপ চালু হবে। আপনারা অফিসিয়াল নোটিশের উপরে নজর রাখবেন।
+          ধন্যবাদ।
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 2. MY TEAM & INVITE QR VIEW (Matches "বন্ধুদের আমন্ত্রণ জানান" screenshot)
+ * ========================================================================== */
+export function TeamAndInviteView({
+  user,
+  referrals,
+  teamTiers,
+  referralBonusAmt,
+  inviteLink,
+  copiedText,
+  onCopy,
+  onBack,
+  showBackHeader = false,
+}: {
+  user: UserProfile;
+  referrals: any[];
+  teamTiers?: {
+    B: any[];
+    C: any[];
+    D: any[];
+    percents: { B: number; C: number; D: number };
+  };
+  referralBonusAmt: number;
+  inviteLink: string;
+  copiedText: string;
+  onCopy: (val: string) => void;
+  onBack: () => void;
+  showBackHeader?: boolean;
+}) {
+  const [tierTab, setTierTab] = useState<'B' | 'C' | 'D'>('B');
+  const pctB = teamTiers?.percents?.B ?? 15;
+  const pctC = teamTiers?.percents?.C ?? 7;
+  const pctD = teamTiers?.percents?.D ?? 4;
+  const listB = teamTiers?.B || referrals;
+  const listC = teamTiers?.C || [];
+  const listD = teamTiers?.D || [];
+  const activeTierList = tierTab === 'B' ? listB : tierTab === 'C' ? listC : listD;
+  const totalTeamMembers = listB.length + listC.length + listD.length;
+
+  return (
+    <div className="space-y-5">
+      {showBackHeader && <SubPageHeader title="বন্ধুদের আমন্ত্রণ জানান" onBack={onBack} />}
+
+      <div className="max-w-lg mx-auto px-4 pt-2 space-y-5">
+        <div className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-8 text-center space-y-5 shadow-sm">
+          {!showBackHeader && (
+            <h1 className="text-xl font-bold text-slate-900">বন্ধুদের আমন্ত্রণ জানান</h1>
+          )}
+
+          {/* Crimson Framed QR Code matching screenshot */}
+          <div className="inline-block p-4 rounded-2xl bg-[#C8102E] shadow-sm">
+            <div className="bg-white p-2.5 rounded-xl">
+              <QRCodeSVG value={inviteLink} size={185} />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-slate-500">আমন্ত্রণ কোড</p>
+            <div className="flex items-center justify-between bg-[#0A0A0C] text-white rounded-full pl-5 pr-1.5 py-1.5">
+              <span className="font-mono-num font-bold tracking-widest text-base">
+                {user.referral_code}
+              </span>
+              <button
+                type="button"
+                onClick={() => onCopy(user.referral_code)}
+                className="px-5 py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white text-xs font-bold min-h-[38px]"
+              >
+                {copiedText === user.referral_code ? 'কপি হয়েছে' : 'অনুলিপি'}
+              </button>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs font-mono-num text-slate-700 break-all">
+            {inviteLink}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onCopy(inviteLink)}
+            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm min-h-[46px]"
+          >
+            আমন্ত্রণ লিংক কপি করুন
+          </button>
+        </div>
+
+        {/* Multi-Tier B / C / D Bonus Summary (Percentage Only — Concise Member View) */}
+        <div className="grid grid-cols-3 gap-2.5">
+          <div className="rounded-2xl bg-white border border-rose-200 p-3 text-center shadow-sm">
+            <p className="text-[11px] font-bold text-slate-600">লেভেল B</p>
+            <p className="text-lg font-extrabold font-mono-num text-[#C8102E]">{pctB}%</p>
+            <p className="text-[11px] text-slate-500 font-mono-num">{listB.length} জন</p>
+          </div>
+          <div className="rounded-2xl bg-white border border-amber-200 p-3 text-center shadow-sm">
+            <p className="text-[11px] font-bold text-slate-600">লেভেল C</p>
+            <p className="text-lg font-extrabold font-mono-num text-orange-600">{pctC}%</p>
+            <p className="text-[11px] text-slate-500 font-mono-num">{listC.length} জন</p>
+          </div>
+          <div className="rounded-2xl bg-white border border-emerald-200 p-3 text-center shadow-sm">
+            <p className="text-[11px] font-bold text-slate-600">লেভেল D</p>
+            <p className="text-lg font-extrabold font-mono-num text-emerald-700">{pctD}%</p>
+            <p className="text-[11px] text-slate-500 font-mono-num">{listD.length} জন</p>
+          </div>
+        </div>
+
+        {/* Team stats & invited members list */}
+        <div className="rounded-3xl bg-white border border-slate-200 p-5 space-y-4 shadow-sm">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="rounded-2xl bg-[#C8102E] text-white p-4">
+              <p className="text-xs text-rose-100">মোট দলীয় সদস্য</p>
+              <p className="text-xl font-bold font-mono-num mt-1">{totalTeamMembers} জন</p>
+            </div>
+            <div className="rounded-2xl bg-[#0A0A0C] text-white p-4">
+              <p className="text-xs text-slate-300">দলের আয় (আমন্ত্রণ বোনাস)</p>
+              <p className="text-xl font-bold font-mono-num mt-1">
+                {formatBdt(user.referral_bonus_total)}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                ['B', `লেভেল B (${listB.length})`],
+                ['C', `লেভেল C (${listC.length})`],
+                ['D', `লেভেল D (${listD.length})`],
+              ] as const
+            ).map(([tier, label]) => (
+              <button
+                key={tier}
+                type="button"
+                onClick={() => setTierTab(tier)}
+                className={`py-2 px-2 rounded-xl text-xs font-bold transition-colors ${
+                  tierTab === tier
+                    ? 'bg-[#C8102E] text-white shadow-sm'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div>
+            <h2 className="font-bold text-sm text-slate-900 mb-2">
+              লেভেল {tierTab} সদস্য তালিকা ({tierTab === 'B' ? pctB : tierTab === 'C' ? pctC : pctD}%)
+            </h2>
+            {activeTierList.length === 0 ? (
+              <p className="text-xs text-slate-500 py-5 text-center">
+                লেভেল {tierTab}-তে এখনো কোনো সদস্য নেই।
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {activeTierList.map((r: any) => (
+                  <div key={r.id} className="py-2.5 flex items-center justify-between text-sm">
+                    <div>
+                      <p className="font-semibold text-slate-900">{r.name}</p>
+                      <p className="text-xs text-slate-500 font-mono-num">
+                        {r.member_code} · {formatDateTimeBn(r.created_at)}
+                      </p>
+                    </div>
+                    <span className="text-xs font-bold text-[#C8102E]">
+                      {tierTab === 'B'
+                        ? `+${formatBdt(referralBonusAmt)} / ${pctB}%`
+                        : `${tierTab === 'C' ? pctC : pctD}%`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 3. NEWS VIEW (Matches "সংবাদ" screenshot with 100% FRUVELLA branding)
+ * ========================================================================== */
+export function NewsFeedView({
+  notifications,
+  announcement,
+}: {
+  notifications: NotificationItem[];
+  announcement?: string;
+}) {
+  const [selectedArticle, setSelectedArticle] = useState<{
+    title: string;
+    date: string;
+    body: string;
+    img: string;
+  } | null>(null);
+
+  const staticNews = [
+    {
+      title: 'FRUVELLA প্রিমিয়াম ফল বাজার: বাংলাদেশে ডিজিটাল বাণিজ্যের নতুন দিগন্ত',
+      date: '১০/১২/২০২৬ ০৭:১০',
+      body:
+        announcement ||
+        'FRUVELLA (ফ্রুভেলা) বিশ্বমানের তাজা ও প্রিমিয়াম বিদেশি ফল সংগ্রহ ও সরাসরি সদস্যদের অংশীদারিত্বের মাধ্যমে একটি স্বচ্ছ ও দীর্ঘমেয়াদি প্ল্যাটফর্ম পরিচালনা করছে। প্রতিদিন ২৪ ঘণ্টার নির্ধারিত নিয়মে সদস্যরা নিরাপদে তাদের হিসাব ও আয় পরিচালনা করতে পারেন।',
+      img: '/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg',
+    },
+    {
+      title: 'কেন FRUVELLA-কে বেছে নেবেন?',
+      date: '০৮/১২/২০২৬ ১০:০০',
+      body:
+        'প্রতিটি সদস্যের স্থায়ী আইডি, ব্যালেন্স ও পণ্যের তথ্য নিরাপদ সার্ভারে সংরক্ষিত থাকে। ২৪ থেকে ৪৮ ঘণ্টার মধ্যে দ্রুত উইথড্র নিষ্পত্তি, স্বচ্ছ ৯% হ্যান্ডলিং ফি, সাপ্তাহিক বেতন বোনাস ও সরাসরি লাইভ চ্যাট সহায়তার মাধ্যমে FRUVELLA সর্বোচ্চ আস্থা নিশ্চিত করে।',
+      img: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
+    },
+    {
+      title: 'FRUVELLA বাংলাদেশ ব্যবসায়িক পরিকল্পনা ও সাপ্তাহিক বেতন কার্যক্রম',
+      date: '০৫/১২/২০২৬ ১৩:৩৫',
+      body:
+        'প্রতি সপ্তাহে সোমবার 00:00 থেকে রবিবার 23:59 পর্যন্ত ৩, ৫, ১০, ১৬ এবং ২৫ জন বৈধ সদস্য আমন্ত্রণ জানালে সদস্যরা সরাসরি ৳২৮০ থেকে ৳২,৫০০ পর্যন্ত সাপ্তাহিক বেতন বোনাস সংগ্রহ করতে পারবেন।',
+      img: '/src/assets/images/fruit_crown_melon_1796899501475.jpg',
+    },
+    {
+      title: 'FRUVELLA সম্পর্কে — নিরাপদ সদস্য ও প্রিমিয়াম ফল প্ল্যাটফর্ম',
+      date: '০১/১২/২০২৬ ০৭:২৫',
+      body:
+        'FRUVELLA-তে একজন সদস্যের কেবল একটিই স্থায়ী অ্যাকাউন্ট থাকে। প্রতিটি ফলের প্যাকেজের মেয়াদ, দৈনিক প্রাপ্তি, মোট প্রাপ্তি ও বোনাস অ্যাডমিন প্যানেল থেকে স্বচ্ছভাবে নির্ধারিত হয়।',
+      img: '/src/assets/images/fruit_white_strawberry_1796899499116.jpg',
+    },
+  ];
+
+  const liveNoticeCards = notifications.slice(0, 4).map((n) => ({
+    title: n.title_bn,
+    date: formatDateTimeBn(n.created_at),
+    body: n.body_bn,
+    img: '/src/assets/images/fruit_dragon_kiwi_1796899499502.jpg',
+  }));
+
+  const articles = [...liveNoticeCards, ...staticNews];
+
+  return (
+    <div className="space-y-4 w-full px-4 pt-3">
+      {/* Top Featured FRUVELLA Banner matching screenshot */}
+      <div className="rounded-2xl overflow-hidden shadow-sm border border-slate-200 relative h-44 sm:h-56 bg-slate-900">
+        <img
+          src="/src/assets/images/fruvella_hero_banner_1796899496597.jpg"
+          alt="FRUVELLA সংবাদ"
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-cover"
+        />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex flex-col justify-end p-5">
+          <span className="text-[11px] font-bold text-amber-300 inline-flex items-center gap-1">
+            <Newspaper className="w-3.5 h-3.5" /> অফিসিয়াল সংবাদ ও বিজ্ঞপ্তি
+          </span>
+          <h2 className="text-white font-bold text-lg sm:text-xl mt-0.5">
+            FRUVELLA (ফ্রুভেলা) বাংলাদেশ প্ল্যাটফর্ম আপডেট
+          </h2>
+        </div>
+      </div>
+
+      {/* Article Rows matching screenshot layout (text left, photo right) */}
+      <div className="space-y-3">
+        {articles.map((art, idx) => (
+          <button
+            key={idx}
+            type="button"
+            onClick={() => setSelectedArticle(art)}
+            className="w-full text-left bg-white rounded-2xl border border-slate-200/80 p-3.5 flex items-center justify-between gap-3 shadow-sm hover:border-[#C8102E]/40 transition-colors"
+          >
+            <div className="flex-1 min-w-0 space-y-2">
+              <h3 className="font-bold text-sm text-slate-900 leading-snug line-clamp-2">
+                {art.title}
+              </h3>
+              <p className="text-xs text-slate-500 font-mono-num">{art.date}</p>
+            </div>
+            <img
+              src={art.img}
+              alt={art.title}
+              referrerPolicy="no-referrer"
+              className="w-28 h-20 rounded-xl object-cover shrink-0 border border-slate-100"
+            />
+          </button>
+        ))}
+      </div>
+
+      {selectedArticle && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white rounded-3xl overflow-hidden shadow-2xl">
+            <img
+              src={selectedArticle.img}
+              alt={selectedArticle.title}
+              referrerPolicy="no-referrer"
+              className="w-full h-48 object-cover"
+            />
+            <div className="p-6 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <h3 className="font-bold text-base text-slate-900 leading-snug">
+                  {selectedArticle.title}
+                </h3>
+                <button type="button" onClick={() => setSelectedArticle(null)}>
+                  <X className="w-5 h-5 text-slate-500" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-500 font-mono-num">{selectedArticle.date}</p>
+              <p className="text-sm text-slate-700 leading-relaxed">{selectedArticle.body}</p>
+              <button
+                type="button"
+                onClick={() => setSelectedArticle(null)}
+                className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
+              >
+                বন্ধ করুন
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 4. MY PRODUCTS VIEW (Matches "আমার পণ্য" screenshot 09-08-33)
+ * ========================================================================== */
+export function MyProductsView({
+  orders,
+  products,
+  todayReceived,
+  receivedAmount,
+  nowMs,
+  busy,
+  onClaimOrder,
+  onGoToProducts,
+  onBack,
+}: {
+  orders: OrderRecord[];
+  products: Product[];
+  todayReceived: number;
+  receivedAmount: number;
+  nowMs: number;
+  busy: boolean;
+  onClaimOrder: (orderId: number) => void;
+  onGoToProducts: () => void;
+  onBack: () => void;
+}) {
+  const [filter, setFilter] = useState<'active' | 'expired'>('active');
+
+  const filtered = orders.filter((o) =>
+    filter === 'active'
+      ? ['waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(o.status)
+      : ['completed', 'missed_window', 'cancelled', 'refunded'].includes(o.status)
+  );
+
+  return (
+    <div className="min-h-[82vh] bg-[#F4F5F7]">
+      <SubPageHeader title="আমার পণ্য" onBack={onBack} crimson />
+
+      {/* Crimson Stats Banner matching screenshot */}
+      <div className="bg-[#C8102E] text-white px-5 pb-5 pt-2 space-y-2">
+        <div className="flex justify-between items-center text-sm">
+          <span className="text-rose-100">আজকের আয়</span>
+          <span className="font-bold font-mono-num text-lg">{formatBdt(todayReceived)}</span>
+        </div>
+        <div className="flex justify-between items-center text-sm">
+          <span className="text-rose-100">মোট রাজস্ব</span>
+          <span className="font-bold font-mono-num text-lg">{formatBdt(receivedAmount)}</span>
+        </div>
+      </div>
+
+      <div className="w-full px-4 py-4 space-y-4">
+        {/* Two Pill Filter Tabs matching screenshot */}
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => setFilter('active')}
+            className={`py-2.5 px-3 rounded-full text-xs sm:text-sm font-bold transition-colors ${
+              filter === 'active'
+                ? 'bg-[#C8102E] text-white shadow-sm'
+                : 'bg-slate-200 text-slate-600'
+            }`}
+          >
+            মেয়াদোত্তীর্ণ নয় এমন পণ্য
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('expired')}
+            className={`py-2.5 px-3 rounded-full text-xs sm:text-sm font-bold transition-colors ${
+              filter === 'expired'
+                ? 'bg-[#C8102E] text-white shadow-sm'
+                : 'bg-slate-200 text-slate-600'
+            }`}
+          >
+            মেয়াদোত্তীর্ণ পণ্য
+          </button>
+        </div>
+
+        {filtered.length === 0 ? (
+          <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center space-y-3">
+            <p className="text-sm text-slate-600">এই বিভাগে এখনো কোনো পণ্য নেই।</p>
+            <button
+              type="button"
+              onClick={onGoToProducts}
+              className="px-6 py-2.5 rounded-full bg-[#C8102E] text-white text-sm font-bold"
+            >
+              পণ্য কিনুন
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {filtered.map((ord) => {
+              const prod = products.find((pr) => pr.id === ord.product_id);
+              const firstLeft = formatCountdown(ord.first_24h_ends_at, nowMs);
+              const totalDays = ord.total_days || 1;
+              const claimedDays = ord.days_claimed || 0;
+              const earnedSoFar = Math.round(claimedDays * ord.daily_payout_amount * 100) / 100;
+              const totalExpected = Math.round(totalDays * ord.daily_payout_amount * 100) / 100;
+
+              return (
+                <div
+                  key={ord.id}
+                  className="bg-slate-200/70 rounded-2xl p-4 space-y-3 border border-slate-200"
+                >
+                  <div className="flex items-start gap-3.5">
+                    <div className="relative shrink-0">
+                      <FruitVisual
+                        imageKey={prod?.image_key || 'miyazaki_mango'}
+                        customImageUrl={prod?.custom_image_url}
+                        nameBn={ord.product_name_bn}
+                        className="w-24 h-24 rounded-2xl"
+                      />
+                      <span className="absolute bottom-1 left-1 right-1 text-center bg-black/70 text-white text-[10px] font-bold rounded-lg px-1 py-0.5 truncate">
+                        {ord.product_name_bn}
+                      </span>
+                    </div>
+
+                    <div className="flex-1 min-w-0 space-y-1.5 text-xs sm:text-sm">
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">দাম</span>
+                        <span className="font-bold font-mono-num text-slate-900">
+                          {formatBdt(ord.total_amount)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">প্রতি ২৪ ঘণ্টা</span>
+                        <span className="font-bold font-mono-num text-slate-900">
+                          {formatBdt(ord.daily_payout_amount)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">মেয়াদ</span>
+                        <span className="font-bold font-mono-num text-slate-900">
+                          {claimedDays}/{totalDays} দিন
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">মোট রাজস্ব</span>
+                        <span className="font-bold font-mono-num text-slate-900">
+                          {formatBdt(totalExpected)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600">প্রাপ্ত আয়</span>
+                        <span className="font-bold font-mono-num text-[#C8102E]">
+                          {formatBdt(earnedSoFar)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {ord.status === 'waiting_24h' && (
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full py-3 rounded-full bg-slate-500/70 text-white font-bold text-sm font-mono-num"
+                    >
+                      {firstLeft}
+                    </button>
+                  )}
+
+                  {ord.status === 'claim_window_open' && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onClaimOrder(ord.id)}
+                      className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors"
+                    >
+                      গ্রহণ করুন ({formatBdt(ord.daily_payout_amount)})
+                    </button>
+                  )}
+
+                  {ord.status === 'completed' && (
+                    <div className="text-center text-xs font-bold text-emerald-700 py-1">
+                      ✓ সম্পন্ন ({formatDateTimeBn(ord.claimed_at)})
+                    </div>
+                  )}
+
+                  {ord.status === 'refunded' && (
+                    <div className="text-center text-xs font-bold text-slate-600 py-1">
+                      ফেরত / সমন্বিত
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <p className="text-center text-xs text-slate-500 pt-2">এইটুকুই।</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 5. TOP-UP & CASHIER & HISTORY & DETAIL (Matches 09-07-06..40 + 11-24-44)
+ * ========================================================================== */
+export function TopupFlowView({
+  subView,
+  setSubView,
+  topupAmount,
+  setTopupAmount,
+  topupChannel,
+  setTopupChannel,
+  topupTrxId,
+  setTopupTrxId,
+  activeDepositNumbers,
+  settings,
+  activePendingTopup,
+  setActivePendingTopup,
+  editTrxInput,
+  setEditTrxInput,
+  topups,
+  busy,
+  onCopy,
+  onSubmitTopup,
+  onUpdateTrx,
+  onRotateNumbers,
+  onBackToAccount,
+  onBackToHome,
+}: {
+  subView: 'topup' | 'cashier' | 'pending' | 'history';
+  setSubView: (v: 'topup' | 'cashier' | 'pending' | 'history') => void;
+  topupAmount: string;
+  setTopupAmount: (v: string) => void;
+  topupChannel: 'bkash' | 'nagad';
+  setTopupChannel: (v: 'bkash' | 'nagad') => void;
+  topupTrxId: string;
+  setTopupTrxId: (v: string) => void;
+  activeDepositNumbers: { bkash: string; nagad: string };
+  settings: Record<string, string>;
+  activePendingTopup: TopupRequest | null;
+  setActivePendingTopup: (t: TopupRequest | null) => void;
+  editTrxInput: string;
+  setEditTrxInput: (v: string) => void;
+  topups: TopupRequest[];
+  busy: boolean;
+  onCopy: (v: string) => void;
+  onSubmitTopup: (e: React.FormEvent) => void;
+  onUpdateTrx: () => void;
+  onRotateNumbers: () => void;
+  onBackToAccount: () => void;
+  onBackToHome: () => void;
+}) {
+  const [selectedTopupDetail, setSelectedTopupDetail] = useState<TopupRequest | null>(null);
+  const topupEnabled = settings.topup_enabled !== 'false';
+  const bkashEnabled =
+    settings.bkash_enabled !== 'false' && Boolean(activeDepositNumbers.bkash);
+  const nagadEnabled =
+    settings.nagad_enabled !== 'false' && Boolean(activeDepositNumbers.nagad);
+  const isChannelAvailable = (ch: 'bkash' | 'nagad') =>
+    ch === 'bkash' ? bkashEnabled : nagadEnabled;
+  const currentMerchant = isChannelAvailable(topupChannel)
+    ? activeDepositNumbers[topupChannel] || ''
+    : '';
+
+  if (selectedTopupDetail) {
+    return (
+      <div className="min-h-[82vh] bg-white">
+        <SubPageHeader
+          title="টপ-আপের বিবরণ"
+          onBack={() => setSelectedTopupDetail(null)}
+        />
+        <div className="max-w-lg mx-auto p-4">
+          <div className="rounded-2xl bg-[#F4F5F7] p-5 space-y-4 text-sm">
+            <div className="flex justify-between">
+              <span className="text-slate-500">অনুরোধ নম্বর</span>
+              <span className="font-mono-num font-bold text-slate-900">
+                {selectedTopupDetail.request_number}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">টাকার পরিমাণ</span>
+              <span className="font-mono-num font-bold text-slate-900">
+                {formatBdt(selectedTopupDetail.amount)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">অর্থপ্রদানের পদ্ধতি</span>
+              <span className="font-semibold uppercase text-slate-900">
+                {selectedTopupDetail.channel}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">TrxID</span>
+              <span className="font-mono-num font-bold text-slate-900">
+                {selectedTopupDetail.trx_id}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">জমা দেওয়ার সময়</span>
+              <span className="text-xs text-slate-800">
+                {formatDateTimeBn(selectedTopupDetail.created_at)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">অবস্থা</span>
+              <span
+                className={`font-bold ${
+                  selectedTopupDetail.status === 'approved'
+                    ? 'text-emerald-700'
+                    : selectedTopupDetail.status === 'rejected'
+                    ? 'text-[#C8102E]'
+                    : 'text-orange-600'
+                }`}
+              >
+                {selectedTopupDetail.status === 'approved'
+                  ? 'অনুমোদিত'
+                  : selectedTopupDetail.status === 'rejected'
+                  ? 'বাতিল হয়েছে'
+                  : 'বকেয়া পেমেন্ট / যাচাই চলছে'}
+              </span>
+            </div>
+            {selectedTopupDetail.status === 'rejected' && selectedTopupDetail.admin_note && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
+                বাতিলের কারণ: {selectedTopupDetail.admin_note}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (subView === 'history') {
+    return (
+      <div className="min-h-[82vh] bg-white">
+        <SubPageHeader title="রিচার্জের ইতিহাস" onBack={() => setSubView('topup')} />
+        <div className="max-w-lg mx-auto px-4 divide-y divide-slate-200">
+          {topups.length === 0 ? (
+            <p className="text-sm text-slate-500 py-10 text-center">কোনো রিচার্জ রেকর্ড নেই।</p>
+          ) : (
+            topups.map((t) => (
+              <div key={t.id} className="py-3.5 flex items-center justify-between gap-3">
+                <div>
+                  <p className="font-mono-num text-sm font-semibold text-slate-900">
+                    {t.request_number}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">{formatDateTimeBn(t.created_at)}</p>
+                  {t.status === 'rejected' && t.admin_note && (
+                    <p className="text-xs text-red-600 font-semibold mt-0.5">
+                      কারণ: {t.admin_note}
+                    </p>
+                  )}
+                </div>
+                <div className="text-right space-y-1">
+                  <p className="font-mono-num font-bold text-slate-900">{t.amount}</p>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTopupDetail(t)}
+                    className="px-4 py-1 rounded bg-[#C8102E] text-white text-xs font-bold"
+                  >
+                    চেক
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+          {topups.length > 0 && (
+            <p className="text-center text-xs text-slate-400 py-5">এইটুকুই।</p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (subView === 'pending' && activePendingTopup) {
+    return (
+      <div className="min-h-[82vh] bg-[#F7FAF7]">
+        <SubPageHeader title="যাচাই করা হচ্ছে" onBack={onBackToAccount} />
+        <div className="max-w-lg mx-auto p-4">
+          <div className="rounded-3xl bg-white border border-slate-200 p-6 space-y-5 text-center shadow-sm">
+            <div className="w-12 h-12 rounded-full bg-amber-100 text-orange-600 mx-auto flex items-center justify-center">
+              <Clock className="w-6 h-6" />
+            </div>
+            <div>
+              <h2 className="text-xl font-bold text-slate-900">যাচাই করা হচ্ছে</h2>
+              <p className="text-xs text-slate-600 mt-1">
+                ট্রানজ্যাকশন আইডি পাওয়া গেছে। অ্যাডমিন যাচাইয়ের অপেক্ষায় আছে।
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2.5 text-sm">
+              <div className="flex justify-between">
+                <span className="text-slate-500">অনুরোধ আইডি</span>
+                <span className="font-mono-num font-bold">{activePendingTopup.request_number}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">পরিমাণ</span>
+                <span className="font-mono-num font-bold text-emerald-700">
+                  BDT {activePendingTopup.amount}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">পেমেন্ট চ্যানেল</span>
+                <span className="font-bold uppercase text-pink-600">
+                  {activePendingTopup.channel}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">ওয়ালেট নম্বর</span>
+                <span className="font-mono-num">{activePendingTopup.wallet_number}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">জমা দেওয়া TrxID</span>
+                <span className="font-mono-num font-bold">{activePendingTopup.trx_id}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">স্থিতি</span>
+                <span className="font-bold text-orange-600">যাচাই করা হচ্ছে</span>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 text-left">
+              অনুগ্রহ করে বারবার টাকা পাঠাবেন না বা বারবার জমা দেবেন না। অ্যাডমিন যাচাই করলে
+              স্বয়ংক্রিয়ভাবে ব্যালেন্স আপডেট হবে।
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={editTrxInput}
+                  onChange={(e) => setEditTrxInput(e.target.value)}
+                  placeholder="নতুন TrxID"
+                  className="flex-1 px-3 py-2 rounded-xl border border-slate-200 font-mono-num text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={onUpdateTrx}
+                  disabled={busy}
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold inline-flex items-center gap-1"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  সংশোধন করুন
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={onBackToHome}
+                className="w-full py-3.5 rounded-full bg-[#C8102E] text-white font-bold text-sm"
+              >
+                হোমে ফিরে যান
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (subView === 'cashier') {
+    const isBkash = topupChannel === 'bkash';
+    return (
+      <div className="min-h-[82vh] bg-white">
+        <SubPageHeader title="পেমেন্ট কনফার্ম করুন" onBack={() => setSubView('topup')} />
+
+        <div className="max-w-lg mx-auto p-4 space-y-4">
+          <div className="flex justify-between items-center">
+            <button
+              type="button"
+              onClick={onRotateNumbers}
+              className="px-4 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700"
+            >
+              স্ট্যাটাস রিফ্রেশ করুন
+            </button>
+          </div>
+
+          <div className="bg-[#0F764A] text-white rounded-2xl p-4 flex items-center justify-between">
+            <div>
+              <p className="text-xl font-extrabold font-mono-num">BDT {topupAmount}</p>
+              <p className="text-xs text-emerald-100 mt-0.5">কম বা বেশি টাকা পাঠান করবেন না</p>
+            </div>
+            <span className="px-2.5 py-1 rounded bg-white text-[#0F764A] font-extrabold text-xs">
+              PAY SERVICE
+            </span>
+          </div>
+
+          <p className="text-xs font-bold text-[#C8102E]">
+            আপনি যদি টাকার পরিমাণ পরিবর্তন করেন (BDT {topupAmount}), আপনি ক্রেডিট পেতে সক্ষম হবেন না।
+          </p>
+
+          <div
+            className={`rounded-2xl p-4 text-white flex items-center gap-3 font-bold text-base ${
+              isBkash ? 'bg-[#E2136E]' : 'bg-[#F36F21]'
+            }`}
+          >
+            <span className="w-9 h-9 rounded-full bg-white text-slate-900 flex items-center justify-center font-extrabold text-xs uppercase">
+              {topupChannel}
+            </span>
+            <span>{isBkash ? 'BKASH Deposit' : 'NAGAD Deposit'}</span>
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-sm font-bold text-slate-900">
+              Wallet No <span className="text-[#C8102E]">*</span>
+            </p>
+            <p className="text-xs text-slate-700">
+              এই {topupChannel.toUpperCase()} নাম্বারে শুধুমাত্র{' '}
+              <span className="text-[#C8102E] font-bold">সেন্ড মানি</span> গ্রহণ করা হয়
+            </p>
+            {currentMerchant ? (
+              <div className="rounded-xl bg-[#F4F5F7] px-4 py-3 flex items-center justify-between border border-slate-200">
+                <span className="font-mono-num font-bold text-base text-slate-900">
+                  {currentMerchant}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onCopy(currentMerchant)}
+                  className="text-emerald-700 hover:text-emerald-900 inline-flex items-center gap-1 text-xs font-bold"
+                >
+                  <Copy className="w-4 h-4" />
+                  কপি
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-bold text-red-700">
+                এই {topupChannel.toUpperCase()} চ্যানেল বা নম্বরটি অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={onSubmitTopup} className="space-y-3 pt-2">
+            <label className="block text-sm font-bold text-slate-900">
+              সেন্ড মানির TrxID নাম্বারটি লিখুন <span className="text-[#C8102E]">(প্রয়োজন)</span>
+            </label>
+            <input
+              type="text"
+              required
+              disabled={!topupEnabled || !currentMerchant}
+              value={topupTrxId}
+              onChange={(e) => setTopupTrxId(e.target.value)}
+              placeholder="TrxID অবশ্যই পূরণ করতে হবে!"
+              className="w-full px-4 py-3 rounded-xl border-2 border-[#C8102E] font-mono-num text-sm focus:outline-none disabled:bg-slate-100"
+            />
+            <button
+              type="submit"
+              disabled={busy || !topupTrxId.trim() || !topupEnabled || !currentMerchant}
+              className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
+            >
+              {busy ? 'জমা হচ্ছে...' : 'নিশ্চিত'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // Default Top-Up Amount & Channel Screen (Matches 09-07-06 & 09-07-09)
+  return (
+    <div className="min-h-[82vh] bg-[#F4F5F7]">
+      <SubPageHeader
+        title="টপ আপ"
+        onBack={onBackToAccount}
+        rightAction={
+          <button
+            type="button"
+            onClick={() => setSubView('history')}
+            className="text-sm font-semibold text-slate-700 hover:text-[#C8102E]"
+          >
+            রেকর্ড
+          </button>
+        }
+      />
+
+      <div className="max-w-lg mx-auto p-4 space-y-4">
+        {/* FRUVELLA Pay With bKash/Nagad Hero Card (100% FRUVELLA branded) */}
+        <div className="rounded-2xl bg-gradient-to-br from-[#FBF4E9] to-[#F3E5D0] border border-amber-200 p-5 text-center space-y-2 shadow-sm">
+          <div className="inline-block px-4 py-1 rounded-full bg-[#C8102E] text-white text-xs font-extrabold tracking-wide">
+            FRUVELLA
+          </div>
+          <h2 className="text-lg sm:text-xl font-extrabold text-[#7F1D1D]">
+            PAY WITH BKASH OR NAGAD
+          </h2>
+          <p className="text-xs text-slate-700">Fast, secure, and convenient mobile payments</p>
+        </div>
+
+        <div className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80">
+          <div>
+            <label className="block text-sm font-bold text-slate-900 mb-2">ক্রেডিট সীমা</label>
+            <div className="flex items-center border border-slate-300 rounded-xl px-4 py-2.5 bg-white">
+              <input
+                type="number"
+                required
+                min={Number(settings.min_topup || 200)}
+                value={topupAmount}
+                onChange={(e) => setTopupAmount(e.target.value)}
+                placeholder="অনুগ্রহ করে টাকার পরিমাণ লিখুন।"
+                className="w-full font-mono-num text-sm focus:outline-none"
+              />
+              <span className="text-slate-600 font-bold ml-2">৳</span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 mt-3">
+              {['950', '4500', '12700', '26500', '47000', '85000'].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  onClick={() => setTopupAmount(amt)}
+                  className={`py-2.5 rounded-xl text-sm font-mono-num font-bold border transition-colors ${
+                    topupAmount === amt
+                      ? 'bg-[#C8102E] text-white border-[#C8102E]'
+                      : 'bg-white text-slate-800 border-slate-200'
+                  }`}
+                >
+                  {Number(amt).toLocaleString('en-US')}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {!topupEnabled && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700">
+              অ্যাডমিনের নির্দেশনায় টপ-আপ সুবিধা সাময়িকভাবে বন্ধ রয়েছে।
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            <label className="block text-sm font-bold text-slate-900">অর্থপ্রদানের চ্যানেল (bKash / Nagad)</label>
+            {(
+              [
+                ['bkash', 'bKash Payment'],
+                ['nagad', 'Nagad Payment'],
+              ] as const
+            ).map(([ch, lbl]) => {
+              const available = isChannelAvailable(ch);
+              const selected = topupChannel === ch && available;
+              return (
+                <button
+                  key={ch}
+                  type="button"
+                  disabled={!available}
+                  onClick={() => {
+                    if (!available) return;
+                    setTopupChannel(ch);
+                    onRotateNumbers();
+                  }}
+                  className={`w-full px-4 py-3 rounded-xl flex items-center justify-between border transition-colors ${
+                    !available
+                      ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                      : selected
+                      ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                      : 'bg-white text-slate-800 border-slate-200'
+                  }`}
+                >
+                  <span className="text-sm font-semibold flex items-center gap-2">
+                    <span>{lbl}</span>
+                    {!available && (
+                      <span className="px-2 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold">
+                        সাময়িক বন্ধ
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className={`w-5 h-5 rounded-full flex items-center justify-center ${
+                      selected ? 'bg-[#C8102E] text-white' : 'bg-slate-200'
+                    }`}
+                  >
+                    {selected && <CheckCircle2 className="w-3.5 h-3.5" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onRotateNumbers();
+              setSubView('cashier');
+            }}
+            disabled={
+              !topupEnabled ||
+              !isChannelAvailable(topupChannel) ||
+              !topupAmount ||
+              Number(topupAmount) < Number(settings.min_topup || 200)
+            }
+            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
+          >
+            জমা দিন
+          </button>
+        </div>
+
+        {/* Important Recharge Reminder matching screenshot 09-07-09 (FRUVELLA branded) */}
+        <div className="rounded-2xl bg-gradient-to-b from-[#FDF5E6] to-[#F9E4DF] border border-rose-200 p-5 space-y-3 text-center">
+          <span className="inline-block px-4 py-1 rounded-full bg-[#C8102E] text-white font-bold text-xs">
+            FRUVELLA
+          </span>
+          <h3 className="font-extrabold text-base text-[#991B1B]">
+            রিচার্জ সংক্রান্ত গুরুত্বপূর্ণ স্মরণিকা
+          </h3>
+          <p className="text-xs text-slate-600">— প্রতিটি রিচার্জের আগে দয়া করে পড়ুন —</p>
+          <div className="bg-white/95 rounded-2xl p-4 text-left text-xs text-slate-700 space-y-2 leading-relaxed border border-rose-100">
+            <p className="font-bold text-[#991B1B]">
+              পুরনো রিচার্জ অ্যাকাউন্ট সংরক্ষণ বা পুনঃব্যবহার করবেন না।
+            </p>
+            <p>
+              প্রতিটি রিচার্জের জন্য সর্বদা নির্ধারিত রিচার্জ চ্যানেলের মাধ্যমে সর্বশেষ অ্যাকাউন্ট তথ্য সংগ্রহ
+              করুন। সিস্টেম নিয়মিত সক্রিয় নম্বর স্বয়ংক্রিয়ভাবে পরিবর্তন করে।
+            </p>
+            <p>
+              পুরনো অ্যাকাউন্ট ব্যবহার করলে রিচার্জ ব্যর্থ হতে পারে বা অর্থ ট্রেস করা কঠিন হতে পারে।
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 6. WITHDRAW & WITHDRAW RECORD & DETAIL (Matches 09-08-19, 21, 24)
+ * ========================================================================== */
+export function WithdrawFlowView({
+  subView,
+  setSubView,
+  user,
+  primaryPayAccount,
+  withdrawAmount,
+  setWithdrawAmount,
+  feePercent,
+  withdrawTimeLabel,
+  minWithdraw,
+  withdrawals,
+  busy,
+  withdrawEnabled = true,
+  onCopy,
+  onSubmitWithdraw,
+  onGoToLinkPayment,
+  onBackToAccount,
+}: {
+  subView: 'withdraw' | 'history';
+  setSubView: (v: 'withdraw' | 'history') => void;
+  user: UserProfile;
+  primaryPayAccount: PaymentAccount | null;
+  withdrawAmount: string;
+  setWithdrawAmount: (v: string) => void;
+  feePercent: number;
+  withdrawTimeLabel: string;
+  minWithdraw: number;
+  withdrawals: WithdrawRequest[];
+  busy: boolean;
+  withdrawEnabled?: boolean;
+  onCopy: (v: string) => void;
+  onSubmitWithdraw: (e: React.FormEvent) => void;
+  onGoToLinkPayment: () => void;
+  onBackToAccount: () => void;
+}) {
+  const [selectedDetail, setSelectedDetail] = useState<WithdrawRequest | null>(null);
+
+  if (selectedDetail) {
+    return (
+      <div className="min-h-[82vh] bg-white">
+        <SubPageHeader title="প্রত্যাহারের বিবরণ" onBack={() => setSelectedDetail(null)} />
+        <div className="max-w-lg mx-auto p-4">
+          <div className="rounded-2xl bg-[#F4F5F7] p-5 space-y-3.5 text-sm">
+            <div className="flex justify-between">
+              <span className="text-slate-500">অনুরোধ নম্বর</span>
+              <span className="font-mono-num font-semibold text-slate-900">
+                {selectedDetail.request_number}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">টাকার পরিমাণ</span>
+              <span className="font-mono-num font-bold text-slate-900">
+                {formatBdt(selectedDetail.amount)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">হ্যান্ডলিং ফি ({feePercent}%)</span>
+              <span className="font-mono-num text-slate-900">
+                {formatBdt(selectedDetail.fee_amount)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">প্রাপ্ত প্রকৃত পরিমাণ</span>
+              <span className="font-mono-num font-bold text-slate-900">
+                {formatBdt(selectedDetail.net_amount)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">উইথড্র সময়</span>
+              <span className="text-xs font-semibold text-slate-800">{withdrawTimeLabel}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">সময়</span>
+              <span className="text-xs text-slate-800">
+                {formatDateTimeBn(selectedDetail.created_at)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">পেমেন্ট মাধ্যম</span>
+              <span className="uppercase font-semibold text-slate-900">
+                {selectedDetail.method}
+              </span>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-slate-500">অ্যাকাউন্ট</span>
+              <button
+                type="button"
+                onClick={() => onCopy(selectedDetail.account_number)}
+                className="inline-flex items-center gap-1.5 font-mono-num font-semibold text-slate-900"
+              >
+                {selectedDetail.account_number}
+                <Copy className="w-4 h-4 text-[#C8102E]" />
+              </button>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-slate-500">নাম</span>
+              <button
+                type="button"
+                onClick={() => onCopy(selectedDetail.account_holder)}
+                className="inline-flex items-center gap-1.5 font-semibold text-slate-900"
+              >
+                {selectedDetail.account_holder}
+                <Copy className="w-4 h-4 text-[#C8102E]" />
+              </button>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">অবস্থা</span>
+              <span className="font-bold text-slate-900">
+                {selectedDetail.status === 'approved'
+                  ? 'অনুমোদিত'
+                  : selectedDetail.status === 'rejected'
+                  ? 'অনুমোদিত নয়'
+                  : 'যাচাই চলছে'}
+              </span>
+            </div>
+            {selectedDetail.status === 'rejected' && selectedDetail.admin_note && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
+                বাতিলের কারণ: {selectedDetail.admin_note}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (subView === 'history') {
+    return (
+      <div className="min-h-[82vh] bg-white">
+        <SubPageHeader title="প্রত্যাহার রেকর্ড" onBack={() => setSubView('withdraw')} />
+        <div className="max-w-lg mx-auto px-4 divide-y divide-slate-200">
+          {withdrawals.length === 0 ? (
+            <p className="text-sm text-slate-500 py-10 text-center">কোনো প্রত্যাহার রেকর্ড নেই।</p>
+          ) : (
+            withdrawals.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                onClick={() => setSelectedDetail(w)}
+                className="w-full py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50"
+              >
+                <div>
+                  <p className="font-mono-num text-sm font-semibold text-slate-900">
+                    {w.request_number}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">{formatDateTimeBn(w.created_at)}</p>
+                  {w.status === 'rejected' && w.admin_note && (
+                    <p className="text-xs text-red-600 font-semibold mt-0.5">
+                      কারণ: {w.admin_note}
+                    </p>
+                  )}
+                </div>
+                <div className="text-right space-y-1">
+                  <p className="font-mono-num font-bold text-slate-900">{w.amount}</p>
+                  <span className="inline-block px-3 py-1 rounded bg-[#C8102E] text-white text-xs font-bold">
+                    {w.status === 'approved'
+                      ? 'অনুমোদিত'
+                      : w.status === 'rejected'
+                      ? 'অনুমোদিত নয়'
+                      : 'অপেক্ষমাণ'}
+                  </span>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-[82vh] bg-white">
+      <SubPageHeader
+        title="প্রত্যাহার"
+        onBack={onBackToAccount}
+        rightAction={
+          <button
+            type="button"
+            onClick={() => setSubView('history')}
+            className="text-sm font-semibold text-slate-700 hover:text-[#C8102E]"
+          >
+            রেকর্ড
+          </button>
+        }
+      />
+
+      <div className="max-w-lg mx-auto p-4 space-y-4">
+        {/* FRUVELLA Withdraw Banner (100% FRUVELLA branded) */}
+        <div className="rounded-2xl bg-gradient-to-br from-[#FDEBD3] to-[#F7D3A8] border border-amber-200 p-5 text-center space-y-1.5 shadow-sm">
+          <span className="inline-block px-4 py-1 rounded-full bg-[#C8102E] text-white text-xs font-extrabold">
+            FRUVELLA
+          </span>
+          <h2 className="text-lg sm:text-xl font-extrabold text-[#78350F]">
+            WITHDRAW WITH BKASH OR NAGAD
+          </h2>
+          <p className="text-xs font-semibold text-slate-700">
+            সময়সীমা: {withdrawTimeLabel} · উইথড্র ফি: {feePercent}%
+          </p>
+        </div>
+
+        {/* Linked Payment Account Box (bKash & Nagad Only) */}
+        <div className="rounded-2xl bg-[#F4F5F7] p-4 space-y-2.5 text-sm">
+          <div className="flex justify-between items-center">
+            <span className="text-slate-500">পেমেন্ট অ্যাকাউন্ট</span>
+            <button
+              type="button"
+              onClick={onGoToLinkPayment}
+              className="font-bold text-slate-900 hover:text-[#C8102E] text-xs sm:text-sm"
+            >
+              পেমেন্ট অ্যাকাউন্ট পরিবর্তন করুন
+            </button>
+          </div>
+          {primaryPayAccount ? (
+            <>
+              <div className="flex justify-between">
+                <span className="text-slate-500">পেমেন্ট মাধ্যম</span>
+                <span className="font-semibold uppercase">{primaryPayAccount.method}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">নাম</span>
+                <span className="font-semibold">{primaryPayAccount.account_holder}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">অ্যাকাউন্ট</span>
+                <span className="font-mono-num font-semibold">{primaryPayAccount.account_number}</span>
+              </div>
+            </>
+          ) : (
+            <p className="text-xs text-[#C8102E] font-semibold">
+              প্রত্যাহারের জন্য প্রথমে আপনার বিকাশ বা নগদ অ্যাকাউন্ট যুক্ত করুন।
+            </p>
+          )}
+          <div className="flex justify-between items-center pt-1">
+            <span className="font-bold text-slate-900">ভারসাম্য</span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono-num font-bold text-slate-900">
+                {formatBdt(user.wallet_balance)}
+              </span>
+              <button
+                type="button"
+                onClick={() => setWithdrawAmount(String(user.wallet_balance))}
+                className="px-2.5 py-0.5 rounded bg-[#C8102E] text-white text-xs font-bold"
+              >
+                সব
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={onSubmitWithdraw} className="space-y-4">
+          <div>
+            <label className="block text-sm font-bold text-slate-900 mb-2">ক্রেডিট সীমা</label>
+            <div className="flex items-center border border-slate-300 rounded-xl px-4 py-2.5 bg-white">
+              <input
+                type="number"
+                required
+                min={minWithdraw}
+                max={user.wallet_balance}
+                value={withdrawAmount}
+                onChange={(e) => setWithdrawAmount(e.target.value)}
+                placeholder="অনুগ্রহ করে টাকার পরিমাণ লিখুন।"
+                className="w-full font-mono-num text-sm focus:outline-none"
+              />
+              <span className="text-slate-600 font-bold ml-2">৳</span>
+            </div>
+            <div className="mt-2 text-xs text-slate-600 flex justify-between">
+              <span>উইথড্র ফি: {feePercent}%</span>
+              <span>সময়: {withdrawTimeLabel}</span>
+            </div>
+            {Number(withdrawAmount) > 0 && (
+              <p className="text-xs font-mono-num text-[#C8102E] font-bold mt-1">
+                প্রাপ্ত প্রকৃত পরিমাণ:{' '}
+                {formatBdt(Math.round(Number(withdrawAmount) * (1 - feePercent / 100) * 100) / 100)}
+              </p>
+            )}
+          </div>
+
+          {!withdrawEnabled && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700">
+              অ্যাডমিনের নির্দেশনায় প্রত্যাহার (Withdraw) সুবিধা সাময়িকভাবে বন্ধ রয়েছে।
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy || !primaryPayAccount || !withdrawEnabled}
+            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
+          >
+            {busy ? 'জমা হচ্ছে...' : 'জমা দিন'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 7. LINK PAYMENT ACCOUNT (bKash & Nagad ONLY, NO OTP), CHANGE PASSWORD & LEDGER
+ * ========================================================================== */
+export function LinkPaymentAccountView({
+  payMethod,
+  setPayMethod,
+  payHolder,
+  setPayHolder,
+  payNumber,
+  setPayNumber,
+  pendingRequests,
+  busy,
+  onSubmit,
+  onBack,
+}: {
+  payMethod: 'bkash' | 'nagad';
+  setPayMethod: (m: 'bkash' | 'nagad') => void;
+  payHolder: string;
+  setPayHolder: (v: string) => void;
+  payNumber: string;
+  setPayNumber: (v: string) => void;
+  pendingRequests: PaymentChangeRequest[];
+  busy: boolean;
+  onSubmit: (e: React.FormEvent) => void;
+  onBack: () => void;
+}) {
+  return (
+    <div className="min-h-[82vh] bg-[#F4F5F7]">
+      <SubPageHeader title="পেমেন্ট অ্যাকাউন্ট লিঙ্ক করুন" onBack={onBack} />
+      <div className="max-w-lg mx-auto p-4">
+        <div className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80">
+          {pendingRequests.some((r) => r.status === 'pending_admin') && (
+            <div className="p-3 rounded-xl bg-orange-50 border border-orange-200 text-xs text-orange-900 font-semibold">
+              আপনার পেমেন্ট অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন যাচাইয়ের অপেক্ষায় রয়েছে।
+            </div>
+          )}
+
+          <form onSubmit={onSubmit} className="space-y-4">
+            <div>
+              <label className="block text-sm font-semibold text-slate-800 mb-1.5">নাম</label>
+              <input
+                type="text"
+                required
+                value={payHolder}
+                onChange={(e) => setPayHolder(e.target.value)}
+                placeholder="আপনার পুরো নাম"
+                className="w-full px-4 py-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#C8102E]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-slate-800 mb-1.5">
+                পেমেন্ট মাধ্যম (শুধু bKash ও Nagad)
+              </label>
+              <div className="grid grid-cols-2 gap-3">
+                {(
+                  [
+                    ['bkash', 'bKash'],
+                    ['nagad', 'Nagad'],
+                  ] as const
+                ).map(([m, lbl]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setPayMethod(m)}
+                    className={`py-2.5 rounded-xl text-xs font-bold border uppercase ${
+                      payMethod === m
+                        ? 'bg-[#C8102E] text-white border-[#C8102E]'
+                        : 'bg-white text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-slate-800 mb-1.5">
+                মোবাইল ওয়ালেট নম্বর ({payMethod === 'bkash' ? 'bKash' : 'Nagad'})
+              </label>
+              <input
+                type="text"
+                required
+                value={payNumber}
+                onChange={(e) => setPayNumber(e.target.value)}
+                placeholder="01XXXXXXXXX"
+                className="w-full px-4 py-3 rounded-xl border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#C8102E]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm"
+            >
+              {busy ? 'সংরক্ষণ হচ্ছে...' : 'জমা দিন'}
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ChangePasswordView({
+  userPhone,
+  curPass,
+  setCurPass,
+  newPass,
+  setNewPass,
+  busy,
+  onSubmit,
+  onBack,
+}: {
+  userPhone: string;
+  curPass: string;
+  setCurPass: (v: string) => void;
+  newPass: string;
+  setNewPass: (v: string) => void;
+  busy: boolean;
+  onSubmit: (e: React.FormEvent) => void;
+  onBack: () => void;
+}) {
+  return (
+    <div className="min-h-[82vh] bg-[#F4F5F7]">
+      <SubPageHeader title="পাসওয়ার্ড পরিবর্তন" onBack={onBack} />
+      <div className="max-w-lg mx-auto p-4">
+        <form
+          onSubmit={onSubmit}
+          className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80"
+        >
+          <div>
+            <label className="block text-sm font-semibold text-slate-800 mb-1.5">ফোন নম্বর</label>
+            <input
+              type="text"
+              readOnly
+              value={`+880 ${userPhone}`}
+              className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-slate-50 font-mono-num text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-slate-800 mb-1.5">বর্তমান পাসওয়ার্ড</label>
+            <input
+              type="password"
+              required
+              value={curPass}
+              onChange={(e) => setCurPass(e.target.value)}
+              placeholder="বর্তমান পাসওয়ার্ড"
+              className="w-full px-4 py-3 rounded-xl border border-slate-300 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-slate-800 mb-1.5">নতুন পাসওয়ার্ড</label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={newPass}
+              onChange={(e) => setNewPass(e.target.value)}
+              placeholder="নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)"
+              className="w-full px-4 py-3 rounded-xl border border-slate-300 text-sm"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm"
+          >
+            জমা দিন
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export function FundLedgerView({
+  transactions,
+  onBack,
+}: {
+  transactions: TransactionRecord[];
+  onBack: () => void;
+}) {
+  return (
+    <div className="min-h-[82vh] bg-white">
+      <SubPageHeader title="তহবিলের বিবরণ" onBack={onBack} />
+      <div className="w-full px-4 divide-y divide-slate-200">
+        {transactions.length === 0 ? (
+          <p className="text-sm text-slate-500 py-10 text-center">এখনো কোনো লেনদেন হয়নি।</p>
+        ) : (
+          transactions.map((tx) => (
+            <div key={tx.id} className="py-3.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="font-semibold text-sm text-slate-900 truncate">{tx.description_bn}</p>
+                <p className="text-xs text-slate-500 font-mono-num mt-0.5">
+                  {formatDateTimeBn(tx.created_at)}
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p
+                  className={`font-bold font-mono-num text-sm ${
+                    tx.amount >= 0 ? 'text-slate-900' : 'text-[#C8102E]'
+                  }`}
+                >
+                  {tx.amount >= 0 ? `+${formatBdt(tx.amount)}` : formatBdt(tx.amount)}
+                </p>
+                <p className="text-xs text-slate-500 font-mono-num">
+                  {Number(tx.balance_after).toFixed(2)}
+                </p>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

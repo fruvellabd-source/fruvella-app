@@ -1,0 +1,5674 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import {
+  db,
+  initDatabase,
+  getSetting,
+  setSetting,
+  getAllSettings,
+  bumpConfigVersion,
+  generateMemberCode,
+  generateReferralCode,
+  generateUniqueCode,
+  evaluateOrderWindows,
+  createDatabaseBackup,
+  ensureDailyBackup,
+  restoreDatabaseBackup,
+} from './server/db.ts';
+import {
+  normalizeBdPhone,
+  hashPassword,
+  verifyPassword,
+  hashOtp,
+  signSessionToken,
+  parseCookie,
+  setSessionCookie,
+  clearSessionCookie,
+  requireAuth,
+  requirePasswordChanged,
+  requireActiveMember,
+  requireAdmin,
+  requireAdminPermission,
+  requireAgentOrAdmin,
+  isAdminConfigured,
+  verifyAdminPasscode,
+  verifyAdminRecoveryCode,
+  verifyFirebaseIdToken,
+  type AuthenticatedRequest,
+} from './server/auth.ts';
+import { generateSupportReply, generateSupportReplyStream, sanitizeSecretContent } from './server/ai.ts';
+
+initDatabase();
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '10mb' }));
+
+const captchaStore = new Map<string, { answer: string; exp: number }>();
+
+function pruneCaptchas() {
+  const now = Date.now();
+  for (const [k, v] of captchaStore.entries()) {
+    if (v.exp < now) captchaStore.delete(k);
+  }
+}
+
+function logAdminAudit(
+  actorId: number | null,
+  actorName: string,
+  action: string,
+  targetType: string,
+  targetId: string,
+  details: Record<string, any>
+) {
+  db.prepare(
+    `INSERT INTO admin_audit_logs (actor_user_id, actor_name, action, target_type, target_id, details_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    actorId,
+    actorName,
+    action,
+    targetType,
+    targetId,
+    JSON.stringify(details),
+    new Date().toISOString()
+  );
+}
+
+function sanitizeUser(u: any) {
+  if (!u) return null;
+  const { password_hash, temp_password_hash, ...rest } = u;
+  return rest;
+}
+
+function isSafeLogoUrl(raw: string): boolean {
+  const val = String(raw || '').trim();
+  if (!val) return true;
+  if (val.length > 1_500_000) return false;
+  if (val.startsWith('/src/assets/') || val.startsWith('https://') || val.startsWith('http://')) {
+    return !/[\s<>"'`]/.test(val);
+  }
+  return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(val);
+}
+
+function sanitizePublicSettings(settings: Record<string, string>): Record<string, string> {
+  const copy = { ...settings };
+  delete copy.admin_phone;
+  delete copy.admin_firebase_uid;
+  delete copy.admin_password_hash;
+  delete copy.admin_recovery_code_hash;
+  delete copy.persisted_session_secret;
+  return copy;
+}
+
+function sanitizeAdminSettings(settings: Record<string, string>): Record<string, string> {
+  const copy = { ...settings };
+  delete copy.admin_password_hash;
+  delete copy.admin_recovery_code_hash;
+  delete copy.persisted_session_secret;
+  return copy;
+}
+
+function getTierPercents(): [number, number, number] {
+  const b = Math.max(0, Math.min(100, Number(getSetting('referral_tier_b_percent', '15')) || 0));
+  const c = Math.max(0, Math.min(100, Number(getSetting('referral_tier_c_percent', '7')) || 0));
+  const d = Math.max(0, Math.min(100, Number(getSetting('referral_tier_d_percent', '4')) || 0));
+  return [b, c, d];
+}
+
+function isUserEligibleForReferralBonus(user: any, requireProduct: boolean, minRefProdPrice: number): boolean {
+  if (!user || user.role !== 'member' || user.status !== 'active') return false;
+  if (!requireProduct) return true;
+  const row = db
+    .prepare(
+      `SELECT id FROM orders
+       WHERE user_id = ?
+         AND status IN ('waiting_24h', 'claim_window_open', 'completed')
+         AND product_price >= ?
+       LIMIT 1`
+    )
+    .get(user.id, Math.max(0, minRefProdPrice));
+  return Boolean(row);
+}
+
+function distributeMultiTierReferralBonus(opts: {
+  buyerUser: any;
+  product: any;
+  order: any;
+  baseAmount: number;
+  dayNumber?: number;
+  nowIso: string;
+}): Array<{ tier: string; userId: number; amount: number }> {
+  if (getSetting('referral_bonus_enabled', 'true') !== 'true') {
+    return [];
+  }
+  const minProdPrice = Math.max(0, Number(getSetting('referral_min_product_price', '0')) || 0);
+  const productPrice = Number(opts.product?.price ?? opts.order.product_price ?? 0);
+  if (productPrice < minProdPrice || opts.baseAmount <= 0) {
+    return [];
+  }
+
+  const requireRefProd = getSetting('referral_require_referrer_product', 'false') === 'true';
+  const minRefProdPrice = Math.max(
+    0,
+    Number(getSetting('referral_referrer_min_product_price', '0')) || 0
+  );
+  const tierPercents = getTierPercents();
+  const tierLabels = ['B', 'C', 'D'];
+  const awarded: Array<{ tier: string; userId: number; amount: number }> = [];
+
+  const visited = new Set<number>([opts.buyerUser.id]);
+  let currUserId: number | null = opts.buyerUser.referred_by_user_id || null;
+
+  for (let idx = 0; idx < 3 && currUserId; idx++) {
+    if (visited.has(currUserId)) break;
+    visited.add(currUserId);
+
+    const upline = db
+      .prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`)
+      .get(currUserId) as any;
+    if (!upline) break;
+
+    currUserId = upline.referred_by_user_id || null;
+
+    const pct = tierPercents[idx];
+    if (pct <= 0) continue;
+    if (!isUserEligibleForReferralBonus(upline, requireRefProd, minRefProdPrice)) continue;
+
+    const bonus = Math.round(opts.baseAmount * (pct / 100) * 100) / 100;
+    if (bonus <= 0) continue;
+
+    const newBal = Math.round((Number(upline.wallet_balance) + bonus) * 100) / 100;
+    const newRefTotal = Math.round((Number(upline.referral_bonus_total) + bonus) * 100) / 100;
+
+    db.prepare(`UPDATE users SET wallet_balance = ?, referral_bonus_total = ? WHERE id = ?`).run(
+      newBal,
+      newRefTotal,
+      upline.id
+    );
+
+    const daySuffix =
+      opts.dayNumber && opts.order.total_days
+        ? ` · দিন ${opts.dayNumber}/${opts.order.total_days}`
+        : '';
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      generateUniqueCode(`RF${tierLabels[idx]}`),
+      upline.id,
+      bonus,
+      newBal,
+      opts.order.order_number,
+      `${tierLabels[idx]} স্তর (${pct}%) বোনাস — ${opts.buyerUser.name} (${opts.order.product_name_bn})${daySuffix}`,
+      opts.nowIso
+    );
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+       VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      upline.id,
+      `${tierLabels[idx]} স্তর রেফার বোনাস যুক্ত হয়েছে`,
+      `আপনার ${tierLabels[idx]} স্তরের সদস্য ${opts.buyerUser.name}-এর "${opts.order.product_name_bn}" থেকে ${pct}% হিসেবে ৳${bonus} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+      opts.nowIso
+    );
+
+    awarded.push({ tier: tierLabels[idx], userId: upline.id, amount: bonus });
+  }
+
+  return awarded;
+}
+
+function evaluateSupportWaitNotices() {
+  const waitSec = Math.max(5, Number(getSetting('support_agent_wait_seconds', '30')) || 30);
+  const rows = db
+    .prepare(
+      `SELECT id, agent_requested_at FROM support_tickets
+       WHERE status = 'agent_requested'
+         AND ai_paused = 0
+         AND wait_notice_sent = 0
+         AND agent_requested_at IS NOT NULL`
+    )
+    .all() as Array<{ id: number; agent_requested_at: string }>;
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (const t of rows) {
+    const reqMs = Date.parse(t.agent_requested_at);
+    if (!Number.isFinite(reqMs) || nowMs - reqMs < waitSec * 1000) continue;
+
+    const upd = db
+      .prepare(
+        `UPDATE support_tickets
+         SET wait_notice_sent = 1, unread_for_member = unread_for_member + 1, updated_at = ?
+         WHERE id = ? AND status = 'agent_requested' AND ai_paused = 0 AND wait_notice_sent = 0`
+      )
+      .run(nowIso, t.id);
+
+    if (upd.changes > 0) {
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+         VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+      ).run(
+        t.id,
+        'এই মুহূর্তে আমাদের লাইভ এজেন্টরা সিরিয়াল অনুযায়ী অন্যান্য সদস্যদের সহায়তা করছেন—অনুগ্রহ করে একটু অপেক্ষা করুন। অপেক্ষার এই সময়েও আপনি নিচে AI সহায়কের সাথে কথোপকথন চালিয়ে যেতে পারেন।',
+        nowIso
+      );
+    }
+  }
+}
+
+function getSupportQueueMeta(ticketId: number): { queuePosition: number | null; totalWaiting: number } {
+  const waiting = db
+    .prepare(
+      `SELECT id FROM support_tickets
+       WHERE status = 'agent_requested' AND ai_paused = 0
+       ORDER BY COALESCE(agent_requested_at, created_at) ASC, id ASC`
+    )
+    .all() as Array<{ id: number }>;
+  const idx = waiting.findIndex((w) => w.id === ticketId);
+  return {
+    queuePosition: idx >= 0 ? idx + 1 : null,
+    totalWaiting: waiting.length,
+  };
+}
+
+// ============================================================================
+// PUBLIC & AUTH ROUTES
+// ============================================================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'FRUVELLA', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/config/live', (_req, res) => {
+  const settings = sanitizePublicSettings(getAllSettings());
+  const products = db
+    .prepare(`SELECT * FROM products WHERE is_active = 1 ORDER BY sort_order ASC, id ASC`)
+    .all();
+  const globalNotices = db
+    .prepare(`SELECT * FROM notifications WHERE user_id IS NULL ORDER BY id DESC LIMIT 10`)
+    .all();
+
+  res.json({
+    configVersion: settings.config_version || '1',
+    settings,
+    products,
+    globalNotices,
+  });
+});
+
+app.get('/api/auth/captcha', (_req, res) => {
+  pruneCaptchas();
+  const code = String(crypto.randomInt(1000, 9999));
+  const token = crypto.randomBytes(12).toString('hex');
+  captchaStore.set(token, { answer: code, exp: Date.now() + 5 * 60 * 1000 });
+  res.json({ token, code });
+});
+
+function resolveValidReferralCode(rawCode: string): {
+  valid: boolean;
+  isAdminCode?: boolean;
+  code?: string;
+  adminCodeRow?: any;
+  referrer?: any;
+  reason?: string;
+} {
+  const clean = String(rawCode || '').trim();
+  if (!clean) {
+    return { valid: false, reason: 'রেফার কোড দেওয়া বাধ্যতামূলক।' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const admRow = db
+    .prepare(`SELECT * FROM admin_referral_codes WHERE UPPER(code) = UPPER(?)`)
+    .get(clean) as any;
+
+  if (admRow) {
+    if (admRow.revoked_at || admRow.is_active !== 1) {
+      return { valid: false, reason: 'এই রেফার কোডটি বাতিল বা বন্ধ করা হয়েছে।' };
+    }
+    if (admRow.expires_at && admRow.expires_at <= nowIso) {
+      return { valid: false, reason: 'এই রেফার কোডটির মেয়াদ শেষ হয়ে গেছে।' };
+    }
+    if (admRow.max_uses !== null && admRow.max_uses !== undefined && Number(admRow.used_count) >= Number(admRow.max_uses)) {
+      return { valid: false, reason: 'এই রেফার কোডটির ব্যবহারের সর্বোচ্চ সীমা পূর্ণ হয়েছে।' };
+    }
+    return { valid: true, isAdminCode: true, code: admRow.code, adminCodeRow: admRow };
+  }
+
+  // Fallback check legacy primary admin_referral_code setting if not yet in table
+  const legacyAdminRef = getSetting('admin_referral_code', '');
+  if (legacyAdminRef && clean.toUpperCase() === legacyAdminRef.toUpperCase()) {
+    // Only allow if no table row blocked it (already checked above!)
+    return { valid: true, isAdminCode: true, code: legacyAdminRef.toUpperCase() };
+  }
+
+  const refUser = db
+    .prepare(
+      `SELECT id, name, phone, member_code, status, referral_code, wallet_balance, referral_bonus_total
+       FROM users WHERE UPPER(referral_code) = UPPER(?) AND role = 'member'`
+    )
+    .get(clean) as any;
+
+  if (refUser) {
+    if (refUser.status !== 'active') {
+      return { valid: false, reason: 'এই রেফার কোডটি বর্তমানে স্থগিত রয়েছে।' };
+    }
+    return { valid: true, isAdminCode: false, code: refUser.referral_code, referrer: refUser };
+  }
+
+  return { valid: false, reason: 'প্রদত্ত রেফার কোডটি সঠিক নয়।' };
+}
+
+function getActiveAdminReferralCodes(aiOnly = false): Array<any> {
+  const nowIso = new Date().toISOString();
+  const rows = db
+    .prepare(
+      `SELECT * FROM admin_referral_codes
+       WHERE is_active = 1
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > ?)
+         AND (max_uses IS NULL OR used_count < max_uses)
+         ${aiOnly ? 'AND allow_ai_share = 1' : ''}
+       ORDER BY id DESC`
+    )
+    .all(nowIso) as Array<any>;
+  return rows;
+}
+
+app.get('/api/auth/referral-preview/:code', (req, res) => {
+  const code = String(req.params.code || '').trim();
+  if (!code) return res.json({ valid: false });
+  const resolved = resolveValidReferralCode(code);
+  if (!resolved.valid) {
+    return res.json({ valid: false, reason: resolved.reason || 'সঠিক রেফার কোড নয়।' });
+  }
+  return res.json({
+    valid: true,
+    referrerName: resolved.isAdminCode ? 'অফিসিয়াল রেফারেল' : resolved.referrer?.name || 'সদস্য',
+  });
+});
+
+// SMS OTP is permanently disabled per security rules.
+app.post('/api/otp/request', (_req, res) => {
+  return res.status(403).json({
+    error: 'SMS OTP সম্পূর্ণ বন্ধ রয়েছে। পাসওয়ার্ড রিসেটের জন্য অনুমোদিত অ্যাডমিনের দেওয়া একবারের OTP ব্যবহার করুন।',
+  });
+});
+
+function getResetSecret(): string {
+  return process.env.SESSION_SECRET || getSetting('persisted_session_secret', '') || 'fruvella-reset-key';
+}
+
+function signResetToken(userId: number, otpId: number): string {
+  const payload = { userId, otpId, exp: Date.now() + 10 * 60 * 1000 };
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', getResetSecret()).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyResetToken(token: string): { userId: number; otpId: number } | null {
+  try {
+    const [data, sig] = String(token || '').split('.');
+    if (!data || !sig) return null;
+    const expected = crypto.createHmac('sha256', getResetSecret()).update(data).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (!parsed?.exp || parsed.exp < Date.now()) return null;
+    return { userId: Number(parsed.userId), otpId: Number(parsed.otpId) };
+  } catch {
+    return null;
+  }
+}
+
+function parsePhoneFromFirebaseEmail(email?: string): string | null {
+  if (!email) return null;
+  const m = String(email).trim().toLowerCase().match(/^member\.(01\d{9})@auth\.fruvella\.app$/);
+  return m ? m[1] : null;
+}
+
+function rehydrateMemberFromFirestore(opts: {
+  uid: string;
+  phone: string;
+  passwordForHash?: string;
+  firestoreProfile?: any;
+  firestoreOrders?: any[];
+}): any | null {
+  const { uid, phone, passwordForHash, firestoreProfile, firestoreOrders } = opts;
+  if (!uid || !phone) return null;
+  const fp = firestoreProfile && typeof firestoreProfile === 'object' ? firestoreProfile : null;
+  if (fp && fp.uid && String(fp.uid) !== uid) return null;
+
+  const existingByUid = db.prepare(`SELECT * FROM users WHERE firebase_uid = ?`).get(uid) as any;
+  if (existingByUid) return existingByUid;
+  const existingByPhone = db.prepare(`SELECT * FROM users WHERE phone = ?`).get(phone) as any;
+  if (existingByPhone) {
+    if (!existingByPhone.firebase_uid) {
+      db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(uid, existingByPhone.id);
+    }
+    return db.prepare(`SELECT * FROM users WHERE id = ?`).get(existingByPhone.id);
+  }
+
+  if (!fp) return null;
+
+  const now = new Date().toISOString();
+  const safeMemberCode =
+    typeof fp.member_code === 'string' && fp.member_code.trim().length >= 3
+      ? fp.member_code.trim().slice(0, 32)
+      : generateMemberCode();
+  const safeName =
+    typeof fp.name === 'string' && fp.name.trim().length >= 2
+      ? fp.name.trim().slice(0, 120)
+      : `সদস্য ${phone.slice(-4)}`;
+  let safeReferralCode =
+    typeof fp.referral_code === 'string' && fp.referral_code.trim().length >= 3
+      ? fp.referral_code.trim().slice(0, 32)
+      : generateReferralCode();
+  while (db.prepare(`SELECT id FROM users WHERE referral_code = ?`).get(safeReferralCode)) {
+    safeReferralCode = generateReferralCode();
+  }
+
+  const safeStatus = fp.status === 'suspended' ? 'suspended' : 'active';
+  const safeReason = typeof fp.suspension_reason === 'string' ? fp.suspension_reason.slice(0, 300) : null;
+  const safeRefByCode = typeof fp.referred_by_code === 'string' ? fp.referred_by_code.slice(0, 32) : null;
+  const safeLegacyId = typeof fp.legacy_member_id === 'string' ? fp.legacy_member_id.slice(0, 64) : null;
+  const passwordHash = hashPassword(passwordForHash || crypto.randomBytes(24).toString('hex'));
+
+  const trx = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO users (
+          firebase_uid, member_code, name, phone, password_hash, role, status, suspension_reason,
+          referral_code, referred_by_admin, referred_by_code,
+          wallet_balance, topup_wallet_balance, pending_amount, received_amount,
+          referral_bonus_total, product_bonus_total, is_migrated, legacy_member_id, migration_verified,
+          login_bonus_awarded, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'member', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        uid,
+        safeMemberCode,
+        safeName,
+        phone,
+        passwordHash,
+        safeStatus,
+        safeReason,
+        safeReferralCode,
+        fp.referred_by_admin ? 1 : 0,
+        safeRefByCode,
+        Math.max(0, Number(fp.wallet_balance || 0)),
+        Math.max(0, Number(fp.topup_wallet_balance || 0)),
+        Math.max(0, Number(fp.pending_amount || 0)),
+        Math.max(0, Number(fp.received_amount || 0)),
+        Math.max(0, Number(fp.referral_bonus_total || 0)),
+        Math.max(0, Number(fp.product_bonus_total || 0)),
+        fp.is_migrated ? 1 : 0,
+        safeLegacyId,
+        fp.migration_verified ? 1 : 0,
+        fp.login_bonus_awarded ? 1 : 0,
+        typeof fp.created_at === 'string' && fp.created_at ? fp.created_at : now
+      );
+    const newUserId = Number(info.lastInsertRowid);
+
+    if (Array.isArray(firestoreOrders)) {
+      for (const ord of firestoreOrders.slice(0, 50)) {
+        if (!ord || !ord.order_number || !ord.product_name_bn) continue;
+        const prodRow = db
+          .prepare(`SELECT id FROM products WHERE id = ?`)
+          .get(Number(ord.product_id || 0)) as { id: number } | undefined;
+        if (!prodRow) continue;
+        const orderedAt = typeof ord.ordered_at === 'string' ? ord.ordered_at : now;
+        const first24 = new Date(Date.parse(orderedAt) + 24 * 3600 * 1000).toISOString();
+        const second24 = new Date(Date.parse(orderedAt) + 48 * 3600 * 1000).toISOString();
+        db.prepare(
+          `INSERT OR IGNORE INTO orders (
+            order_number, user_id, product_id, product_name_bn, product_name_en,
+            product_price, quantity, total_amount, daily_payout_amount, total_days, days_claimed,
+            status, ordered_at, first_24h_ends_at, second_24h_ends_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(ord.order_number).slice(0, 48),
+          newUserId,
+          prodRow.id,
+          String(ord.product_name_bn).slice(0, 160),
+          String(ord.product_name_bn).slice(0, 160),
+          Math.max(0, Number(ord.product_price || 0)),
+          Math.max(1, Number(ord.quantity || 1)),
+          Math.max(0, Number(ord.total_amount || 0)),
+          Math.max(0, Number(ord.daily_payout_amount || 0)),
+          Math.max(1, Number(ord.total_days || 1)),
+          Math.max(0, Number(ord.days_claimed || 0)),
+          String(ord.status || 'waiting_24h'),
+          orderedAt,
+          first24,
+          second24
+        );
+      }
+    }
+
+    return newUserId;
+  });
+
+  const newId = trx();
+  return db.prepare(`SELECT * FROM users WHERE id = ?`).get(newId);
+}
+
+app.get('/api/auth/check-phone/:phone', (req, res) => {
+  const phone = normalizeBdPhone(req.params.phone);
+  if (!phone) {
+    return res.json({ valid: false, exists: false });
+  }
+  const existing = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(phone);
+  return res.json({ valid: true, exists: Boolean(existing) });
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  if (getSetting('maintenance_mode', 'false') === 'true') {
+    return res.status(503).json({
+      error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
+    });
+  }
+  if (getSetting('registration_enabled', 'true') !== 'true') {
+    return res.status(403).json({
+      error: 'বর্তমানে নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।',
+    });
+  }
+  const { name, phone: rawPhone, password, inviteCode, firebaseIdToken } = req.body || {};
+  const phone = normalizeBdPhone(rawPhone);
+  if (!name || String(name).trim().length < 2) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার সঠিক নাম লিখুন।' });
+  }
+  if (!phone) {
+    return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।' });
+  }
+  if (!password || String(password).length < 6) {
+    return res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+  }
+
+  const existing = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(phone);
+  if (existing) {
+    return res
+      .status(409)
+      .json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।' });
+  }
+
+  let verifiedFirebaseUid: string | null = null;
+  if (firebaseIdToken) {
+    const decoded = await verifyFirebaseIdToken(String(firebaseIdToken));
+    if (!decoded) {
+      return res.status(401).json({ error: 'Firebase যাচাইকরণ ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।' });
+    }
+    const tokenPhone = parsePhoneFromFirebaseEmail(decoded.email);
+    if (tokenPhone && tokenPhone !== phone) {
+      return res.status(400).json({ error: 'মোবাইল নম্বর ও Firebase অ্যাকাউন্ট মিলছে না।' });
+    }
+    const dupUid = db.prepare(`SELECT id FROM users WHERE firebase_uid = ?`).get(decoded.uid);
+    if (dupUid) {
+      return res
+        .status(409)
+        .json({ error: 'এই Firebase অ্যাকাউন্টে ইতিমধ্যে নিবন্ধন সম্পন্ন হয়েছে।' });
+    }
+    verifiedFirebaseUid = decoded.uid;
+  }
+
+  const cleanInvite = String(inviteCode || '').trim();
+  if (!cleanInvite) {
+    return res.status(400).json({
+      error: 'রেফার কোড ছাড়া নতুন অ্যাকাউন্ট খোলা যাবে না। অনুগ্রহ করে সঠিক রেফার কোড দিন।',
+    });
+  }
+
+  const resolvedRef = resolveValidReferralCode(cleanInvite);
+  if (!resolvedRef.valid) {
+    return res.status(400).json({
+      error: resolvedRef.reason || 'ভুল, মেয়াদোত্তীর্ণ বা বাতিল রেফার কোড দিয়ে নিবন্ধন করা যাবে না।',
+    });
+  }
+
+  const referrer: any = resolvedRef.isAdminCode ? null : resolvedRef.referrer || null;
+  if (referrer && referrer.phone === phone) {
+    return res.status(400).json({ error: 'নিজের মোবাইল নম্বরের রেফার কোড ব্যবহার করা যাবে না।' });
+  }
+  const referredByAdmin = resolvedRef.isAdminCode ? 1 : 0;
+  const referredByCode: string = resolvedRef.code || cleanInvite;
+  const adminRefCode = getSetting('admin_referral_code', '');
+
+  const now = new Date().toISOString();
+  const memberCode = generateMemberCode();
+  let myReferralCode = generateReferralCode();
+  while (
+    (adminRefCode && myReferralCode.toUpperCase() === adminRefCode.toUpperCase()) ||
+    db.prepare(`SELECT id FROM admin_referral_codes WHERE UPPER(code) = UPPER(?)`).get(myReferralCode) ||
+    db.prepare(`SELECT id FROM users WHERE referral_code = ?`).get(myReferralCode)
+  ) {
+    myReferralCode = generateReferralCode();
+  }
+
+  const passwordHash = hashPassword(String(password));
+  const referralBonusEnabled = getSetting('referral_bonus_enabled', 'true') === 'true';
+  const referralBonusAmount = referralBonusEnabled
+    ? Number(getSetting('referral_bonus_amount', '120')) || 0
+    : 0;
+  const loginBonusEnabled = getSetting('login_bonus_enabled', 'true') === 'true';
+  const loginBonusAmount = loginBonusEnabled ? Number(getSetting('login_bonus_amount', '200')) || 0 : 0;
+
+  const trx = db.transaction(() => {
+    if (resolvedRef.isAdminCode && resolvedRef.adminCodeRow?.id) {
+      const incRes = db
+        .prepare(
+          `UPDATE admin_referral_codes
+           SET used_count = used_count + 1
+           WHERE id = ?
+             AND is_active = 1
+             AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > ?)
+             AND (max_uses IS NULL OR used_count < max_uses)`
+        )
+        .run(resolvedRef.adminCodeRow.id, now);
+      if (incRes.changes === 0) {
+        throw new Error('এই রেফার কোডটি মেয়াদোত্তীর্ণ বা ব্যবহারের সীমা শেষ হয়েছে।');
+      }
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO users (
+          firebase_uid, member_code, name, phone, password_hash, role, status,
+          referral_code, referred_by_user_id, referred_by_admin, referred_by_code,
+          referral_bonus_awarded, wallet_balance, login_bonus_awarded, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'member', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        verifiedFirebaseUid,
+        memberCode,
+        String(name).trim(),
+        phone,
+        passwordHash,
+        myReferralCode,
+        referrer ? referrer.id : null,
+        referredByAdmin,
+        referredByCode,
+        referrer ? 1 : 0,
+        loginBonusAmount,
+        loginBonusAmount > 0 ? 1 : 0,
+        now
+      );
+
+    const newUserId = Number(info.lastInsertRowid);
+
+    if (loginBonusAmount > 0) {
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'login_bonus', ?, ?, 'completed', ?, ?, ?)`
+      ).run(
+        generateUniqueCode('LBN'),
+        newUserId,
+        loginBonusAmount,
+        loginBonusAmount,
+        memberCode,
+        `প্রমোশনাল লগইন বোনাস (নতুন অ্যাকাউন্ট — একবার প্রদেয়)`,
+        now
+      );
+
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+         VALUES (?, ?, ?, 'notice', ?)`
+      ).run(
+        newUserId,
+        `৳${loginBonusAmount} লগইন বোনাস যুক্ত হয়েছে`,
+        `স্বাগতম ${String(name).trim()}! নতুন সদস্য হিসেবে আপনার ওয়ালেটে একবারের প্রমোশনাল লগইন বোনাস ৳${loginBonusAmount} যুক্ত হয়েছে।`,
+        now
+      );
+    }
+
+    if (referrer && referralBonusAmount > 0) {
+      const updatedBal = Number(referrer.wallet_balance) + referralBonusAmount;
+      const updatedRefTotal = Number(referrer.referral_bonus_total) + referralBonusAmount;
+      db.prepare(
+        `UPDATE users SET wallet_balance = ?, referral_bonus_total = ? WHERE id = ?`
+      ).run(updatedBal, updatedRefTotal, referrer.id);
+
+      const txNum = generateUniqueCode('REF');
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
+      ).run(
+        txNum,
+        referrer.id,
+        referralBonusAmount,
+        updatedBal,
+        memberCode,
+        `নতুন সদস্য ${String(name).trim()} (${memberCode}) আমন্ত্রণে এককালীন বোনাস`,
+        now
+      );
+
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+         VALUES (?, ?, ?, 'notice', ?)`
+      ).run(
+        referrer.id,
+        'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+        `আপনার আমন্ত্রণে ${String(name).trim()} যোগ দিয়েছেন। আপনার ওয়ালেটে এককালীন ৳${referralBonusAmount} বোনাস যুক্ত হয়েছে।`,
+        now
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+       VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      newUserId,
+      'সদস্যপদ সম্পন্ন হয়েছে',
+      `স্বাগতম ${String(name).trim()}! আপনার স্থায়ী FRUVELLA সদস্য আইডি: ${memberCode}।`,
+      now
+    );
+
+    return newUserId;
+  });
+
+  let newUserId: number;
+  try {
+    newUserId = trx();
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'নিবন্ধন সম্পন্ন করা যায়নি।' });
+  }
+  bumpConfigVersion();
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(newUserId);
+  const token = signSessionToken({ userId: newUserId, role: 'member', memberCode });
+  setSessionCookie(res, 'fruvella_session', token);
+
+  res.json({ ok: true, token, user: sanitizeUser(user) });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const {
+    phone: rawPhone,
+    password,
+    captchaToken,
+    captchaAnswer,
+    firebaseIdToken,
+    firestoreProfile,
+    firestoreOrders,
+  } = req.body || {};
+
+  if (captchaToken) {
+    const entry = captchaStore.get(String(captchaToken));
+    captchaStore.delete(String(captchaToken));
+    if (!entry || entry.exp < Date.now() || entry.answer !== String(captchaAnswer || '').trim()) {
+      return res.status(400).json({ error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' });
+    }
+  }
+
+  const phone = normalizeBdPhone(rawPhone);
+  if (!phone || !password) {
+    return res.status(400).json({ error: 'মোবাইল নম্বর এবং পাসওয়ার্ড দিন।' });
+  }
+
+  let decodedFirebase: { uid: string; email?: string; email_verified?: boolean } | null = null;
+  if (firebaseIdToken) {
+    decodedFirebase = await verifyFirebaseIdToken(String(firebaseIdToken));
+  }
+
+  let user = db.prepare(`SELECT * FROM users WHERE phone = ?`).get(phone) as any;
+
+  // Recover member from Cloud Firestore if SQLite was reset across server restarts/redeploys
+  if (!user && decodedFirebase) {
+    const tokenPhone = parsePhoneFromFirebaseEmail(decodedFirebase.email);
+    if (!tokenPhone || tokenPhone === phone) {
+      user = rehydrateMemberFromFirestore({
+        uid: decodedFirebase.uid,
+        phone,
+        passwordForHash: String(password),
+        firestoreProfile,
+        firestoreOrders,
+      });
+    }
+  }
+
+  if (!user) {
+    return res.status(401).json({ error: 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।' });
+  }
+
+  const okPermanent = verifyPassword(String(password), user.password_hash);
+  if (!okPermanent) {
+    // NEVER lock out or delete member account on wrong password!
+    return res.status(401).json({
+      error:
+        'ভুল পাসওয়ার্ড দিয়েছেন। আপনার অ্যাকাউন্ট নিরাপদ আছে—পাসওয়ার্ড ভুলে গেলে নিচের পাসওয়ার্ড রিসেট বা সাপোর্ট অপশন ব্যবহার করুন।',
+    });
+  }
+
+  if (decodedFirebase && !user.firebase_uid) {
+    const tokenPhone = parsePhoneFromFirebaseEmail(decodedFirebase.email);
+    const uidInUse = db
+      .prepare(`SELECT id FROM users WHERE firebase_uid = ? AND id != ?`)
+      .get(decodedFirebase.uid, user.id);
+    if ((!tokenPhone || tokenPhone === phone) && !uidInUse) {
+      db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(decodedFirebase.uid, user.id);
+    }
+  }
+
+  // Auto-award ৳200 Login Bonus strictly once per member if enabled and not yet awarded
+  const loginBonusEnabled = getSetting('login_bonus_enabled', 'true') === 'true';
+  const loginBonusAmount = loginBonusEnabled ? Number(getSetting('login_bonus_amount', '200')) || 0 : 0;
+  let awardedNow = false;
+  if (user.role === 'member' && Number(user.login_bonus_awarded || 0) === 0 && loginBonusAmount > 0) {
+    const now = new Date().toISOString();
+    const resUpd = db
+      .prepare(
+        `UPDATE users SET wallet_balance = wallet_balance + ?, login_bonus_awarded = 1 WHERE id = ? AND login_bonus_awarded = 0`
+      )
+      .run(loginBonusAmount, user.id);
+    if (resUpd.changes > 0) {
+      awardedNow = true;
+      const freshBal = Number(user.wallet_balance) + loginBonusAmount;
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'login_bonus', ?, ?, 'completed', ?, ?, ?)`
+      ).run(
+        generateUniqueCode('LBN'),
+        user.id,
+        loginBonusAmount,
+        freshBal,
+        user.member_code,
+        'প্রমোশনাল লগইন বোনাস (একবার প্রদেয়)',
+        now
+      );
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+         VALUES (?, ?, ?, 'notice', ?)`
+      ).run(
+        user.id,
+        `৳${loginBonusAmount} লগইন বোনাস যুক্ত হয়েছে`,
+        `আপনার ওয়ালেটে প্রমোশনাল লগইন বোনাস ৳${loginBonusAmount} যুক্ত করা হয়েছে।`,
+        now
+      );
+    }
+  }
+
+  const freshUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
+  const token = signSessionToken({
+    userId: freshUser.id,
+    role: freshUser.role,
+    memberCode: freshUser.member_code,
+  });
+  setSessionCookie(res, 'fruvella_session', token);
+
+  res.json({
+    ok: true,
+    token,
+    user: sanitizeUser(freshUser),
+    loginBonusAwardedNow: awardedNow ? loginBonusAmount : 0,
+  });
+});
+
+// Restore or link persistent member session using verified Firebase Auth ID token
+app.post('/api/auth/firebase-session', async (req, res) => {
+  const { firebaseIdToken, firestoreProfile, firestoreOrders } = req.body || {};
+  const decoded = await verifyFirebaseIdToken(String(firebaseIdToken || ''));
+  if (!decoded) {
+    return res.status(401).json({ error: 'Firebase সেশন যাচাই করা যায়নি।' });
+  }
+
+  const uid = decoded.uid;
+  const emailPhone = parsePhoneFromFirebaseEmail(decoded.email);
+  const profilePhone =
+    firestoreProfile && typeof firestoreProfile.phone === 'string'
+      ? normalizeBdPhone(firestoreProfile.phone)
+      : null;
+  const phone = emailPhone || profilePhone;
+
+  let user = db.prepare(`SELECT * FROM users WHERE firebase_uid = ?`).get(uid) as any;
+  let rehydratedFromFirebase = false;
+
+  if (!user && phone) {
+    const byPhone = db.prepare(`SELECT * FROM users WHERE phone = ?`).get(phone) as any;
+    if (byPhone) {
+      if (!byPhone.firebase_uid || byPhone.firebase_uid === uid) {
+        if (!byPhone.firebase_uid) {
+          db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(uid, byPhone.id);
+        }
+        user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(byPhone.id);
+      }
+    } else if (firestoreProfile) {
+      user = rehydrateMemberFromFirestore({
+        uid,
+        phone,
+        firestoreProfile,
+        firestoreOrders,
+      });
+      rehydratedFromFirebase = Boolean(user);
+    }
+  }
+
+  if (!user || user.role !== 'member') {
+    return res.status(404).json({ error: 'Firebase-এর সাথে যুক্ত সদস্য পাওয়া যায়নি।' });
+  }
+
+  const token = signSessionToken({
+    userId: user.id,
+    role: user.role,
+    memberCode: user.member_code,
+  });
+  setSessionCookie(res, 'fruvella_session', token);
+
+  return res.json({
+    ok: true,
+    token,
+    user: sanitizeUser(user),
+    rehydratedFromFirebase,
+  });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  clearSessionCookie(res, 'fruvella_session');
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড ও কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।' });
+  }
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  if (!user || !verifyPassword(String(currentPassword), user.password_hash)) {
+    return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড সঠিক নয়।' });
+  }
+
+  db.prepare(`UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`).run(
+    hashPassword(String(newPassword)),
+    user.id
+  );
+  res.json({ ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে।' });
+});
+
+// ============================================================================
+// 8-STEP ADMIN-OTP FORGOT PASSWORD (NO SMS OTP, NO TEMP PASSWORD)
+// ============================================================================
+
+app.post('/api/auth/forgot-password/check-phone', (req, res) => {
+  const phone = normalizeBdPhone(req.body?.phone);
+  if (!phone) {
+    return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর দিন।' });
+  }
+  const user = db
+    .prepare(`SELECT id, name, member_code, status FROM users WHERE phone = ? AND role = 'member'`)
+    .get(phone) as any;
+  if (!user) {
+    return res.status(404).json({ error: 'এই মোবাইল নম্বরে কোনো নিবন্ধিত সদস্য পাওয়া যায়নি।' });
+  }
+  const activeOtp = db
+    .prepare(
+      `SELECT id, expires_at, failed_attempts, max_attempts FROM otps
+       WHERE user_id = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(user.id) as any;
+
+  const hasValidAdminOtp = Boolean(
+    activeOtp &&
+      new Date(activeOtp.expires_at).getTime() > Date.now() &&
+      Number(activeOtp.failed_attempts || 0) < Number(activeOtp.max_attempts || 5)
+  );
+
+  return res.json({
+    ok: true,
+    phone,
+    memberCode: user.member_code,
+    memberHint: `${String(user.name).slice(0, 2)}***`,
+    hasActiveOtp: hasValidAdminOtp,
+    message: hasValidAdminOtp
+      ? 'আপনার অ্যাকাউন্ট খুঁজে পাওয়া গেছে এবং অনুমোদিত কর্তৃপক্ষের একবারের OTP সক্রিয় আছে। নিচে OTP দিন।'
+      : 'অ্যাকাউন্ট পাওয়া গেছে। অনুগ্রহ করে অনুমোদিত অ্যাডমিনের সাথে যোগাযোগ করে একবারের OTP সংগ্রহ করুন (SMS OTP বন্ধ আছে)।',
+  });
+});
+
+app.post('/api/auth/forgot-password/verify-otp', (req, res) => {
+  const phone = normalizeBdPhone(req.body?.phone);
+  const otpCode = String(req.body?.otpCode || '').trim();
+  if (!phone || !otpCode) {
+    return res.status(400).json({ error: 'মোবাইল নম্বর এবং অ্যাডমিনের দেওয়া ৬ সংখ্যার OTP লিখুন।' });
+  }
+
+  const user = db
+    .prepare(`SELECT id, member_code FROM users WHERE phone = ? AND role = 'member'`)
+    .get(phone) as any;
+  if (!user) {
+    return res.status(404).json({ error: 'সদস্য অ্যাকাউন্ট পাওয়া যায়নি।' });
+  }
+
+  const otpRow = db
+    .prepare(
+      `SELECT * FROM otps
+       WHERE user_id = ? AND purpose = 'admin_password_reset'
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(user.id) as any;
+
+  if (!otpRow) {
+    return res.status(400).json({ error: 'আপনার জন্য এখনো কোনো একবারের OTP তৈরি করা হয়নি। অ্যাডমিনের সাথে যোগাযোগ করুন।' });
+  }
+  if (otpRow.revoked_at) {
+    return res.status(400).json({ error: 'এই OTP কোডটি বাতিল করা হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।' });
+  }
+  if (otpRow.used_at) {
+    return res.status(400).json({ error: 'এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।' });
+  }
+  if (new Date(otpRow.expires_at).getTime() < Date.now()) {
+    return res.status(400).json({ error: 'OTP-এর সময়সীমা শেষ হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।' });
+  }
+  const maxAttempts = Number(otpRow.max_attempts || 5);
+  if (Number(otpRow.failed_attempts || 0) >= maxAttempts) {
+    return res.status(429).json({
+      error: 'ভুল OTP দেওয়ার সর্বোচ্চ সীমা পূর্ণ হওয়ায় এই OTP বাতিল হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।',
+    });
+  }
+
+  if (otpRow.code_hash !== hashOtp(otpCode)) {
+    const nextAttempts = Number(otpRow.failed_attempts || 0) + 1;
+    db.prepare(`UPDATE otps SET failed_attempts = ? WHERE id = ?`).run(nextAttempts, otpRow.id);
+    const remaining = Math.max(0, maxAttempts - nextAttempts);
+    return res.status(400).json({
+      error:
+        remaining > 0
+          ? `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন।`
+          : 'ভুল OTP দেওয়ার সীমা শেষ হয়েছে। অনুগ্রহ করে অ্যাডমিনের কাছ থেকে নতুন OTP নিন।',
+    });
+  }
+
+  const resetToken = signResetToken(user.id, otpRow.id);
+  return res.json({
+    ok: true,
+    resetToken,
+    message: 'OTP যাচাই সফল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড ও নিশ্চিত পাসওয়ার্ড দিন।',
+  });
+});
+
+app.post('/api/auth/forgot-password/complete', (req, res) => {
+  const { phone: rawPhone, resetToken, newPassword, confirmPassword } = req.body || {};
+  const phone = normalizeBdPhone(rawPhone);
+  if (!phone) {
+    return res.status(400).json({ error: 'সঠিক মোবাইল নম্বর দিন।' });
+  }
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+  }
+  if (String(newPassword) !== String(confirmPassword)) {
+    return res.status(400).json({ error: 'নতুন পাসওয়ার্ড এবং নিশ্চিত পাসওয়ার্ড মেলেনি।' });
+  }
+
+  const verified = verifyResetToken(String(resetToken || ''));
+  if (!verified) {
+    return res.status(401).json({ error: 'OTP যাচাই সেশনের মেয়াদ শেষ হয়েছে। আবার OTP যাচাই করুন।' });
+  }
+
+  const user = db.prepare(`SELECT id FROM users WHERE id = ? AND phone = ?`).get(verified.userId, phone) as any;
+  if (!user) {
+    return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+  }
+
+  const otpRow = db.prepare(`SELECT * FROM otps WHERE id = ? AND user_id = ?`).get(verified.otpId, user.id) as any;
+  if (!otpRow || otpRow.used_at || otpRow.revoked_at || new Date(otpRow.expires_at).getTime() < Date.now()) {
+    return res.status(400).json({ error: 'এই OTP কোডটি আর বৈধ নয়।' });
+  }
+
+  const now = new Date().toISOString();
+  const trx = db.transaction(() => {
+    const consumeRes = db
+      .prepare(`UPDATE otps SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`)
+      .run(now, otpRow.id);
+    if (consumeRes.changes === 0) {
+      throw new Error('OTP ইতিমধ্যে ব্যবহৃত হয়েছে।');
+    }
+    db.prepare(
+      `UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`
+    ).run(hashPassword(String(newPassword)), user.id);
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+       VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      user.id,
+      'পাসওয়ার্ড রিসেট সম্পন্ন হয়েছে',
+      'একবারের OTP যাচাইয়ের মাধ্যমে আপনার পাসওয়ার্ড সফলভাবে আপডেট করা হয়েছে।',
+      now
+    );
+  });
+
+  try {
+    trx();
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'পাসওয়ার্ড পরিবর্তন সম্পন্ন হয়নি।' });
+  }
+
+  return res.json({
+    ok: true,
+    message: 'নতুন পাসওয়ার্ড সফলভাবে সেট হয়েছে এবং একবারের OTP বাতিল করা হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।',
+  });
+});
+
+// ============================================================================
+// CUSTOMER PROTECTED ROUTES
+// ============================================================================
+
+app.get('/api/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  if (req.authUser!.role === 'admin' && req.authUser!.id === 0) {
+    return res.json({ user: req.authUser });
+  }
+
+  evaluateOrderWindows(req.authUser!.id);
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  const paymentAccounts = db
+    .prepare(`SELECT * FROM payment_accounts WHERE user_id = ? ORDER BY is_primary DESC, id DESC`)
+    .all(user.id);
+  const paymentChangeRequests = db
+    .prepare(`SELECT * FROM payment_change_requests WHERE user_id = ? ORDER BY id DESC LIMIT 10`)
+    .all(user.id);
+  const orders = db.prepare(`SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC`).all(user.id);
+  const dailyLedgers = db
+    .prepare(`SELECT * FROM daily_ledgers WHERE user_id = ? ORDER BY id DESC LIMIT 100`)
+    .all(user.id);
+  const transactions = db
+    .prepare(`SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 100`)
+    .all(user.id);
+  const topups = db
+    .prepare(`SELECT * FROM topup_requests WHERE user_id = ? ORDER BY id DESC LIMIT 50`)
+    .all(user.id);
+  const withdrawals = db
+    .prepare(`SELECT * FROM withdraw_requests WHERE user_id = ? ORDER BY id DESC LIMIT 50`)
+    .all(user.id);
+  const referrals = db
+    .prepare(
+      `SELECT id, member_code, name, phone, referral_bonus_awarded, created_at FROM users WHERE referred_by_user_id = ? AND role = 'member' ORDER BY id DESC`
+    )
+    .all(user.id) as Array<any>;
+
+  // Multi-Tier Team Breakdown: B (direct), C (2nd level), D (3rd level)
+  const bIds = referrals.map((r) => r.id);
+  const tierCMembers =
+    bIds.length > 0
+      ? (db
+          .prepare(
+            `SELECT id, member_code, name, phone, created_at FROM users
+             WHERE referred_by_user_id IN (${bIds.map(() => '?').join(',')}) AND role = 'member'
+             ORDER BY id DESC LIMIT 100`
+          )
+          .all(...bIds) as Array<any>)
+      : [];
+  const cIds = tierCMembers.map((r) => r.id);
+  const tierDMembers =
+    cIds.length > 0
+      ? (db
+          .prepare(
+            `SELECT id, member_code, name, phone, created_at FROM users
+             WHERE referred_by_user_id IN (${cIds.map(() => '?').join(',')}) AND role = 'member'
+             ORDER BY id DESC LIMIT 100`
+          )
+          .all(...cIds) as Array<any>)
+      : [];
+
+  const [tierBPct, tierCPct, tierDPct] = getTierPercents();
+
+  const notifications = db
+    .prepare(`SELECT * FROM notifications WHERE user_id = ? OR user_id IS NULL ORDER BY id DESC LIMIT 30`)
+    .all(user.id);
+
+  const todayPrefix = new Date().toISOString().slice(0, 10);
+  const yesterdayDate = new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
+  const todayReceived = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(scheduled_amount), 0) as total FROM daily_ledgers WHERE user_id = ? AND ledger_date = ? AND payment_status = 'received'`
+      )
+      .get(user.id, todayPrefix) as { total: number }
+  ).total;
+  const yesterdayReceived = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(scheduled_amount), 0) as total FROM daily_ledgers WHERE user_id = ? AND ledger_date = ? AND payment_status = 'received'`
+      )
+      .get(user.id, yesterdayDate) as { total: number }
+  ).total;
+
+  // Weekly Salary calculation (Monday 00:00 to Sunday 23:59 UTC/BD)
+  const nowDate = new Date();
+  const dayOfWeek = nowDate.getUTCDay(); // 0 = Sun, 1 = Mon
+  const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+  const monday = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() + diffToMon));
+  const weekStartIso = monday.toISOString();
+  const weekKey = monday.toISOString().slice(0, 10);
+
+  const weeklyInviteCount = (
+    db
+      .prepare(
+        `SELECT COUNT(*) as cnt FROM users WHERE referred_by_user_id = ? AND created_at >= ?`
+      )
+      .get(user.id, weekStartIso) as { cnt: number }
+  ).cnt;
+
+  const claimedWeeklyRows = db
+    .prepare(
+      `SELECT tier_count, reward_amount, claimed_at FROM weekly_salary_claims WHERE user_id = ? AND week_key = ?`
+    )
+    .all(user.id, weekKey) as Array<{ tier_count: number; reward_amount: number; claimed_at: string }>;
+
+  const purchaseRows = db
+    .prepare(
+      `SELECT product_id, COALESCE(SUM(quantity), 0) as qty
+       FROM orders
+       WHERE user_id = ? AND status NOT IN ('cancelled', 'refunded')
+       GROUP BY product_id`
+    )
+    .all(user.id) as Array<{ product_id: number; qty: number }>;
+  const productPurchaseCounts: Record<number, number> = {};
+  for (const pr of purchaseRows) {
+    productPurchaseCounts[pr.product_id] = Number(pr.qty || 0);
+  }
+
+  const supportRow = db
+    .prepare(`SELECT COALESCE(SUM(unread_for_member), 0) as cnt FROM support_tickets WHERE user_id = ?`)
+    .get(user.id) as { cnt: number } | undefined;
+
+  res.json({
+    user: sanitizeUser(user),
+    paymentAccounts,
+    paymentChangeRequests,
+    orders,
+    dailyLedgers,
+    transactions,
+    topups,
+    withdrawals,
+    referrals,
+    teamTiers: {
+      B: referrals,
+      C: tierCMembers,
+      D: tierDMembers,
+      percents: { B: tierBPct, C: tierCPct, D: tierDPct },
+    },
+    notifications,
+    todayReceived,
+    yesterdayReceived,
+    weeklySalary: {
+      weekKey,
+      weeklyInviteCount,
+      claimedTiers: claimedWeeklyRows.map((c) => c.tier_count),
+    },
+    productPurchaseCounts,
+    supportUnreadCount: Number(supportRow?.cnt || 0),
+    serverNow: new Date().toISOString(),
+  });
+});
+
+const WEEKLY_SALARY_TIERS: Record<number, number> = {
+  3: 280,
+  5: 500,
+  10: 1000,
+  16: 1500,
+  25: 2500,
+};
+
+app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  if (getSetting('weekly_salary_enabled', 'true') !== 'true') {
+    return res.status(403).json({ error: 'বর্তমানে সাপ্তাহিক আমন্ত্রণ বেতন কার্যক্রম সাময়িকভাবে বন্ধ রয়েছে।' });
+  }
+  const tierCount = Number(req.body?.tierCount);
+  const rewardAmount = WEEKLY_SALARY_TIERS[tierCount];
+  if (!rewardAmount) {
+    return res.status(400).json({ error: 'অবৈধ সাপ্তাহিক বেতন ধাপ।' });
+  }
+
+  const nowDate = new Date();
+  const dayOfWeek = nowDate.getUTCDay();
+  const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+  const monday = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() + diffToMon));
+  const weekStartIso = monday.toISOString();
+  const weekKey = monday.toISOString().slice(0, 10);
+
+  const weeklyInviteCount = (
+    db
+      .prepare(`SELECT COUNT(*) as cnt FROM users WHERE referred_by_user_id = ? AND created_at >= ?`)
+      .get(req.authUser!.id, weekStartIso) as { cnt: number }
+  ).cnt;
+
+  if (weeklyInviteCount < tierCount) {
+    return res.status(400).json({
+      error: `এই পুরস্কারটি পেতে এই সপ্তাহে কমপক্ষে ${tierCount} জন নতুন সদস্য আমন্ত্রণ জানাতে হবে (বর্তমানে ${weeklyInviteCount} জন)।`,
+    });
+  }
+
+  const existingClaim = db
+    .prepare(`SELECT id FROM weekly_salary_claims WHERE user_id = ? AND week_key = ? AND tier_count = ?`)
+    .get(req.authUser!.id, weekKey, tierCount);
+  if (existingClaim) {
+    return res.status(400).json({ error: 'এই সপ্তাহের জন্য এই পুরস্কারটি ইতিমধ্যে গ্রহণ করা হয়েছে।' });
+  }
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  const newBal = Math.round((Number(user.wallet_balance) + rewardAmount) * 100) / 100;
+  const now = new Date().toISOString();
+
+  const trx = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO weekly_salary_claims (user_id, week_key, tier_count, reward_amount, claimed_at) VALUES (?, ?, ?, ?, ?)`
+    ).run(user.id, weekKey, tierCount, rewardAmount, now);
+
+    db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(newBal, user.id);
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      generateUniqueCode('WSL'),
+      user.id,
+      rewardAmount,
+      newBal,
+      `${weekKey}-T${tierCount}`,
+      `সাপ্তাহিক বেতন বোনাস (${tierCount} জন আমন্ত্রণ পূর্ণ)`,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      user.id,
+      'সাপ্তাহিক বেতন বোনাস যুক্ত হয়েছে',
+      `অভিনন্দন! এই সপ্তাহে ${tierCount} জন সদস্য আমন্ত্রণের জন্য ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+      now
+    );
+  });
+
+  trx();
+  res.json({ ok: true, message: `অভিনন্দন! সাপ্তাহিক বেতন ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।` });
+});
+
+app.post(
+  '/api/notifications/read-all',
+  requireAuth,
+  requirePasswordChanged,
+  (req: AuthenticatedRequest, res) => {
+    db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.authUser!.id);
+    res.json({ ok: true });
+  }
+);
+
+app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const { method, accountHolder, accountNumber } = req.body || {};
+  if (!['bkash', 'nagad'].includes(method)) {
+    return res.status(400).json({ error: 'শুধুমাত্র বিকাশ অথবা নগদ মাধ্যম নির্বাচন করুন।' });
+  }
+  const cleanHolder = String(accountHolder || '').trim();
+  const normalizedNum = normalizeBdPhone(String(accountNumber || ''));
+  if (!cleanHolder || !normalizedNum) {
+    return res.status(400).json({ error: 'অ্যাকাউন্টধারীর নাম ও সঠিক ১১ সংখ্যার বিকাশ/নগদ নম্বর দিন।' });
+  }
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  const now = new Date().toISOString();
+
+  if (getSetting('otp_require_admin_approval', 'false') === 'true') {
+    const reqNum = generateUniqueCode('PCR');
+    db.prepare(
+      `INSERT INTO payment_change_requests (
+        request_number, user_id, method, account_holder, account_number,
+        bank_name, branch_name, routing_number, otp_id, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 'pending_admin', ?)`
+    ).run(reqNum, user.id, method, cleanHolder, normalizedNum, now);
+    bumpConfigVersion();
+    return res.json({
+      ok: true,
+      pendingAdmin: true,
+      message: 'আপনার বিকাশ/নগদ অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন অনুমোদনের জন্য জমা হয়েছে।',
+    });
+  }
+
+  const existing = db
+    .prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`)
+    .get(user.id, method) as { id: number } | undefined;
+
+  if (existing) {
+    db.prepare(
+      `UPDATE payment_accounts
+       SET account_holder = ?, account_number = ?, bank_name = NULL, branch_name = NULL, routing_number = NULL, is_primary = 1, approval_status = 'approved', updated_at = ?
+       WHERE id = ?`
+    ).run(cleanHolder, normalizedNum, now, existing.id);
+  } else {
+    db.prepare(`UPDATE payment_accounts SET is_primary = 0 WHERE user_id = ?`).run(user.id);
+    db.prepare(
+      `INSERT INTO payment_accounts (
+        user_id, method, account_holder, account_number, bank_name, branch_name, routing_number,
+        is_primary, verified_via_otp_id, approval_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 1, NULL, 'approved', ?, ?)`
+    ).run(user.id, method, cleanHolder, normalizedNum, now, now);
+  }
+
+  res.json({ ok: true, message: 'বিকাশ/নগদ অ্যাকাউন্ট সফলভাবে সংরক্ষিত হয়েছে।' });
+});
+
+export interface MerchantEntry {
+  id: string;
+  number: string;
+  label?: string;
+  enabled: boolean;
+  isPrimary?: boolean;
+}
+
+function normalizeMerchantWalletNumber(raw: unknown): string | null {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return null;
+  const bd = normalizeBdPhone(cleaned);
+  if (bd) return bd;
+  const digits = cleaned.replace(/[\s-]/g, '');
+  if (/^\d{5,16}$/.test(digits)) return digits;
+  return null;
+}
+
+function getChannelMerchantConfig(channel: 'bkash' | 'nagad'): MerchantEntry[] {
+  const cfgKey = `${channel}_merchants_config`;
+  const rawCfg = getSetting(cfgKey, '');
+  if (rawCfg !== '') {
+    try {
+      const parsed = JSON.parse(rawCfg);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item: any, idx: number) => ({
+            id: String(item?.id || `${channel}-${idx + 1}`),
+            number: String(item?.number || '').trim(),
+            label: item?.label ? String(item.label).trim() : '',
+            enabled: item?.enabled !== false,
+            isPrimary: Boolean(item?.isPrimary),
+          }))
+          .filter((x) => x.number.length > 0);
+      }
+    } catch {
+      // fall through to legacy list
+    }
+  }
+
+  const listKey = `${channel}_merchants_list`;
+  const rawList = getSetting(listKey, '');
+  if (rawList !== '') {
+    try {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((x, idx) => ({
+            id: `${channel}-${idx + 1}`,
+            number: String(x || '').trim(),
+            label: idx === 0 ? 'প্রধান নম্বর' : `নম্বর ${idx + 1}`,
+            enabled: true,
+            isPrimary: idx === 0,
+          }))
+          .filter((x) => x.number.length > 0);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const fallbackVal = getSetting(`${channel}_merchant`, '').trim();
+  return fallbackVal
+    ? [{ id: `${channel}-1`, number: fallbackVal, label: 'প্রধান নম্বর', enabled: true, isPrimary: true }]
+    : [];
+}
+
+function saveChannelMerchantConfig(channel: 'bkash' | 'nagad', entries: MerchantEntry[]) {
+  const cleaned: MerchantEntry[] = [];
+  const seen = new Set<string>();
+  for (const e of entries) {
+    const num = String(e.number || '').trim();
+    if (!num || seen.has(num)) continue;
+    seen.add(num);
+    cleaned.push({
+      id: String(e.id || `${channel}-${crypto.randomBytes(3).toString('hex')}`),
+      number: num,
+      label: String(e.label || '').trim(),
+      enabled: e.enabled !== false,
+      isPrimary: Boolean(e.isPrimary),
+    });
+  }
+
+  const enabledOnes = cleaned.filter((e) => e.enabled);
+  if (enabledOnes.length > 0 && !enabledOnes.some((e) => e.isPrimary)) {
+    enabledOnes[0].isPrimary = true;
+  }
+  const primaryNumber =
+    enabledOnes.find((e) => e.isPrimary)?.number || enabledOnes[0]?.number || '';
+
+  setSetting(`${channel}_merchants_config`, JSON.stringify(cleaned));
+  setSetting(`${channel}_merchants_list`, JSON.stringify(enabledOnes.map((e) => e.number)));
+  setSetting(`${channel}_merchant`, primaryNumber);
+}
+
+function getChannelMerchantList(channel: 'bkash' | 'nagad'): string[] {
+  if (getSetting(`${channel}_enabled`, 'true') !== 'true') {
+    return [];
+  }
+  return getChannelMerchantConfig(channel)
+    .filter((e) => e.enabled)
+    .map((e) => e.number);
+}
+
+function getActiveRotatedMerchant(channel: 'bkash' | 'nagad', advance = false): string {
+  if (getSetting(`${channel}_enabled`, 'true') !== 'true') {
+    return '';
+  }
+  const enabledEntries = getChannelMerchantConfig(channel).filter((e) => e.enabled);
+  if (enabledEntries.length === 0) return '';
+
+  const mode = getSetting(`${channel}_selection_mode`, 'rotate');
+  if (mode === 'primary') {
+    const primary = enabledEntries.find((e) => e.isPrimary) || enabledEntries[0];
+    return primary?.number || '';
+  }
+
+  const idxKey = `${channel}_rotate_idx`;
+  const currentIdx = Number(getSetting(idxKey, '0')) || 0;
+  const chosen = enabledEntries[currentIdx % enabledEntries.length] || enabledEntries[0];
+  if (advance && enabledEntries.length > 1) {
+    setSetting(idxKey, String((currentIdx + 1) % enabledEntries.length));
+  }
+  return chosen?.number || '';
+}
+
+app.get('/api/topups/active-numbers', requireAuth, (_req, res) => {
+  const advance = _req.query.rotate === '1';
+  const bkashEnabled = getSetting('bkash_enabled', 'true') === 'true';
+  const nagadEnabled = getSetting('nagad_enabled', 'true') === 'true';
+  const bkash = getActiveRotatedMerchant('bkash', advance);
+  const nagad = getActiveRotatedMerchant('nagad', advance);
+  res.json({
+    bkash,
+    nagad,
+    bkashEnabled,
+    nagadEnabled,
+    bkashSelectionMode: getSetting('bkash_selection_mode', 'rotate'),
+    nagadSelectionMode: getSetting('nagad_selection_mode', 'rotate'),
+    activeNumbers: { bkash, nagad },
+  });
+});
+
+app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  if (getSetting('maintenance_mode', 'false') === 'true') {
+    return res.status(503).json({
+      error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
+    });
+  }
+  if (getSetting('topup_enabled', 'true') !== 'true') {
+    return res.status(403).json({ error: 'বর্তমানে টপ-আপ সেবা সাময়িকভাবে বন্ধ রয়েছে।' });
+  }
+  const { amount, channel, trxId, submittedWalletNumber } = req.body || {};
+  const numericAmount = Number(amount);
+  const minTopup = Number(getSetting('min_topup', '200'));
+  if (!numericAmount || numericAmount < minTopup) {
+    return res.status(400).json({ error: `সর্বনিম্ন টপ-আপ পরিমাণ ৳${minTopup}।` });
+  }
+  if (!['bkash', 'nagad'].includes(channel)) {
+    return res.status(400).json({ error: 'শুধুমাত্র বিকাশ অথবা নগদ পেমেন্ট চ্যানেল নির্বাচন করুন।' });
+  }
+  const cleanTrx = String(trxId || '').trim();
+  if (cleanTrx.length < 4) {
+    return res.status(400).json({ error: 'সঠিক ট্রানজ্যাকশন আইডি (TrxID) দিন।' });
+  }
+
+  // Prevent Duplicate / Reused TrxID across pending & approved requests
+  const duplicateTrx = db
+    .prepare(`SELECT id FROM topup_requests WHERE LOWER(trx_id) = LOWER(?) AND status != 'rejected'`)
+    .get(cleanTrx);
+  if (duplicateTrx) {
+    return res.status(409).json({
+      error: 'এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে ব্যবহৃত হয়েছে। একই TrxID পুনরায় জমা দেওয়া যাবে না।',
+    });
+  }
+
+  const ch = channel as 'bkash' | 'nagad';
+  if (getSetting(`${ch}_enabled`, 'true') !== 'true') {
+    return res.status(400).json({
+      error: `${ch === 'bkash' ? 'বিকাশ' : 'নগদ'} পেমেন্ট চ্যানেল বর্তমানে অ্যাডমিন কর্তৃক বন্ধ রাখা হয়েছে।`,
+    });
+  }
+  const allowedList = getChannelMerchantList(ch);
+  if (allowedList.length === 0) {
+    return res.status(400).json({
+      error: `${ch === 'bkash' ? 'বিকাশ' : 'নগদ'}-এ কোনো সক্রিয় পেমেন্ট নম্বর চালু নেই। অনুগ্রহ করে পরে চেষ্টা করুন।`,
+    });
+  }
+
+  const cleanedSubmitted = String(submittedWalletNumber || '').trim();
+  if (cleanedSubmitted && !allowedList.includes(cleanedSubmitted)) {
+    return res.status(409).json({
+      error: 'প্রদর্শিত পেমেন্ট নম্বরটি অ্যাডমিন কর্তৃক পরিবর্তিত বা বন্ধ হয়েছে। পেজ রিফ্রেশ করে বর্তমান সক্রিয় নম্বরে পাঠান।',
+    });
+  }
+
+  const walletNumber =
+    cleanedSubmitted && allowedList.includes(cleanedSubmitted)
+      ? cleanedSubmitted
+      : getActiveRotatedMerchant(ch, true);
+
+  if (allowedList.length > 1 && cleanedSubmitted && allowedList.includes(cleanedSubmitted)) {
+    getActiveRotatedMerchant(ch, true);
+  }
+
+  const now = new Date().toISOString();
+  const reqNumber = generateUniqueCode('TOP');
+
+  const info = db
+    .prepare(
+      `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, trx_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
+    )
+    .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanTrx, now);
+
+  bumpConfigVersion();
+  res.json({
+    ok: true,
+    topup: db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(info.lastInsertRowid),
+  });
+});
+
+app.patch('/api/topups/:id/trx', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const cleanTrx = String(req.body?.trxId || '').trim();
+  if (cleanTrx.length < 4) {
+    return res.status(400).json({ error: 'সঠিক ট্রানজ্যাকশন আইডি দিন।' });
+  }
+  const topup = db
+    .prepare(`SELECT * FROM topup_requests WHERE id = ? AND user_id = ?`)
+    .get(Number(req.params.id), req.authUser!.id) as any;
+
+  if (!topup) {
+    return res.status(404).json({ error: 'টপ-আপ অনুরোধ পাওয়া যায়নি।' });
+  }
+  if (topup.status !== 'pending') {
+    return res.status(400).json({ error: 'শুধুমাত্র যাচাইয়ের অপেক্ষায় থাকা অনুরোধের TrxID সংশোধন করা যায়।' });
+  }
+
+  const duplicateTrx = db
+    .prepare(`SELECT id FROM topup_requests WHERE LOWER(trx_id) = LOWER(?) AND status != 'rejected' AND id != ?`)
+    .get(cleanTrx, topup.id);
+  if (duplicateTrx) {
+    return res.status(409).json({
+      error: 'এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে অন্য লেনদেনে ব্যবহৃত হয়েছে।',
+    });
+  }
+
+  db.prepare(`UPDATE topup_requests SET trx_id = ? WHERE id = ?`).run(cleanTrx, topup.id);
+  res.json({ ok: true, topup: db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(topup.id) });
+});
+
+app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  if (getSetting('maintenance_mode', 'false') === 'true') {
+    return res.status(503).json({
+      error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
+    });
+  }
+  if (getSetting('withdraw_enabled', 'true') !== 'true') {
+    return res.status(403).json({ error: 'বর্তমানে টাকা প্রত্যাহার সেবা সাময়িকভাবে বন্ধ রয়েছে।' });
+  }
+  const { amount, paymentAccountId } = req.body || {};
+  const numericAmount = Number(amount);
+  const minWithdraw = Number(getSetting('min_withdraw', '200'));
+  const feePercent = Number(getSetting('withdraw_fee_percent', '9'));
+
+  if (!numericAmount || numericAmount < minWithdraw) {
+    return res.status(400).json({ error: `সর্বনিম্ন প্রত্যাহার পরিমাণ ৳${minWithdraw}।` });
+  }
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  if (Number(user.wallet_balance) < numericAmount) {
+    return res.status(400).json({ error: 'আপনার ব্যালেন্স ওয়ালেটে পর্যাপ্ত অর্থ নেই।' });
+  }
+
+  const payAccount = paymentAccountId
+    ? (db
+        .prepare(`SELECT * FROM payment_accounts WHERE id = ? AND user_id = ? AND method IN ('bkash', 'nagad')`)
+        .get(Number(paymentAccountId), user.id) as any)
+    : (db
+        .prepare(
+          `SELECT * FROM payment_accounts WHERE user_id = ? AND method IN ('bkash', 'nagad') ORDER BY is_primary DESC, id DESC LIMIT 1`
+        )
+        .get(user.id) as any);
+
+  if (!payAccount) {
+    return res
+      .status(400)
+      .json({ error: 'প্রত্যাহারের আগে অনুগ্রহ করে বিকাশ অথবা নগদ অ্যাকাউন্ট যুক্ত করুন।' });
+  }
+
+  const feeAmount = Math.round(numericAmount * (feePercent / 100) * 100) / 100;
+  const netAmount = Math.round((numericAmount - feeAmount) * 100) / 100;
+  const now = new Date().toISOString();
+  const reqNum = generateUniqueCode('WDR');
+
+  const trx = db.transaction(() => {
+    const newBal = Math.round((Number(user.wallet_balance) - numericAmount) * 100) / 100;
+    db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(newBal, user.id);
+
+    db.prepare(
+      `INSERT INTO withdraw_requests (
+        request_number, user_id, amount, fee_amount, net_amount, method, account_number, account_holder, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    ).run(
+      reqNum,
+      user.id,
+      numericAmount,
+      feeAmount,
+      netAmount,
+      payAccount.method,
+      payAccount.account_number,
+      payAccount.account_holder,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'withdraw', ?, ?, 'pending', ?, ?, ?)`
+    ).run(
+      generateUniqueCode('TXW'),
+      user.id,
+      -numericAmount,
+      newBal,
+      reqNum,
+      `প্রত্যাহার অনুরোধ (${payAccount.method.toUpperCase()} - ${payAccount.account_number})`,
+      now
+    );
+  });
+
+  trx();
+  bumpConfigVersion();
+  const withdrawTimeLabel = getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা');
+  res.json({
+    ok: true,
+    message: `প্রত্যাহার অনুরোধ সফলভাবে জমা হয়েছে (${feePercent}% ফি)। ${withdrawTimeLabel}-এর মধ্যে প্রেরণ করা হবে।`,
+  });
+});
+
+app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  if (getSetting('maintenance_mode', 'false') === 'true') {
+    return res.status(503).json({
+      error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
+    });
+  }
+  if (getSetting('orders_enabled', 'true') !== 'true') {
+    return res.status(403).json({ error: 'বর্তমানে নতুন পণ্য সংগ্রহ সাময়িকভাবে বন্ধ রয়েছে।' });
+  }
+  const { productId, quantity = 1 } = req.body || {};
+  const qty = Math.max(1, Math.min(50, Math.floor(Number(quantity) || 1)));
+
+  const product = db
+    .prepare(`SELECT * FROM products WHERE id = ? AND is_active = 1`)
+    .get(Number(productId)) as any;
+  if (!product) {
+    return res.status(404).json({ error: 'নির্বাচিত পণ্যটি পাওয়া যায়নি বা বর্তমানে বন্ধ রয়েছে।' });
+  }
+  if (product.availability_status === 'out_of_stock' || product.stock_qty < qty) {
+    return res.status(400).json({ error: 'দুঃখিত, এই পণ্যটি বর্তমানে Sold Out / স্টক শেষ।' });
+  }
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+
+  // Enforce per-product purchase limit (max_per_user) set by Admin
+  const maxPerUser = Math.max(1, Number(product.max_per_user || 10));
+  const alreadyBoughtQty = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(quantity), 0) as c
+         FROM orders
+         WHERE user_id = ? AND product_id = ? AND status NOT IN ('cancelled', 'refunded')`
+      )
+      .get(user.id, product.id) as { c: number }
+  ).c;
+
+  if (alreadyBoughtQty + qty > maxPerUser) {
+    const remainingAllowed = Math.max(0, maxPerUser - alreadyBoughtQty);
+    return res.status(400).json({
+      error:
+        remainingAllowed > 0
+          ? `এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`
+          : `আপনি এই পণ্যটি সর্বোচ্চ সীমা (${maxPerUser}টি) পর্যন্ত ইতিমধ্যে কিনেছেন।`,
+    });
+  }
+
+  const totalCost = Math.round(Number(product.price) * qty * 100) / 100;
+  const combinedSpendable = Number(user.topup_wallet_balance) + Number(user.wallet_balance);
+
+  if (combinedSpendable < totalCost) {
+    return res.status(400).json({
+      error: `পণ্য সংগ্রহের জন্য ৳${totalCost} প্রয়োজন। আপনার মোট উপলব্ধ ব্যালেন্স ৳${combinedSpendable.toFixed(2)}। অনুগ্রহ করে টপ-আপ করুন।`,
+    });
+  }
+
+  const firstHours = Number(getSetting('first_window_hours', '24')) || 24;
+  const secondHours = Number(getSetting('second_window_hours', '24')) || 24;
+  const totalDays = Math.max(1, Math.floor(Number(product.cycle_days || 1)));
+  const dailyPayout = Math.round(Number(product.daily_return || product.price) * qty * 100) / 100;
+  const totalPendingForOrder =
+    Number(product.total_return || 0) > 0
+      ? Math.round(Number(product.total_return) * qty * 100) / 100
+      : Math.round(dailyPayout * totalDays * 100) / 100;
+
+  // Product-dependent upload bonus & invite bonus (set directly by Admin on each product!)
+  const uploadBonusPerUnit = Number(product.upload_bonus || 0);
+  const inviteBonusPerUnit = Number(product.invite_bonus || 0);
+  const productBonusAmount = Math.round(uploadBonusPerUnit * qty * 100) / 100;
+  const inviteBonusAmount = user.referred_by_user_id
+    ? Math.round(inviteBonusPerUnit * qty * 100) / 100
+    : 0;
+
+  const now = new Date();
+  const orderedAt = now.toISOString();
+  const firstEndsAt = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
+  const secondEndsAt = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
+
+  const orderNumber = generateUniqueCode('FRV');
+  const txOrder = generateUniqueCode('TXP');
+
+  const trx = db.transaction(() => {
+    let remaining = totalCost;
+    let newTopup = Number(user.topup_wallet_balance);
+    let newWallet = Number(user.wallet_balance);
+
+    if (newTopup >= remaining) {
+      newTopup = Math.round((newTopup - remaining) * 100) / 100;
+      remaining = 0;
+    } else {
+      remaining = Math.round((remaining - newTopup) * 100) / 100;
+      newTopup = 0;
+      newWallet = Math.round((newWallet - remaining) * 100) / 100;
+    }
+
+    const newPending = Math.round((Number(user.pending_amount) + totalPendingForOrder) * 100) / 100;
+    let finalWallet = newWallet;
+    let newProductBonusTotal = Number(user.product_bonus_total);
+
+    if (productBonusAmount > 0) {
+      finalWallet = Math.round((finalWallet + productBonusAmount) * 100) / 100;
+      newProductBonusTotal = Math.round((newProductBonusTotal + productBonusAmount) * 100) / 100;
+    }
+
+    db.prepare(
+      `UPDATE users
+       SET topup_wallet_balance = ?, wallet_balance = ?, pending_amount = ?, product_bonus_total = ?
+       WHERE id = ?`
+    ).run(newTopup, finalWallet, newPending, newProductBonusTotal, user.id);
+
+    const newStock = Math.max(0, Number(product.stock_qty) - qty);
+    db.prepare(
+      `UPDATE products SET stock_qty = ?, availability_status = CASE WHEN ? = 0 THEN 'out_of_stock' ELSE availability_status END WHERE id = ?`
+    ).run(newStock, newStock, product.id);
+
+    const ordInfo = db
+      .prepare(
+        `INSERT INTO orders (
+          order_number, user_id, product_id, product_name_bn, product_name_en,
+          product_price, quantity, total_amount, daily_payout_amount, total_days, days_claimed,
+          product_bonus_amount, invite_bonus_amount, bonus_eligible, status, ordered_at,
+          first_24h_ends_at, second_24h_ends_at, transaction_number
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'waiting_24h', ?, ?, ?, ?)`
+      )
+      .run(
+        orderNumber,
+        user.id,
+        product.id,
+        product.name_bn,
+        product.name_en,
+        product.price,
+        qty,
+        totalCost,
+        dailyPayout,
+        totalDays,
+        productBonusAmount,
+        inviteBonusAmount,
+        productBonusAmount > 0 ? 1 : 0,
+        orderedAt,
+        firstEndsAt,
+        secondEndsAt,
+        txOrder
+      );
+
+    db.prepare(
+      `INSERT INTO daily_ledgers (
+        ledger_date, user_id, order_id, scheduled_amount, payment_status, transaction_number, notes, created_at
+      ) VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?)`
+    ).run(
+      orderedAt.slice(0, 10),
+      user.id,
+      ordInfo.lastInsertRowid,
+      dailyPayout,
+      generateUniqueCode('DLG'),
+      `পণ্য সংগ্রহ #${orderNumber} (দিন ১/${totalDays}) — প্রথম ২৪ ঘণ্টা অপেক্ষমাণ`,
+      orderedAt
+    );
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'order_purchase', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      txOrder,
+      user.id,
+      -totalCost,
+      newWallet,
+      orderNumber,
+      `${product.name_bn} (${qty}টি) পণ্য সংগ্রহ`,
+      orderedAt
+    );
+
+    if (productBonusAmount > 0) {
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'product_bonus', ?, ?, 'completed', ?, ?, ?)`
+      ).run(
+        generateUniqueCode('PBN'),
+        user.id,
+        productBonusAmount,
+        finalWallet,
+        orderNumber,
+        `${product.name_bn} আপলোড/পণ্য বোনাস অটো যুক্ত (#${orderNumber})`,
+        orderedAt
+      );
+    }
+
+    // Auto-credit product-specific fixed invite bonus if configured (> 0)
+    const minProdPrice = Math.max(0, Number(getSetting('referral_min_product_price', '0')) || 0);
+    const requireRefProd = getSetting('referral_require_referrer_product', 'false') === 'true';
+    const minRefProdPrice = Math.max(0, Number(getSetting('referral_referrer_min_product_price', '0')) || 0);
+
+    const referralBonusEnabled = getSetting('referral_bonus_enabled', 'true') === 'true';
+    if (
+      referralBonusEnabled &&
+      user.referred_by_user_id &&
+      inviteBonusAmount > 0 &&
+      Number(product.price) >= minProdPrice
+    ) {
+      const refUser = db
+        .prepare(`SELECT * FROM users WHERE id = ?`)
+        .get(user.referred_by_user_id) as any;
+      if (refUser && isUserEligibleForReferralBonus(refUser, requireRefProd, minRefProdPrice)) {
+        const refNewBal = Math.round((Number(refUser.wallet_balance) + inviteBonusAmount) * 100) / 100;
+        const refNewTotal =
+          Math.round((Number(refUser.referral_bonus_total) + inviteBonusAmount) * 100) / 100;
+        db.prepare(`UPDATE users SET wallet_balance = ?, referral_bonus_total = ? WHERE id = ?`).run(
+          refNewBal,
+          refNewTotal,
+          refUser.id
+        );
+        db.prepare(
+          `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+           VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
+        ).run(
+          generateUniqueCode('RFB'),
+          refUser.id,
+          inviteBonusAmount,
+          refNewBal,
+          orderNumber,
+          `${user.name} (${product.name_bn}) পণ্য সংগ্রহে আমন্ত্রণ বোনাস`,
+          orderedAt
+        );
+        db.prepare(
+          `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+           VALUES (?, ?, ?, 'notice', ?)`
+        ).run(
+          refUser.id,
+          'পণ্য আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+          `আপনার আমন্ত্রিত সদস্য ${user.name} "${product.name_bn}" সংগ্রহ করায় ৳${inviteBonusAmount} আমন্ত্রণ বোনাস অটো যুক্ত হয়েছে।`,
+          orderedAt
+        );
+      }
+    }
+
+    // Multi-tier (B, C, D) instant distribution if basis is 'total_return' or 'product_price'
+    const bonusBasis = getSetting('referral_bonus_basis', 'daily_return');
+    if (user.referred_by_user_id && (bonusBasis === 'total_return' || bonusBasis === 'product_price')) {
+      const createdOrderObj = {
+        order_number: orderNumber,
+        product_name_bn: product.name_bn,
+        product_price: product.price,
+        total_days: totalDays,
+      };
+      const baseAmount = bonusBasis === 'product_price' ? totalCost : totalPendingForOrder;
+      distributeMultiTierReferralBonus({
+        buyerUser: user,
+        product,
+        order: createdOrderObj,
+        baseAmount,
+        nowIso: orderedAt,
+      });
+    }
+
+    return ordInfo.lastInsertRowid;
+  });
+
+  const orderId = trx();
+  bumpConfigVersion();
+  res.json({
+    ok: true,
+    order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId),
+    message:
+      productBonusAmount > 0
+        ? `পণ্য সংগ্রহ সম্পন্ন হয়েছে এবং ৳${productBonusAmount} আপলোড বোনাস অটো যুক্ত হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।`
+        : 'পণ্য সংগ্রহ সফলভাবে সম্পন্ন হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।',
+  });
+});
+
+app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  evaluateOrderWindows(req.authUser!.id);
+  const ord = db
+    .prepare(`SELECT * FROM orders WHERE id = ? AND user_id = ?`)
+    .get(Number(req.params.id), req.authUser!.id) as any;
+
+  if (!ord) {
+    return res.status(404).json({ error: 'পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।' });
+  }
+  if (new Date().toISOString() < ord.first_24h_ends_at || ord.status === 'waiting_24h') {
+    return res
+      .status(400)
+      .json({ error: '২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না। সময় শেষ হওয়া পর্যন্ত অপেক্ষা করুন।' });
+  }
+  if (ord.status !== 'claim_window_open') {
+    return res.status(400).json({ error: 'এই পণ্যটি বর্তমানে গ্রহণের উপযোগী অবস্থায় নেই।' });
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const payoutTx = generateUniqueCode('PAY');
+  const totalDays = Math.max(1, Number(ord.total_days || 1));
+  const nextDaysClaimed = Math.min(totalDays, Number(ord.days_claimed || 0) + 1);
+  const isFinalDay = nextDaysClaimed >= totalDays;
+  const firstHours = Number(getSetting('first_window_hours', '24')) || 24;
+  const secondHours = Number(getSetting('second_window_hours', '24')) || 24;
+
+  const trx = db.transaction(() => {
+    const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+    const payoutAmt = Number(ord.daily_payout_amount);
+    const newWallet = Math.round((Number(user.wallet_balance) + payoutAmt) * 100) / 100;
+    const newPending = Math.max(0, Math.round((Number(user.pending_amount) - payoutAmt) * 100) / 100);
+    const newReceived = Math.round((Number(user.received_amount) + payoutAmt) * 100) / 100;
+
+    db.prepare(
+      `UPDATE users SET wallet_balance = ?, pending_amount = ?, received_amount = ? WHERE id = ?`
+    ).run(newWallet, newPending, newReceived, user.id);
+
+    db.prepare(
+      `UPDATE daily_ledgers
+       SET payment_status = 'received', claimed_at = ?, transaction_number = ?, notes = '২৪ ঘণ্টা পর সফলভাবে ওয়ালেটে গৃহীত ও নিষ্পত্তিকৃত'
+       WHERE order_id = ? AND payment_status IN ('claimable', 'waiting')`
+    ).run(nowIso, payoutTx, ord.id);
+
+    if (isFinalDay) {
+      db.prepare(
+        `UPDATE orders SET status = 'completed', days_claimed = ?, claimed_at = ?, payout_verified_at = ?, transaction_number = ? WHERE id = ?`
+      ).run(nextDaysClaimed, nowIso, nowIso, payoutTx, ord.id);
+    } else {
+      const nextFirstEnds = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
+      const nextSecondEnds = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
+      db.prepare(
+        `UPDATE orders
+         SET status = 'waiting_24h', days_claimed = ?, claimed_at = ?, transaction_number = ?,
+             first_24h_ends_at = ?, second_24h_ends_at = ?, expiry_notified = 0
+         WHERE id = ?`
+      ).run(nextDaysClaimed, nowIso, payoutTx, nextFirstEnds, nextSecondEnds, ord.id);
+
+      db.prepare(
+        `INSERT INTO daily_ledgers (
+          ledger_date, user_id, order_id, scheduled_amount, payment_status, transaction_number, notes, created_at
+        ) VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?)`
+      ).run(
+        nowIso.slice(0, 10),
+        user.id,
+        ord.id,
+        payoutAmt,
+        generateUniqueCode('DLG'),
+        `পণ্য সংগ্রহ #${ord.order_number} (দিন ${nextDaysClaimed + 1}/${totalDays}) — পরবর্তী ২৪ ঘণ্টা অপেক্ষমাণ`,
+        nowIso
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'daily_payout', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      payoutTx,
+      user.id,
+      payoutAmt,
+      newWallet,
+      ord.order_number,
+      `পণ্য সংগ্রহ #${ord.order_number} (${ord.product_name_bn}) — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
+      nowIso
+    );
+
+    // Multi-tier (B, C, D) bonus distribution on each daily payout when basis = 'daily_return'
+    const bonusBasis = getSetting('referral_bonus_basis', 'daily_return');
+    if (user.referred_by_user_id && bonusBasis === 'daily_return') {
+      const prodRow = db.prepare(`SELECT * FROM products WHERE id = ?`).get(ord.product_id) as any;
+      distributeMultiTierReferralBonus({
+        buyerUser: user,
+        product: prodRow,
+        order: ord,
+        baseAmount: payoutAmt,
+        dayNumber: nextDaysClaimed,
+        nowIso,
+      });
+    }
+  });
+
+  trx();
+  bumpConfigVersion();
+  res.json({
+    ok: true,
+    order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ord.id),
+    message: isFinalDay
+      ? `৳${ord.daily_payout_amount} সফলভাবে আপনার ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
+      : `৳${ord.daily_payout_amount} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।`,
+  });
+});
+
+// ============================================================================
+// AI & LIVE AGENT SUPPORT ROUTES
+// ============================================================================
+
+app.get('/api/support/ticket', requireAuth, (req: AuthenticatedRequest, res) => {
+  evaluateSupportWaitNotices();
+  const userId = req.authUser!.id;
+  let ticket = db
+    .prepare(
+      `SELECT t.*, u.name as assigned_agent_name
+       FROM support_tickets t
+       LEFT JOIN users u ON t.assigned_agent_id = u.id
+       WHERE t.user_id = ? ORDER BY t.id DESC LIMIT 1`
+    )
+    .get(userId) as any;
+
+  if (!ticket) {
+    const now = new Date().toISOString();
+    const ticketNum = generateUniqueCode('SUP');
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, problem_summary, status, ai_paused, created_at, updated_at)
+         VALUES (?, ?, 'সাধারণ সহায়তা', 'ai_active', 0, ?, ?)`
+      )
+      .run(ticketNum, userId, now, now);
+
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?)`
+    ).run(
+      info.lastInsertRowid,
+      'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।',
+      now
+    );
+
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  }
+
+  if (Number(ticket.unread_for_member || 0) > 0) {
+    db.prepare(`UPDATE support_tickets SET unread_for_member = 0 WHERE id = ?`).run(ticket.id);
+    ticket.unread_for_member = 0;
+  }
+
+  const queueMeta = getSupportQueueMeta(ticket.id);
+  const messages = db
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .all(ticket.id);
+
+  res.json({
+    ticket: { ...ticket, queue_position: queueMeta.queuePosition, total_waiting: queueMeta.totalWaiting },
+    messages,
+    showAgentRequestButton:
+      ticket.status === 'ai_active' &&
+      ticket.ai_paused === 0,
+  });
+});
+
+app.post('/api/support/read', requireAuth, (req: AuthenticatedRequest, res) => {
+  db.prepare(`UPDATE support_tickets SET unread_for_member = 0 WHERE user_id = ?`).run(req.authUser!.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const { content } = req.body || {};
+  const rawText = String(content || '').trim();
+  if (!rawText) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  }
+  const text = sanitizeSecretContent(rawText);
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  let ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(user.id) as any;
+
+  const now = new Date().toISOString();
+  if (!ticket) {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
+         VALUES (?, ?, ?, 'ai_active', 0, 1, ?, ?)`
+      )
+      .run(generateUniqueCode('SUP'), user.id, text.slice(0, 80), now, now);
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  } else {
+    if (ticket.status === 'resolved') {
+      db.prepare(
+        `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+      ticket.status = 'ai_active';
+      ticket.ai_paused = 0;
+      ticket.unanswered_repeat_count = 0;
+    } else {
+      db.prepare(
+        `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+     VALUES (?, 'member', ?, ?, ?, ?)`
+  ).run(ticket.id, user.id, user.name, text, now);
+
+  // If Agent accepted the request (ai_paused === 1), AI pauses completely
+  if (ticket.ai_paused === 1) {
+    db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id);
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
+    return res.json({ ticket: updatedTicket, messages, showAgentRequestButton: false });
+  }
+
+  const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
+  if (!aiEnabled) {
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id);
+    return res.json({ ticket, messages, showAgentRequestButton: true });
+  }
+
+  try {
+    const history = db
+      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id) as Array<any>;
+    const products = db
+      .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
+      .all() as Array<any>;
+    const orders = db
+      .prepare(`SELECT status FROM orders WHERE user_id = ?`)
+      .all(user.id) as Array<any>;
+
+    const aiRes = await generateSupportReply({
+      memberName: user.name,
+      memberCode: user.member_code,
+      walletBalance: user.wallet_balance,
+      pendingAmount: user.pending_amount,
+      receivedAmount: user.received_amount,
+      activeOrdersCount: orders.filter(
+        (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
+      ).length,
+      claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
+      productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+      productBonusAmount: getSetting('product_bonus_amount', '80'),
+      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      loginBonusAmount: getSetting('login_bonus_amount', '200'),
+      unansweredRepeatCount: ticket.unanswered_repeat_count,
+      conversationHistory: history.slice(0, -1),
+      userMessage: rawText,
+    });
+
+    const isRepeatTopic =
+      !aiRes.canAnswer ||
+      (ticket.last_topic_key &&
+        ticket.last_topic_key === aiRes.topicKey &&
+        aiRes.topicKey !== 'general');
+
+    const newRepeatCount = !aiRes.canAnswer
+      ? ticket.unanswered_repeat_count + 1
+      : isRepeatTopic
+      ? ticket.unanswered_repeat_count + 1
+      : Math.max(0, ticket.unanswered_repeat_count);
+
+    const replyNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, aiRes.canAnswer ? 0 : 1, aiRes.suggestedAction || null, replyNow);
+
+    db.prepare(
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
+    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id);
+
+    return res.json({
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: aiRes.suggestedAction || null,
+      showAgentRequestButton:
+        updatedTicket.status === 'ai_active' &&
+        updatedTicket.ai_paused === 0,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
+    });
+  }
+});
+
+app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const { content } = req.body || {};
+  const rawText = String(content || '').trim();
+  if (!rawText) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  }
+  const text = sanitizeSecretContent(rawText);
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  let ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(user.id) as any;
+
+  const now = new Date().toISOString();
+  if (!ticket) {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
+         VALUES (?, ?, ?, 'ai_active', 0, 1, ?, ?)`
+      )
+      .run(generateUniqueCode('SUP'), user.id, text.slice(0, 80), now, now);
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  } else {
+    if (ticket.status === 'resolved') {
+      db.prepare(
+        `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+      ticket.status = 'ai_active';
+      ticket.ai_paused = 0;
+      ticket.unanswered_repeat_count = 0;
+    } else {
+      db.prepare(
+        `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+     VALUES (?, 'member', ?, ?, ?, ?)`
+  ).run(ticket.id, user.id, user.name, text, now);
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, data: any) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
+    db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
+    sendEvent('done', {
+      ticket: updatedTicket,
+      messages,
+      showAgentRequestButton: ticket.ai_paused === 0,
+    });
+    return res.end();
+  }
+
+  try {
+    const history = db
+      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id) as Array<any>;
+    const products = db
+      .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
+      .all() as Array<any>;
+    const orders = db.prepare(`SELECT status FROM orders WHERE user_id = ?`).all(user.id) as Array<any>;
+
+    const aiRes = await generateSupportReplyStream(
+      {
+        memberName: user.name,
+        memberCode: user.member_code,
+        walletBalance: user.wallet_balance,
+        pendingAmount: user.pending_amount,
+        receivedAmount: user.received_amount,
+        activeOrdersCount: orders.filter(
+          (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
+        ).length,
+        claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
+        productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+        referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+        productBonusAmount: getSetting('product_bonus_amount', '80'),
+        withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+        withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+        aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+        loginBonusAmount: getSetting('login_bonus_amount', '200'),
+        unansweredRepeatCount: ticket.unanswered_repeat_count,
+        conversationHistory: history.slice(0, -1),
+        userMessage: rawText,
+      },
+      (accumulated) => sendEvent('delta', { text: accumulated })
+    );
+
+    const isRepeatTopic =
+      !aiRes.canAnswer ||
+      (ticket.last_topic_key &&
+        ticket.last_topic_key === aiRes.topicKey &&
+        aiRes.topicKey !== 'general');
+
+    const newRepeatCount = !aiRes.canAnswer || isRepeatTopic
+      ? ticket.unanswered_repeat_count + 1
+      : Math.max(0, ticket.unanswered_repeat_count);
+
+    const replyNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, aiRes.canAnswer ? 0 : 1, aiRes.suggestedAction || null, replyNow);
+
+    db.prepare(
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
+    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    sendEvent('done', {
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: aiRes.suggestedAction || null,
+      showAgentRequestButton: updatedTicket.status === 'ai_active' && updatedTicket.ai_paused === 0,
+    });
+    return res.end();
+  } catch (err: any) {
+    sendEvent('error', {
+      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
+    });
+    return res.end();
+  }
+});
+
+app.post('/api/support/request-agent', requireAuth, (req: AuthenticatedRequest, res) => {
+  if (getSetting('live_support_enabled', 'true') !== 'true') {
+    return res.status(403).json({ error: 'বর্তমানে লাইভ এজেন্ট সহায়তা সাময়িকভাবে বন্ধ রয়েছে।' });
+  }
+  const userId = req.authUser!.id;
+  let ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(userId) as any;
+
+  const now = new Date().toISOString();
+  if (!ticket) {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, problem_summary, status, ai_paused, unread_for_agent, agent_requested_at, wait_notice_sent, created_at, updated_at)
+         VALUES (?, ?, 'লাইভ এজেন্ট সহায়তা', 'agent_requested', 0, 1, ?, 0, ?, ?)`
+      )
+      .run(generateUniqueCode('SUP'), userId, now, now, now);
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  }
+  const customSummary = req.body?.problemSummary ? String(req.body.problemSummary).trim().slice(0, 80) : null;
+  db.prepare(
+    `UPDATE support_tickets
+     SET status = 'agent_requested',
+         unread_for_agent = unread_for_agent + 1,
+         problem_summary = COALESCE(?, problem_summary),
+         agent_requested_at = CASE WHEN status = 'agent_requested' THEN COALESCE(agent_requested_at, ?) ELSE ? END,
+         wait_notice_sent = CASE WHEN status = 'agent_requested' THEN wait_notice_sent ELSE 0 END,
+         updated_at = ?
+     WHERE id = ?`
+  ).run(customSummary, now, now, now, ticket.id);
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+     VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+  ).run(
+    ticket.id,
+    'আপনার অ্যাকাউন্ট ও কথোপকথন লাইভ এজেন্টের কাছে পাঠানো হয়েছে। এজেন্ট যুক্ত হওয়ার আগ পর্যন্ত AI সহায়ক আপনাকে সহায়তা করবে।',
+    now
+  );
+
+  const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+  const queueMeta = getSupportQueueMeta(ticket.id);
+  const messages = db
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .all(ticket.id);
+  res.json({
+    ok: true,
+    ticket: { ...updatedTicket, queue_position: queueMeta.queuePosition, total_waiting: queueMeta.totalWaiting },
+    messages,
+  });
+});
+
+app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.authUser!.id;
+  const ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(userId) as any;
+
+  if (!ticket) {
+    return res.status(404).json({ error: 'টিকিট পাওয়া যায়নি।' });
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE support_tickets
+     SET status = 'resolved', ai_paused = 0, unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(now, now, ticket.id);
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+     VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+  ).run(
+    ticket.id,
+    'সমস্যা সমাধান নিশ্চিত করা হয়েছে। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।',
+    now
+  );
+
+  res.json({
+    ok: true,
+    ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
+    messages: db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id),
+  });
+});
+
+// Pre-login Guest Customer Support (AI + Live Agent) right below Login
+function getOrCreateGuestSupportSessionId(req: express.Request, res: express.Response): string {
+  const fromCookie = parseCookie(req, 'fruvella_guest_support');
+  const fromHeader = String(req.headers['x-guest-support-id'] || '').trim();
+  const candidate = fromCookie || fromHeader;
+  if (candidate && /^[a-zA-Z0-9_-]{12,64}$/.test(candidate)) {
+    if (!fromCookie) {
+      setSessionCookie(res, 'fruvella_guest_support', candidate, 60 * 60 * 24 * 7);
+    }
+    return candidate;
+  }
+  const fresh = `gst_${crypto.randomBytes(12).toString('hex')}`;
+  setSessionCookie(res, 'fruvella_guest_support', fresh, 60 * 60 * 24 * 7);
+  return fresh;
+}
+
+app.get('/api/support/guest/ticket', (req, res) => {
+  evaluateSupportWaitNotices();
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  let ticket = db
+    .prepare(
+      `SELECT t.*, u.name as assigned_agent_name
+       FROM support_tickets t
+       LEFT JOIN users u ON t.assigned_agent_id = u.id
+       WHERE t.guest_session_id = ? AND t.user_id IS NULL ORDER BY t.id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+
+  if (!ticket) {
+    const now = new Date().toISOString();
+    const ticketNum = generateUniqueCode('SUP');
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, problem_summary, status, ai_paused, created_at, updated_at)
+         VALUES (?, NULL, ?, 'লগইন-পূর্ব সাধারণ সহায়তা', 'ai_active', 0, ?, ?)`
+      )
+      .run(ticketNum, sid, now, now);
+
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?)`
+    ).run(
+      info.lastInsertRowid,
+      'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন। গোপন তথ্যের জন্য লাইভ এজেন্টের সাথে যোগাযোগ করুন।',
+      now
+    );
+
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  }
+
+  const queueMeta = getSupportQueueMeta(ticket.id);
+  const messages = db
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .all(ticket.id);
+
+  res.json({
+    guestSessionId: sid,
+    ticket: { ...ticket, queue_position: queueMeta.queuePosition, total_waiting: queueMeta.totalWaiting },
+    messages,
+    showAgentRequestButton:
+      ticket.status === 'ai_active' &&
+      ticket.ai_paused === 0 &&
+      ticket.unanswered_repeat_count >= 1,
+  });
+});
+
+app.post('/api/support/guest/message', async (req, res) => {
+  const { content, guestPhone } = req.body || {};
+  const rawText = String(content || '').trim();
+  if (!rawText) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  }
+  const text = sanitizeSecretContent(rawText);
+
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
+
+  let ticket = db
+    .prepare(
+      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+
+  const now = new Date().toISOString();
+  if (!ticket) {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
+         VALUES (?, NULL, ?, ?, ?, 'ai_active', 0, 1, ?, ?)`
+      )
+      .run(generateUniqueCode('SUP'), sid, cleanPhone, text.slice(0, 80), now, now);
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  } else {
+    if (cleanPhone && !ticket.guest_phone) {
+      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(cleanPhone, ticket.id);
+    }
+    if (ticket.status === 'resolved') {
+      db.prepare(
+        `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+      ticket.status = 'ai_active';
+      ticket.ai_paused = 0;
+      ticket.unanswered_repeat_count = 0;
+    } else {
+      db.prepare(
+        `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'লগইন-পূর্ব সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+     VALUES (?, 'member', NULL, ?, ?, ?)`
+  ).run(ticket.id, cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক', text, now);
+
+  if (ticket.ai_paused === 1) {
+    db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id);
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
+    return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
+  }
+
+  const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
+  if (!aiEnabled) {
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id);
+    return res.json({ guestSessionId: sid, ticket, messages, showAgentRequestButton: true });
+  }
+
+  try {
+    const history = db
+      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id) as Array<any>;
+    const products = db
+      .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
+      .all() as Array<any>;
+
+    const aiShareEnabled = getSetting('ai_referral_code_share_enabled', 'true') === 'true';
+    const activeAiAdminCodes = aiShareEnabled ? getActiveAdminReferralCodes(true) : [];
+    const primaryAdminCode = activeAiAdminCodes[0]?.code || null;
+
+    // Extract 11-digit BD phone either from message or guestPhone header
+    const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
+    const candidatePhone =
+      cleanPhone ||
+      (phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null) ||
+      (ticket.guest_phone ? normalizeBdPhone(ticket.guest_phone) : null);
+
+    if (candidatePhone && !ticket.guest_phone) {
+      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(candidatePhone, ticket.id);
+    }
+
+    const existingMemberForPhone = candidatePhone
+      ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
+      : null;
+
+    const aiRes = await generateSupportReply({
+      isGuest: true,
+      memberName: 'লগইন-পূর্ব গ্রাহক',
+      memberCode: 'GUEST',
+      walletBalance: 0,
+      pendingAmount: 0,
+      receivedAmount: 0,
+      activeOrdersCount: 0,
+      claimableOrdersCount: 0,
+      productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+      productBonusAmount: getSetting('product_bonus_amount', '80'),
+      loginBonusAmount: getSetting('login_bonus_amount', '200'),
+      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      unansweredRepeatCount: ticket.unanswered_repeat_count,
+      conversationHistory: history.slice(0, -1),
+      userMessage: rawText,
+      aiReferralShareEnabled: aiShareEnabled,
+      activeAdminReferralCode: primaryAdminCode,
+      verifiedGuestPhone: candidatePhone,
+      isPhoneAlreadyRegistered: Boolean(existingMemberForPhone),
+    });
+
+    if (aiRes.referralCodeIssued) {
+      logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_REFERRAL_CODE_ISSUED', 'referral_code', aiRes.referralCodeIssued, {
+        guestPhone: candidatePhone || 'unknown',
+        ticketNumber: ticket.ticket_number,
+      });
+    }
+
+    const needsAgentNow = aiRes.needsAgent || !aiRes.canAnswer;
+    const newRepeatCount = needsAgentNow
+      ? ticket.unanswered_repeat_count + 1
+      : ticket.unanswered_repeat_count;
+
+    const replyNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, needsAgentNow ? 1 : 0, aiRes.suggestedAction || null, replyNow);
+
+    db.prepare(
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
+    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id);
+
+    return res.json({
+      guestSessionId: sid,
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: aiRes.suggestedAction || null,
+      showAgentRequestButton:
+        updatedTicket.status === 'ai_active' &&
+        updatedTicket.ai_paused === 0,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
+    });
+  }
+});
+
+app.post('/api/support/guest/message/stream', async (req, res) => {
+  const { content, guestPhone } = req.body || {};
+  const rawText = String(content || '').trim();
+  if (!rawText) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  }
+  const text = sanitizeSecretContent(rawText);
+
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
+
+  let ticket = db
+    .prepare(
+      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+
+  const now = new Date().toISOString();
+  if (!ticket) {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
+         VALUES (?, NULL, ?, ?, ?, 'ai_active', 0, 1, ?, ?)`
+      )
+      .run(generateUniqueCode('SUP'), sid, cleanPhone, text.slice(0, 80), now, now);
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  } else {
+    if (cleanPhone && !ticket.guest_phone) {
+      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(cleanPhone, ticket.id);
+    }
+    if (ticket.status === 'resolved') {
+      db.prepare(
+        `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+      ticket.status = 'ai_active';
+      ticket.ai_paused = 0;
+      ticket.unanswered_repeat_count = 0;
+    } else {
+      db.prepare(
+        `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'লগইন-পূর্ব সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
+      ).run(text.slice(0, 80), now, ticket.id);
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+     VALUES (?, 'member', NULL, ?, ?, ?)`
+  ).run(ticket.id, cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক', text, now);
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, data: any) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
+    db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
+    sendEvent('done', {
+      guestSessionId: sid,
+      ticket: updatedTicket,
+      messages,
+      showAgentRequestButton: ticket.ai_paused === 0,
+    });
+    return res.end();
+  }
+
+  try {
+    const history = db
+      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id) as Array<any>;
+    const products = db
+      .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
+      .all() as Array<any>;
+
+    const aiShareEnabled = getSetting('ai_referral_code_share_enabled', 'true') === 'true';
+    const activeAiAdminCodes = aiShareEnabled ? getActiveAdminReferralCodes(true) : [];
+    const primaryAdminCode = activeAiAdminCodes[0]?.code || null;
+
+    const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
+    const candidatePhone =
+      cleanPhone ||
+      (phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null) ||
+      (ticket.guest_phone ? normalizeBdPhone(ticket.guest_phone) : null);
+
+    if (candidatePhone && !ticket.guest_phone) {
+      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(candidatePhone, ticket.id);
+    }
+
+    const existingMemberForPhone = candidatePhone
+      ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
+      : null;
+
+    const aiRes = await generateSupportReplyStream(
+      {
+        isGuest: true,
+        memberName: 'লগইন-পূর্ব গ্রাহক',
+        memberCode: 'GUEST',
+        walletBalance: 0,
+        pendingAmount: 0,
+        receivedAmount: 0,
+        activeOrdersCount: 0,
+        claimableOrdersCount: 0,
+        productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+        referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+        productBonusAmount: getSetting('product_bonus_amount', '80'),
+        loginBonusAmount: getSetting('login_bonus_amount', '200'),
+        withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+        withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+        aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+        unansweredRepeatCount: ticket.unanswered_repeat_count,
+        conversationHistory: history.slice(0, -1),
+        userMessage: rawText,
+        aiReferralShareEnabled: aiShareEnabled,
+        activeAdminReferralCode: primaryAdminCode,
+        verifiedGuestPhone: candidatePhone,
+        isPhoneAlreadyRegistered: Boolean(existingMemberForPhone),
+      },
+      (accumulated) => sendEvent('delta', { text: accumulated })
+    );
+
+    if (aiRes.referralCodeIssued) {
+      logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_REFERRAL_CODE_ISSUED', 'referral_code', aiRes.referralCodeIssued, {
+        guestPhone: candidatePhone || 'unknown',
+        ticketNumber: ticket.ticket_number,
+      });
+    }
+
+    const needsAgentNow = aiRes.needsAgent || !aiRes.canAnswer;
+    const newRepeatCount = needsAgentNow
+      ? ticket.unanswered_repeat_count + 1
+      : ticket.unanswered_repeat_count;
+
+    const replyNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, needsAgentNow ? 1 : 0, aiRes.suggestedAction || null, replyNow);
+
+    db.prepare(
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
+    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+
+    sendEvent('done', {
+      guestSessionId: sid,
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: aiRes.suggestedAction || null,
+      showAgentRequestButton: updatedTicket.status === 'ai_active' && updatedTicket.ai_paused === 0,
+    });
+    return res.end();
+  } catch (err: any) {
+    sendEvent('error', {
+      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
+    });
+    return res.end();
+  }
+});
+
+app.post('/api/support/guest/request-agent', (req, res) => {
+  if (getSetting('live_support_enabled', 'true') !== 'true') {
+    return res.status(403).json({ error: 'বর্তমানে লাইভ এজেন্ট সহায়তা সাময়িকভাবে বন্ধ রয়েছে।' });
+  }
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const { problemSummary, guestPhone } = req.body || {};
+  const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
+
+  const ticket = db
+    .prepare(
+      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+  if (!ticket) {
+    return res.status(404).json({ error: 'কোনো সাপোর্ট কথোপকথন পাওয়া যায়নি।' });
+  }
+
+  const now = new Date().toISOString();
+  const customSummary = problemSummary ? String(problemSummary).trim().slice(0, 80) : null;
+  db.prepare(
+    `UPDATE support_tickets
+     SET status = 'agent_requested',
+         guest_phone = COALESCE(?, guest_phone),
+         problem_summary = COALESCE(?, problem_summary),
+         unread_for_agent = unread_for_agent + 1,
+         agent_requested_at = CASE WHEN status = 'agent_requested' THEN COALESCE(agent_requested_at, ?) ELSE ? END,
+         wait_notice_sent = CASE WHEN status = 'agent_requested' THEN wait_notice_sent ELSE 0 END,
+         updated_at = ?
+     WHERE id = ?`
+  ).run(cleanPhone, customSummary, now, now, now, ticket.id);
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+     VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+  ).run(
+    ticket.id,
+    'আপনার কথোপকথন লাইভ এজেন্টের কাছে পাঠানো হয়েছে। এজেন্ট যুক্ত হওয়ার আগ পর্যন্ত AI সহায়ক আপনাকে সহায়তা করবে।',
+    now
+  );
+
+  const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+  const queueMeta = getSupportQueueMeta(ticket.id);
+  const messages = db
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .all(ticket.id);
+
+  res.json({
+    ok: true,
+    guestSessionId: sid,
+    ticket: { ...updatedTicket, queue_position: queueMeta.queuePosition, total_waiting: queueMeta.totalWaiting },
+    messages,
+  });
+});
+
+app.post('/api/support/guest/confirm-resolution', (req, res) => {
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const ticket = db
+    .prepare(
+      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+  if (!ticket) {
+    return res.status(404).json({ error: 'টিকিট পাওয়া যায়নি।' });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE support_tickets
+     SET status = 'resolved', ai_paused = 0, unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(now, now, ticket.id);
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
+     VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+  ).run(
+    ticket.id,
+    'সমস্যা সমাধান নিশ্চিত করা হয়েছে। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।',
+    now
+  );
+
+  res.json({
+    ok: true,
+    guestSessionId: sid,
+    ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
+    messages: db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(ticket.id),
+  });
+});
+
+// ============================================================================
+// ADMIN & AGENT AUTH + LIFETIME ADMIN REGISTRATION LOCK + SECRET RECOVERY
+// ============================================================================
+
+function parseAdminPhoneFromFirebaseEmail(email?: string): string | null {
+  if (!email) return null;
+  const m = String(email).trim().toLowerCase().match(/^admin\.(01\d{9})@auth\.fruvella\.app$/);
+  return m ? m[1] : null;
+}
+
+app.get('/api/admin/bootstrap-status', (_req, res) => {
+  const status = isAdminConfigured();
+  res.json({
+    needsClaim: !status.registrationLocked,
+    registrationLocked: status.registrationLocked,
+    hasRecoveryCode: status.hasRecoveryCode,
+    hasEnvPasscode: status.hasEnvPasscode,
+    hasAdminPhone: status.hasAdminPhone,
+  });
+});
+
+app.get('/api/admin/session', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  res.json({ ok: true, adminUser: req.authUser });
+});
+
+app.post('/api/admin/claim-passcode', async (req, res) => {
+  const status = isAdminConfigured();
+  if (status.registrationLocked) {
+    return res.status(403).json({
+      error: 'অ্যাডমিন নিবন্ধন আজীবনের জন্য লক রয়েছে। প্রথমবার নিবন্ধনের পর পুনরায় নিবন্ধন করা যায় না।',
+    });
+  }
+  const { phone: rawPhone, passcode, recoverySecretCode, firebaseIdToken } = req.body || {};
+  const phone = normalizeBdPhone(String(rawPhone || ''));
+  if (!phone) {
+    return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার অ্যাডমিন মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+  }
+  if (!passcode || String(passcode).length < 6) {
+    return res.status(400).json({ error: 'অ্যাডমিন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+  }
+  if (!recoverySecretCode || String(recoverySecretCode).length < 6) {
+    return res.status(400).json({
+      error: 'পাসওয়ার্ড রিসেটের জন্য কমপক্ষে ৬ অক্ষরের গোপন রিকভারি কোড নির্ধারণ করা বাধ্যতামূলক।',
+    });
+  }
+
+  let verifiedFirebaseUid = '';
+  if (firebaseIdToken) {
+    const decoded = await verifyFirebaseIdToken(String(firebaseIdToken));
+    if (!decoded) {
+      return res.status(401).json({ error: 'Firebase অ্যাডমিন যাচাইকরণ ব্যর্থ হয়েছে। আবার চেষ্টা করুন।' });
+    }
+    const tokenPhone = parseAdminPhoneFromFirebaseEmail(decoded.email);
+    if (tokenPhone && tokenPhone !== phone) {
+      return res.status(400).json({ error: 'অ্যাডমিন মোবাইল নম্বর ও Firebase অ্যাকাউন্ট মিলছে না।' });
+    }
+    verifiedFirebaseUid = decoded.uid;
+  }
+
+  const claimTx = db.transaction(() => {
+    const freshStatus = isAdminConfigured();
+    if (freshStatus.registrationLocked) {
+      return false;
+    }
+    setSetting('admin_phone', phone);
+    setSetting('admin_password_hash', hashPassword(String(passcode)));
+    setSetting('admin_recovery_code_hash', hashPassword(String(recoverySecretCode)));
+    if (verifiedFirebaseUid) {
+      setSetting('admin_firebase_uid', verifiedFirebaseUid);
+    }
+    setSetting('admin_claimed', 'true');
+    logAdminAudit(0, 'FRUVELLA প্রধান অ্যাডমিন', 'ADMIN_LIFETIME_REGISTERED', 'system', 'admin', {
+      phone,
+      firebaseLinked: Boolean(verifiedFirebaseUid),
+      note: 'One-time admin registration completed and locked forever',
+    });
+    return true;
+  });
+
+  if (!claimTx()) {
+    return res.status(403).json({
+      error: 'অ্যাডমিন নিবন্ধন আজীবনের জন্য লক রয়েছে। প্রথমবার নিবন্ধনের পর পুনরায় নিবন্ধন করা যায় না।',
+    });
+  }
+
+  const token = signSessionToken({ userId: 0, role: 'admin', memberCode: 'ADMIN-ROOT' });
+  setSessionCookie(res, 'fruvella_admin_session', token);
+  res.json({
+    ok: true,
+    token,
+    adminUser: {
+      id: 0,
+      firebase_uid: verifiedFirebaseUid || null,
+      member_code: 'ADMIN-ROOT',
+      name: 'FRUVELLA প্রধান অ্যাডমিন',
+      phone,
+      role: 'admin',
+      admin_permissions: '*',
+    },
+  });
+});
+
+app.post('/api/admin/login', async (req, res) => {
+  const {
+    phone: rawPhone,
+    passcode,
+    firebaseIdToken,
+    firestoreAdminPrimary,
+    firestorePaymentChannels,
+  } = req.body || {};
+
+  const phone = normalizeBdPhone(String(rawPhone || ''));
+  if (!phone) {
+    return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার অ্যাডমিন মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+  }
+  if (!passcode) {
+    return res.status(400).json({ error: 'অ্যাডমিন পাসওয়ার্ড দিন।' });
+  }
+
+  let decodedFirebase: { uid: string; email?: string; email_verified?: boolean } | null = null;
+  if (firebaseIdToken) {
+    decodedFirebase = await verifyFirebaseIdToken(String(firebaseIdToken));
+  }
+
+  let status = isAdminConfigured();
+
+  // Rehydrate permanent Root Admin state from Cloud Firestore + Firebase Auth if SQLite was reset
+  if (!status.registrationLocked && decodedFirebase && firestoreAdminPrimary?.uid === decodedFirebase.uid) {
+    const emailPhone = parseAdminPhoneFromFirebaseEmail(decodedFirebase.email);
+    const fsPhone = normalizeBdPhone(String(firestoreAdminPrimary?.phone || ''));
+    if (
+      firestoreAdminPrimary?.role === 'admin' &&
+      (emailPhone === phone || fsPhone === phone)
+    ) {
+      db.transaction(() => {
+        setSetting('admin_phone', phone);
+        setSetting('admin_password_hash', hashPassword(String(passcode)));
+        setSetting('admin_firebase_uid', decodedFirebase!.uid);
+        setSetting('admin_claimed', 'true');
+        if (firestorePaymentChannels && typeof firestorePaymentChannels === 'object') {
+          if (typeof firestorePaymentChannels.bkash_enabled === 'boolean') {
+            setSetting('bkash_enabled', firestorePaymentChannels.bkash_enabled ? 'true' : 'false');
+          }
+          if (typeof firestorePaymentChannels.nagad_enabled === 'boolean') {
+            setSetting('nagad_enabled', firestorePaymentChannels.nagad_enabled ? 'true' : 'false');
+          }
+          if (
+            firestorePaymentChannels.bkash_selection_mode === 'primary' ||
+            firestorePaymentChannels.bkash_selection_mode === 'rotate'
+          ) {
+            setSetting('bkash_selection_mode', firestorePaymentChannels.bkash_selection_mode);
+          }
+          if (
+            firestorePaymentChannels.nagad_selection_mode === 'primary' ||
+            firestorePaymentChannels.nagad_selection_mode === 'rotate'
+          ) {
+            setSetting('nagad_selection_mode', firestorePaymentChannels.nagad_selection_mode);
+          }
+          if (Array.isArray(firestorePaymentChannels.bkash_entries)) {
+            saveChannelMerchantConfig('bkash', firestorePaymentChannels.bkash_entries);
+          }
+          if (Array.isArray(firestorePaymentChannels.nagad_entries)) {
+            saveChannelMerchantConfig('nagad', firestorePaymentChannels.nagad_entries);
+          }
+          bumpConfigVersion();
+        }
+      })();
+      status = isAdminConfigured();
+    }
+  }
+
+  if (!status.registrationLocked) {
+    return res.status(400).json({ error: 'প্রথমে একবার প্রধান অ্যাডমিন নিবন্ধন সম্পন্ন করুন।' });
+  }
+
+  // 1. Check authorized Sub-Admin account
+  const subAdmin = db
+    .prepare(`SELECT * FROM users WHERE phone = ? AND role = 'admin'`)
+    .get(phone) as any;
+  if (subAdmin) {
+    if (!verifyPassword(String(passcode), subAdmin.password_hash)) {
+      return res.status(401).json({ error: 'অ্যাডমিনের মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।' });
+    }
+    if (subAdmin.status === 'suspended') {
+      return res.status(403).json({ error: 'এই সাব-অ্যাডমিন অ্যাকাউন্টটি স্থগিত রয়েছে।' });
+    }
+    if (decodedFirebase?.uid && !subAdmin.firebase_uid) {
+      db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ? AND firebase_uid IS NULL`).run(
+        decodedFirebase.uid,
+        subAdmin.id
+      );
+      subAdmin.firebase_uid = decodedFirebase.uid;
+    }
+    const token = signSessionToken({
+      userId: subAdmin.id,
+      role: 'admin',
+      memberCode: subAdmin.member_code,
+    });
+    setSessionCookie(res, 'fruvella_admin_session', token);
+    return res.json({ ok: true, token, adminUser: sanitizeUser(subAdmin) });
+  }
+
+  // 2. Check Root Admin account (strict Phone + Password)
+  const configuredAdminPhone = getSetting('admin_phone', '').trim();
+  if (configuredAdminPhone) {
+    if (phone !== configuredAdminPhone || !verifyAdminPasscode(String(passcode))) {
+      return res.status(401).json({ error: 'অ্যাডমিনের মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।' });
+    }
+  } else {
+    if (!verifyAdminPasscode(String(passcode))) {
+      return res.status(401).json({ error: 'অ্যাডমিনের মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।' });
+    }
+    setSetting('admin_phone', phone);
+  }
+
+  if (decodedFirebase?.uid) {
+    const existingFbUid = getSetting('admin_firebase_uid', '').trim();
+    if (!existingFbUid) {
+      setSetting('admin_firebase_uid', decodedFirebase.uid);
+    }
+  }
+
+  const token = signSessionToken({ userId: 0, role: 'admin', memberCode: 'ADMIN-ROOT' });
+  setSessionCookie(res, 'fruvella_admin_session', token);
+  res.json({
+    ok: true,
+    token,
+    adminUser: {
+      id: 0,
+      firebase_uid: getSetting('admin_firebase_uid', '') || null,
+      member_code: 'ADMIN-ROOT',
+      name: 'FRUVELLA প্রধান অ্যাডমিন',
+      phone: getSetting('admin_phone', phone),
+      role: 'admin',
+      admin_permissions: '*',
+    },
+  });
+});
+
+// Admin password reset WITHOUT SMS OTP: via Verified Phone + Secret Recovery Code OR Authorized Second Admin approval
+app.post('/api/admin/reset-password', (req, res) => {
+  const { phone: rawPhone, recoverySecretCode, approverPhone, approverPasscode, targetPhone, newPasscode } = req.body || {};
+  if (!newPasscode || String(newPasscode).length < 6) {
+    return res.status(400).json({ error: 'কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।' });
+  }
+
+  const status = isAdminConfigured();
+  if (!status.registrationLocked) {
+    return res.status(400).json({ error: 'প্রথমে একবার প্রধান অ্যাডমিন নিবন্ধন সম্পন্ন করুন।' });
+  }
+
+  let authorized = false;
+  let actorName = 'FRUVELLA প্রধান অ্যাডমিন';
+  let actorId = 0;
+
+  if (recoverySecretCode) {
+    const configuredAdminPhone = getSetting('admin_phone', '').trim();
+    const cleanPhone = rawPhone ? normalizeBdPhone(String(rawPhone)) : null;
+    if (configuredAdminPhone && (!cleanPhone || cleanPhone !== configuredAdminPhone)) {
+      return res.status(403).json({
+        error: 'অ্যাডমিন মোবাইল নম্বর সঠিক নয়। অনুগ্রহ করে নিবন্ধিত মোবাইল নম্বর দিন।',
+      });
+    }
+    if (verifyAdminRecoveryCode(String(recoverySecretCode))) {
+      authorized = true;
+    }
+  } else if (approverPhone && approverPasscode) {
+    const cleanApproverPhone = normalizeBdPhone(String(approverPhone));
+    if (cleanApproverPhone) {
+      const approver = db
+        .prepare(`SELECT * FROM users WHERE phone = ? AND role = 'admin' AND status = 'active'`)
+        .get(cleanApproverPhone) as any;
+      if (approver && verifyPassword(String(approverPasscode), approver.password_hash)) {
+        authorized = true;
+        actorName = approver.name;
+        actorId = approver.id;
+      }
+    }
+  } else if (approverPasscode && !approverPhone && verifyAdminPasscode(String(approverPasscode))) {
+    authorized = true;
+  }
+
+  if (!authorized) {
+    return res.status(403).json({
+      error: 'গোপন রিকভারি কোড অথবা অনুমোদিত দ্বিতীয় অ্যাডমিনের যাচাই সঠিক নয়।',
+    });
+  }
+
+  if (targetPhone && String(targetPhone).trim()) {
+    const cleanTarget = normalizeBdPhone(String(targetPhone));
+    const sub = cleanTarget
+      ? (db.prepare(`SELECT id, member_code FROM users WHERE phone = ? AND role = 'admin'`).get(cleanTarget) as any)
+      : null;
+    if (!sub) {
+      return res.status(404).json({ error: 'উক্ত নম্বরে কোনো সাব-অ্যাডমিন পাওয়া যায়নি।' });
+    }
+    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(String(newPasscode)), sub.id);
+    logAdminAudit(actorId, actorName, 'SUB_ADMIN_PASSWORD_RESET', 'admin', sub.member_code, {});
+    return res.json({ ok: true, message: 'সাব-অ্যাডমিনের পাসওয়ার্ড সফলভাবে রিসেট করা হয়েছে।' });
+  }
+
+  setSetting('admin_password_hash', hashPassword(String(newPasscode)));
+  logAdminAudit(actorId, actorName, 'ADMIN_PASSWORD_RESET_VERIFIED', 'system', 'admin', {});
+  res.json({ ok: true, message: 'প্রধান অ্যাডমিন পাসওয়ার্ড সফলভাবে রিসেট করা হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।' });
+});
+
+app.post(
+  '/api/admin/security-settings',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('*'),
+  (req: AuthenticatedRequest, res) => {
+    const {
+      currentSecretOrPassword,
+      newPhone,
+      newPasscode,
+      newRecoverySecretCode,
+      password_reset_require_admin,
+      otp_require_admin_approval,
+      ai_referral_code_share_enabled,
+      agent_referral_code_share_enabled,
+    } = req.body || {};
+
+    const secretInput = String(currentSecretOrPassword || '').trim();
+    if (!secretInput) {
+      return res.status(400).json({
+        error: 'নিরাপত্তা সেটিংস পরিবর্তনের জন্য বর্তমান অ্যাডমিন পাসওয়ার্ড অথবা গোপন রিকভারি কোড দিন।',
+      });
+    }
+
+    const validAuth =
+      verifyAdminPasscode(secretInput) || verifyAdminRecoveryCode(secretInput);
+    if (!validAuth) {
+      return res.status(403).json({
+        error: 'বর্তমান গোপন পাসওয়ার্ড বা রিকভারি কোড সঠিক নয়।',
+      });
+    }
+
+    const updatedFields: string[] = [];
+
+    if (newPhone !== undefined && String(newPhone).trim()) {
+      const cleanPhone = normalizeBdPhone(String(newPhone));
+      if (!cleanPhone) {
+        return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+      }
+      const subCollision = db
+        .prepare(`SELECT id FROM users WHERE phone = ? AND role = 'admin'`)
+        .get(cleanPhone);
+      if (subCollision) {
+        return res.status(409).json({
+          error: 'এই নম্বরটি একটি সাব-অ্যাডমিন অ্যাকাউন্টে ব্যবহৃত হচ্ছে। অন্য নম্বর দিন।',
+        });
+      }
+      setSetting('admin_phone', cleanPhone);
+      updatedFields.push('admin_phone');
+    }
+
+    if (newPasscode !== undefined && String(newPasscode).trim()) {
+      if (String(newPasscode).trim().length < 6) {
+        return res.status(400).json({ error: 'নতুন অ্যাডমিন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      }
+      setSetting('admin_password_hash', hashPassword(String(newPasscode).trim()));
+      updatedFields.push('admin_password');
+    }
+
+    if (newRecoverySecretCode !== undefined && String(newRecoverySecretCode).trim()) {
+      if (String(newRecoverySecretCode).trim().length < 6) {
+        return res.status(400).json({ error: 'নতুন গোপন রিকভারি কোড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      }
+      setSetting('admin_recovery_code_hash', hashPassword(String(newRecoverySecretCode).trim()));
+      updatedFields.push('admin_recovery_code');
+    }
+
+    const securityToggles: Array<[string, unknown]> = [
+      ['password_reset_require_admin', password_reset_require_admin],
+      ['otp_require_admin_approval', otp_require_admin_approval],
+      ['ai_referral_code_share_enabled', ai_referral_code_share_enabled],
+      ['agent_referral_code_share_enabled', agent_referral_code_share_enabled],
+    ];
+    for (const [k, v] of securityToggles) {
+      if (v !== undefined) {
+        setSetting(k, v === true || v === 'true' ? 'true' : 'false');
+        updatedFields.push(k);
+      }
+    }
+
+    if (updatedFields.length === 0) {
+      return res.status(400).json({ error: 'পরিবর্তন করার জন্য অন্তত একটি তথ্য বা সেটিংস নির্বাচন করুন।' });
+    }
+
+    bumpConfigVersion();
+    logAdminAudit(
+      req.authUser!.id,
+      req.authUser!.name,
+      'ADMIN_SECURITY_SETTINGS_UPDATE',
+      'security',
+      'admin',
+      { updatedFields }
+    );
+    res.json({
+      ok: true,
+      message: 'গোপন পাসওয়ার্ড যাচাইসহ অ্যাডমিন নিরাপত্তা সেটিংস সফলভাবে আপডেট হয়েছে।',
+      updatedFields,
+      settings: sanitizeAdminSettings(getAllSettings()),
+    });
+  }
+);
+
+app.post('/api/admin/logout', (_req, res) => {
+  clearSessionCookie(res, 'fruvella_admin_session');
+  res.json({ ok: true });
+});
+
+app.post('/api/agent/login', (req, res) => {
+  const { phone: rawPhone, password } = req.body || {};
+  const phone = normalizeBdPhone(rawPhone);
+  if (!phone || !password) {
+    return res.status(400).json({ error: 'এজেন্টের মোবাইল নম্বর ও পাসওয়ার্ড দিন।' });
+  }
+  const user = db.prepare(`SELECT * FROM users WHERE phone = ? AND role = 'agent'`).get(phone) as any;
+  if (!user || !verifyPassword(String(password), user.password_hash)) {
+    return res.status(401).json({ error: 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।' });
+  }
+  if (user.status !== 'active') {
+    return res.status(403).json({ error: 'এই এজেন্ট অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় রয়েছে।' });
+  }
+  const token = signSessionToken({ userId: user.id, role: 'agent', memberCode: user.member_code });
+  setSessionCookie(res, 'fruvella_agent_session', token);
+  res.json({ ok: true, token, user: sanitizeUser(user) });
+});
+
+app.get('/api/agent/session', requireAuth, requireAgentOrAdmin, (req: AuthenticatedRequest, res) => {
+  if (req.authUser!.role === 'agent') {
+    const u = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id);
+    return res.json({ user: sanitizeUser(u) });
+  }
+  res.json({ user: req.authUser });
+});
+
+app.post('/api/agent/logout', (_req, res) => {
+  clearSessionCookie(res, 'fruvella_agent_session');
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// LIVE SUPPORT DESK (ADMIN & AGENT WITH ATOMIC SINGLE-AGENT ACCEPT LOCK)
+// ============================================================================
+
+app.get('/api/support-desk/tickets', requireAuth, requireAgentOrAdmin, (req: AuthenticatedRequest, res) => {
+  evaluateSupportWaitNotices();
+  const isAgent = req.authUser!.role === 'agent';
+  const rows = db
+    .prepare(
+      `SELECT t.*,
+              COALESCE(u.name, 'লগইন-পূর্ব গ্রাহক (অতিথি)') as member_name,
+              COALESCE(u.phone, t.guest_phone, 'অতিথি') as member_phone,
+              COALESCE(u.member_code, 'GUEST') as member_code,
+              ag.name as assigned_agent_name
+       FROM support_tickets t
+       LEFT JOIN users u ON t.user_id = u.id
+       LEFT JOIN users ag ON t.assigned_agent_id = ag.id
+       ${
+         isAgent
+           ? `WHERE (t.status = 'agent_requested' AND t.assigned_agent_id IS NULL) OR t.assigned_agent_id = ?`
+           : ''
+       }
+       ORDER BY
+         CASE WHEN t.status = 'agent_requested' THEN 0 WHEN t.status = 'agent_active' THEN 1 ELSE 2 END ASC,
+         CASE WHEN t.status = 'agent_requested' THEN COALESCE(t.agent_requested_at, t.created_at) END ASC,
+         t.updated_at DESC`
+    )
+    .all(...(isAgent ? [req.authUser!.id] : [])) as Array<any>;
+
+  const waitingOrderedIds = (
+    db
+      .prepare(
+        `SELECT id FROM support_tickets
+         WHERE status = 'agent_requested' AND ai_paused = 0
+         ORDER BY COALESCE(agent_requested_at, created_at) ASC, id ASC`
+      )
+      .all() as Array<{ id: number }>
+  ).map((x) => x.id);
+
+  const msgStmt = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`);
+  const tickets = rows.map((r) => {
+    const posIdx = waitingOrderedIds.indexOf(r.id);
+    return {
+      ...r,
+      queue_position: posIdx >= 0 ? posIdx + 1 : null,
+      messages: msgStmt.all(r.id),
+    };
+  });
+  const agentShareEnabled = getSetting('agent_referral_code_share_enabled', 'true') === 'true';
+  const agentReferralCodes = agentShareEnabled
+    ? getActiveAdminReferralCodes(false).map((c) => ({
+        id: c.id,
+        code: c.code,
+        label: c.label,
+        used_count: c.used_count,
+        max_uses: c.max_uses,
+        expires_at: c.expires_at,
+      }))
+    : [];
+  res.json({ tickets, agentReferralShareEnabled: agentShareEnabled, agentReferralCodes });
+});
+
+app.post(
+  '/api/support-desk/tickets/:id/accept',
+  requireAuth,
+  requireAgentOrAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const ticketId = Number(req.params.id);
+    const now = new Date().toISOString();
+    const actorId = req.authUser!.role === 'agent' ? req.authUser!.id : null;
+
+    // Atomic check-and-set so two agents CANNOT accept the same request!
+    const result = db
+      .prepare(
+        `UPDATE support_tickets
+         SET status = 'agent_active', ai_paused = 1,
+             assigned_agent_id = COALESCE(assigned_agent_id, ?),
+             accepted_at = COALESCE(accepted_at, ?),
+             updated_at = ?
+         WHERE id = ?
+           AND status IN ('ai_active', 'agent_requested')
+           AND (assigned_agent_id IS NULL OR assigned_agent_id = ?)`
+      )
+      .run(actorId, now, now, ticketId, actorId ?? -1);
+
+    if (result.changes === 0) {
+      const existing = db.prepare(`SELECT assigned_agent_id, status FROM support_tickets WHERE id = ?`).get(ticketId) as any;
+      if (!existing) return res.status(404).json({ error: 'টিকিট পাওয়া যায়নি।' });
+      return res.status(409).json({
+        error: 'এই অনুরোধটি ইতিমধ্যে অন্য একজন এজেন্ট গ্রহণ করেছেন। একই রিকোয়েস্ট একাধিক এজেন্ট গ্রহণ করতে পারবেন না।',
+      });
+    }
+
+    const ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticketId) as any;
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+       VALUES (?, 'system', ?, 'সিস্টেম', ?, ?)`
+    ).run(
+      ticketId,
+      req.authUser!.id,
+      `${req.authUser!.name} আপনার কথোপকথন গ্রহণ করেছেন। এআই উত্তর সাময়িকভাবে বন্ধ রয়েছে।`,
+      now
+    );
+
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'SUPPORT_ACCEPT', 'support_ticket', ticket.ticket_number, {
+      agentId: actorId,
+    });
+
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/support-desk/tickets/:id/reply',
+  requireAuth,
+  requireAgentOrAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const ticketId = Number(req.params.id);
+    const { content } = req.body || {};
+    if (!content || !String(content).trim()) {
+      return res.status(400).json({ error: 'বার্তা লিখুন।' });
+    }
+    const ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticketId) as any;
+    if (!ticket) return res.status(404).json({ error: 'টিকিট পাওয়া যায়নি।' });
+
+    if (
+      req.authUser!.role === 'agent' &&
+      ticket.assigned_agent_id &&
+      ticket.assigned_agent_id !== req.authUser!.id
+    ) {
+      return res.status(403).json({ error: 'এই কথোপকথনটি অন্য এজেন্টের অধীনে রয়েছে।' });
+    }
+
+    const now = new Date().toISOString();
+    if (ticket.ai_paused === 0) {
+      db.prepare(
+        `UPDATE support_tickets SET status = 'agent_active', ai_paused = 1, agent_replied = 1, unread_for_agent = 0, unread_for_member = unread_for_member + 1, assigned_agent_id = COALESCE(assigned_agent_id, ?), updated_at = ? WHERE id = ?`
+      ).run(req.authUser!.role === 'agent' ? req.authUser!.id : null, now, ticketId);
+    } else {
+      db.prepare(
+        `UPDATE support_tickets SET agent_replied = 1, unread_for_agent = 0, unread_for_member = unread_for_member + 1, updated_at = ? WHERE id = ?`
+      ).run(now, ticketId);
+    }
+
+    const safeContent = sanitizeSecretContent(String(content).trim());
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+       VALUES (?, 'agent', ?, ?, ?, ?)`
+    ).run(ticketId, req.authUser!.id, req.authUser!.name, safeContent, now);
+
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'AGENT_REPLY', 'support_ticket', ticket.ticket_number, {
+      preview: safeContent.slice(0, 60),
+    });
+
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/support-desk/tickets/:id/read',
+  requireAuth,
+  requireAgentOrAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const ticketId = Number(req.params.id);
+    db.prepare(`UPDATE support_tickets SET unread_for_agent = 0 WHERE id = ?`).run(ticketId);
+    res.json({ ok: true });
+  }
+);
+
+// Agent confirms/completes resolution -> AI immediately resumes! (§6 Step 8 & 9)
+app.post(
+  '/api/support-desk/tickets/:id/propose-resolution',
+  requireAuth,
+  requireAgentOrAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const ticketId = Number(req.params.id);
+    const ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticketId) as any;
+    if (!ticket) return res.status(404).json({ error: 'টিকিট পাওয়া যায়নি।' });
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE support_tickets
+       SET status = 'resolved', ai_paused = 0, unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(now, now, ticketId);
+
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+       VALUES (?, 'system', ?, 'সিস্টেম', ?, ?)`
+    ).run(
+      ticketId,
+      req.authUser!.id,
+      `${req.authUser!.name} সমাধান নিশ্চিত করেছেন। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।`,
+      now
+    );
+
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'AGENT_COMPLETE_RESOLUTION', 'support_ticket', ticket.ticket_number, {});
+    res.json({ ok: true });
+  }
+);
+
+// ============================================================================
+// ADMIN FULL CONTROL ROUTES
+// ============================================================================
+
+app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
+  evaluateOrderWindows();
+
+  const members = db
+    .prepare(`SELECT * FROM users WHERE role = 'member' ORDER BY id DESC`)
+    .all()
+    .map(sanitizeUser);
+  const agents = db
+    .prepare(`SELECT * FROM users WHERE role = 'agent' ORDER BY id DESC`)
+    .all()
+    .map(sanitizeUser);
+  const subAdmins = db
+    .prepare(`SELECT * FROM users WHERE role = 'admin' ORDER BY id DESC`)
+    .all()
+    .map(sanitizeUser);
+  const products = db.prepare(`SELECT * FROM products ORDER BY sort_order ASC, id ASC`).all();
+  const orders = db
+    .prepare(
+      `SELECT o.*, u.name as member_name, u.phone as member_phone, u.member_code
+       FROM orders o JOIN users u ON o.user_id = u.id ORDER BY o.id DESC LIMIT 200`
+    )
+    .all();
+  const topups = db
+    .prepare(
+      `SELECT t.*, u.name as member_name, u.phone as member_phone, u.member_code
+       FROM topup_requests t JOIN users u ON t.user_id = u.id ORDER BY t.id DESC LIMIT 200`
+    )
+    .all();
+  const withdrawals = db
+    .prepare(
+      `SELECT w.*, u.name as member_name, u.phone as member_phone, u.member_code
+       FROM withdraw_requests w JOIN users u ON w.user_id = u.id ORDER BY w.id DESC LIMIT 200`
+    )
+    .all();
+
+  // OTP logs keep code_hash/plaintext hidden; expose metadata + status
+  const otps = db
+    .prepare(
+      `SELECT o.id, o.user_id, o.phone, o.purpose, o.expires_at, o.used_at, o.failed_attempts, o.max_attempts,
+              o.issued_by_admin_id, o.revoked_at, o.admin_approval_status, o.created_at,
+              u.name as member_name, u.member_code
+       FROM otps o LEFT JOIN users u ON o.user_id = u.id
+       ORDER BY o.id DESC LIMIT 100`
+    )
+    .all();
+
+  const paymentChangeRequests = db
+    .prepare(
+      `SELECT p.*, u.name as member_name, u.phone as member_phone, u.member_code
+       FROM payment_change_requests p JOIN users u ON p.user_id = u.id ORDER BY p.id DESC LIMIT 100`
+    )
+    .all();
+
+  const passwordResetRequests = db
+    .prepare(
+      `SELECT r.*, u.member_code
+       FROM password_reset_requests r LEFT JOIN users u ON r.user_id = u.id ORDER BY r.id DESC LIMIT 100`
+    )
+    .all();
+
+  const supportTickets = db
+    .prepare(`SELECT id, status, unread_for_agent, agent_replied FROM support_tickets`)
+    .all() as Array<any>;
+
+  const loginBonusRow = db
+    .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE type = 'login_bonus' AND status = 'completed'`)
+    .get() as { total: number };
+  const dailyClaimsRow = db
+    .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE type = 'daily_payout' AND status = 'completed'`)
+    .get() as { total: number };
+
+  const notifications = db.prepare(`SELECT * FROM notifications ORDER BY id DESC LIMIT 50`).all();
+  const auditLogs = db.prepare(`SELECT * FROM admin_audit_logs ORDER BY id DESC LIMIT 150`).all();
+  const statusHistory = db
+    .prepare(
+      `SELECT h.*, u.name as member_name, u.member_code FROM account_status_history h JOIN users u ON h.user_id = u.id ORDER BY h.id DESC LIMIT 100`
+    )
+    .all();
+  const legacyMigrations = db.prepare(`SELECT * FROM legacy_migrations ORDER BY id DESC`).all();
+  const backups = db
+    .prepare(`SELECT id, backup_name, created_by, created_at FROM backups ORDER BY id DESC LIMIT 30`)
+    .all();
+
+  const allSettings = sanitizeAdminSettings(getAllSettings());
+  const stats = {
+    totalMembers: members.length,
+    activeMembers: members.filter((m: any) => m.status === 'active').length,
+    suspendedMembers: members.filter((m: any) => m.status === 'suspended').length,
+    totalOrders: orders.length,
+    pendingOrders: orders.filter(
+      (o: any) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
+    ).length,
+    completedOrders: orders.filter((o: any) => o.status === 'completed').length,
+    totalPayments: topups.length,
+    pendingPayments: topups.filter((t: any) => t.status === 'pending').length,
+    verifiedPayments: topups.filter((t: any) => t.status === 'approved').length,
+    totalTopupApproved: topups
+      .filter((t: any) => t.status === 'approved')
+      .reduce((acc: number, t: any) => acc + Number(t.amount), 0),
+    totalWithdrawApproved: withdrawals
+      .filter((w: any) => w.status === 'approved')
+      .reduce((acc: number, w: any) => acc + Number(w.amount), 0),
+    totalReferralBonus: members.reduce((acc: number, m: any) => acc + Number(m.referral_bonus_total), 0),
+    totalProductBonus: members.reduce((acc: number, m: any) => acc + Number(m.product_bonus_total), 0),
+    totalLoginBonus: Number(loginBonusRow?.total || 0),
+    totalDailyClaims: Number(dailyClaimsRow?.total || 0),
+    newSupportRequests: supportTickets.filter((s) => s.status === 'agent_requested').length,
+    pendingAgentChats: supportTickets.filter((s) => s.status === 'agent_active' || s.status === 'agent_requested').length,
+    unreadSupportCount: supportTickets.reduce((acc, s) => acc + Number(s.unread_for_agent || 0), 0),
+    lastDailyBackupDate: allSettings.last_daily_backup_date || '',
+    lastBackupStatus: allSettings.last_backup_status || 'ok',
+  };
+
+  const adminReferralCodes = db
+    .prepare(`SELECT * FROM admin_referral_codes ORDER BY id DESC`)
+    .all();
+
+  const referralHistory = db
+    .prepare(
+      `SELECT u.id, u.member_code, u.name, u.phone, u.referred_by_code, u.referred_by_admin,
+              u.referral_bonus_awarded, u.created_at,
+              ref.name as referrer_name, ref.member_code as referrer_member_code
+       FROM users u
+       LEFT JOIN users ref ON u.referred_by_user_id = ref.id
+       WHERE u.role = 'member'
+       ORDER BY u.id DESC LIMIT 300`
+    )
+    .all();
+
+  const multiTierPayouts = db
+    .prepare(
+      `SELECT t.id, t.tx_number, t.user_id, t.amount, t.reference_id, t.description_bn, t.created_at,
+              u.name as member_name, u.member_code, u.phone as member_phone
+       FROM transactions t
+       JOIN users u ON t.user_id = u.id
+       WHERE t.type = 'referral_bonus'
+       ORDER BY t.id DESC LIMIT 100`
+    )
+    .all();
+
+  res.json({
+    stats,
+    settings: allSettings,
+    members,
+    agents,
+    subAdmins,
+    products,
+    orders,
+    topups,
+    withdrawals,
+    otps,
+    paymentChangeRequests,
+    passwordResetRequests,
+    notifications,
+    auditLogs,
+    statusHistory,
+    legacyMigrations,
+    backups,
+    adminReferralCodes,
+    referralHistory,
+    multiTierPayouts,
+  });
+});
+
+// Member search + Admin-generated single-use Password Reset OTP (NEVER stored plaintext in DB/logs)
+app.get(
+  '/api/admin/members/search',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('otp_reset'),
+  (req, res) => {
+    const q = String(req.query.q || '').trim();
+    if (!q) {
+      const list = db
+        .prepare(`SELECT id, member_code, name, phone, status, wallet_balance, created_at FROM users WHERE role = 'member' ORDER BY id DESC LIMIT 30`)
+        .all();
+      return res.json({ members: list });
+    }
+    const like = `%${q}%`;
+    const list = db
+      .prepare(
+        `SELECT id, member_code, name, phone, status, wallet_balance, created_at
+         FROM users
+         WHERE role = 'member' AND (phone LIKE ? OR member_code LIKE ? OR name LIKE ?)
+         ORDER BY id DESC LIMIT 30`
+      )
+      .all(like, like, like);
+    return res.json({ members: list });
+  }
+);
+
+app.post(
+  '/api/admin/members/:id/reset-otp',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('otp_reset'),
+  (req: AuthenticatedRequest, res) => {
+    const userId = Number(req.params.id);
+    const expiryMinutes = Math.max(5, Math.min(30, Number(req.body?.expiryMinutes || 10)));
+    const member = db
+      .prepare(`SELECT id, member_code, name, phone FROM users WHERE id = ? AND role = 'member'`)
+      .get(userId) as any;
+    if (!member) {
+      return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const expiresAt = new Date(now.getTime() + expiryMinutes * 60 * 1000).toISOString();
+    const otpCode = String(crypto.randomInt(100000, 999999));
+
+    // Revoke any previous unused reset OTPs for this member
+    db.prepare(
+      `UPDATE otps SET revoked_at = ? WHERE user_id = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL`
+    ).run(nowIso, member.id);
+
+    const info = db
+      .prepare(
+        `INSERT INTO otps (user_id, phone, purpose, code_hash, expires_at, failed_attempts, max_attempts, issued_by_admin_id, admin_approval_status, approved_by, created_at)
+         VALUES (?, ?, 'admin_password_reset', ?, ?, 0, 5, ?, 'admin_issued', ?, ?)`
+      )
+      .run(
+        member.id,
+        member.phone,
+        hashOtp(otpCode),
+        expiresAt,
+        req.authUser!.id,
+        req.authUser!.id,
+        nowIso
+      );
+
+    // NEVER write the plaintext OTP into audit logs or notifications
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_RESET_OTP_ISSUED', 'user', member.member_code, {
+      otpId: info.lastInsertRowid,
+      expiryMinutes,
+    });
+    bumpConfigVersion();
+
+    return res.json({
+      ok: true,
+      otpId: info.lastInsertRowid,
+      otpCode,
+      expiresAt,
+      memberName: member.name,
+      memberPhone: member.phone,
+      memberCode: member.member_code,
+      message: `${member.name} (${member.phone})-এর জন্য একবারের OTP তৈরি হয়েছে (মেয়াদ ${expiryMinutes} মিনিট)। এটি একবারই দেখানো হচ্ছে—কপি করে সদস্যকে দিন।`,
+    });
+  }
+);
+
+app.post(
+  '/api/admin/otps/:id/revoke',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('otp_reset'),
+  (req: AuthenticatedRequest, res) => {
+    const otpId = Number(req.params.id);
+    const otpRow = db.prepare(`SELECT id, phone, used_at, revoked_at FROM otps WHERE id = ?`).get(otpId) as any;
+    if (!otpRow) return res.status(404).json({ error: 'OTP পাওয়া যায়নি।' });
+    if (otpRow.used_at || otpRow.revoked_at) {
+      return res.status(400).json({ error: 'এই OTP ইতিমধ্যে ব্যবহৃত অথবা বাতিল হয়েছে।' });
+    }
+    db.prepare(`UPDATE otps SET revoked_at = ? WHERE id = ?`).run(new Date().toISOString(), otpId);
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_RESET_OTP_REVOKED', 'otp', String(otpId), {
+      phone: otpRow.phone,
+    });
+    bumpConfigVersion();
+    res.json({ ok: true });
+  }
+);
+
+// Sub-Admin creation & RBAC management (Root Admin only)
+app.post(
+  '/api/admin/sub-admins',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('*'),
+  (req: AuthenticatedRequest, res) => {
+    const { name, phone: rawPhone, password, permissions } = req.body || {};
+    const phone = normalizeBdPhone(rawPhone);
+    if (!name || !phone || !password || String(password).length < 6) {
+      return res.status(400).json({ error: 'নাম, সঠিক ১১ সংখ্যার মোবাইল নম্বর এবং কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।' });
+    }
+    const existing = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(phone);
+    if (existing) {
+      return res.status(409).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।' });
+    }
+    const permArr = Array.isArray(permissions) && permissions.length > 0
+      ? permissions
+      : ['overview', 'otp_reset', 'members', 'topups', 'withdrawals', 'support'];
+    const now = new Date().toISOString();
+    const memberCode = `SADM-${crypto.randomInt(1000, 9999)}`;
+    const info = db
+      .prepare(
+        `INSERT INTO users (
+          member_code, name, phone, password_hash, role, status, referral_code, admin_permissions, created_at
+        ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, ?)`
+      )
+      .run(
+        memberCode,
+        String(name).trim(),
+        phone,
+        hashPassword(String(password)),
+        generateReferralCode(),
+        JSON.stringify(permArr),
+        now
+      );
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'SUB_ADMIN_CREATE', 'admin', memberCode, {
+      name,
+      phone,
+      permissions: permArr,
+    });
+    bumpConfigVersion();
+    res.json({ ok: true, id: info.lastInsertRowid, memberCode });
+  }
+);
+
+app.patch(
+  '/api/admin/sub-admins/:id',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('*'),
+  (req: AuthenticatedRequest, res) => {
+    const subId = Number(req.params.id);
+    const sub = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'admin'`).get(subId) as any;
+    if (!sub) return res.status(404).json({ error: 'সাব-অ্যাডমিন পাওয়া যায়নি।' });
+    const { status, permissions, newPassword } = req.body || {};
+    const nextStatus = status && ['active', 'suspended'].includes(status) ? status : sub.status;
+    const nextPerms = Array.isArray(permissions) ? JSON.stringify(permissions) : sub.admin_permissions;
+    db.prepare(`UPDATE users SET status = ?, admin_permissions = ? WHERE id = ?`).run(nextStatus, nextPerms, subId);
+    if (newPassword && String(newPassword).length >= 6) {
+      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(String(newPassword)), subId);
+    }
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'SUB_ADMIN_UPDATE', 'admin', sub.member_code, {
+      status: nextStatus,
+    });
+    bumpConfigVersion();
+    res.json({ ok: true });
+  }
+);
+
+app.delete(
+  '/api/admin/sub-admins/:id',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('*'),
+  (req: AuthenticatedRequest, res) => {
+    const subId = Number(req.params.id);
+    if (!Number.isFinite(subId) || subId <= 0) {
+      return res.status(400).json({ error: 'প্রধান অ্যাডমিন অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
+    }
+    const sub = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'admin'`).get(subId) as any;
+    if (!sub) return res.status(404).json({ error: 'সাব-অ্যাডমিন পাওয়া যায়নি।' });
+
+    try {
+      db.prepare(`UPDATE support_tickets SET assigned_agent_id = NULL WHERE assigned_agent_id = ?`).run(subId);
+      db.prepare(`DELETE FROM users WHERE id = ? AND role = 'admin'`).run(subId);
+    } catch {
+      db.prepare(
+        `UPDATE users SET role = 'member', status = 'suspended', admin_permissions = NULL, suspension_reason = 'অননুমোদিত অ্যাডমিন অ্যাক্সেস বাতিল' WHERE id = ?`
+      ).run(subId);
+    }
+
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'SUB_ADMIN_REVOKED_DELETED', 'admin', sub.member_code, {
+      phone: sub.phone,
+      name: sub.name,
+    });
+    bumpConfigVersion();
+    res.json({ ok: true });
+  }
+);
+
+app.patch('/api/admin/members/:id', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const userId = Number(req.params.id);
+  const { name, phone: rawPhone, wallet_balance, topup_wallet_balance } = req.body || {};
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as any;
+  if (!user) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+
+  const phone = rawPhone ? normalizeBdPhone(rawPhone) : user.phone;
+  if (!phone) return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।' });
+
+  const newWallet =
+    wallet_balance !== undefined && Number.isFinite(Number(wallet_balance)) && Number(wallet_balance) >= 0
+      ? Number(wallet_balance)
+      : Number(user.wallet_balance);
+  const newTopup =
+    topup_wallet_balance !== undefined &&
+    Number.isFinite(Number(topup_wallet_balance)) &&
+    Number(topup_wallet_balance) >= 0
+      ? Number(topup_wallet_balance)
+      : Number(user.topup_wallet_balance);
+
+  db.prepare(
+    `UPDATE users SET name = ?, phone = ?, wallet_balance = ?, topup_wallet_balance = ? WHERE id = ?`
+  ).run(name ? String(name).trim() : user.name, phone, newWallet, newTopup, userId);
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'MEMBER_INFO_EDIT', 'user', user.member_code, {
+    name,
+    phone,
+    wallet_balance: newWallet,
+    topup_wallet_balance: newTopup,
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/members/:id/details', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const userId = Number(req.params.id);
+  const member = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(userId) as any;
+  if (!member) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+
+  const paymentAccounts = db.prepare(`SELECT * FROM payment_accounts WHERE user_id = ? ORDER BY id DESC`).all(userId);
+  const orders = db.prepare(`SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 100`).all(userId);
+  const topups = db.prepare(`SELECT * FROM topup_requests WHERE user_id = ? ORDER BY id DESC LIMIT 100`).all(userId);
+  const withdrawals = db.prepare(`SELECT * FROM withdraw_requests WHERE user_id = ? ORDER BY id DESC LIMIT 100`).all(userId);
+  const transactions = db.prepare(`SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 100`).all(userId);
+  const referrals = db
+    .prepare(`SELECT id, member_code, name, phone, status, created_at FROM users WHERE referred_by_user_id = ? ORDER BY id DESC`)
+    .all(userId);
+
+  res.json({
+    member: sanitizeUser(member),
+    paymentAccounts,
+    orders,
+    topups,
+    withdrawals,
+    transactions,
+    referrals,
+  });
+});
+
+app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const userId = Number(req.params.id);
+  const { amount, walletType = 'wallet_balance', note } = req.body || {};
+  const creditAmt = Number(amount);
+  if (!Number.isFinite(creditAmt) || creditAmt === 0) {
+    return res.status(400).json({ error: 'সঠিক টাকার পরিমাণ লিখুন।' });
+  }
+  if (!['wallet_balance', 'topup_wallet_balance'].includes(walletType)) {
+    return res.status(400).json({ error: 'সঠিক ওয়ালেট নির্বাচন করুন।' });
+  }
+
+  const user = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(userId) as any;
+  if (!user) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+
+  const currentVal = Number(user[walletType] || 0);
+  const nextVal = Math.max(0, Math.round((currentVal + creditAmt) * 100) / 100);
+  const now = new Date().toISOString();
+  const cleanNote = String(note || '').trim() || (creditAmt > 0 ? 'অ্যাডমিন কর্তৃক সরাসরি টাকা যোগ' : 'অ্যাডমিন কর্তৃক ব্যালেন্স সমন্বয়');
+
+  const trx = db.transaction(() => {
+    db.prepare(`UPDATE users SET ${walletType} = ? WHERE id = ?`).run(nextVal, userId);
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'admin_adjustment', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      generateUniqueCode('ADM'),
+      userId,
+      creditAmt,
+      nextVal,
+      req.authUser!.member_code || 'ADMIN',
+      `${cleanNote} (${walletType === 'topup_wallet_balance' ? 'টপ-আপ ওয়ালেট' : 'মূল ওয়ালেট'})`,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+    ).run(
+      userId,
+      creditAmt > 0 ? 'অ্যাকাউন্টে টাকা যুক্ত হয়েছে' : 'ব্যালেন্স সমন্বয় হয়েছে',
+      `অ্যাডমিন আপনার ${walletType === 'topup_wallet_balance' ? 'টপ-আপ ওয়ালেটে' : 'মূল ওয়ালেটে'} ৳${Math.abs(creditAmt)} ${creditAmt > 0 ? 'যোগ' : 'সমন্বয়'} করেছেন। (${cleanNote})`,
+      now
+    );
+  });
+
+  trx();
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'MEMBER_DIRECT_CREDIT', 'user', user.member_code, {
+    walletType,
+    amount: creditAmt,
+    balanceAfter: nextVal,
+    note: cleanNote,
+  });
+
+  res.json({ ok: true, balanceAfter: nextVal });
+});
+
+app.post('/api/admin/members/:id/status', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const userId = Number(req.params.id);
+  const { status, reason } = req.body || {};
+  if (!['active', 'suspended'].includes(status)) {
+    return res.status(400).json({ error: 'সঠিক স্ট্যাটাস নির্বাচন করুন।' });
+  }
+  if (!reason || String(reason).trim().length < 3) {
+    return res.status(400).json({ error: 'স্ট্যাটাস পরিবর্তনের সুনির্দিষ্ট কারণ উল্লেখ করা বাধ্যতামূলক।' });
+  }
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as any;
+  if (!user) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE users SET status = ?, suspension_reason = ? WHERE id = ?`).run(
+    status,
+    status === 'suspended' ? String(reason).trim() : null,
+    userId
+  );
+  db.prepare(
+    `INSERT INTO account_status_history (user_id, previous_status, new_status, reason, changed_by_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(userId, user.status, status, String(reason).trim(), req.authUser!.id, now);
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'MEMBER_STATUS_CHANGE', 'user', user.member_code, {
+    from: user.status,
+    to: status,
+    reason: String(reason).trim(),
+  });
+
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/members/:id/unlock-login', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const userId = Number(req.params.id);
+  const user = db.prepare(`SELECT member_code FROM users WHERE id = ?`).get(userId) as any;
+  if (!user) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+
+  db.prepare(
+    `UPDATE users SET status = 'active', suspension_reason = NULL, failed_login_attempts = 0, login_cooldown_until = NULL WHERE id = ?`
+  ).run(userId);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'UNLOCK_RECOVER_ACCOUNT', 'user', user.member_code, {});
+  res.json({ ok: true });
+});
+
+// Legacy temporary-password reset requests disabled; Admin issues one-time OTPs directly instead.
+app.post('/api/admin/password-resets/:id/decide', requireAuth, requireAdmin, (_req, res) => {
+  return res.status(410).json({
+    error: 'অস্থায়ী পাসওয়ার্ড পদ্ধতি বন্ধ রয়েছে। অনুগ্রহ করে সদস্যের জন্য একবারের OTP তৈরি করুন।',
+  });
+});
+
+// Admin Approve/Reject Payment Account Change Requests (§7)
+app.post('/api/admin/payment-changes/:id/decide', requireAuth, requireAdmin, requireAdminPermission('payments'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const { decision, adminNote } = req.body || {};
+  if (!['approved', 'rejected'].includes(decision)) {
+    return res.status(400).json({ error: 'সঠিক সিদ্ধান্ত দিন।' });
+  }
+  const row = db.prepare(`SELECT * FROM payment_change_requests WHERE id = ?`).get(id) as any;
+  if (!row || row.status !== 'pending_admin') {
+    return res.status(400).json({ error: 'আবেদন পাওয়া যায়নি বা ইতিমধ্যে নিষ্পন্ন।' });
+  }
+  const now = new Date().toISOString();
+  if (decision === 'approved') {
+    const existing = db
+      .prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`)
+      .get(row.user_id, row.method) as { id: number } | undefined;
+
+    if (existing) {
+      db.prepare(
+        `UPDATE payment_accounts
+         SET account_holder = ?, account_number = ?, bank_name = ?, branch_name = ?, routing_number = ?, is_primary = 1, verified_via_otp_id = ?, approval_status = 'approved', updated_at = ?
+         WHERE id = ?`
+      ).run(
+        row.account_holder,
+        row.account_number,
+        row.bank_name,
+        row.branch_name,
+        row.routing_number,
+        row.otp_id,
+        now,
+        existing.id
+      );
+    } else {
+      db.prepare(`UPDATE payment_accounts SET is_primary = 0 WHERE user_id = ?`).run(row.user_id);
+      db.prepare(
+        `INSERT INTO payment_accounts (
+          user_id, method, account_holder, account_number, bank_name, branch_name, routing_number,
+          is_primary, verified_via_otp_id, approval_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'approved', ?, ?)`
+      ).run(
+        row.user_id,
+        row.method,
+        row.account_holder,
+        row.account_number,
+        row.bank_name,
+        row.branch_name,
+        row.routing_number,
+        row.otp_id,
+        now,
+        now
+      );
+    }
+  }
+
+  db.prepare(
+    `UPDATE payment_change_requests SET status = ?, admin_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?`
+  ).run(decision, adminNote || null, req.authUser!.id, now, id);
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANGE_DECIDE', 'payment_change', row.request_number, {
+    decision,
+  });
+  res.json({ ok: true });
+});
+
+// Products CRUD + Delete
+app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
+  const {
+    name_bn,
+    name_en,
+    origin_country,
+    category,
+    description_bn,
+    weight_label,
+    price,
+    daily_return,
+    total_return,
+    cycle_days,
+    max_per_user,
+    invite_bonus,
+    upload_bonus,
+    logo_badge,
+    image_key,
+    stock_qty,
+    availability_status,
+    custom_image_url,
+  } = req.body || {};
+
+  if (!name_bn || !name_en || !origin_country || price === undefined) {
+    return res.status(400).json({ error: 'বাংলা নাম, ইংরেজি নাম, উৎপত্তির দেশ ও মূল্য আবশ্যক।' });
+  }
+  const numericPrice = Number(price);
+  if (!Number.isFinite(numericPrice) || numericPrice < 1080 || numericPrice > 145867) {
+    return res.status(400).json({
+      error: 'পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৪৫,৮৬৭-এর মধ্যে হতে হবে।',
+    });
+  }
+
+  const now = new Date().toISOString();
+  const slug =
+    String(name_en)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') +
+    '-' +
+    Date.now().toString().slice(-4);
+
+  const qtyNum = Number(stock_qty ?? 20);
+  const avail = qtyNum <= 0 ? 'out_of_stock' : availability_status || 'available';
+  const daysNum = Math.max(1, Number(cycle_days || 1));
+  const dailyNum = Number(daily_return || numericPrice);
+  const totalNum =
+    total_return !== undefined && total_return !== '' && Number(total_return) > 0
+      ? Number(total_return)
+      : Math.round(dailyNum * daysNum * 100) / 100;
+  const maxUserNum = Math.max(1, Number(max_per_user || 5));
+  const invBonusNum = Math.max(0, Number(invite_bonus ?? getSetting('referral_bonus_amount', '120')));
+  const upBonusNum = Math.max(0, Number(upload_bonus ?? getSetting('product_bonus_amount', '80')));
+
+  const info = db
+    .prepare(
+      `INSERT INTO products (
+        slug, name_bn, name_en, origin_country, category, description_bn, weight_label,
+        price, daily_return, total_return, cycle_days, max_per_user, invite_bonus, upload_bonus,
+        logo_badge, stock_qty, availability_status, image_key,
+        custom_image_url, is_active, sort_order, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 99, ?, ?)`
+    )
+    .run(
+      slug,
+      String(name_bn).trim(),
+      String(name_en).trim(),
+      String(origin_country).trim(),
+      String(category || 'বিদেশি ফল').trim(),
+      String(description_bn || '').trim(),
+      String(weight_label || '১ প্যাক').trim(),
+      numericPrice,
+      dailyNum,
+      totalNum,
+      daysNum,
+      maxUserNum,
+      invBonusNum,
+      upBonusNum,
+      logo_badge ? String(logo_badge).trim() : String(name_bn).trim(),
+      qtyNum,
+      avail,
+      image_key ? String(image_key).trim() : 'custom_fruit',
+      custom_image_url ? String(custom_image_url).trim() : null,
+      now,
+      now
+    );
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_CREATE', 'product', String(info.lastInsertRowid), {
+    name_bn,
+    price: numericPrice,
+    cycle_days: daysNum,
+    total_return: totalNum,
+    max_per_user: maxUserNum,
+    invite_bonus: invBonusNum,
+    upload_bonus: upBonusNum,
+  });
+
+  res.json({ ok: true, id: info.lastInsertRowid });
+});
+
+app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const prod = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
+  if (!prod) return res.status(404).json({ error: 'পণ্য পাওয়া যায়নি।' });
+
+  const b = req.body || {};
+  if (b.price !== undefined) {
+    const nextPrice = Number(b.price);
+    if (!Number.isFinite(nextPrice) || nextPrice < 1080 || nextPrice > 145867) {
+      return res.status(400).json({
+        error: 'পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৪৫,৮৬৭-এর মধ্যে হতে হবে।',
+      });
+    }
+  }
+  const now = new Date().toISOString();
+  const nextStock = b.stock_qty !== undefined ? Number(b.stock_qty) : prod.stock_qty;
+  const nextAvail =
+    nextStock <= 0
+      ? 'out_of_stock'
+      : b.availability_status || (prod.availability_status === 'out_of_stock' ? 'available' : prod.availability_status);
+
+  const nextDays = b.cycle_days !== undefined ? Math.max(1, Number(b.cycle_days)) : Number(prod.cycle_days || 1);
+  const nextDaily = b.daily_return !== undefined ? Number(b.daily_return) : Number(prod.daily_return);
+  const nextTotal =
+    b.total_return !== undefined && b.total_return !== '' && Number(b.total_return) > 0
+      ? Number(b.total_return)
+      : b.daily_return !== undefined || b.cycle_days !== undefined
+      ? Math.round(nextDaily * nextDays * 100) / 100
+      : Number(prod.total_return || nextDaily * nextDays);
+
+  db.prepare(
+    `UPDATE products SET
+      name_bn = ?, name_en = ?, origin_country = ?, category = ?, description_bn = ?,
+      weight_label = ?, price = ?, daily_return = ?, total_return = ?, cycle_days = ?,
+      max_per_user = ?, invite_bonus = ?, upload_bonus = ?, logo_badge = ?, image_key = ?,
+      stock_qty = ?, availability_status = ?, custom_image_url = ?, is_active = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    b.name_bn ?? prod.name_bn,
+    b.name_en ?? prod.name_en,
+    b.origin_country ?? prod.origin_country,
+    b.category ?? prod.category,
+    b.description_bn ?? prod.description_bn,
+    b.weight_label ?? prod.weight_label,
+    b.price !== undefined ? Number(b.price) : prod.price,
+    nextDaily,
+    nextTotal,
+    nextDays,
+    b.max_per_user !== undefined ? Math.max(1, Number(b.max_per_user)) : Number(prod.max_per_user || 5),
+    b.invite_bonus !== undefined ? Math.max(0, Number(b.invite_bonus)) : Number(prod.invite_bonus || 0),
+    b.upload_bonus !== undefined ? Math.max(0, Number(b.upload_bonus)) : Number(prod.upload_bonus || 0),
+    b.logo_badge !== undefined ? String(b.logo_badge) : prod.logo_badge,
+    b.image_key !== undefined ? String(b.image_key) : prod.image_key,
+    nextStock,
+    nextAvail,
+    b.custom_image_url !== undefined ? b.custom_image_url : prod.custom_image_url,
+    b.is_active !== undefined ? (b.is_active ? 1 : 0) : prod.is_active,
+    now,
+    id
+  );
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_UPDATE', 'product', String(id), b);
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const prod = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
+  if (!prod) return res.status(404).json({ error: 'পণ্য পাওয়া যায়নি।' });
+
+  const orderCount = (
+    db.prepare(`SELECT COUNT(*) as c FROM orders WHERE product_id = ?`).get(id) as { c: number }
+  ).c;
+
+  if (orderCount > 0) {
+    // Preserve historical orders safely by disabling instead of hard deleting!
+    db.prepare(`UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?`).run(
+      new Date().toISOString(),
+      id
+    );
+  } else {
+    db.prepare(`DELETE FROM products WHERE id = ?`).run(id);
+  }
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_REMOVE', 'product', String(id), {
+    preservedHistoricalOrders: orderCount > 0,
+  });
+  res.json({ ok: true });
+});
+
+// Top-up & Withdraw Verification
+app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdminPermission('payments'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const { decision, adminNote } = req.body || {};
+  if (!['approved', 'rejected'].includes(decision)) {
+    return res.status(400).json({ error: 'সঠিক সিদ্ধান্ত দিন।' });
+  }
+  const topup = db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(id) as any;
+  if (!topup || topup.status !== 'pending') {
+    return res.status(400).json({ error: 'টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে বা পাওয়া যায়নি।' });
+  }
+
+  const now = new Date().toISOString();
+  const trx = db.transaction(() => {
+    db.prepare(
+      `UPDATE topup_requests SET status = ?, admin_note = ?, verified_at = ? WHERE id = ?`
+    ).run(decision, adminNote || null, now, id);
+
+    if (decision === 'approved') {
+      const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(topup.user_id) as any;
+      const newTopupBal =
+        Math.round((Number(user.topup_wallet_balance) + Number(topup.amount)) * 100) / 100;
+      db.prepare(`UPDATE users SET topup_wallet_balance = ? WHERE id = ?`).run(newTopupBal, user.id);
+
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'topup', ?, ?, 'approved', ?, ?, ?)`
+      ).run(
+        generateUniqueCode('TOP'),
+        user.id,
+        topup.amount,
+        newTopupBal,
+        topup.request_number,
+        `টপ-আপ অনুমোদিত (${topup.channel.toUpperCase()} TrxID: ${topup.trx_id})`,
+        now
+      );
+
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+      ).run(
+        user.id,
+        'টপ-আপ অনুমোদিত হয়েছে',
+        `আপনার ৳${topup.amount} টপ-আপ (TrxID: ${topup.trx_id}) সফলভাবে অনুমোদিত ও ব্যালেন্সে যুক্ত হয়েছে।`,
+        now
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+      ).run(
+        topup.user_id,
+        'টপ-আপ বাতিল হয়েছে',
+        `আপনার ৳${topup.amount} টপ-আপ অনুরোধটি বাতিল হয়েছে। কারণ: ${adminNote || 'তথ্য অসামঞ্জস্যপূর্ণ'}`,
+        now
+      );
+    }
+  });
+
+  trx();
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'TOPUP_VERIFY', 'topup', topup.request_number, {
+    decision,
+    adminNote,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, requireAdminPermission('payments'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const { decision, adminNote } = req.body || {};
+  if (!['approved', 'rejected'].includes(decision)) {
+    return res.status(400).json({ error: 'সঠিক সিদ্ধান্ত দিন।' });
+  }
+  const w = db.prepare(`SELECT * FROM withdraw_requests WHERE id = ?`).get(id) as any;
+  if (!w || w.status !== 'pending') {
+    return res.status(400).json({ error: 'প্রত্যাহার অনুরোধটি পাওয়া যায়নি বা নিষ্পন্ন হয়ে গেছে।' });
+  }
+
+  const now = new Date().toISOString();
+  const trx = db.transaction(() => {
+    db.prepare(
+      `UPDATE withdraw_requests SET status = ?, admin_note = ?, processed_at = ? WHERE id = ?`
+    ).run(decision, adminNote || null, now, id);
+
+    db.prepare(`UPDATE transactions SET status = ? WHERE reference_id = ? AND type = 'withdraw'`).run(
+      decision === 'approved' ? 'completed' : 'rejected',
+      w.request_number
+    );
+
+    if (decision === 'rejected') {
+      const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(w.user_id) as any;
+      const refundedBal = Math.round((Number(user.wallet_balance) + Number(w.amount)) * 100) / 100;
+      db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(refundedBal, user.id);
+
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'withdraw_refund', ?, ?, 'completed', ?, ?, ?)`
+      ).run(
+        generateUniqueCode('RFD'),
+        user.id,
+        w.amount,
+        refundedBal,
+        w.request_number,
+        `প্রত্যাহার ফেরত (${w.request_number})`,
+        now
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+    ).run(
+      w.user_id,
+      decision === 'approved' ? 'প্রত্যাহার অনুমোদিত' : 'প্রত্যাহার ফেরত হয়েছে',
+      decision === 'approved'
+        ? `আপনার ৳${w.net_amount} প্রত্যাহার অনুরোধটি অনুমোদিত ও প্রেরিত হয়েছে।`
+        : `আপনার ৳${w.amount} প্রত্যাহার অনুরোধ বাতিল হওয়ায় অর্থ ওয়ালেটে ফেরত এসেছে।`,
+      now
+    );
+  });
+
+  trx();
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'WITHDRAW_VERIFY', 'withdraw', w.request_number, {
+    decision,
+    adminNote,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/orders/:id/cancel-refund', requireAuth, requireAdmin, requireAdminPermission('orders'), (req: AuthenticatedRequest, res) => {
+  const ordId = Number(req.params.id);
+  const { reason } = req.body || {};
+  const ord = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId) as any;
+  if (!ord || ['cancelled', 'refunded'].includes(ord.status)) {
+    return res.status(400).json({ error: 'অর্ডারটি বাতিল/ফেরতযোগ্য নয়।' });
+  }
+
+  const now = new Date().toISOString();
+  const trx = db.transaction(() => {
+    const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ord.user_id) as any;
+    const bonusToAdjust = Number(ord.product_bonus_amount || 0);
+    const refundAmount = Number(ord.total_amount);
+
+    const newWallet = Math.max(
+      0,
+      Math.round((Number(user.wallet_balance) + refundAmount - bonusToAdjust) * 100) / 100
+    );
+    const newPending = Math.max(
+      0,
+      Math.round((Number(user.pending_amount) - Number(ord.daily_payout_amount)) * 100) / 100
+    );
+    const newProdBonusTotal = Math.max(
+      0,
+      Math.round((Number(user.product_bonus_total) - bonusToAdjust) * 100) / 100
+    );
+
+    db.prepare(
+      `UPDATE users SET wallet_balance = ?, pending_amount = ?, product_bonus_total = ? WHERE id = ?`
+    ).run(newWallet, newPending, newProdBonusTotal, user.id);
+
+    db.prepare(`UPDATE orders SET status = 'refunded', notes = ? WHERE id = ?`).run(
+      reason || 'অ্যাডমিন কর্তৃক বাতিল ও সমন্বয়',
+      ord.id
+    );
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'bonus_adjustment', ?, ?, 'adjusted', ?, ?, ?)`
+    ).run(
+      generateUniqueCode('ADJ'),
+      user.id,
+      refundAmount - bonusToAdjust,
+      newWallet,
+      ord.order_number,
+      `অর্ডার #${ord.order_number} ফেরত ও পণ্য বোনাস (৳${bonusToAdjust}) সমন্বয়`,
+      now
+    );
+  });
+
+  trx();
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_REFUND_ADJUST', 'order', ord.order_number, {
+    reason,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/orders/:id/advance-window', requireAuth, requireAdmin, requireAdminPermission('orders'), (req: AuthenticatedRequest, res) => {
+  const ordId = Number(req.params.id);
+  const ord = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId) as any;
+  if (!ord || ord.status !== 'waiting_24h') {
+    return res.status(400).json({ error: 'শুধুমাত্র প্রথম ২৪ ঘণ্টার অপেক্ষমাণ অর্ডার এগিয়ে নেওয়া যায়।' });
+  }
+  const pastIso = new Date(Date.now() - 1000).toISOString();
+  const secondEndsIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+  db.prepare(`UPDATE orders SET first_24h_ends_at = ?, second_24h_ends_at = ? WHERE id = ?`).run(
+    pastIso,
+    secondEndsIso,
+    ordId
+  );
+  evaluateOrderWindows(ord.user_id);
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_WINDOW_ADVANCE', 'order', ord.order_number, {});
+  res.json({ ok: true });
+});
+
+app.patch('/api/admin/orders/:id', requireAuth, requireAdmin, requireAdminPermission('orders'), (req: AuthenticatedRequest, res) => {
+  const ordId = Number(req.params.id);
+  const ord = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId) as any;
+  if (!ord) {
+    return res.status(404).json({ error: 'অর্ডারটি পাওয়া যায়নি।' });
+  }
+  const { status, daily_payout_amount, total_days, notes } = req.body || {};
+  const allowedStatuses = ['waiting_24h', 'claim_window_open', 'paused', 'completed', 'cancelled'];
+  if (status !== undefined && !allowedStatuses.includes(String(status))) {
+    return res.status(400).json({ error: 'সঠিক অর্ডার অবস্থা নির্বাচন করুন।' });
+  }
+
+  const nextStatus = status !== undefined ? String(status) : ord.status;
+  const nextDaily =
+    daily_payout_amount !== undefined && Number.isFinite(Number(daily_payout_amount)) && Number(daily_payout_amount) >= 0
+      ? Number(daily_payout_amount)
+      : Number(ord.daily_payout_amount);
+  const nextDays =
+    total_days !== undefined && Number.isFinite(Number(total_days)) && Number(total_days) >= 1
+      ? Math.floor(Number(total_days))
+      : Number(ord.total_days);
+  const nextNotes = notes !== undefined ? String(notes).trim() : ord.notes;
+
+  db.prepare(
+    `UPDATE orders SET status = ?, daily_payout_amount = ?, total_days = ?, notes = ? WHERE id = ?`
+  ).run(nextStatus, nextDaily, nextDays, nextNotes, ordId);
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_ADMIN_EDIT', 'order', ord.order_number, {
+    status: nextStatus,
+    daily_payout_amount: nextDaily,
+    total_days: nextDays,
+    notes: nextNotes,
+  });
+  res.json({ ok: true, order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId) });
+});
+
+app.post(
+  '/api/admin/payment-channels',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('settings'),
+  (req: AuthenticatedRequest, res) => {
+    const { channel, action, id, number, label, enabled, isPrimary, mode, entries } = req.body || {};
+    if (!['bkash', 'nagad'].includes(channel)) {
+      return res.status(400).json({ error: 'শুধুমাত্র bKash অথবা Nagad চ্যানেল নির্বাচন করুন।' });
+    }
+    const ch = channel as 'bkash' | 'nagad';
+    const current = getChannelMerchantConfig(ch);
+
+    if (action === 'toggle_channel') {
+      const nextVal = enabled ? 'true' : 'false';
+      setSetting(`${ch}_enabled`, nextVal);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANNEL_TOGGLE', 'payment_channel', ch, {
+        enabled: Boolean(enabled),
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'set_mode') {
+      const nextMode = mode === 'primary' ? 'primary' : 'rotate';
+      setSetting(`${ch}_selection_mode`, nextMode);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANNEL_MODE', 'payment_channel', ch, {
+        mode: nextMode,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'add_number') {
+      const cleanNum = normalizeMerchantWalletNumber(number);
+      if (!cleanNum) {
+        return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার মোবাইল বা বৈধ মার্চেন্ট নম্বর দিন।' });
+      }
+      if (current.some((e) => e.number === cleanNum)) {
+        return res.status(409).json({ error: 'এই নম্বরটি ইতিমধ্যে তালিকায় রয়েছে।' });
+      }
+      const nextEntry: MerchantEntry = {
+        id: `${ch}-${crypto.randomBytes(4).toString('hex')}`,
+        number: cleanNum,
+        label: String(label || '').trim(),
+        enabled: enabled !== false,
+        isPrimary: Boolean(isPrimary) || current.length === 0,
+      };
+      const updated: MerchantEntry[] = nextEntry.isPrimary
+        ? [...current.map((e) => ({ ...e, isPrimary: false })), nextEntry]
+        : [...current, nextEntry];
+      saveChannelMerchantConfig(ch, updated);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_ADD', 'payment_channel', ch, {
+        number: cleanNum,
+        label: nextEntry.label,
+        enabled: nextEntry.enabled,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'edit_number') {
+      const idx = current.findIndex((e) => e.id === String(id || ''));
+      if (idx === -1) {
+        return res.status(404).json({ error: 'নম্বরটি খুঁজে পাওয়া যায়নি।' });
+      }
+      const nextNum = number !== undefined ? normalizeMerchantWalletNumber(number) : current[idx].number;
+      if (!nextNum) {
+        return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার মোবাইল বা বৈধ মার্চেন্ট নম্বর দিন।' });
+      }
+      if (current.some((e, i) => i !== idx && e.number === nextNum)) {
+        return res.status(409).json({ error: 'এই নম্বরটি ইতিমধ্যে অন্য এন্ট্রিতে রয়েছে।' });
+      }
+      const makePrimary = isPrimary !== undefined ? Boolean(isPrimary) : Boolean(current[idx].isPrimary);
+      const updated = current.map((e, i) => {
+        if (i === idx) {
+          return {
+            ...e,
+            number: nextNum,
+            label: label !== undefined ? String(label).trim() : e.label,
+            enabled: enabled !== undefined ? Boolean(enabled) : e.enabled,
+            isPrimary: makePrimary,
+          };
+        }
+        return makePrimary ? { ...e, isPrimary: false } : e;
+      });
+      saveChannelMerchantConfig(ch, updated);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_EDIT', 'payment_channel', ch, {
+        id,
+        from: current[idx].number,
+        to: nextNum,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'toggle_number') {
+      const idx = current.findIndex((e) => e.id === String(id || ''));
+      if (idx === -1) {
+        return res.status(404).json({ error: 'নম্বরটি খুঁজে পাওয়া যায়নি।' });
+      }
+      const nextEnabled = Boolean(enabled);
+      const updated = current.map((e, i) => (i === idx ? { ...e, enabled: nextEnabled } : e));
+      saveChannelMerchantConfig(ch, updated);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_TOGGLE', 'payment_channel', ch, {
+        number: current[idx].number,
+        enabled: nextEnabled,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'set_primary') {
+      const target = current.find((e) => e.id === String(id || ''));
+      if (!target) {
+        return res.status(404).json({ error: 'নম্বরটি খুঁজে পাওয়া যায়নি।' });
+      }
+      const updated = current.map((e) => ({
+        ...e,
+        enabled: e.id === target.id ? true : e.enabled,
+        isPrimary: e.id === target.id,
+      }));
+      saveChannelMerchantConfig(ch, updated);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_SET_PRIMARY', 'payment_channel', ch, {
+        number: target.number,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'delete_number') {
+      const target = current.find((e) => e.id === String(id || ''));
+      if (!target) {
+        return res.status(404).json({ error: 'নম্বরটি খুঁজে পাওয়া যায়নি।' });
+      }
+      const updated = current.filter((e) => e.id !== target.id);
+      saveChannelMerchantConfig(ch, updated);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_DELETE', 'payment_channel', ch, {
+        deletedNumber: target.number,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'bulk_save' && Array.isArray(entries)) {
+      if (enabled !== undefined) setSetting(`${ch}_enabled`, enabled ? 'true' : 'false');
+      if (mode !== undefined) setSetting(`${ch}_selection_mode`, mode === 'primary' ? 'primary' : 'rotate');
+      const normalized: MerchantEntry[] = [];
+      for (const item of entries) {
+        const num = normalizeMerchantWalletNumber(item?.number);
+        if (!num) continue;
+        normalized.push({
+          id: String(item?.id || `${ch}-${crypto.randomBytes(4).toString('hex')}`),
+          number: num,
+          label: String(item?.label || '').trim(),
+          enabled: item?.enabled !== false,
+          isPrimary: Boolean(item?.isPrimary),
+        });
+      }
+      saveChannelMerchantConfig(ch, normalized);
+      bumpConfigVersion();
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANNEL_BULK_SAVE', 'payment_channel', ch, {
+        count: normalized.length,
+        activeCount: normalized.filter((e) => e.enabled).length,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    return res.status(400).json({ error: 'অবৈধ পেমেন্ট চ্যানেল অ্যাকশন।' });
+  }
+);
+
+app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const allowedKeys = [
+    'referral_bonus_amount',
+    'product_bonus_amount',
+    'login_bonus_enabled',
+    'login_bonus_amount',
+    'withdraw_fee_percent',
+    'withdraw_time_label',
+    'min_withdraw',
+    'min_topup',
+    'first_window_hours',
+    'second_window_hours',
+    'missed_window_policy',
+    'bkash_merchant',
+    'nagad_merchant',
+    'bkash_merchants_list',
+    'nagad_merchants_list',
+    'bkash_merchants_config',
+    'nagad_merchants_config',
+    'bkash_enabled',
+    'nagad_enabled',
+    'bkash_selection_mode',
+    'nagad_selection_mode',
+    'topup_enabled',
+    'withdraw_enabled',
+    'orders_enabled',
+    'registration_enabled',
+    'referral_bonus_enabled',
+    'weekly_salary_enabled',
+    'live_support_enabled',
+    'maintenance_mode',
+    'maintenance_message',
+    'otp_require_admin_approval',
+    'password_reset_require_admin',
+    'ai_enabled',
+    'ai_custom_instructions',
+    'support_quick_topics',
+    'ai_referral_code_share_enabled',
+    'agent_referral_code_share_enabled',
+    'app_announcement',
+    'admin_referral_code',
+    'site_base_url',
+    'custom_logo_url',
+    'referral_tier_b_percent',
+    'referral_tier_c_percent',
+    'referral_tier_d_percent',
+    'referral_min_product_price',
+    'referral_require_referrer_product',
+    'referral_referrer_min_product_price',
+    'referral_bonus_basis',
+    'support_agent_wait_seconds',
+  ];
+
+  if (req.body.custom_logo_url !== undefined) {
+    if (!isSafeLogoUrl(String(req.body.custom_logo_url))) {
+      return res.status(400).json({
+        error: 'অননুমোদিত লোগো ফরম্যাট বা অতিরিক্ত বড় ফাইল। শুধুমাত্র PNG/JPG/WEBP/GIF ছবি বা https:// লিংক দিন।',
+      });
+    }
+    req.body.custom_logo_url = String(req.body.custom_logo_url).trim();
+  }
+
+  if (req.body.site_base_url !== undefined) {
+    const cleanUrl = String(req.body.site_base_url || '').trim().replace(/\/+$/, '');
+    if (!cleanUrl || (!cleanUrl.startsWith('https://') && !cleanUrl.startsWith('http://'))) {
+      return res.status(400).json({ error: 'সাইট লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।' });
+    }
+    req.body.site_base_url = cleanUrl;
+  }
+
+  for (const pctKey of ['referral_tier_b_percent', 'referral_tier_c_percent', 'referral_tier_d_percent']) {
+    if (req.body[pctKey] !== undefined) {
+      const n = Number(req.body[pctKey]);
+      if (!Number.isFinite(n) || n < 0 || n > 100) {
+        return res.status(400).json({ error: 'রেফার বোনাস শতকরা হার অবশ্যই ০ থেকে ১০০-এর মধ্যে হতে হবে।' });
+      }
+      req.body[pctKey] = String(n);
+    }
+  }
+
+  if (req.body.referral_bonus_basis !== undefined) {
+    if (!['daily_return', 'total_return', 'product_price'].includes(String(req.body.referral_bonus_basis))) {
+      return res.status(400).json({ error: 'সঠিক বোনাস হিসাব ভিত্তি নির্বাচন করুন।' });
+    }
+  }
+
+  if (req.body.support_agent_wait_seconds !== undefined) {
+    const ws = Math.floor(Number(req.body.support_agent_wait_seconds));
+    if (!Number.isFinite(ws) || ws < 5 || ws > 600) {
+      return res.status(400).json({ error: 'এজেন্ট অপেক্ষার বার্তা সময় ৫ থেকে ৬০০ সেকেন্ডের মধ্যে দিন।' });
+    }
+    req.body.support_agent_wait_seconds = String(ws);
+  }
+
+  if (req.body.admin_referral_code !== undefined) {
+    const cleanCode = String(req.body.admin_referral_code).trim().toUpperCase();
+    if (cleanCode.length < 4) {
+      return res.status(400).json({ error: 'অ্যাডমিন রেফারেল কোড কমপক্ষে ৪ অক্ষরের হতে হবে।' });
+    }
+    const collision = db
+      .prepare(`SELECT id FROM users WHERE UPPER(referral_code) = UPPER(?)`)
+      .get(cleanCode);
+    if (collision) {
+      return res.status(409).json({ error: 'এই রেফার কোডটি একজন সদস্যের কোডের সাথে মিলে গেছে। অন্য কোড দিন।' });
+    }
+    req.body.admin_referral_code = cleanCode;
+    const nowIso = new Date().toISOString();
+    const existingAdm = db
+      .prepare(`SELECT id FROM admin_referral_codes WHERE UPPER(code) = UPPER(?)`)
+      .get(cleanCode);
+    if (!existingAdm) {
+      db.prepare(
+        `INSERT INTO admin_referral_codes (code, label, is_active, allow_ai_share, created_by, created_at)
+         VALUES (?, 'প্রধান অফিসিয়াল কোড', 1, 1, ?, ?)`
+      ).run(cleanCode, req.authUser!.name, nowIso);
+    }
+  }
+
+  const listChannelMap: Array<[string, string, string]> = [
+    ['bkash_merchants_list', 'bkash_merchant', 'bkash_merchants_config'],
+    ['nagad_merchants_list', 'nagad_merchant', 'nagad_merchants_config'],
+  ];
+
+  for (const [listKey, primaryKey, configKey] of listChannelMap) {
+    if (req.body[configKey] !== undefined) {
+      try {
+        const parsedCfg =
+          typeof req.body[configKey] === 'string'
+            ? JSON.parse(req.body[configKey])
+            : req.body[configKey];
+        if (Array.isArray(parsedCfg)) {
+          const ch = listKey.startsWith('bkash') ? 'bkash' : 'nagad';
+          const normalizedCfg: MerchantEntry[] = parsedCfg
+            .map((x: any, idx: number) => ({
+              id: String(x?.id || `${ch}-${idx + 1}`),
+              number: normalizeMerchantWalletNumber(x?.number) || '',
+              label: String(x?.label || '').trim(),
+              enabled: x?.enabled !== false,
+              isPrimary: Boolean(x?.isPrimary),
+            }))
+            .filter((x) => x.number.length > 0);
+          const enabledOnes = normalizedCfg.filter((e) => e.enabled);
+          req.body[configKey] = JSON.stringify(normalizedCfg);
+          req.body[listKey] = JSON.stringify(enabledOnes.map((e) => e.number));
+          req.body[primaryKey] =
+            enabledOnes.find((e) => e.isPrimary)?.number || enabledOnes[0]?.number || '';
+          continue;
+        }
+      } catch {
+        // fall through to list parsing
+      }
+    }
+
+    if (req.body[listKey] !== undefined) {
+      let arr: string[] = [];
+      if (Array.isArray(req.body[listKey])) {
+        arr = req.body[listKey].map((x: any) => String(x || '').trim()).filter(Boolean);
+      } else {
+        const raw = String(req.body[listKey] || '').trim();
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) arr = parsed.map((x) => String(x || '').trim()).filter(Boolean);
+        } catch {
+          arr = raw
+            .split(/[\n,]+/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+        }
+      }
+      req.body[listKey] = JSON.stringify(arr);
+      req.body[primaryKey] = arr[0] || '';
+    }
+  }
+
+  if (req.body.support_quick_topics !== undefined) {
+    let topics: string[] = [];
+    if (Array.isArray(req.body.support_quick_topics)) {
+      topics = req.body.support_quick_topics.map((x: any) => String(x || '').trim()).filter(Boolean);
+    } else {
+      const raw = String(req.body.support_quick_topics || '').trim();
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) topics = parsed.map((x) => String(x || '').trim()).filter(Boolean);
+      } catch {
+        topics = raw
+          .split(/[\n,]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+      }
+    }
+    req.body.support_quick_topics = JSON.stringify(topics.slice(0, 12));
+  }
+
+  const updates: Record<string, string> = {};
+  for (const key of allowedKeys) {
+    if (req.body[key] !== undefined) {
+      setSetting(key, String(req.body[key]));
+      updates[key] = key === 'custom_logo_url' ? '[logo_updated]' : String(req.body[key]);
+    }
+  }
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'SETTINGS_UPDATE', 'app_settings', 'global', updates);
+  res.json({ ok: true, settings: sanitizeAdminSettings(getAllSettings()) });
+});
+
+app.post('/api/admin/logo', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const raw = req.body?.custom_logo_url !== undefined ? req.body.custom_logo_url : req.body?.logoUrl;
+  if (raw === undefined || raw === null || typeof raw !== 'string') {
+    return res.status(400).json({ error: 'সঠিক লোগো URL বা ছবি প্রদান করুন।' });
+  }
+  const logoUrl = raw.trim();
+  if (!isSafeLogoUrl(logoUrl)) {
+    return res.status(400).json({
+      error: 'অননুমোদিত লোগো ফরম্যাট বা অতিরিক্ত বড় ফাইল। শুধুমাত্র PNG/JPG/WEBP/GIF ছবি বা https:// লিংক দিন।',
+    });
+  }
+  setSetting('custom_logo_url', logoUrl);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'BRAND_LOGO_UPDATE', 'app_settings', 'custom_logo_url', {
+    cleared: !logoUrl,
+  });
+  res.json({ ok: true, logoUrl, custom_logo_url: logoUrl, settings: sanitizeAdminSettings(getAllSettings()) });
+});
+
+// Admin Referral Code Management (Create, Edit, Pause/Close, Revoke, Usage Tracking)
+app.post('/api/admin/referral-codes', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const { code: rawCode, label, expiryDays, expiresAt, maxUses, allowAiShare = true } = req.body || {};
+  let cleanCode = String(rawCode || '').trim().toUpperCase();
+  if (!cleanCode) {
+    cleanCode = `ADM-${crypto.randomInt(100000, 999999)}`;
+  }
+  if (cleanCode.length < 4 || !/^[A-Z0-9_-]+$/.test(cleanCode)) {
+    return res.status(400).json({ error: 'রেফার কোডে কমপক্ষে ৪ অক্ষর (ইংরেজি অক্ষর/সংখ্যা/হাইফেন) দিন।' });
+  }
+  const userCollision = db.prepare(`SELECT id FROM users WHERE UPPER(referral_code) = UPPER(?)`).get(cleanCode);
+  const admCollision = db.prepare(`SELECT id FROM admin_referral_codes WHERE UPPER(code) = UPPER(?)`).get(cleanCode);
+  if (userCollision || admCollision) {
+    return res.status(409).json({ error: 'এই রেফার কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন কোড দিন।' });
+  }
+
+  let computedExpires: string | null = null;
+  if (expiresAt && String(expiresAt).trim()) {
+    const dt = new Date(String(expiresAt));
+    if (!Number.isNaN(dt.getTime())) computedExpires = dt.toISOString();
+  } else if (expiryDays !== undefined && expiryDays !== '' && Number(expiryDays) > 0) {
+    computedExpires = new Date(Date.now() + Number(expiryDays) * 24 * 3600 * 1000).toISOString();
+  }
+
+  const parsedMaxUses =
+    maxUses !== undefined && maxUses !== '' && Number(maxUses) > 0 ? Math.floor(Number(maxUses)) : null;
+
+  const now = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT INTO admin_referral_codes (code, label, is_active, expires_at, max_uses, allow_ai_share, created_by, created_at)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      cleanCode,
+      String(label || 'অ্যাডমিন রেফার কোড').trim(),
+      computedExpires,
+      parsedMaxUses,
+      allowAiShare ? 1 : 0,
+      req.authUser!.name,
+      now
+    );
+
+  // If no active primary setting or requested, keep primary setting synced to an active code
+  setSetting('admin_referral_code', cleanCode);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_REFERRAL_CREATE', 'referral_code', cleanCode, {
+    expiresAt: computedExpires,
+    maxUses: parsedMaxUses,
+  });
+  res.json({ ok: true, id: info.lastInsertRowid, code: cleanCode });
+});
+
+app.patch('/api/admin/referral-codes/:id', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare(`SELECT * FROM admin_referral_codes WHERE id = ?`).get(id) as any;
+  if (!row) return res.status(404).json({ error: 'রেফার কোড পাওয়া যায়নি।' });
+
+  const { label, is_active, allow_ai_share, expires_at, expiryDays, max_uses } = req.body || {};
+  const nextLabel = label !== undefined ? String(label).trim() || row.label : row.label;
+  const nextActive = is_active !== undefined ? (is_active ? 1 : 0) : row.is_active;
+  const nextAiShare = allow_ai_share !== undefined ? (allow_ai_share ? 1 : 0) : row.allow_ai_share;
+  let nextExpires = row.expires_at;
+  if (expires_at === null || expires_at === '') {
+    nextExpires = null;
+  } else if (expires_at !== undefined) {
+    const dt = new Date(String(expires_at));
+    if (!Number.isNaN(dt.getTime())) nextExpires = dt.toISOString();
+  } else if (expiryDays !== undefined && Number(expiryDays) > 0) {
+    nextExpires = new Date(Date.now() + Number(expiryDays) * 24 * 3600 * 1000).toISOString();
+  }
+  const nextMaxUses =
+    max_uses === null || max_uses === ''
+      ? null
+      : max_uses !== undefined && Number(max_uses) > 0
+      ? Math.floor(Number(max_uses))
+      : row.max_uses;
+
+  db.prepare(
+    `UPDATE admin_referral_codes
+     SET label = ?, is_active = ?, allow_ai_share = ?, expires_at = ?, max_uses = ?,
+         revoked_at = CASE WHEN ? = 1 THEN NULL ELSE revoked_at END
+     WHERE id = ?`
+  ).run(nextLabel, nextActive, nextAiShare, nextExpires, nextMaxUses, nextActive, id);
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_REFERRAL_UPDATE', 'referral_code', row.code, {
+    is_active: nextActive,
+    allow_ai_share: nextAiShare,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/referral-codes/:id/revoke', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare(`SELECT * FROM admin_referral_codes WHERE id = ?`).get(id) as any;
+  if (!row) return res.status(404).json({ error: 'রেফার কোড পাওয়া যায়নি।' });
+
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE admin_referral_codes SET is_active = 0, revoked_at = ? WHERE id = ?`).run(now, id);
+
+  const fallbackActive = getActiveAdminReferralCodes(false)[0];
+  setSetting('admin_referral_code', fallbackActive ? fallbackActive.code : '');
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_REFERRAL_REVOKE', 'referral_code', row.code, {});
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/notifications', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const { title_bn, body_bn, user_id } = req.body || {};
+  if (!title_bn || !body_bn) {
+    return res.status(400).json({ error: 'বিজ্ঞপ্তির শিরোনাম ও বিবরণ লিখুন।' });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'notice', ?)`
+  ).run(user_id ? Number(user_id) : null, String(title_bn).trim(), String(body_bn).trim(), now);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'NOTICE_PUBLISH', 'notification', 'broadcast', {
+    title_bn,
+  });
+  res.json({ ok: true });
+});
+
+app.patch('/api/admin/notifications/:id', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare(`SELECT * FROM notifications WHERE id = ?`).get(id) as any;
+  if (!row) return res.status(404).json({ error: 'বিজ্ঞপ্তি পাওয়া যায়নি।' });
+  const title_bn = req.body?.title_bn !== undefined ? String(req.body.title_bn).trim() : row.title_bn;
+  const body_bn = req.body?.body_bn !== undefined ? String(req.body.body_bn).trim() : row.body_bn;
+  if (!title_bn || !body_bn) {
+    return res.status(400).json({ error: 'বিজ্ঞপ্তির শিরোনাম ও বিবরণ আবশ্যক।' });
+  }
+  db.prepare(`UPDATE notifications SET title_bn = ?, body_bn = ? WHERE id = ?`).run(title_bn, body_bn, id);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'NOTICE_EDIT', 'notification', String(id), { title_bn });
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/notifications/:id', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare(`SELECT * FROM notifications WHERE id = ?`).get(id) as any;
+  if (!row) return res.status(404).json({ error: 'বিজ্ঞপ্তি পাওয়া যায়নি।' });
+  db.prepare(`DELETE FROM notifications WHERE id = ?`).run(id);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'NOTICE_DELETE', 'notification', String(id), {
+    title_bn: row.title_bn,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/agents', requireAuth, requireAdmin, requireAdminPermission('*'), (req: AuthenticatedRequest, res) => {
+  const { name, phone: rawPhone, password, agent_duty, canSupport = true, canViewOrders = true } =
+    req.body || {};
+  const phone = normalizeBdPhone(rawPhone);
+  if (!name || !phone || !password || String(password).length < 6) {
+    return res.status(400).json({ error: 'এজেন্টের নাম, সঠিক মোবাইল নম্বর ও কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।' });
+  }
+  const existing = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(phone);
+  if (existing) {
+    return res.status(409).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট রয়েছে।' });
+  }
+
+  const now = new Date().toISOString();
+  const memberCode = `AGT-${crypto.randomInt(1000, 9999)}`;
+  const refCode = generateReferralCode();
+  const perms = JSON.stringify({ canSupport: Boolean(canSupport), canViewOrders: Boolean(canViewOrders) });
+
+  const info = db
+    .prepare(
+      `INSERT INTO users (
+        member_code, name, phone, password_hash, role, status, referral_code,
+        agent_duty, agent_permissions, created_at
+      ) VALUES (?, ?, ?, ?, 'agent', 'active', ?, ?, ?, ?)`
+    )
+    .run(
+      memberCode,
+      String(name).trim(),
+      phone,
+      hashPassword(String(password)),
+      refCode,
+      String(agent_duty || 'গ্রাহক সহায়তা ও অর্ডার সমাধান').trim(),
+      perms,
+      now
+    );
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'AGENT_CREATE', 'agent', memberCode, { name, phone });
+  res.json({ ok: true, id: info.lastInsertRowid });
+});
+
+app.patch('/api/admin/agents/:id', requireAuth, requireAdmin, requireAdminPermission('*'), (req: AuthenticatedRequest, res) => {
+  const agentId = Number(req.params.id);
+  const agent = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'agent'`).get(agentId) as any;
+  if (!agent) return res.status(404).json({ error: 'এজেন্ট পাওয়া যায়নি।' });
+
+  const { status, agent_duty, agent_permissions } = req.body || {};
+  db.prepare(`UPDATE users SET status = ?, agent_duty = ?, agent_permissions = ? WHERE id = ?`).run(
+    status || agent.status,
+    agent_duty ?? agent.agent_duty,
+    agent_permissions ? JSON.stringify(agent_permissions) : agent.agent_permissions,
+    agentId
+  );
+
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'AGENT_UPDATE', 'agent', agent.member_code, req.body);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/support/assign', requireAuth, requireAdmin, requireAdminPermission('support'), (req: AuthenticatedRequest, res) => {
+  const { ticketId, agentId } = req.body || {};
+  db.prepare(`UPDATE support_tickets SET assigned_agent_id = ?, updated_at = ? WHERE id = ?`).run(
+    Number(agentId),
+    new Date().toISOString(),
+    Number(ticketId)
+  );
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'TICKET_ASSIGN', 'support_ticket', String(ticketId), {
+    agentId,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/legacy-migrations/stage', requireAuth, requireAdmin, requireAdminPermission('*'), (req: AuthenticatedRequest, res) => {
+  const {
+    legacy_member_id,
+    phone: rawPhone,
+    name,
+    legacy_balance = 0,
+    legacy_orders = [],
+    legacy_referrals = [],
+    legacy_bonuses = 0,
+    legacy_transactions = [],
+    legacy_due = 0,
+  } = req.body || {};
+
+  const phone = normalizeBdPhone(rawPhone);
+  if (!legacy_member_id || !phone || !name) {
+    return res.status(400).json({ error: 'পুরোনো সদস্য আইডি, নাম ও সঠিক মোবাইল নম্বর আবশ্যক।' });
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO legacy_migrations (
+      legacy_member_id, phone, name, legacy_balance, legacy_orders_json,
+      legacy_referrals_json, legacy_bonuses, legacy_transactions_json,
+      legacy_due, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?)
+    ON CONFLICT(legacy_member_id) DO UPDATE SET
+      phone = excluded.phone, name = excluded.name, legacy_balance = excluded.legacy_balance,
+      legacy_orders_json = excluded.legacy_orders_json, legacy_referrals_json = excluded.legacy_referrals_json,
+      legacy_bonuses = excluded.legacy_bonuses, legacy_transactions_json = excluded.legacy_transactions_json,
+      legacy_due = excluded.legacy_due`
+  ).run(
+    String(legacy_member_id).trim(),
+    phone,
+    String(name).trim(),
+    Number(legacy_balance),
+    JSON.stringify(legacy_orders),
+    JSON.stringify(legacy_referrals),
+    Number(legacy_bonuses),
+    JSON.stringify(legacy_transactions),
+    Number(legacy_due),
+    now
+  );
+
+  logAdminAudit(
+    req.authUser!.id,
+    req.authUser!.name,
+    'LEGACY_STAGE',
+    'legacy_migration',
+    String(legacy_member_id).trim(),
+    { name, phone, legacy_balance, legacy_due }
+  );
+
+  res.json({ ok: true });
+});
+
+app.post(
+  '/api/admin/legacy-migrations/:id/verify-migrate',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('*'),
+  (req: AuthenticatedRequest, res) => {
+    const migId = Number(req.params.id);
+    const { tempPassword } = req.body || {};
+    const mig = db.prepare(`SELECT * FROM legacy_migrations WHERE id = ?`).get(migId) as any;
+    if (!mig) return res.status(404).json({ error: 'পুরোনো সদস্য রেকর্ড পাওয়া যায়নি।' });
+    if (mig.status === 'verified_migrated') {
+      return res.status(400).json({ error: 'এই সদস্যের তথ্য ইতিমধ্যে যাচাই ও স্থানান্তরিত হয়েছে।' });
+    }
+
+    const now = new Date().toISOString();
+    const trx = db.transaction(() => {
+      let targetUser = db.prepare(`SELECT * FROM users WHERE phone = ?`).get(mig.phone) as any;
+      const totalCredit = Number(mig.legacy_balance) + Number(mig.legacy_due);
+
+      if (!targetUser) {
+        const pass =
+          tempPassword && String(tempPassword).length >= 6 ? String(tempPassword) : mig.phone.slice(-6);
+        const refCode = generateReferralCode();
+        const info = db
+          .prepare(
+            `INSERT INTO users (
+              member_code, name, phone, password_hash, role, status, referral_code,
+              wallet_balance, referral_bonus_total, is_migrated, legacy_member_id,
+              migration_verified, created_at
+            ) VALUES (?, ?, ?, ?, 'member', 'active', ?, ?, ?, 1, ?, 1, ?)`
+          )
+          .run(
+            mig.legacy_member_id,
+            mig.name,
+            mig.phone,
+            hashPassword(pass),
+            refCode,
+            totalCredit,
+            Number(mig.legacy_bonuses || 0),
+            mig.legacy_member_id,
+            now
+          );
+        targetUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(info.lastInsertRowid);
+      } else {
+        const updatedBal = Math.round((Number(targetUser.wallet_balance) + totalCredit) * 100) / 100;
+        db.prepare(
+          `UPDATE users SET wallet_balance = ?, is_migrated = 1, legacy_member_id = ?, migration_verified = 1 WHERE id = ?`
+        ).run(updatedBal, mig.legacy_member_id, targetUser.id);
+        targetUser.wallet_balance = updatedBal;
+      }
+
+      if (totalCredit > 0) {
+        db.prepare(
+          `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+           VALUES (?, ?, 'migration_credit', ?, ?, 'completed', ?, ?, ?)`
+        ).run(
+          generateUniqueCode('MIG'),
+          targetUser.id,
+          totalCredit,
+          targetUser.wallet_balance,
+          mig.legacy_member_id,
+          `পুরোনো অ্যাকাউন্ট (${mig.legacy_member_id}) যাচাইকৃত ব্যালেন্স ও পাওনা স্থানান্তর`,
+          now
+        );
+      }
+
+      const legacyTxs = JSON.parse(mig.legacy_transactions_json || '[]') as Array<any>;
+      for (const ltx of legacyTxs) {
+        db.prepare(
+          `INSERT OR IGNORE INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+           VALUES (?, ?, 'migration_credit', ?, ?, 'completed', ?, ?, ?)`
+        ).run(
+          ltx.tx_number || generateUniqueCode('LTX'),
+          targetUser.id,
+          Number(ltx.amount || 0),
+          targetUser.wallet_balance,
+          mig.legacy_member_id,
+          ltx.description || `পূর্ববর্তী লেনদেন (${mig.legacy_member_id})`,
+          ltx.date || now
+        );
+      }
+
+      db.prepare(
+        `UPDATE legacy_migrations SET status = 'verified_migrated', migrated_user_id = ?, verified_by_admin_id = ?, verified_at = ? WHERE id = ?`
+      ).run(targetUser.id, req.authUser!.id, now, mig.id);
+
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+         VALUES (?, ?, ?, 'notice', ?)`
+      ).run(
+        targetUser.id,
+        'পুরোনো অ্যাকাউন্ট নিরাপদে স্থানান্তরিত',
+        `আপনার পূর্ববর্তী সদস্য আইডি ${mig.legacy_member_id}, ব্যালেন্স ও পাওনা ৳${totalCredit} নিরাপদে নতুন FRUVELLA সিস্টেমে স্থানান্তর করা হয়েছে।`,
+        now
+      );
+
+      return targetUser.id;
+    });
+
+    const userId = trx();
+    bumpConfigVersion();
+    logAdminAudit(
+      req.authUser!.id,
+      req.authUser!.name,
+      'LEGACY_VERIFY_MIGRATE',
+      'legacy_migration',
+      mig.legacy_member_id,
+      { migratedUserId: userId }
+    );
+    res.json({ ok: true, migratedUserId: userId });
+  }
+);
+
+app.post('/api/admin/backups', requireAuth, requireAdmin, requireAdminPermission('backups'), (req: AuthenticatedRequest, res) => {
+  const { backupName } = req.body || {};
+  const label = backupName || `FRUVELLA ব্যাকআপ ${new Date().toLocaleDateString('bn-BD')}`;
+  const backup = createDatabaseBackup(label, req.authUser!.name);
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'BACKUP_CREATE', 'backup', String(backup.id), {
+    backupName: label,
+  });
+  res.json({
+    ok: true,
+    backup: { id: backup.id, backup_name: backup.backup_name, created_at: backup.created_at },
+    snapshotJson: backup.snapshotJson,
+  });
+});
+
+app.get('/api/admin/backups/:id/download', requireAuth, requireAdmin, requireAdminPermission('backups'), (req, res) => {
+  const row = db.prepare(`SELECT * FROM backups WHERE id = ?`).get(Number(req.params.id)) as any;
+  if (!row) return res.status(404).json({ error: 'ব্যাকআপ পাওয়া যায়নি।' });
+  res.json({ backup: row });
+});
+
+app.post('/api/admin/backups/restore', requireAuth, requireAdmin, requireAdminPermission('backups'), (req: AuthenticatedRequest, res) => {
+  const { backupId, snapshotJson } = req.body || {};
+  let payload: any = null;
+  if (backupId) {
+    const row = db.prepare(`SELECT snapshot_json FROM backups WHERE id = ?`).get(Number(backupId)) as any;
+    if (!row) return res.status(404).json({ error: 'ব্যাকআপ পাওয়া যায়নি।' });
+    payload = JSON.parse(row.snapshot_json);
+  } else if (snapshotJson) {
+    payload = typeof snapshotJson === 'string' ? JSON.parse(snapshotJson) : snapshotJson;
+  }
+
+  if (!payload) {
+    return res.status(400).json({ error: 'পুনরুদ্ধারের জন্য বৈধ ব্যাকআপ ফাইল বা আইডি দিন।' });
+  }
+
+  restoreDatabaseBackup(payload);
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'BACKUP_RESTORE', 'backup', String(backupId || 'upload'), {});
+  res.json({ ok: true, message: 'তথ্যভান্ডার সফলভাবে পুনরুদ্ধার করা হয়েছে।' });
+});
+
+app.post('/api/admin/backups/daily-run', requireAuth, requireAdmin, requireAdminPermission('backups'), async (req: AuthenticatedRequest, res) => {
+  const result = await ensureDailyBackup(true);
+  if (result.error) {
+    return res.status(500).json({ error: result.error });
+  }
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'DAILY_BACKUP_TRIGGER', 'backup', 'daily', {
+    filePath: result.filePath,
+  });
+  res.json({ ok: true, filePath: result.filePath });
+});
+
+async function startServer() {
+  const PORT = 3000;
+  // Ensure daily SQLite + JSON backup on boot and every 6 hours
+  await ensureDailyBackup(false);
+  setInterval(() => {
+    void ensureDailyBackup(false);
+  }, 6 * 3600 * 1000);
+
+  // Check support waiting queue every 5 seconds for the 30-second auto-notice
+  setInterval(() => {
+    try {
+      evaluateSupportWaitNotices();
+    } catch (err) {
+      console.error('Support wait notice scheduler error:', err);
+    }
+  }, 5000);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`FRUVELLA server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

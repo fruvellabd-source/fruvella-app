@@ -1,0 +1,8 @@
+{
+  "name": "FRUVELLA",
+  "description": "FRUVELLA (ফ্রুভেলা) — বিদেশি প্রিমিয়াম ফল সংগ্রহ, দৈনিক হিসাব, ওয়ালেট, এআই ও লাইভ এজেন্ট সহায়তা প্ল্যাটফর্ম।",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

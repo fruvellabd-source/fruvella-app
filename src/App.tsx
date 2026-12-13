@@ -1,0 +1,217 @@
+import React, { useEffect, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { apiFetch, getCustomerToken, setCustomerToken } from './api.ts';
+import { auth, authPersistenceReady } from './firebase.ts';
+import {
+  fetchMemberFromFirestore,
+  fetchOrdersFromFirestore,
+  signOutFirebaseMember,
+  syncMemberSnapshotToFirestore,
+} from './lib/firebaseMemberSync.ts';
+import { UserProfile } from './types.ts';
+import { AuthViews } from './components/AuthViews.tsx';
+import { CustomerApp } from './components/CustomerApp.tsx';
+import { AdminPortal } from './components/AdminPortal.tsx';
+import { AgentPortal } from './components/AgentPortal.tsx';
+import { FruvellaAppleLogo, setBrandLogoUrl } from './components/FruitVisual.tsx';
+
+type PortalMode = 'customer' | 'admin' | 'agent';
+
+function getInitialPortalMode(): PortalMode {
+  const params = new URLSearchParams(window.location.search);
+  const p = params.get('portal');
+  if (p === 'admin') return 'admin';
+  if (p === 'agent') return 'agent';
+  return 'customer';
+}
+
+function getInitialInviteCode(): string {
+  const params = new URLSearchParams(window.location.search);
+  return (params.get('ref') || params.get('invite') || '').trim();
+}
+
+export default function App() {
+  const [portalMode, setPortalMode] = useState<PortalMode>(getInitialPortalMode);
+  const [customerUser, setCustomerUser] = useState<UserProfile | null>(null);
+  const [checkingSession, setCheckingSession] = useState<boolean>(
+    getInitialPortalMode() === 'customer'
+  );
+  const [splashDone, setSplashDone] = useState<boolean>(getInitialPortalMode() !== 'customer');
+  const [inviteCode] = useState<string>(getInitialInviteCode);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
+      .then((cfg) => {
+        if (active && cfg.settings) {
+          setBrandLogoUrl(cfg.settings.custom_logo_url || '');
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [portalMode]);
+
+  useEffect(() => {
+    if (portalMode !== 'customer') {
+      setCheckingSession(false);
+      setSplashDone(true);
+      return;
+    }
+    let mounted = true;
+    const minSplashTimer = setTimeout(() => {
+      if (mounted) setSplashDone(true);
+    }, 850);
+
+    let settledInitial = false;
+    let unsubscribeAuth = () => {};
+
+    async function restoreSession(fbUser: import('firebase/auth').User | null) {
+      try {
+        const token = getCustomerToken();
+        if (token) {
+          try {
+            const res = await apiFetch<{ user?: UserProfile; orders?: any[] }>('/api/me', {}, token);
+            if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
+              setCustomerUser(res.user);
+              if (fbUser) {
+                syncMemberSnapshotToFirestore(fbUser.uid, res.user, res.orders).catch(() => {});
+              }
+              return;
+            }
+          } catch (err: any) {
+            // Only clear local token if /api/me explicitly rejected AND Firebase Auth is not signed in
+            if (err && err.status === 401 && !fbUser) {
+              setCustomerToken(null);
+            }
+          }
+        }
+
+        // If Firebase Auth holds a persisted member session, restore or rehydrate SQLite seamlessly
+        if (fbUser) {
+          const [firebaseIdToken, firestoreProfile, firestoreOrders] = await Promise.all([
+            fbUser.getIdToken(),
+            fetchMemberFromFirestore(fbUser.uid).catch(() => null),
+            fetchOrdersFromFirestore(fbUser.uid).catch(() => []),
+          ]);
+          const restored = await apiFetch<{ ok: boolean; token: string; user: UserProfile }>(
+            '/api/auth/firebase-session',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                firebaseIdToken,
+                firestoreProfile,
+                firestoreOrders,
+              }),
+            },
+            null
+          );
+          if (mounted && restored.user && restored.user.role === 'member') {
+            setCustomerToken(restored.token);
+            setCustomerUser(restored.user);
+            syncMemberSnapshotToFirestore(fbUser.uid, restored.user).catch(() => {});
+            return;
+          }
+        }
+
+        // Fallback cookie check (e.g. HttpOnly cookie without local token)
+        if (!token && !fbUser) {
+          try {
+            const cookieRes = await apiFetch<{ user?: UserProfile }>('/api/me', {}, undefined);
+            if (mounted && cookieRes.user && cookieRes.user.id > 0 && cookieRes.user.role === 'member') {
+              setCustomerUser(cookieRes.user);
+            }
+          } catch {
+            // Not signed in yet
+          }
+        }
+      } catch {
+        // Keep any existing local state intact on transient network error
+      } finally {
+        if (mounted && !settledInitial) {
+          settledInitial = true;
+          setCheckingSession(false);
+        }
+      }
+    }
+
+    authPersistenceReady.finally(() => {
+      if (!mounted) return;
+      unsubscribeAuth = onAuthStateChanged(auth, (fbUser) => {
+        if (!settledInitial) {
+          restoreSession(fbUser);
+        }
+      });
+    });
+
+    return () => {
+      mounted = false;
+      clearTimeout(minSplashTimer);
+      unsubscribeAuth();
+    };
+  }, [portalMode]);
+
+  if (portalMode === 'admin') {
+    return (
+      <AdminPortal
+        onBackToCustomer={() => {
+          setPortalMode('customer');
+        }}
+      />
+    );
+  }
+
+  if (portalMode === 'agent') {
+    return <AgentPortal onBackToCustomer={() => setPortalMode('customer')} />;
+  }
+
+  if (checkingSession || !splashDone) {
+    return (
+      <div className="min-h-screen bg-gradient-to-b from-[#C8102E] via-[#9E0B22] to-[#0A0A0C] flex flex-col items-center justify-center p-6 text-white">
+        <div className="flex flex-col items-center gap-4 animate-fade-in">
+          <div className="p-2 rounded-[28px] bg-white/15 shadow-xl backdrop-blur-sm">
+            <FruvellaAppleLogo size="xl" light />
+          </div>
+          <div className="text-center space-y-1">
+            <h1 className="text-3xl font-display font-extrabold tracking-tight">FRUVELLA</h1>
+            <p className="text-xs font-semibold text-amber-200 tracking-wide">
+              ফ্রুভেলা · নিরাপদ প্রিমিয়াম ফল প্ল্যাটফর্ম
+            </p>
+          </div>
+          <div className="w-7 h-7 border-3 border-amber-300 border-t-transparent rounded-full animate-spin mt-2" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!customerUser) {
+    return (
+      <AuthViews
+        initialInviteCode={inviteCode}
+        onAuthenticated={(user, token) => {
+          setCustomerToken(token);
+          setCustomerUser(user);
+        }}
+        onOpenAdminPortal={() => {
+          setPortalMode('admin');
+        }}
+      />
+    );
+  }
+
+  return (
+    <CustomerApp
+      initialUser={customerUser}
+      onOpenAdminPortal={() => {
+        setPortalMode('admin');
+      }}
+      onLogout={() => {
+        signOutFirebaseMember().catch(() => {});
+        apiFetch('/api/auth/logout', { method: 'POST' }, null).catch(() => {});
+        setCustomerToken(null);
+        setCustomerUser(null);
+      }}
+    />
+  );
+}
