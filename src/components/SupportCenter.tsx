@@ -10,15 +10,19 @@ import {
   ArrowLeft,
   ShieldCheck,
   Lock,
+  Paperclip,
+  X,
 } from 'lucide-react';
 import {
   apiFetch,
+  apiStreamFetch,
   formatDateTimeBn,
-  getCustomerToken,
   getGuestSupportId,
+  resolveApiUrl,
   setGuestSupportId,
 } from '../api.ts';
 import { SupportMessage, SupportTicket } from '../types.ts';
+import { ChatMediaItem, PendingMediaThumb } from '../lib/firebaseMedia';
 
 interface SupportCenterProps {
   mode?: 'customer' | 'guest' | 'guest_reset';
@@ -88,9 +92,17 @@ export function SupportCenter({
   const [liveSupportEnabled, setLiveSupportEnabled] = useState(true);
   const [guestPhoneInput, setGuestPhoneInput] = useState(defaultPhone);
   const [input, setInput] = useState('');
+  const [pendingMedia, setPendingMedia] = useState<{
+    mediaUrl: string;
+    mediaType: 'image' | 'video';
+    mediaName: string;
+  } | null>(null);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const streamingRef = useRef(false);
 
   // 8-Step Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP)
@@ -161,9 +173,75 @@ export function SupportCenter({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, messages[messages.length - 1]?.content, viewMode]);
 
-  async function sendChatMessage(text: string) {
-    if (!text.trim() || sending) return;
+  async function handleSelectMediaFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError('');
+    const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.type);
+    const isVideo = /^video\/(mp4|webm|quicktime)$/i.test(file.type);
+    if (!isImage && !isVideo) {
+      setError('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।');
+      return;
+    }
+    const maxBytes = isImage ? 5 * 1024 * 1024 : 20 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setError(
+        isImage
+          ? 'ছবির আকার সর্বোচ্চ ৫ মেগাবাইট হতে পারবে।'
+          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
+      );
+      return;
+    }
+
+    setUploadingMedia(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          typeof reader.result === 'string'
+            ? resolve(reader.result)
+            : reject(new Error('ফাইল পড়া যায়নি।'));
+        reader.onerror = () => reject(new Error('ফাইল পড়া যায়নি।'));
+        reader.readAsDataURL(file);
+      });
+
+      const uploaded = await apiFetch<{
+        ok: boolean;
+        mediaUrl: string;
+        mediaType: 'image' | 'video';
+        mediaName: string;
+      }>(
+        '/api/support/media',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            dataUrl,
+            fileName: file.name,
+            mimeType: file.type,
+          }),
+        },
+        isGuest ? null : undefined
+      );
+      setPendingMedia({
+        mediaUrl: uploaded.mediaUrl,
+        mediaType: uploaded.mediaType,
+        mediaName: uploaded.mediaName,
+      });
+    } catch (err: any) {
+      setError(err.message || 'ছবি বা ভিডিও আপলোড করা যায়নি।');
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
+  async function sendChatMessage(
+    text: string,
+    mediaOverride?: { mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string } | null
+  ) {
     const clean = text.trim();
+    const activeMedia = mediaOverride !== undefined ? mediaOverride : pendingMedia;
+    if ((!clean && !activeMedia) || sending) return;
     setError('');
     const optimisticMsg: SupportMessage = {
       id: -Date.now(),
@@ -171,10 +249,14 @@ export function SupportCenter({
       sender_type: 'member',
       sender_name: isGuest ? 'Member (অতিথি)' : 'Member (সদস্য)',
       content: clean,
+      media_url: activeMedia?.mediaUrl || null,
+      media_type: activeMedia?.mediaType || null,
+      media_name: activeMedia?.mediaName || null,
       is_unanswered_by_ai: 0,
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimisticMsg]);
+    if (!mediaOverride) setPendingMedia(null);
     setSending(true);
     streamingRef.current = true;
     try {
@@ -182,27 +264,28 @@ export function SupportCenter({
         ? '/api/support/guest/message/stream'
         : '/api/support/message/stream';
       const fallbackEndpoint = isGuest ? '/api/support/guest/message' : '/api/support/message';
-      const payload = isGuest
-        ? { content: clean, guestPhone: guestPhoneInput.trim() || resetPhone.trim() || undefined }
-        : { content: clean };
-
-      const guestId = getGuestSupportId();
-      const customerToken = getCustomerToken();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'FRUVELLA',
-        ...(guestId ? { 'X-Guest-Support-Id': guestId } : {}),
+      const basePayload: Record<string, any> = {
+        content: clean,
+        ...(activeMedia
+          ? {
+              mediaUrl: activeMedia.mediaUrl,
+              mediaType: activeMedia.mediaType,
+              mediaName: activeMedia.mediaName,
+            }
+          : {}),
       };
-      if (!isGuest && customerToken) {
-        headers['Authorization'] = `Bearer ${customerToken}`;
-      }
+      const payload = isGuest
+        ? { ...basePayload, guestPhone: guestPhoneInput.trim() || resetPhone.trim() || undefined }
+        : basePayload;
 
-      const res = await fetch(streamEndpoint, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify(payload),
-      });
+      const res = await apiStreamFetch(
+        streamEndpoint,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        isGuest ? null : undefined
+      );
 
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok) {
@@ -299,10 +382,12 @@ export function SupportCenter({
 
   async function handleSend(e: React.FormEvent) {
     e.preventDefault();
-    if (!input.trim() || sending) return;
+    if ((!input.trim() && !pendingMedia) || sending || uploadingMedia) return;
     const text = input.trim();
+    const mediaToSend = pendingMedia;
     setInput('');
-    await sendChatMessage(text);
+    setPendingMedia(null);
+    await sendChatMessage(text, mediaToSend);
   }
 
   async function handleRequestAgent(customNote?: string) {
@@ -568,22 +653,30 @@ export function SupportCenter({
             </div>
           )}
 
-          {/* Quick Help Chips (Payment, Dividend Rules & Admin-Managed Topics) */}
-          {quickTopics.length > 0 && (
-            <div className="px-4 py-2 bg-white border-b border-slate-100 flex items-center gap-2 overflow-x-auto text-xs">
-              {quickTopics.map((topic, idx) => (
-                <button
-                  key={`${topic}-${idx}`}
-                  type="button"
-                  onClick={() => sendChatMessage(topic)}
-                  disabled={sending}
-                  className="px-3 py-1 rounded-full bg-slate-50 border border-slate-200 text-slate-700 font-semibold whitespace-nowrap hover:bg-emerald-50 hover:border-emerald-200"
-                >
-                  {topic}
-                </button>
-              ))}
-            </div>
-          )}
+          {/* Quick Help Chips (Payment, Dividend Rules, AI OTP & Admin-Managed Topics) */}
+          <div className="px-4 py-2 bg-white border-b border-slate-100 flex items-center gap-2 overflow-x-auto text-xs">
+            {!isGuest && (
+              <button
+                type="button"
+                onClick={() => sendChatMessage('আমার অ্যাকাউন্টের জন্য এককালীন OTP দিন')}
+                disabled={sending}
+                className="px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-slate-900 font-bold whitespace-nowrap hover:bg-amber-200"
+              >
+                OTP
+              </button>
+            )}
+            {quickTopics.map((topic, idx) => (
+              <button
+                key={`${topic}-${idx}`}
+                type="button"
+                onClick={() => sendChatMessage(topic)}
+                disabled={sending}
+                className="px-3 py-1 rounded-full bg-slate-50 border border-slate-200 text-slate-700 font-semibold whitespace-nowrap hover:bg-emerald-50 hover:border-emerald-200"
+              >
+                {topic}
+              </button>
+            ))}
+          </div>
 
           <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-[#F7FAF7]">
             {messages.map((m) => {
@@ -609,6 +702,7 @@ export function SupportCenter({
                     ? 'escalate_agent'
                     : null
                   : null);
+              const resolvedMediaUrl = m.media_url ? resolveApiUrl(m.media_url) : '';
 
               return (
                 <div key={m.id} className={`flex flex-col ${isMember ? 'items-end' : 'items-start'}`}>
@@ -635,7 +729,7 @@ export function SupportCenter({
                     <span>{formatDateTimeBn(m.created_at)}</span>
                   </div>
                   <div
-                    className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
+                    className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap space-y-2 ${
                       isMember
                         ? 'bg-emerald-700 text-white rounded-br-sm'
                         : isAgent
@@ -643,7 +737,13 @@ export function SupportCenter({
                         : 'bg-white border border-emerald-100 text-slate-900 rounded-bl-sm'
                     }`}
                   >
-                    <p>{m.content}</p>
+                    <ChatMediaItem
+                      mediaUrl={m.media_url || undefined}
+                      mediaType={m.media_type as any}
+                      mediaName={m.media_name || undefined}
+                      onImageClick={(url) => setLightboxImageUrl(url)}
+                    />
+                    {m.content && <p>{m.content}</p>}
 
                     {!isMember && actionType && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-2">
@@ -697,8 +797,51 @@ export function SupportCenter({
             <div className="px-4 py-2 bg-red-50 border-t border-red-200 text-xs text-red-700">{error}</div>
           )}
 
+          {pendingMedia && (
+            <div className="px-4 py-2 bg-emerald-50 border-t border-emerald-100 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                {pendingMedia.mediaType === 'image' ? (
+                  <PendingMediaThumb
+                    mediaUrl={pendingMedia.mediaUrl}
+                    mediaName={pendingMedia.mediaName}
+                  />
+                ) : (
+                  <span className="px-2 py-1 rounded bg-emerald-700 text-white font-bold text-[10px] shrink-0">
+                    VIDEO
+                  </span>
+                )}
+                <span className="truncate font-semibold text-emerald-950">{pendingMedia.mediaName}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingMedia(null)}
+                className="p-1 rounded-lg hover:bg-red-100 text-red-700"
+                title="সরান"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           <div className="p-3 sm:p-4 bg-white border-t border-slate-100">
-            <form onSubmit={handleSend} className="flex items-center gap-2.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+              onChange={handleSelectMediaFile}
+              className="hidden"
+            />
+            <form onSubmit={handleSend} className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={uploadingMedia || sending}
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold inline-flex items-center gap-1 min-h-[46px] shrink-0"
+                title="ছবি বা ভিডিও যুক্ত করুন"
+              >
+                <Paperclip className="w-4 h-4" />
+                <span className="hidden sm:inline">{uploadingMedia ? 'আপলোড...' : 'ছবি/ভিডিও'}</span>
+              </button>
               <input
                 type="text"
                 value={input}
@@ -712,14 +855,26 @@ export function SupportCenter({
               />
               <button
                 type="submit"
-                disabled={sending || !input.trim()}
-                className="px-5 py-3 rounded-2xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center gap-1.5 min-h-[46px] shrink-0"
+                disabled={sending || uploadingMedia || (!input.trim() && !pendingMedia)}
+                className="px-4 sm:px-5 py-3 rounded-2xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center gap-1.5 min-h-[46px] shrink-0"
               >
                 <Send className="w-4 h-4" />
                 পাঠান
               </button>
             </form>
           </div>
+          {lightboxImageUrl && (
+            <div
+              onClick={() => setLightboxImageUrl(null)}
+              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+            >
+              <img
+                src={lightboxImageUrl}
+                alt="ছবি প্রিভিউ"
+                className="max-h-[85vh] max-w-[95vw] rounded-2xl object-contain shadow-2xl"
+              />
+            </div>
+          )}
         </>
       )}
 
@@ -731,10 +886,10 @@ export function SupportCenter({
           <div className="bg-white rounded-2xl border border-emerald-100 p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-bold text-emerald-800">
-                ধাপ {resetStep} / ৮ · অ্যাডমিন OTP ভিত্তিক নিরাপদ পাসওয়ার্ড রিসেট
+                ধাপ {resetStep} / ৮ · এককালীন OTP ভিত্তিক নিরাপদ পাসওয়ার্ড রিসেট
               </p>
               <p className="text-xs text-slate-600 mt-0.5">
-                FRUVELLA-তে কোনো SMS OTP নেই। পাসওয়ার্ড রিসেটের এককালীন OTP শুধু অনুমোদিত অ্যাডমিন প্রদান করেন।
+                অ্যাডমিন বা AI থেকে OTP গ্রহণ করুন। নিরাপত্তা OTP শুধু একবার ব্যবহারযোগ্য (মেয়াদ ৪–৫ মিনিট)।
               </p>
             </div>
             <button

@@ -12,7 +12,12 @@ const requiredCollections = [
   '/admins/{uid}',
   '/admin_registry/lock',
   '/admin_registry/primary',
+  '/admin_registry/lock_v2',
+  '/admin_registry/primary_v2',
   '/public_config/payment_channels',
+  '/public_config/maintenance',
+  '/public_config/app_settings',
+  '/products/{productSlug}',
 ];
 for (const col of requiredCollections) {
   assert.ok(blueprint.firestore[col], `Blueprint missing collection ${col}`);
@@ -24,10 +29,13 @@ assert.ok(rulesText.includes('email_verified == true'), 'Admin email rule must e
 assert.ok(rulesText.includes('isValidMemberProfile(incoming(), uid)'), 'Member rule must enforce isValidMemberProfile');
 assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/phone_index/$(phoneId))'), 'Phone index must prevent duplicates');
 assert.ok(rulesText.includes('existsAfter(/databases/$(database)/documents/phone_index/$(incoming().phone))'), 'Member create must require atomic phone_index write');
-assert.ok(rulesText.includes('match /admin_registry/lock'), 'Missing /admin_registry/lock match block');
-assert.ok(rulesText.includes('allow update, delete: if false;'), 'Admin lock must permanently forbid update and delete');
-assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/admin_registry/lock)'), 'Admin lock and primary must enforce one-time creation');
+assert.ok(rulesText.includes('match /admin_registry/lock_v2'), 'Missing /admin_registry/lock_v2 match block');
+assert.ok(rulesText.includes('allow update, delete: if false;'), 'Admin lock_v2 must permanently forbid update and delete');
+assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/admin_registry/lock_v2)'), 'Admin lock_v2 and primary_v2 must enforce one-time creation');
 assert.ok(rulesText.includes('isValidPaymentChannelsConfig(incoming())'), 'Payment channels must validate schema & bounds');
+assert.ok(rulesText.includes('isValidMaintenanceConfig(incoming())'), 'Maintenance config must validate schema & bounds');
+assert.ok(rulesText.includes('isValidProductDoc(incoming(), productSlug)'), 'Products collection must validate ProductDoc bounds (1080..134000)');
+assert.ok(rulesText.includes('isValidAppSettingsConfig(incoming())'), 'App settings must validate schema & bounds');
 assert.ok(rulesText.includes('data.bkash_entries.size() <= 25'), 'bKash entries array must be bounded');
 assert.ok(rulesText.includes('data.nagad_entries.size() <= 25'), 'Nagad entries array must be bounded');
 
@@ -39,5 +47,6 @@ assert.equal(memberSchema.properties.name.maxLength, 120);
 assert.equal(memberSchema.properties.uid.maxLength, 128);
 assert.equal(blueprint.entities.AdminPrimaryDoc.properties.role.enum[0], 'admin');
 assert.equal(blueprint.entities.AdminPrimaryDoc.properties.phone.pattern, '^01[0-9]{9}$');
+assert.equal(blueprint.entities.MaintenanceConfig.properties.maintenance_message.maxLength, 500);
 
 console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');

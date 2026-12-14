@@ -21,9 +21,21 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
-  componentDidCatch(error: Error) {
-    console.error('FRUVELLA ErrorBoundary caught:', error);
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+    console.error('FRUVELLA ErrorBoundary caught:', error, errorInfo);
   }
+
+  handleClearCacheAndRestart = () => {
+    try {
+      window.localStorage.removeItem('fruvella_customer_token');
+      window.localStorage.removeItem('fruvella_admin_token');
+      window.localStorage.removeItem('fruvella_agent_token');
+      window.localStorage.removeItem('fruvella_guest_support_id');
+    } catch {
+      // ignore
+    }
+    window.location.href = window.location.pathname;
+  };
 
   render() {
     if (this.state.hasError) {
@@ -34,13 +46,22 @@ export class ErrorBoundary extends React.Component<
             <p className="text-xs text-slate-600 leading-relaxed">
               আপনার সদস্য অ্যাকাউন্ট নিরাপদ আছে। অনুগ্রহ করে পেজটি রিলোড করে আবার চেষ্টা করুন।
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
-            >
-              পুনরায় চালু করুন
-            </button>
+            <div className="space-y-2 pt-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm shadow hover:bg-rose-700 transition-colors"
+              >
+                পুনরায় চালু করুন
+              </button>
+              <button
+                type="button"
+                onClick={this.handleClearCacheAndRestart}
+                className="w-full py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs transition-colors"
+              >
+                ক্যাশ তথ্য মুছে নতুন করে শুরু করুন
+              </button>
+            </div>
           </div>
         </div>
       );

@@ -246,6 +246,9 @@ export interface SupportMessage {
   sender_id?: number | null;
   sender_name: string;
   content: string;
+  media_url?: string | null;
+  media_type?: 'image' | 'video' | null;
+  media_name?: string | null;
   is_unanswered_by_ai: number;
   action_type?: 'forgot_password' | 'escalate_agent' | null;
   created_at: string;

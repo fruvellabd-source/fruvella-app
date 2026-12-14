@@ -7,10 +7,13 @@ import {
   UserCheck,
   LogOut,
   MessageSquare,
+  Paperclip,
+  X,
 } from 'lucide-react';
-import { apiFetch, formatDateTimeBn, getAgentToken, setAgentToken } from '../api.ts';
+import { apiFetch, formatDateTimeBn, getAgentToken, resolveApiUrl, setAgentToken } from '../api.ts';
 import { SupportTicket, UserProfile } from '../types.ts';
 import { FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
+import { ChatMediaItem } from '../lib/firebaseMedia';
 
 interface AgentPortalProps {
   onBackToCustomer: () => void;
@@ -37,6 +40,12 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [replyText, setReplyText] = useState('');
+  const [replyMedia, setReplyMedia] = useState<{
+    mediaUrl: string;
+    mediaType: 'image' | 'video';
+    mediaName: string;
+  } | null>(null);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [agentReferralShareEnabled, setAgentReferralShareEnabled] = useState(true);
@@ -152,9 +161,64 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
     }
   }
 
+  async function handleSelectReplyMedia(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError('');
+    const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.type);
+    const isVideo = /^video\/(mp4|webm|quicktime)$/i.test(file.type);
+    if (!isImage && !isVideo) {
+      setError('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।');
+      return;
+    }
+    const maxBytes = isImage ? 5 * 1024 * 1024 : 20 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setError(
+        isImage
+          ? 'ছবির আকার সর্বোচ্চ ৫ মেগাবাইট হতে পারবে।'
+          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
+      );
+      return;
+    }
+    setUploadingMedia(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          typeof reader.result === 'string'
+            ? resolve(reader.result)
+            : reject(new Error('ফাইল পড়া যায়নি।'));
+        reader.onerror = () => reject(new Error('ফাইল পড়া যায়নি।'));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiFetch<{
+        mediaUrl: string;
+        mediaType: 'image' | 'video';
+        mediaName: string;
+      }>(
+        '/api/support/media',
+        {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, fileName: file.name, mimeType: file.type }),
+        },
+        getAgentToken() || undefined
+      );
+      setReplyMedia({
+        mediaUrl: res.mediaUrl,
+        mediaType: res.mediaType,
+        mediaName: res.mediaName,
+      });
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
   async function handleReply(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedId || !replyText.trim()) return;
+    if (!selectedId || (!replyText.trim() && !replyMedia)) return;
     setError('');
     setBusy(true);
     try {
@@ -162,11 +226,15 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
         `/api/support-desk/tickets/${selectedId}/reply`,
         {
           method: 'POST',
-          body: JSON.stringify({ content: replyText.trim() }),
+          body: JSON.stringify({
+            content: replyText.trim(),
+            ...(replyMedia ? replyMedia : {}),
+          }),
         },
         getAgentToken() || undefined
       );
       setReplyText('');
+      setReplyMedia(null);
       await loadTickets();
     } catch (err: any) {
       setError(err.message);
@@ -463,32 +531,40 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F7FAF7] max-h-[430px]">
-                {(selectedTicket.messages || []).map((m) => (
-                  <div
-                    key={m.id}
-                    className={`flex flex-col ${
-                      m.sender_type === 'agent' ? 'items-end' : 'items-start'
-                    }`}
-                  >
-                    <span className="text-[11px] text-slate-500 mb-0.5">
-                      <span className="font-bold mr-1">
-                        [{m.sender_type === 'agent' ? 'Agent Support' : m.sender_type === 'member' ? 'Member' : 'AI Support'}]
-                      </span>
-                      {m.sender_name} · {formatDateTimeBn(m.created_at)}
-                    </span>
+                {(selectedTicket.messages || []).map((m) => {
+                  const mediaSrc = m.media_url ? resolveApiUrl(m.media_url) : '';
+                  return (
                     <div
-                      className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm whitespace-pre-wrap ${
-                        m.sender_type === 'agent'
-                          ? 'bg-orange-500 text-white'
-                          : m.sender_type === 'member'
-                          ? 'bg-white border border-slate-200 text-slate-900'
-                          : 'bg-emerald-50 border border-emerald-200 text-emerald-950'
+                      key={m.id}
+                      className={`flex flex-col ${
+                        m.sender_type === 'agent' ? 'items-end' : 'items-start'
                       }`}
                     >
-                      {m.content}
+                      <span className="text-[11px] text-slate-500 mb-0.5">
+                        <span className="font-bold mr-1">
+                          [{m.sender_type === 'agent' ? 'Agent Support' : m.sender_type === 'member' ? 'Member' : 'AI Support'}]
+                        </span>
+                        {m.sender_name} · {formatDateTimeBn(m.created_at)}
+                      </span>
+                      <div
+                        className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm whitespace-pre-wrap space-y-2 ${
+                          m.sender_type === 'agent'
+                            ? 'bg-orange-500 text-white'
+                            : m.sender_type === 'member'
+                            ? 'bg-white border border-slate-200 text-slate-900'
+                            : 'bg-emerald-50 border border-emerald-200 text-emerald-950'
+                        }`}
+                      >
+                        <ChatMediaItem
+                          mediaUrl={m.media_url || undefined}
+                          mediaType={m.media_type as any}
+                          mediaName={m.media_name || undefined}
+                        />
+                        {m.content && <span>{m.content}</span>}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {selectedTicket.status !== 'resolved' && (
@@ -527,7 +603,32 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                       </span>
                     )}
                   </div>
-                  <form onSubmit={handleReply} className="p-4 flex gap-2">
+                  {replyMedia && (
+                    <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-100 flex items-center justify-between gap-2 text-xs">
+                      <span className="truncate font-semibold text-emerald-900">
+                        সংযুক্ত {replyMedia.mediaType === 'video' ? 'ভিডিও' : 'ছবি'}: {replyMedia.mediaName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReplyMedia(null)}
+                        className="text-red-700 hover:text-red-900 p-1"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                  <form onSubmit={handleReply} className="p-4 flex gap-2 items-center">
+                    <label className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                      <Paperclip className="w-4 h-4" />
+                      <span className="hidden sm:inline">{uploadingMedia ? 'আপলোড...' : 'ছবি/ভিডিও'}</span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                        onChange={handleSelectReplyMedia}
+                        disabled={uploadingMedia || busy}
+                        className="hidden"
+                      />
+                    </label>
                     <input
                       type="text"
                       value={replyText}
@@ -537,8 +638,8 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                     />
                     <button
                       type="submit"
-                      disabled={busy || !replyText.trim()}
-                      className="px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm inline-flex items-center gap-1.5"
+                      disabled={busy || uploadingMedia || (!replyText.trim() && !replyMedia)}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center gap-1.5"
                     >
                       <Send className="w-4 h-4" />
                       পাঠান

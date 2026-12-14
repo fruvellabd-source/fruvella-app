@@ -215,28 +215,36 @@ export function FruvellaLogo({
 }
 
 export const FRUIT_LOGO_OPTIONS: Array<{ key: string; label: string }> = [
+  { key: 'yubari_melon', label: 'ইউবারি কিং মেলন লোগো' },
+  { key: 'ruby_roman', label: 'রুবি রোমান আঙুর লোগো' },
+  { key: 'densuke_melon', label: 'দেনসুকে ব্ল্যাক মেলন লোগো' },
+  { key: 'sekai_apple', label: 'সেকাই ইচি আপেল লোগো' },
+  { key: 'gold_pineapple', label: 'হেলিকন গোল্ড আনারস লোগো' },
+  { key: 'sumo_citrus', label: 'ডেকোপন সুমো কমলা লোগো' },
   { key: 'miyazaki_mango', label: 'মিয়াজাকি আম লোগো' },
+  { key: 'white_strawberry', label: 'সাদা জুয়েল স্ট্রবেরি লোগো' },
   { key: 'shine_muscat', label: 'শাইন মাসকাট আঙুর লোগো' },
-  { key: 'white_strawberry', label: 'হোয়াইট স্ট্রবেরি লোগো' },
-  { key: 'crown_melon', label: 'ক্রাউন মেলন লোগো' },
-  { key: 'dragon_fruit', label: 'ড্রাগন ফল লোগো' },
+  { key: 'dragon_kiwi', label: 'ড্রাগন ও গোল্ড কিউই লোগো' },
   { key: 'japanese_cherry', label: 'জাপানি চেরি লোগো' },
   { key: 'blueberry', label: 'ব্লুবেরি লোগো' },
   { key: 'durian', label: 'ডুরিয়ান লোগো' },
   { key: 'avocado', label: 'অ্যাভোকাডো লোগো' },
-  { key: 'korean_pear', label: 'কোরিয়ান নাশপাতি লোগো' },
-  { key: 'zespri_kiwi', label: 'কিউই লোগো' },
-  { key: 'thai_mangosteen', label: 'থাই ম্যাঙ্গোস্টিন লোগো' },
-  { key: 'rambutan', label: 'রাম্বুটান লোগো' },
   { key: 'apple_premium', label: 'আপেল প্রিমিয়াম লোগো' },
 ];
 
 const IMAGE_MAP: Record<string, string> = {
+  yubari_melon: '/src/assets/images/fruit_yubari_melon_1797237943008.jpg',
+  ruby_roman: '/src/assets/images/fruit_ruby_roman_1797237942414.jpg',
+  densuke_melon: '/src/assets/images/fruit_densuke_melon_1797237940857.jpg',
+  sekai_apple: '/src/assets/images/fruit_sekai_apple_1797237942553.jpg',
+  gold_pineapple: '/src/assets/images/fruit_gold_pineapple_1797237943144.jpg',
+  sumo_citrus: '/src/assets/images/fruit_sumo_citrus_1797237942270.jpg',
   miyazaki_mango: '/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg',
-  shine_muscat: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
   white_strawberry: '/src/assets/images/fruit_white_strawberry_1796899499116.jpg',
-  crown_melon: '/src/assets/images/fruit_crown_melon_1796899501475.jpg',
+  shine_muscat: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
+  dragon_kiwi: '/src/assets/images/fruit_dragon_kiwi_1796899499502.jpg',
   dragon_fruit: '/src/assets/images/fruit_dragon_kiwi_1796899499502.jpg',
+  crown_melon: '/src/assets/images/fruit_yubari_melon_1797237943008.jpg',
 };
 
 function FruitSvgArt({ imageKey, nameBn }: { imageKey: string; nameBn: string }) {

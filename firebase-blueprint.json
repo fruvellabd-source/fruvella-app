@@ -5,115 +5,28 @@
       "description": "Permanent FRUVELLA member identity and account snapshot anchored by Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "description": "Immutable Firebase Auth UID.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "member_code": {
-          "type": "string",
-          "description": "Permanent FRUVELLA Member ID (e.g. FRV-XXXXXX).",
-          "minLength": 3,
-          "maxLength": 32,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "name": {
-          "type": "string",
-          "description": "Member display name.",
-          "minLength": 2,
-          "maxLength": 120
-        },
-        "phone": {
-          "type": "string",
-          "description": "Normalized 11-digit Bangladesh mobile number.",
-          "minLength": 11,
-          "maxLength": 15,
-          "pattern": "^01[0-9]{9}$"
-        },
-        "role": {
-          "type": "string",
-          "description": "Role enforced as member for self-service documents.",
-          "enum": ["member"]
-        },
-        "status": {
-          "type": "string",
-          "description": "Authoritative member account status.",
-          "enum": ["active", "suspended"]
-        },
-        "suspension_reason": {
-          "type": "string",
-          "description": "Optional reason when suspended.",
-          "maxLength": 300
-        },
-        "referral_code": {
-          "type": "string",
-          "description": "Member's unique shareable referral code.",
-          "minLength": 3,
-          "maxLength": 32,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "referred_by_code": {
-          "type": "string",
-          "description": "Invite/referral code used during registration.",
-          "maxLength": 32
-        },
-        "referred_by_admin": {
-          "type": "boolean",
-          "description": "Whether registered using an official admin referral code."
-        },
-        "wallet_balance": {
-          "type": "number",
-          "description": "Current main wallet balance in BDT."
-        },
-        "topup_wallet_balance": {
-          "type": "number",
-          "description": "Current top-up wallet balance in BDT."
-        },
-        "pending_amount": {
-          "type": "number",
-          "description": "Current pending payout amount in BDT."
-        },
-        "received_amount": {
-          "type": "number",
-          "description": "Cumulative received payout amount in BDT."
-        },
-        "referral_bonus_total": {
-          "type": "number",
-          "description": "Cumulative referral bonus earned in BDT."
-        },
-        "product_bonus_total": {
-          "type": "number",
-          "description": "Cumulative product bonus earned in BDT."
-        },
-        "login_bonus_awarded": {
-          "type": "boolean",
-          "description": "Whether one-time login bonus was awarded."
-        },
-        "is_migrated": {
-          "type": "boolean",
-          "description": "Whether account was migrated from legacy records."
-        },
-        "legacy_member_id": {
-          "type": "string",
-          "description": "Optional legacy member ID.",
-          "maxLength": 64
-        },
-        "migration_verified": {
-          "type": "boolean",
-          "description": "Whether legacy migration has been verified."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when member record was created."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when member record was last updated."
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "member_code": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^01[0-9]{9}$" },
+        "role": { "type": "string", "enum": ["member"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "suspension_reason": { "type": "string", "maxLength": 300 },
+        "referral_code": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "referred_by_code": { "type": "string", "maxLength": 32 },
+        "referred_by_admin": { "type": "boolean" },
+        "wallet_balance": { "type": "number" },
+        "topup_wallet_balance": { "type": "number" },
+        "pending_amount": { "type": "number" },
+        "received_amount": { "type": "number" },
+        "referral_bonus_total": { "type": "number" },
+        "product_bonus_total": { "type": "number" },
+        "login_bonus_awarded": { "type": "boolean" },
+        "is_migrated": { "type": "boolean" },
+        "legacy_member_id": { "type": "string", "maxLength": 64 },
+        "migration_verified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "uid",
@@ -139,42 +52,12 @@
       "description": "Unique index keyed by normalized mobile number preventing duplicate member accounts.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "description": "Firebase Auth UID owning this phone number.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "phone": {
-          "type": "string",
-          "description": "Normalized 11-digit Bangladesh mobile number matching document ID.",
-          "minLength": 11,
-          "maxLength": 15,
-          "pattern": "^01[0-9]{9}$"
-        },
-        "member_code": {
-          "type": "string",
-          "description": "Member ID bound to this phone number.",
-          "minLength": 3,
-          "maxLength": 32,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "status": {
-          "type": "string",
-          "description": "Account status mirrored for duplicate/status enforcement.",
-          "enum": ["active", "suspended"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server update timestamp."
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^01[0-9]{9}$" },
+        "member_code": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "phone", "member_code", "status", "createdAt", "updatedAt"]
     },
@@ -183,57 +66,18 @@
       "description": "Permanent order snapshot stored under /members/{uid}/orders/{orderNumber}.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "description": "Parent member UID.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "order_number": {
-          "type": "string",
-          "description": "Unique FRUVELLA order number matching document ID.",
-          "minLength": 3,
-          "maxLength": 48,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "product_id": {
-          "type": "number",
-          "description": "Product catalog numeric ID."
-        },
-        "product_name_bn": {
-          "type": "string",
-          "description": "Product title in Bengali.",
-          "minLength": 1,
-          "maxLength": 160
-        },
-        "product_price": {
-          "type": "number",
-          "description": "Unit product price in BDT."
-        },
-        "quantity": {
-          "type": "number",
-          "description": "Purchased quantity."
-        },
-        "total_amount": {
-          "type": "number",
-          "description": "Total order price in BDT."
-        },
-        "daily_payout_amount": {
-          "type": "number",
-          "description": "Scheduled daily return amount in BDT."
-        },
-        "total_days": {
-          "type": "number",
-          "description": "Total validity days."
-        },
-        "days_claimed": {
-          "type": "number",
-          "description": "Number of days already claimed."
-        },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "order_number": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^[A-Z0-9_\\-]+$" },
+        "product_id": { "type": "number" },
+        "product_name_bn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "product_price": { "type": "number" },
+        "quantity": { "type": "number" },
+        "total_amount": { "type": "number" },
+        "daily_payout_amount": { "type": "number" },
+        "total_days": { "type": "number" },
+        "days_claimed": { "type": "number" },
         "status": {
           "type": "string",
-          "description": "Current order lifecycle state.",
           "enum": [
             "waiting_24h",
             "claim_window_open",
@@ -245,21 +89,9 @@
             "refunded"
           ]
         },
-        "ordered_at": {
-          "type": "string",
-          "description": "ISO timestamp when order was placed.",
-          "maxLength": 64
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server update timestamp."
-        }
+        "ordered_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "uid",
@@ -283,23 +115,9 @@
       "description": "Authorized admin UID registry document.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "description": "Admin Firebase Auth UID.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "description": "Admin email.",
-          "maxLength": 160
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "createdAt"]
     },
@@ -308,15 +126,8 @@
       "description": "Permanent write-once sentinel locking FRUVELLA Admin registration forever after first completion.",
       "type": "object",
       "properties": {
-        "locked": {
-          "type": "boolean",
-          "description": "Must be true once first Admin completes registration."
-        },
-        "lockedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when Admin registration permanently locked."
-        }
+        "locked": { "type": "boolean" },
+        "lockedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["locked", "lockedAt"]
     },
@@ -325,41 +136,12 @@
       "description": "Primary authorized FRUVELLA Admin identity bound atomically with permanent lock.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "description": "Primary Admin Firebase Auth UID.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "phone": {
-          "type": "string",
-          "description": "Authorized Admin 11-digit mobile number.",
-          "minLength": 11,
-          "maxLength": 15,
-          "pattern": "^01[0-9]{9}$"
-        },
-        "email": {
-          "type": "string",
-          "description": "Admin Firebase Auth email.",
-          "minLength": 5,
-          "maxLength": 160
-        },
-        "role": {
-          "type": "string",
-          "description": "Immutable admin role.",
-          "enum": ["admin"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server update timestamp."
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^01[0-9]{9}$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "phone", "email", "role", "createdAt", "updatedAt"]
     },
@@ -368,49 +150,15 @@
       "description": "Live bKash and Nagad deposit channel settings mirrored cleanly via native maps/lists.",
       "type": "object",
       "properties": {
-        "bkash_enabled": {
-          "type": "boolean",
-          "description": "Whether bKash deposit channel is active."
-        },
-        "nagad_enabled": {
-          "type": "boolean",
-          "description": "Whether Nagad deposit channel is active."
-        },
-        "bkash_selection_mode": {
-          "type": "string",
-          "description": "Active bKash number mode.",
-          "enum": ["rotate", "primary"]
-        },
-        "nagad_selection_mode": {
-          "type": "string",
-          "description": "Active Nagad number mode.",
-          "enum": ["rotate", "primary"]
-        },
-        "bkash_entries": {
-          "type": "array",
-          "description": "Bounded list (max 25) of bKash merchant objects."
-        },
-        "nagad_entries": {
-          "type": "array",
-          "description": "Bounded list (max 25) of Nagad merchant objects."
-        },
-        "config_version": {
-          "type": "string",
-          "description": "Monotonic config version string.",
-          "maxLength": 48
-        },
-        "updatedByUid": {
-          "type": "string",
-          "description": "Admin UID that applied the latest change.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server update timestamp."
-        }
+        "bkash_enabled": { "type": "boolean" },
+        "nagad_enabled": { "type": "boolean" },
+        "bkash_selection_mode": { "type": "string", "enum": ["rotate", "primary"] },
+        "nagad_selection_mode": { "type": "string", "enum": ["rotate", "primary"] },
+        "bkash_entries": { "type": "array" },
+        "nagad_entries": { "type": "array" },
+        "config_version": { "type": "string", "maxLength": 48 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "bkash_enabled",
@@ -423,6 +171,235 @@
         "updatedByUid",
         "updatedAt"
       ]
+    },
+    "MaintenanceConfig": {
+      "title": "MaintenanceConfig",
+      "description": "Global real-time maintenance mode flag synced via Cloud Firestore across all phones and domains.",
+      "type": "object",
+      "properties": {
+        "maintenance_mode": { "type": "boolean" },
+        "maintenance_message": { "type": "string", "maxLength": 500 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["maintenance_mode", "maintenance_message", "updatedByUid", "updatedAt"]
+    },
+    "ProductDoc": {
+      "title": "ProductDoc",
+      "description": "Persisted luxury fruit catalog item synced from Admin Portal to Customer App via Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-z0-9_\\-]+$" },
+        "name_bn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "name_en": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "origin_country": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description_bn": { "type": "string", "maxLength": 600 },
+        "weight_label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "price": { "type": "number" },
+        "daily_return": { "type": "number" },
+        "total_return": { "type": "number" },
+        "cycle_days": { "type": "number" },
+        "max_per_user": { "type": "number" },
+        "invite_bonus": { "type": "number" },
+        "upload_bonus": { "type": "number" },
+        "logo_badge": { "type": "string", "maxLength": 80 },
+        "stock_qty": { "type": "number" },
+        "availability_status": { "type": "string", "enum": ["available", "limited", "out_of_stock"] },
+        "image_key": { "type": "string", "maxLength": 80 },
+        "custom_image_url": { "type": "string", "maxLength": 1600000 },
+        "is_active": { "type": "boolean" },
+        "sort_order": { "type": "number" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "slug",
+        "name_bn",
+        "name_en",
+        "origin_country",
+        "category",
+        "weight_label",
+        "price",
+        "daily_return",
+        "total_return",
+        "cycle_days",
+        "max_per_user",
+        "invite_bonus",
+        "upload_bonus",
+        "stock_qty",
+        "availability_status",
+        "image_key",
+        "is_active",
+        "sort_order",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
+    "AppSettingsConfig": {
+      "title": "AppSettingsConfig",
+      "description": "Persisted Admin global application settings, feature toggles, logo, notices, and fee configuration.",
+      "type": "object",
+      "properties": {
+        "app_announcement": { "type": "string", "maxLength": 500 },
+        "custom_logo_url": { "type": "string", "maxLength": 1600000 },
+        "site_base_url": { "type": "string", "maxLength": 200 },
+        "login_bonus_enabled": { "type": "boolean" },
+        "login_bonus_amount": { "type": "number" },
+        "referral_bonus_enabled": { "type": "boolean" },
+        "referral_bonus_amount": { "type": "number" },
+        "product_bonus_amount": { "type": "number" },
+        "referral_tier_b_percent": { "type": "number" },
+        "referral_tier_c_percent": { "type": "number" },
+        "referral_tier_d_percent": { "type": "number" },
+        "withdraw_fee_percent": { "type": "number" },
+        "withdraw_time_label": { "type": "string", "maxLength": 80 },
+        "min_withdraw": { "type": "number" },
+        "min_topup": { "type": "number" },
+        "topup_enabled": { "type": "boolean" },
+        "withdraw_enabled": { "type": "boolean" },
+        "orders_enabled": { "type": "boolean" },
+        "registration_enabled": { "type": "boolean" },
+        "weekly_salary_enabled": { "type": "boolean" },
+        "live_support_enabled": { "type": "boolean" },
+        "ai_enabled": { "type": "boolean" },
+        "ai_referral_code_share_enabled": { "type": "boolean" },
+        "agent_referral_code_share_enabled": { "type": "boolean" },
+        "otp_require_admin_approval": { "type": "boolean" },
+        "password_reset_require_admin": { "type": "boolean" },
+        "support_agent_wait_seconds": { "type": "number" },
+        "first_window_hours": { "type": "number" },
+        "second_window_hours": { "type": "number" },
+        "missed_window_policy": { "type": "string", "maxLength": 600 },
+        "ai_custom_instructions": { "type": "string", "maxLength": 600 },
+        "support_quick_topics": { "type": "array" },
+        "config_version": { "type": "string", "maxLength": 48 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["config_version", "updatedByUid", "updatedAt"]
+    },
+    "LegacyAccount": {
+      "title": "LegacyAccount",
+      "description": "Preserved member accounts from SQLite with password scrypt hashes for seamless automatic migration.",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^01[0-9]{9}$" },
+        "member_code": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "wallet_balance": { "type": "number" },
+        "referral_code": { "type": "string" },
+        "referred_by_code": { "type": "string" },
+        "login_bonus_awarded": { "type": "boolean" },
+        "scrypt_salt": { "type": "string" },
+        "scrypt_hash": { "type": "string" },
+        "is_migrated": { "type": "boolean" },
+        "migrated_uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phone", "member_code", "name", "wallet_balance", "scrypt_salt", "scrypt_hash"]
+    },
+    "WithdrawRequest": {
+      "title": "WithdrawRequest",
+      "description": "Withdrawal request document ensuring atomic transitions and preventing double-processing or unwarranted balance refund.",
+      "type": "object",
+      "properties": {
+        "request_number": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "member_code": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "amount": { "type": "number" },
+        "fee_amount": { "type": "number" },
+        "net_amount": { "type": "number" },
+        "method": { "type": "string", "enum": ["bkash", "nagad"] },
+        "account_number": { "type": "string", "minLength": 11, "maxLength": 15 },
+        "account_holder": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "admin_note": { "type": "string", "maxLength": 300 },
+        "processed_at": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["request_number", "uid", "member_code", "amount", "method", "account_number", "status", "createdAt"]
+    },
+    "TopupRequest": {
+      "title": "TopupRequest",
+      "description": "Top-up deposit request document.",
+      "type": "object",
+      "properties": {
+        "request_number": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "member_code": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "enum": ["bkash", "nagad"] },
+        "receiver_number": { "type": "string" },
+        "sender_number": { "type": "string" },
+        "trx_id": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "admin_note": { "type": "string" },
+        "processed_at": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["request_number", "uid", "member_code", "amount", "method", "status", "createdAt"]
+    },
+    "OtpDocument": {
+      "title": "OtpDocument",
+      "description": "Single-use 4-5 minute verification OTP document.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "phone": { "type": "string", "pattern": "^01[0-9]{9}$" },
+        "otp_hash": { "type": "string" },
+        "purpose": { "type": "string", "enum": ["payment_account_change", "password_change", "admin_password_reset"] },
+        "expires_at": { "type": "string" },
+        "used_at": { "type": "string" },
+        "revoked_at": { "type": "string" },
+        "failed_attempts": { "type": "number" },
+        "max_attempts": { "type": "number" },
+        "user_id": { "type": "number" },
+        "member_code": { "type": "string" },
+        "approval_status": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phone", "otp_hash", "purpose", "expires_at", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Customer service ticket document for live chat and AI assistant.",
+      "type": "object",
+      "properties": {
+        "ticket_number": { "type": "string" },
+        "uid": { "type": "string" },
+        "member_code": { "type": "string" },
+        "guest_session_id": { "type": "string" },
+        "guest_phone": { "type": "string" },
+        "status": { "type": "string", "enum": ["ai_active", "agent_requested", "agent_active", "resolved"] },
+        "problem_summary": { "type": "string" },
+        "ai_paused": { "type": "boolean" },
+        "unread_for_agent": { "type": "number" },
+        "unread_for_member": { "type": "number" },
+        "agent_replied": { "type": "boolean" },
+        "assigned_agent_id": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticket_number", "status", "createdAt", "updatedAt"]
+    },
+    "SupportMedia": {
+      "title": "SupportMedia",
+      "description": "Media metadata for chat images and chunked videos without paid Firebase Storage.",
+      "type": "object",
+      "properties": {
+        "mediaType": { "type": "string", "enum": ["image", "video"] },
+        "mimeType": { "type": "string" },
+        "fileName": { "type": "string" },
+        "fileSize": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "directDataUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mediaType", "mimeType", "fileName", "chunkCount", "createdAt"]
     }
   },
   "firestore": {
@@ -444,15 +421,107 @@
     },
     "/admin_registry/lock": {
       "schema": { "$ref": "#/entities/AdminLockDoc" },
-      "description": "Immutable write-once sentinel document enforcing one-time Admin registration."
+      "description": "Legacy v1 sentinel document."
     },
     "/admin_registry/primary": {
       "schema": { "$ref": "#/entities/AdminPrimaryDoc" },
-      "description": "Primary Admin identity document linked atomically with /admin_registry/lock."
+      "description": "Legacy v1 primary Admin identity document."
+    },
+    "/admin_registry/lock_v2": {
+      "schema": { "$ref": "#/entities/AdminLockDoc" },
+      "description": "Immutable write-once v2 sentinel document enforcing fresh one-time Admin registration and permanent lifetime lock."
+    },
+    "/admin_registry/primary_v2": {
+      "schema": { "$ref": "#/entities/AdminPrimaryDoc" },
+      "description": "Primary v2 Admin identity document linked atomically with /admin_registry/lock_v2."
     },
     "/public_config/payment_channels": {
       "schema": { "$ref": "#/entities/PaymentChannelsConfig" },
       "description": "Live bKash & Nagad deposit channel configuration readable by signed-in members and writable only by Admin."
+    },
+    "/public_config/maintenance": {
+      "schema": { "$ref": "#/entities/MaintenanceConfig" },
+      "description": "Global maintenance mode flag readable by any client for instant cross-device sync and writable only by Admin."
+    },
+    "/public_config/app_settings": {
+      "schema": { "$ref": "#/entities/AppSettingsConfig" },
+      "description": "Live Admin global app settings, logo, announcement, and toggles persisted in Cloud Firestore."
+    },
+    "/products/{productSlug}": {
+      "schema": { "$ref": "#/entities/ProductDoc" },
+      "description": "Live luxury fruit catalog synced across Admin Portal and Customer App."
+    },
+    "/legacy_accounts/{phoneId}": {
+      "schema": { "$ref": "#/entities/LegacyAccount" },
+      "description": "Preserved member accounts from SQLite with password scrypt hashes for automatic migration."
+    },
+    "/admin_referral_codes/{code}": {
+      "description": "Admin official referral codes shareable by AI and usable for registration."
+    },
+    "/member_referral_index/{code}": {
+      "description": "Public referral code resolver for invitation preview without scanning member profiles."
+    },
+    "/otps/{otpId}": {
+      "schema": { "$ref": "#/entities/OtpDocument" },
+      "description": "Single-use 4-5 min OTPs for payment account changes, password resets, and admin operations."
+    },
+    "/password_reset_tokens/{tokenId}": {
+      "description": "Short-lived tokens generated upon OTP verification to authorize password updates."
+    },
+    "/withdraw_requests/{reqNum}": {
+      "schema": { "$ref": "#/entities/WithdrawRequest" },
+      "description": "Withdraw requests with atomic transition enforcing no double processing and no refund on approval."
+    },
+    "/topup_requests/{reqNum}": {
+      "schema": { "$ref": "#/entities/TopupRequest" },
+      "description": "Top-up requests with unique TrxID and admin verification."
+    },
+    "/payment_accounts/{docId}": {
+      "description": "Member bKash and Nagad payment accounts."
+    },
+    "/payment_change_requests/{reqNum}": {
+      "description": "Payment account change requests requiring OTP verification."
+    },
+    "/orders/{orderNumber}": {
+      "description": "Global order records accessible by owners and admin."
+    },
+    "/transactions/{txNumber}": {
+      "description": "Transaction ledger entries for deposits, withdrawals, returns, and bonuses."
+    },
+    "/weekly_salary_claims/{claimId}": {
+      "description": "Weekly invite reward salary claims."
+    },
+    "/notifications/{notifId}": {
+      "description": "Global broadcasts and per-member notifications."
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Live support tickets for guests and members."
+    },
+    "/support_tickets/{ticketId}/messages/{msgId}": {
+      "description": "Support messages with text, photos, and videos."
+    },
+    "/support_media/{mediaId}": {
+      "schema": { "$ref": "#/entities/SupportMedia" },
+      "description": "Media metadata for chat images and chunked videos without paid storage."
+    },
+    "/support_media/{mediaId}/chunks/{chunkIdx}": {
+      "description": "Base64 chunks of chat media."
+    },
+    "/agents/{uid}": {
+      "description": "Customer support agents."
+    },
+    "/sub_admins/{uid}": {
+      "description": "Sub-administrators with delegated permissions."
+    },
+    "/audit_logs/{logId}": {
+      "description": "Audit trails for admin and agent actions."
+    },
+    "/legacy_migrations/{migId}": {
+      "description": "Admin migration staging records."
+    },
+    "/counters/{counterId}": {
+      "description": "Monotonic counter documents."
     }
   }
 }

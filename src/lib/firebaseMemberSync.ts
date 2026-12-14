@@ -17,7 +17,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase.ts';
+import { auth, authPersistenceReady, db } from '../firebase.ts';
 import type { OrderRecord, UserProfile } from '../types.ts';
 
 export function normalizeBdPhoneClient(raw: string): string | null {
@@ -215,9 +215,7 @@ export async function fetchMemberFromFirestore(uid: string): Promise<FirestoreMe
       created_at: createdAtIso,
     };
   } catch (err: any) {
-    if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-      handleFirestoreError(err, OperationType.GET, path);
-    }
+    console.warn(`Firestore member fetch skipped (${path}):`, err?.message || err);
     return null;
   }
 }
@@ -230,9 +228,7 @@ export async function fetchOrdersFromFirestore(uid: string): Promise<OrderRecord
     const snaps = await getDocs(q);
     return snaps.docs.map((d) => d.data() as unknown as OrderRecord);
   } catch (err: any) {
-    if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-      handleFirestoreError(err, OperationType.LIST, path);
-    }
+    console.warn(`Firestore orders fetch skipped (${path}):`, err?.message || err);
     return [];
   }
 }
@@ -274,9 +270,7 @@ export async function syncMemberSnapshotToFirestore(
     try {
       existingSnap = await getDoc(memberRef);
     } catch (err: any) {
-      if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-        handleFirestoreError(err, OperationType.GET, `members/${uid}`);
-      }
+      console.warn(`Firestore member get skipped (members/${uid}):`, err?.message || err);
       return;
     }
 
@@ -300,9 +294,7 @@ export async function syncMemberSnapshotToFirestore(
         await batch.commit();
         lastMemberFingerprintMap.set(uid, fingerprint);
       } catch (err: any) {
-        if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-          handleFirestoreError(err, OperationType.WRITE, `members/${uid}`);
-        }
+        console.warn(`Firestore member create mirror skipped (members/${uid}):`, err?.message || err);
       }
     } else {
       const existingData = existingSnap.data();
@@ -334,9 +326,7 @@ export async function syncMemberSnapshotToFirestore(
           await updateDoc(memberRef, updateFields);
           lastMemberFingerprintMap.set(uid, fingerprint);
         } catch (err: any) {
-          if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-            handleFirestoreError(err, OperationType.UPDATE, `members/${uid}`);
-          }
+          console.warn(`Firestore member update mirror skipped (members/${uid}):`, err?.message || err);
         }
       }
     }
@@ -387,9 +377,7 @@ export async function syncMemberSnapshotToFirestore(
         }
         lastOrderFingerprintMap.set(cacheKey, ordFp);
       } catch (err: any) {
-        if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-          handleFirestoreError(err, OperationType.WRITE, `members/${uid}/orders/${orderNum}`);
-        }
+        console.warn(`Firestore order mirror skipped (members/${uid}/orders/${orderNum}):`, err?.message || err);
       }
     }
   }

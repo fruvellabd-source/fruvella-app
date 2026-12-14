@@ -9,6 +9,7 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
+  deleteDoc,
   doc,
   getDoc,
   serverTimestamp,
@@ -17,7 +18,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase.ts';
-import type { MerchantEntry } from '../types.ts';
+import type { MerchantEntry, Product } from '../types.ts';
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
 
 export function toAdminAuthEmail(phone: string): string {
@@ -33,7 +34,7 @@ export function isFirebaseAdminSessionEmail(email?: string | null): boolean {
 
 export async function checkAdminLockInFirestore(): Promise<{ locked: boolean }> {
   try {
-    const snap = await getDoc(doc(db, 'admin_registry', 'lock'));
+    const snap = await getDoc(doc(db, 'admin_registry', 'lock_v2'));
     if (!snap.exists()) return { locked: false };
     const data = snap.data();
     return { locked: Boolean(data?.locked) };
@@ -123,8 +124,8 @@ export async function lockPrimaryAdminInFirestore(
     throw new Error('Firebase অ্যাডমিন সেশন পাওয়া যায়নি।');
   }
   const cleanPhone = normalizeBdPhoneClient(phone) || phone.trim();
-  const lockRef = doc(db, 'admin_registry', 'lock');
-  const primaryRef = doc(db, 'admin_registry', 'primary');
+  const lockRef = doc(db, 'admin_registry', 'lock_v2');
+  const primaryRef = doc(db, 'admin_registry', 'primary_v2');
   const adminRef = doc(db, 'admins', uid);
 
   try {
@@ -149,7 +150,7 @@ export async function lockPrimaryAdminInFirestore(
     await batch.commit();
   } catch (err: any) {
     if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-      handleFirestoreError(err, OperationType.WRITE, 'admin_registry/lock');
+      handleFirestoreError(err, OperationType.WRITE, 'admin_registry/lock_v2');
     }
     throw err;
   }
@@ -163,7 +164,7 @@ export async function fetchAdminPrimaryFromFirestore(uid: string): Promise<{
 } | null> {
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return null;
   try {
-    const snap = await getDoc(doc(db, 'admin_registry', 'primary'));
+    const snap = await getDoc(doc(db, 'admin_registry', 'primary_v2'));
     if (!snap.exists()) return null;
     const d = snap.data() as Record<string, any>;
     return {
@@ -182,7 +183,7 @@ export async function syncAdminPrimaryPhoneInFirestore(phone: string): Promise<v
   const cleanPhone = normalizeBdPhoneClient(phone);
   if (!cleanPhone) return;
   try {
-    const ref = doc(db, 'admin_registry', 'primary');
+    const ref = doc(db, 'admin_registry', 'primary_v2');
     const snap = await getDoc(ref);
     if (!snap.exists()) return;
     await updateDoc(ref, {
@@ -256,6 +257,7 @@ export interface FirestorePaymentChannelsPayload {
 let lastSyncedChannelsFingerprint = '';
 
 export async function syncPaymentChannelsToFirestore(settings: Record<string, string>): Promise<void> {
+  await authPersistenceReady;
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminSessionEmail(user.email)) return;
 
@@ -287,13 +289,12 @@ export async function syncPaymentChannelsToFirestore(settings: Record<string, st
     await setDoc(doc(db, 'public_config', 'payment_channels'), payload);
     lastSyncedChannelsFingerprint = fingerprint;
   } catch (err: any) {
-    if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
-      handleFirestoreError(err, OperationType.WRITE, 'public_config/payment_channels');
-    }
+    console.warn('Firestore payment_channels sync skipped:', err?.message || err);
   }
 }
 
 export async function fetchPaymentChannelsFromFirestore(): Promise<FirestorePaymentChannelsPayload | null> {
+  await authPersistenceReady;
   if (!auth.currentUser) return null;
   try {
     const snap = await getDoc(doc(db, 'public_config', 'payment_channels'));
@@ -310,5 +311,209 @@ export async function fetchPaymentChannelsFromFirestore(): Promise<FirestorePaym
     };
   } catch {
     return null;
+  }
+}
+
+const VALID_PRODUCT_SLUG_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function sanitizeProductDocPayload(product: Product, uid: string): Record<string, any> | null {
+  const slug = String(product.slug || '').trim();
+  if (!VALID_PRODUCT_SLUG_RE.test(slug)) return null;
+  const price = Math.round(Number(product.price || 0) * 100) / 100;
+  if (!Number.isFinite(price) || price < 1080 || price > 134000) return null;
+
+  const avail =
+    product.availability_status === 'out_of_stock' || product.availability_status === 'limited'
+      ? product.availability_status
+      : 'available';
+
+  const docData: Record<string, any> = {
+    slug,
+    name_bn: String(product.name_bn || '').trim().slice(0, 160) || 'FRUVELLA Fruit',
+    name_en: String(product.name_en || '').trim().slice(0, 160) || slug,
+    origin_country: String(product.origin_country || '').trim().slice(0, 120) || 'Japan',
+    category: String(product.category || '').trim().slice(0, 80) || 'বিদেশি ফল',
+    weight_label: String(product.weight_label || '').trim().slice(0, 120) || '১ প্যাক',
+    price,
+    daily_return: Math.max(0, Math.min(10000000, Number(product.daily_return || 0))),
+    total_return: Math.max(0, Math.min(100000000, Number(product.total_return || 0))),
+    cycle_days: Math.max(1, Math.min(3650, Math.round(Number(product.cycle_days || 1)))),
+    max_per_user: Math.max(1, Math.min(1000, Math.round(Number(product.max_per_user || 5)))),
+    invite_bonus: Math.max(0, Math.min(1000000, Number(product.invite_bonus || 0))),
+    upload_bonus: Math.max(0, Math.min(1000000, Number(product.upload_bonus || 0))),
+    stock_qty: Math.max(0, Math.min(1000000, Number(product.stock_qty || 0))),
+    availability_status: avail,
+    image_key: String(product.image_key || 'yubari_melon').trim().slice(0, 80) || 'yubari_melon',
+    is_active: product.is_active === 1 || (product.is_active as any) === true,
+    sort_order: Math.max(0, Math.min(10000, Math.round(Number(product.sort_order ?? 99)))),
+    updatedByUid: uid,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (product.description_bn !== undefined && product.description_bn !== null) {
+    docData.description_bn = String(product.description_bn).slice(0, 600);
+  }
+  if (product.logo_badge !== undefined && product.logo_badge !== null && String(product.logo_badge).trim()) {
+    docData.logo_badge = String(product.logo_badge).trim().slice(0, 80);
+  }
+  if (
+    product.custom_image_url !== undefined &&
+    product.custom_image_url !== null &&
+    String(product.custom_image_url).trim().length > 0 &&
+    String(product.custom_image_url).trim().length <= 700000
+  ) {
+    docData.custom_image_url = String(product.custom_image_url).trim();
+  }
+
+  return docData;
+}
+
+export async function syncProductToFirestore(product: Product): Promise<void> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) return;
+  const payload = sanitizeProductDocPayload(product, user.uid);
+  if (!payload) return;
+  try {
+    await setDoc(doc(db, 'products', payload.slug), payload);
+  } catch (err: any) {
+    console.warn(`Firestore product sync skipped (${payload.slug}):`, err?.message || err);
+  }
+}
+
+export async function deleteProductFromFirestore(slug: string): Promise<void> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) return;
+  const cleanSlug = String(slug || '').trim();
+  if (!VALID_PRODUCT_SLUG_RE.test(cleanSlug)) return;
+  try {
+    await deleteDoc(doc(db, 'products', cleanSlug));
+  } catch (err: any) {
+    console.warn(`Firestore product delete skipped (${cleanSlug}):`, err?.message || err);
+  }
+}
+
+let lastSyncedProductsFingerprint = '';
+
+export async function syncAllProductsToFirestore(products: Product[]): Promise<void> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminSessionEmail(user.email) || !Array.isArray(products) || products.length === 0) {
+    return;
+  }
+  const fp = JSON.stringify(
+    products.map((p) => [
+      p.slug,
+      p.name_bn,
+      p.price,
+      p.daily_return,
+      p.total_return,
+      p.cycle_days,
+      p.stock_qty,
+      p.is_active,
+      p.image_key,
+      p.custom_image_url || '',
+      p.logo_badge || '',
+    ])
+  );
+  if (lastSyncedProductsFingerprint === fp) return;
+
+  try {
+    const batch = writeBatch(db);
+    let count = 0;
+    for (const p of products) {
+      const payload = sanitizeProductDocPayload(p, user.uid);
+      if (!payload) continue;
+      batch.set(doc(db, 'products', payload.slug), payload);
+      count++;
+    }
+    if (count > 0) {
+      await batch.commit();
+      lastSyncedProductsFingerprint = fp;
+    }
+  } catch (err: any) {
+    console.warn('Firestore products batch sync skipped:', err?.message || err);
+  }
+}
+
+let lastSyncedAppSettingsFingerprint = '';
+
+export async function syncAppSettingsToFirestore(settings: Record<string, string>): Promise<void> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminSessionEmail(user.email) || !settings) return;
+
+  const toNum = (val: string | undefined, fallback: number, min: number, max: number) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  };
+
+  let quickTopics: string[] = ['বিকাশ / নগদ পেমেন্ট নিয়ম', '২৪ ঘণ্টা লভ্যাংশ নিয়ম'];
+  if (settings.support_quick_topics) {
+    try {
+      const parsed = JSON.parse(settings.support_quick_topics);
+      if (Array.isArray(parsed)) {
+        quickTopics = parsed
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+          .slice(0, 20);
+      }
+    } catch {
+      // keep default
+    }
+  }
+
+  const customLogo = String(settings.custom_logo_url || '').trim();
+  const payload: Record<string, any> = {
+    app_announcement: String(settings.app_announcement || '').slice(0, 500),
+    site_base_url: String(settings.site_base_url || 'https://fruvella.xyz').slice(0, 200),
+    login_bonus_enabled: settings.login_bonus_enabled !== 'false',
+    login_bonus_amount: toNum(settings.login_bonus_amount, 200, 0, 1000000),
+    referral_bonus_enabled: settings.referral_bonus_enabled !== 'false',
+    referral_bonus_amount: toNum(settings.referral_bonus_amount, 120, 0, 1000000),
+    product_bonus_amount: toNum(settings.product_bonus_amount, 80, 0, 1000000),
+    referral_tier_b_percent: toNum(settings.referral_tier_b_percent, 15, 0, 100),
+    referral_tier_c_percent: toNum(settings.referral_tier_c_percent, 7, 0, 100),
+    referral_tier_d_percent: toNum(settings.referral_tier_d_percent, 4, 0, 100),
+    withdraw_fee_percent: toNum(settings.withdraw_fee_percent, 9, 0, 100),
+    withdraw_time_label: String(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা').slice(0, 80),
+    min_withdraw: toNum(settings.min_withdraw, 200, 0, 1000000),
+    min_topup: toNum(settings.min_topup, 200, 0, 1000000),
+    topup_enabled: settings.topup_enabled !== 'false',
+    withdraw_enabled: settings.withdraw_enabled !== 'false',
+    orders_enabled: settings.orders_enabled !== 'false',
+    registration_enabled: settings.registration_enabled !== 'false',
+    weekly_salary_enabled: settings.weekly_salary_enabled !== 'false',
+    live_support_enabled: settings.live_support_enabled !== 'false',
+    ai_enabled: settings.ai_enabled !== 'false',
+    ai_referral_code_share_enabled: settings.ai_referral_code_share_enabled !== 'false',
+    agent_referral_code_share_enabled: settings.agent_referral_code_share_enabled !== 'false',
+    otp_require_admin_approval: settings.otp_require_admin_approval === 'true',
+    password_reset_require_admin: settings.password_reset_require_admin !== 'false',
+    support_agent_wait_seconds: toNum(settings.support_agent_wait_seconds, 30, 5, 600),
+    first_window_hours: toNum(settings.first_window_hours, 24, 1, 720),
+    second_window_hours: toNum(settings.second_window_hours, 24, 1, 720),
+    missed_window_policy: String(settings.missed_window_policy || '').slice(0, 600),
+    ai_custom_instructions: String(settings.ai_custom_instructions || '').slice(0, 600),
+    support_quick_topics: quickTopics,
+    config_version: String(settings.config_version || '1').slice(0, 48) || '1',
+    updatedByUid: user.uid,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (customLogo.length <= 700000) {
+    payload.custom_logo_url = customLogo;
+  }
+
+  const fp = JSON.stringify({ ...payload, updatedAt: undefined });
+  if (lastSyncedAppSettingsFingerprint === fp) return;
+
+  try {
+    await setDoc(doc(db, 'public_config', 'app_settings'), payload);
+    lastSyncedAppSettingsFingerprint = fp;
+  } catch (err: any) {
+    console.warn('Firestore app_settings sync skipped:', err?.message || err);
   }
 }

@@ -24,6 +24,11 @@ import {
 import { UserProfile } from '../types.ts';
 import { FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
+import {
+  DEFAULT_MAINTENANCE_MESSAGE,
+  subscribeMaintenanceState,
+  type MaintenanceState,
+} from '../lib/firebaseMaintenance.ts';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
@@ -83,6 +88,8 @@ export function AuthViews({
   const [captchaToken, setCaptchaToken] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
   const [captchaInput, setCaptchaInput] = useState('');
+  const [captchaLoading, setCaptchaLoading] = useState(true);
+  const [captchaError, setCaptchaError] = useState('');
 
   // Register state (ZERO SMS OTP — Instant Active Login + ৳200 Login Bonus)
   const [regName, setRegName] = useState('');
@@ -101,6 +108,12 @@ export function AuthViews({
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [liveSettings, setLiveSettings] = useState<Record<string, string>>({});
+  const [fbMaint, setFbMaint] = useState<MaintenanceState>({
+    maintenance_mode: false,
+    maintenance_message: DEFAULT_MAINTENANCE_MESSAGE,
+    hasRemoteDoc: false,
+    loaded: false,
+  });
 
   useEffect(() => {
     const clean = regInvite.trim();
@@ -121,17 +134,36 @@ export function AuthViews({
   }, [regInvite]);
 
   async function loadCaptcha() {
-    try {
-      const data = await apiFetch<{ token: string; code: string }>('/api/auth/captcha', {}, null);
-      setCaptchaToken(data.token);
-      setCaptchaCode(data.code);
-      setCaptchaInput('');
-    } catch {
-      // ignore initial retry
+    setCaptchaLoading(true);
+    setCaptchaError('');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const data = await apiFetch<{ token?: string; code?: string }>('/api/auth/captcha', {}, null);
+        if (data && data.token && data.code) {
+          setCaptchaToken(data.token);
+          setCaptchaCode(data.code);
+          setCaptchaInput('');
+          setCaptchaError('');
+          setCaptchaLoading(false);
+          return;
+        }
+      } catch (err: any) {
+        if (attempt === 2) {
+          setCaptchaCode('');
+          setCaptchaToken('');
+          setCaptchaError(err?.message || 'ক্যাপচা লোড করা যায়নি।');
+        } else {
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        }
+      }
     }
+    setCaptchaLoading(false);
   }
 
   useEffect(() => {
+    const unsubMaint = subscribeMaintenanceState((st) => {
+      setFbMaint(st);
+    });
     apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
       .then((cfg) => {
         if (cfg.settings) {
@@ -140,6 +172,9 @@ export function AuthViews({
         }
       })
       .catch(() => {});
+    return () => {
+      unsubMaint();
+    };
   }, []);
 
   useEffect(() => {
@@ -163,6 +198,10 @@ export function AuthViews({
       const normPhone = normalizeBdPhoneClient(loginPhone);
       if (!normPhone || !loginPassword) {
         throw new Error('মোবাইল নম্বর এবং পাসওয়ার্ড দিন।');
+      }
+      if (!captchaToken || !captchaCode) {
+        await loadCaptcha();
+        throw new Error('ক্যাপচা কোড লোড হয়নি। অনুগ্রহ করে ক্যাপচা রিফ্রেশ করে আবার চেষ্টা করুন।');
       }
 
       // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
@@ -367,6 +406,12 @@ export function AuthViews({
   }
 
   const isBn = lang === 'bn';
+  const maintenanceModeOn = fbMaint.hasRemoteDoc
+    ? fbMaint.maintenance_mode
+    : liveSettings.maintenance_mode === 'true';
+  const maintenanceMessage = fbMaint.hasRemoteDoc
+    ? fbMaint.maintenance_message
+    : liveSettings.maintenance_message || fbMaint.maintenance_message;
 
   return (
     <div className="min-h-screen bg-slate-200/80 flex justify-center">
@@ -473,25 +518,44 @@ export function AuthViews({
               </div>
 
               {/* Captcha row */}
-              <div className="flex items-center gap-2 bg-white rounded-full pl-4 pr-2 py-2 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
-                <ShieldCheck className="w-5 h-5 text-slate-800 shrink-0" />
-                <input
-                  type="text"
-                  required
-                  value={captchaInput}
-                  onChange={(e) => setCaptchaInput(e.target.value)}
-                  placeholder={isBn ? 'ক্যাপচা কোড' : 'Verification code'}
-                  className="w-full bg-transparent text-sm font-mono-num text-slate-900 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={loadCaptcha}
-                  title="নতুন কোড নিন"
-                  className="relative shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-slate-50 via-white to-emerald-50 border border-slate-200 text-emerald-700 font-mono-num font-extrabold tracking-widest text-base select-none overflow-hidden"
-                >
-                  <span className="italic -skew-x-12 line-through decoration-rose-400/50">{captchaCode || '....'}</span>
-                  <RefreshCw className="w-3.5 h-3.5 text-[#C8102E]" />
-                </button>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 bg-white rounded-full pl-4 pr-2 py-2 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
+                  <ShieldCheck className="w-5 h-5 text-slate-800 shrink-0" />
+                  <input
+                    type="text"
+                    required
+                    value={captchaInput}
+                    onChange={(e) => setCaptchaInput(e.target.value)}
+                    placeholder={isBn ? 'ক্যাপচা কোড' : 'Verification code'}
+                    className="w-full bg-transparent text-sm font-mono-num text-slate-900 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={loadCaptcha}
+                    title="নতুন কোড নিন"
+                    className="relative shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-slate-50 via-white to-emerald-50 border border-slate-200 text-emerald-700 font-mono-num font-extrabold tracking-widest text-base select-none overflow-hidden"
+                  >
+                    {captchaCode ? (
+                      <span className="italic -skew-x-12 line-through decoration-rose-400/50">{captchaCode}</span>
+                    ) : captchaLoading ? (
+                      <span className="text-xs font-sans font-bold tracking-normal text-slate-500">
+                        {isBn ? 'লোড...' : 'Loading'}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-sans font-bold tracking-normal text-[#C8102E]">
+                        {isBn ? 'রিফ্রেশ' : 'Retry'}
+                      </span>
+                    )}
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-[#C8102E] ${captchaLoading ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                </div>
+                {captchaError && !captchaCode && (
+                  <p className="text-[11px] font-semibold text-amber-200 bg-black/50 rounded-xl px-3 py-1.5">
+                    {captchaError}
+                  </p>
+                )}
               </div>
 
               {/* Primary Login CTA button */}
@@ -573,12 +637,10 @@ export function AuthViews({
                 নতুন অ্যাকাউন্ট খুলতে বৈধ রেফার কোড প্রদান বাধ্যতামূলক।
               </div>
 
-              {(liveSettings.maintenance_mode === 'true' ||
-                liveSettings.registration_enabled === 'false') && (
+              {(maintenanceModeOn || liveSettings.registration_enabled === 'false') && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-bold">
-                  {liveSettings.maintenance_mode === 'true'
-                    ? liveSettings.maintenance_message ||
-                      'সিস্টেম রক্ষণাবেক্ষণ চলছে। সাময়িকভাবে নিবন্ধন বন্ধ রয়েছে।'
+                  {maintenanceModeOn
+                    ? maintenanceMessage
                     : 'অ্যাডমিনের নির্দেশনায় নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'}
                 </div>
               )}
@@ -663,7 +725,7 @@ export function AuthViews({
                 disabled={
                   loading ||
                   !regInvite.trim() ||
-                  liveSettings.maintenance_mode === 'true' ||
+                  maintenanceModeOn ||
                   liveSettings.registration_enabled === 'false'
                 }
                 className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm transition-colors"

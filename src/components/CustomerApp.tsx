@@ -27,7 +27,7 @@ import {
   Users,
   MessageSquare,
 } from 'lucide-react';
-import { apiFetch, formatBdt, setCustomerToken } from '../api.ts';
+import { apiFetch, formatBdt, isFirebaseDirectMode, setCustomerToken } from '../api.ts';
 import { auth } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
@@ -35,6 +35,16 @@ import {
   syncMemberSnapshotToFirestore,
 } from '../lib/firebaseMemberSync.ts';
 import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
+import {
+  subscribeAppSettingsFromFirestore,
+  subscribeProductsFromFirestore,
+} from '../lib/firebaseCatalogSync.ts';
+import {
+  DEFAULT_MAINTENANCE_MESSAGE,
+  fetchMaintenanceStateOnce,
+  subscribeMaintenanceState,
+  type MaintenanceState,
+} from '../lib/firebaseMaintenance.ts';
 import {
   DailyLedgerEntry,
   NotificationItem,
@@ -101,6 +111,12 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
 
   const [user, setUser] = useState<UserProfile>(initialUser);
   const [settings, setSettings] = useState<Record<string, string>>({});
+  const [fbMaint, setFbMaint] = useState<MaintenanceState>({
+    maintenance_mode: false,
+    maintenance_message: DEFAULT_MAINTENANCE_MESSAGE,
+    hasRemoteDoc: false,
+    loaded: false,
+  });
   const [configVersion, setConfigVersion] = useState<string>('');
   const [products, setProducts] = useState<Product[]>([]);
   const [paymentAccounts, setPaymentAccounts] = useState<PaymentAccount[]>([]);
@@ -157,14 +173,16 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   // Withdraw form
   const [withdrawAmount, setWithdrawAmount] = useState('');
 
-  // Link Payment form (bKash & Nagad Only, Zero OTP)
+  // Link Payment form (bKash & Nagad Only + Mandatory Single-Use OTP)
   const [payMethod, setPayMethod] = useState<'bkash' | 'nagad'>('bkash');
   const [payHolder, setPayHolder] = useState('');
   const [payNumber, setPayNumber] = useState('');
+  const [payOtpCode, setPayOtpCode] = useState('');
 
-  // Change Password form (Zero OTP)
+  // Change Password form (+ Mandatory Single-Use OTP)
   const [curPass, setCurPass] = useState('');
   const [newPass, setNewPass] = useState('');
+  const [passOtpCode, setPassOtpCode] = useState('');
 
   const [busy, setBusy] = useState(false);
 
@@ -283,13 +301,29 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   }, []);
 
   useEffect(() => {
+    const unsubMaint = subscribeMaintenanceState((st) => {
+      setFbMaint(st);
+    });
+    const unsubFbSettings = subscribeAppSettingsFromFirestore((fsSettings) => {
+      setSettings((prev) => ({ ...prev, ...fsSettings }));
+      if (fsSettings.custom_logo_url !== undefined) {
+        setBrandLogoUrl(fsSettings.custom_logo_url || '');
+      }
+    });
+    const unsubFbProducts = subscribeProductsFromFirestore((fsProducts) => {
+      const activeList = fsProducts.filter((p) => p.is_active !== 0);
+      if (activeList.length > 0) {
+        setProducts((prev) => (prev.length === 0 ? activeList : prev));
+      }
+    });
     loadLiveConfig();
     loadMe();
     const refreshAll = () => {
       loadLiveConfig();
       loadMe();
     };
-    const poll = setInterval(refreshAll, 2000);
+    const pollIntervalMs = isFirebaseDirectMode() ? 10000 : 2000;
+    const poll = setInterval(refreshAll, pollIntervalMs);
     const onFocus = () => refreshAll();
     const onVisibility = () => {
       if (document.visibilityState === 'visible') refreshAll();
@@ -297,6 +331,9 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      unsubMaint();
+      unsubFbSettings();
+      unsubFbProducts();
       clearInterval(poll);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -457,9 +494,11 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
           method: payMethod,
           accountHolder: payHolder,
           accountNumber: payNumber,
+          otpCode: payOtpCode.trim(),
         }),
       });
       showToast('ok', res.message);
+      setPayOtpCode('');
       setSubPage(null);
       setTab('profile');
       await loadMe();
@@ -479,6 +518,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
         body: JSON.stringify({
           currentPassword: curPass,
           newPassword: newPass,
+          otpCode: passOtpCode.trim(),
         }),
       });
       const saved = readSavedMemberCreds();
@@ -489,6 +529,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       showToast('ok', res.message);
       setCurPass('');
       setNewPass('');
+      setPassOtpCode('');
       setSubPage(null);
       setTab('profile');
     } catch (err: any) {
@@ -564,7 +605,14 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   const weekCount = weeklySalary.weeklyInviteCount || 0;
   const salaryProgressPct = Math.min(100, Math.round((weekCount / 25) * 100));
 
-  if (settings.maintenance_mode === 'true') {
+  const isMaintenanceActive = fbMaint.hasRemoteDoc
+    ? fbMaint.maintenance_mode
+    : settings.maintenance_mode === 'true';
+  const activeMaintenanceMessage = fbMaint.hasRemoteDoc
+    ? fbMaint.maintenance_message
+    : settings.maintenance_message || fbMaint.maintenance_message;
+
+  if (isMaintenanceActive) {
     return (
       <div className="min-h-screen bg-slate-200/80 flex justify-center">
         <div className="w-full max-w-[460px] min-h-screen bg-white text-slate-900 shadow-2xl flex flex-col items-center justify-center p-6 text-center space-y-5">
@@ -575,14 +623,18 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
           <div className="space-y-2">
             <h1 className="text-xl font-extrabold text-[#C8102E]">সিস্টেম রক্ষণাবেক্ষণ চলছে</h1>
             <p className="text-sm text-slate-700 leading-relaxed">
-              {settings.maintenance_message ||
+              {activeMaintenanceMessage ||
                 'FRUVELLA অ্যাপের মানোন্নয়ন কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'}
             </p>
           </div>
           <div className="w-full space-y-2.5 pt-2">
             <button
               type="button"
-              onClick={() => loadLiveConfig()}
+              onClick={async () => {
+                const st = await fetchMaintenanceStateOnce();
+                setFbMaint(st);
+                await loadLiveConfig();
+              }}
               className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
             >
               পুনরায় যাচাই করুন
@@ -840,6 +892,9 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
             setPayHolder={setPayHolder}
             payNumber={payNumber}
             setPayNumber={setPayNumber}
+            payOtpCode={payOtpCode}
+            setPayOtpCode={setPayOtpCode}
+            onNavigateSupport={() => setSubPage('live_chat')}
             pendingRequests={paymentChangeRequests}
             busy={busy}
             onSubmit={handleSavePaymentAccount}
@@ -857,6 +912,9 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
             setCurPass={setCurPass}
             newPass={newPass}
             setNewPass={setNewPass}
+            passOtpCode={passOtpCode}
+            setPassOtpCode={setPassOtpCode}
+            onNavigateSupport={() => setSubPage('live_chat')}
             busy={busy}
             onSubmit={handleChangePassword}
             onBack={() => {
@@ -1055,7 +1113,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                 {/* FRUVELLA Fresh Video/Showcase Banner (matches 09-04-44 top media) */}
                 <div className="rounded-2xl overflow-hidden bg-[#0A0A0C] text-white relative h-44 sm:h-52 shadow-sm">
                   <img
-                    src="/src/assets/images/fruit_crown_melon_1796899501475.jpg"
+                    src="/src/assets/images/fruit_yubari_melon_1797237943008.jpg"
                     alt="FRUVELLA তাজা সংগ্রহ"
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover opacity-55"

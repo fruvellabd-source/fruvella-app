@@ -1,0 +1,287 @@
+import { useEffect, useState } from 'react';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+} from 'firebase/firestore';
+import { db } from '../firebase.ts';
+import { resolveApiUrl } from '../api.ts';
+
+const blobUrlCache = new Map<string, string>();
+
+export async function compressImageToDataUrl(
+  file: File,
+  maxDimension = 1280,
+  quality = 0.78
+): Promise<{ dataUrl: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('ছবি পড়া সম্ভব হয়নি।'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('ছবি প্রসেস করা সম্ভব হয়নি।'));
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxDimension || height > maxDimension) {
+          if (width > height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return reject(new Error('ক্যানভাস তৈরি করা যায়নি।'));
+        ctx.drawImage(img, 0, 0, width, height);
+
+        let mimeType = 'image/jpeg';
+        let dataUrl = canvas.toDataURL(mimeType, quality);
+        if (dataUrl.length > 350 * 1024) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+        }
+        resolve({ dataUrl, mimeType });
+      };
+      img.src = reader.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadMediaToFirestore(
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<{ mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string }> {
+  const isVideo = file.type.startsWith('video/');
+  const mediaType: 'image' | 'video' = isVideo ? 'video' : 'image';
+  const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const cleanName = file.name.slice(0, 80);
+
+  if (!isVideo) {
+    onProgress?.(25);
+    const { dataUrl, mimeType } = await compressImageToDataUrl(file);
+    onProgress?.(60);
+
+    const mediaRef = doc(db, 'support_media', mediaId);
+    await setDoc(mediaRef, {
+      mediaId,
+      mediaType: 'image',
+      mimeType,
+      fileName: cleanName,
+      dataUrl,
+      createdAt: serverTimestamp(),
+    });
+    onProgress?.(100);
+
+    const protocolUrl = `fbmedia://${mediaId}`;
+    blobUrlCache.set(protocolUrl, dataUrl);
+    return {
+      mediaUrl: protocolUrl,
+      mediaType: 'image',
+      mediaName: cleanName,
+    };
+  }
+
+  // Video upload: chunked into ~300KB parts
+  onProgress?.(10);
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const CHUNK_SIZE = 300 * 1024;
+  const chunkCount = Math.ceil(bytes.length / CHUNK_SIZE);
+
+  if (bytes.length > 20 * 1024 * 1024) {
+    throw new Error('ভিডিও ফাইলের আকার ২০ মেগাবাইট (20MB)-এর চেয়ে কম হতে হবে।');
+  }
+
+  const mediaRef = doc(db, 'support_media', mediaId);
+  await setDoc(mediaRef, {
+    mediaId,
+    mediaType: 'video',
+    mimeType: file.type || 'video/mp4',
+    fileName: cleanName,
+    chunkCount,
+    totalBytes: bytes.length,
+    createdAt: serverTimestamp(),
+  });
+
+  for (let i = 0; i < chunkCount; i++) {
+    const chunkBytes = bytes.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+    let binary = '';
+    const len = chunkBytes.byteLength;
+    for (let b = 0; b < len; b++) {
+      binary += String.fromCharCode(chunkBytes[b]);
+    }
+    const chunkBase64 = btoa(binary);
+
+    const chunkRef = doc(db, 'support_media', mediaId, 'chunks', String(i));
+    await setDoc(chunkRef, {
+      chunkIdx: i,
+      chunkData: chunkBase64,
+    });
+
+    const progress = Math.round(15 + ((i + 1) / chunkCount) * 80);
+    onProgress?.(progress);
+  }
+
+  onProgress?.(100);
+  const protocolUrl = `fbmedia://${mediaId}`;
+  return {
+    mediaUrl: protocolUrl,
+    mediaType: 'video',
+    mediaName: cleanName,
+  };
+}
+
+export async function resolveMediaUrl(rawUrl?: string | null): Promise<string> {
+  if (!rawUrl) return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith('fbmedia://')) {
+    return resolveApiUrl(trimmed);
+  }
+
+  const cached = blobUrlCache.get(trimmed);
+  if (cached) return cached;
+
+  const mediaId = trimmed.replace('fbmedia://', '').trim();
+  try {
+    const snap = await getDoc(doc(db, 'support_media', mediaId));
+    if (!snap.exists()) return '';
+
+    const data = snap.data();
+    if (data.mediaType === 'image' && data.dataUrl) {
+      blobUrlCache.set(trimmed, data.dataUrl);
+      return data.dataUrl;
+    }
+
+    if (data.mediaType === 'video') {
+      const q = query(
+        collection(db, 'support_media', mediaId, 'chunks'),
+        orderBy('chunkIdx', 'asc')
+      );
+      const chunkSnaps = await getDocs(q);
+      const byteArrays: Uint8Array[] = [];
+
+      chunkSnaps.forEach((cdoc) => {
+        const cdata = cdoc.data();
+        if (cdata.chunkData) {
+          const binary = atob(cdata.chunkData);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          byteArrays.push(bytes);
+        }
+      });
+
+      const blob = new Blob(byteArrays as BlobPart[], { type: data.mimeType || 'video/mp4' });
+      const objectUrl = URL.createObjectURL(blob);
+      blobUrlCache.set(trimmed, objectUrl);
+      return objectUrl;
+    }
+  } catch (err) {
+    console.warn('Failed to resolve fbmedia URL:', err);
+  }
+  return '';
+}
+
+export function useResolvedMediaUrl(rawUrl?: string | null): string {
+  const [url, setUrl] = useState(() => {
+    if (!rawUrl) return '';
+    if (!rawUrl.startsWith('fbmedia://')) return resolveApiUrl(rawUrl);
+    return blobUrlCache.get(rawUrl) || '';
+  });
+
+  useEffect(() => {
+    let active = true;
+    if (!rawUrl) {
+      setUrl('');
+      return;
+    }
+    if (!rawUrl.startsWith('fbmedia://')) {
+      setUrl(resolveApiUrl(rawUrl));
+      return;
+    }
+    const cached = blobUrlCache.get(rawUrl);
+    if (cached) {
+      setUrl(cached);
+      return;
+    }
+    resolveMediaUrl(rawUrl).then((res) => {
+      if (active) setUrl(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [rawUrl]);
+
+  return url;
+}
+
+export function ChatMediaItem({
+  mediaUrl,
+  mediaType,
+  mediaName,
+  onImageClick,
+  className = '',
+}: {
+  mediaUrl?: string | null;
+  mediaType?: 'image' | 'video';
+  mediaName?: string;
+  onImageClick?: (url: string) => void;
+  className?: string;
+}) {
+  const resolved = useResolvedMediaUrl(mediaUrl);
+  if (!resolved) return null;
+
+  if (mediaType === 'image') {
+    return (
+      <button
+        type="button"
+        onClick={() => onImageClick?.(resolved)}
+        className={`block rounded-xl overflow-hidden border border-black/10 max-w-full text-left ${className}`}
+      >
+        <img
+          src={resolved}
+          alt={mediaName || 'সংযুক্ত ছবি'}
+          className="max-h-56 w-auto object-cover rounded-xl"
+        />
+      </button>
+    );
+  }
+
+  if (mediaType === 'video') {
+    return (
+      <video
+        src={resolved}
+        controls
+        playsInline
+        preload="metadata"
+        className={`max-h-60 w-full rounded-xl bg-black ${className}`}
+      />
+    );
+  }
+
+  return null;
+}
+
+export function PendingMediaThumb({
+  mediaUrl,
+  mediaName,
+  className = 'w-10 h-10 rounded-lg object-cover border border-emerald-200 shrink-0',
+}: {
+  mediaUrl: string;
+  mediaName: string;
+  className?: string;
+}) {
+  const resolved = useResolvedMediaUrl(mediaUrl);
+  return <img src={resolved || mediaUrl} alt={mediaName} className={className} />;
+}
+

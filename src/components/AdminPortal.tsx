@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -29,12 +29,16 @@ import {
   RefreshCw,
   Trash2,
   Image as ImageIcon,
+  Paperclip,
+  X,
 } from 'lucide-react';
 import {
   apiFetch,
   formatBdt,
   formatDateTimeBn,
   getAdminToken,
+  isFirebaseDirectMode,
+  resolveApiUrl,
   setAdminToken,
 } from '../api.ts';
 import {
@@ -59,6 +63,7 @@ import {
 } from './FruitVisual.tsx';
 import {
   checkAdminLockInFirestore,
+  deleteProductFromFirestore,
   fetchAdminPrimaryFromFirestore,
   fetchPaymentChannelsFromFirestore,
   lockPrimaryAdminInFirestore,
@@ -67,10 +72,19 @@ import {
   signInFirebaseAdmin,
   signOutFirebaseAdmin,
   syncAdminPrimaryPhoneInFirestore,
+  syncAllProductsToFirestore,
+  syncAppSettingsToFirestore,
   syncFirebaseAdminPassword,
   syncPaymentChannelsToFirestore,
+  syncProductToFirestore,
 } from '../lib/firebaseAdminSync.ts';
+import {
+  fetchAppSettingsFromFirestore,
+  fetchProductsFromFirestore,
+} from '../lib/firebaseCatalogSync.ts';
+import { syncMaintenanceModeToFirestore } from '../lib/firebaseMaintenance.ts';
 import { normalizeBdPhoneClient } from '../lib/firebaseMemberSync.ts';
+import { ChatMediaItem } from '../lib/firebaseMedia';
 
 type AdminTab =
   | 'dashboard'
@@ -91,7 +105,7 @@ export function AdminPortal({
   initialTab?: AdminTab;
   onBackToCustomer: () => void;
 }) {
-  const [authed, setAuthed] = useState(Boolean(getAdminToken()));
+  const [authed, setAuthed] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
   const [needsClaim, setNeedsClaim] = useState(false);
   const [hasAdminPhone, setHasAdminPhone] = useState(true);
@@ -115,13 +129,23 @@ export function AdminPortal({
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [selectedTicketId, setSelectedTicketId] = useState<number | null>(null);
   const [adminChatReply, setAdminChatReply] = useState('');
+  const [adminChatMedia, setAdminChatMedia] = useState<{
+    mediaUrl: string;
+    mediaType: 'image' | 'video';
+    mediaName: string;
+  } | null>(null);
+  const [adminUploadingMedia, setAdminUploadingMedia] = useState(false);
 
   // Member Search, One-time Reset OTP & Sub-Admin RBAC state
   const [memberSearch, setMemberSearch] = useState('');
-  const [otpExpiryMinutes, setOtpExpiryMinutes] = useState('10');
+  const [otpExpiryMinutes, setOtpExpiryMinutes] = useState('5');
+  const [otpPurpose, setOtpPurpose] = useState<
+    'admin_password_reset' | 'payment_account_change' | 'password_change'
+  >('admin_password_reset');
   const [generatedOtpOnce, setGeneratedOtpOnce] = useState<{
     otpId: number;
     otpCode: string;
+    purpose?: string;
     expiresAt: string;
     memberName: string;
     memberPhone: string;
@@ -174,7 +198,7 @@ export function AdminPortal({
     invite_bonus: '120',
     upload_bonus: '80',
     logo_badge: '',
-    image_key: 'miyazaki_mango',
+    image_key: 'yubari_melon',
     stock_qty: '20',
     availability_status: 'available',
     custom_image_url: '',
@@ -242,6 +266,9 @@ export function AdminPortal({
   const [referralSearch, setReferralSearch] = useState('');
   const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<number | null>(null);
   const [logoUrlInput, setLogoUrlInput] = useState('');
+  const logoInitializedRef = useRef(false);
+  const tabRef = useRef<AdminTab>(initialTab);
+  tabRef.current = tab;
   const [simCalc, setSimCalc] = useState({ price: '2500', daily: '45', days: '36' });
 
   const notify = (msg: string) => {
@@ -277,7 +304,7 @@ export function AdminPortal({
       setHasAdminPhone(boot.hasAdminPhone !== false || Boolean(fsLock?.locked));
       if (sess.ok) {
         setAuthed(true);
-      } else if (sess.unauthorized) {
+      } else {
         setAdminToken(null);
         setAuthed(false);
       }
@@ -295,14 +322,26 @@ export function AdminPortal({
       setOverview(ov);
       if (ov?.settings) {
         syncPaymentChannelsToFirestore(ov.settings).catch(() => {});
+        syncAppSettingsToFirestore(ov.settings).catch(() => {});
+        syncMaintenanceModeToFirestore(
+          ov.settings.maintenance_mode === 'true',
+          ov.settings.maintenance_message || ''
+        ).catch(() => {});
+      }
+      if (Array.isArray(ov?.products) && ov.products.length > 0) {
+        syncAllProductsToFirestore(ov.products).catch(() => {});
       }
       setSettingsForm((prev) =>
-        Object.keys(prev).length === 0 || (tab !== 'settings_notices' && tab !== 'referrals')
+        Object.keys(prev).length === 0 ||
+        (tabRef.current !== 'settings_notices' && tabRef.current !== 'referrals')
           ? ov.settings
           : prev
       );
       setBrandLogoUrl(ov.settings?.custom_logo_url || '');
-      setLogoUrlInput((prev) => (prev === '' && ov.settings?.custom_logo_url ? ov.settings.custom_logo_url : prev));
+      if (!logoInitializedRef.current && ov.settings) {
+        logoInitializedRef.current = true;
+        setLogoUrlInput(ov.settings.custom_logo_url || '');
+      }
       setTickets(tks.tickets || []);
       setSelectedTicketId((prev) => prev ?? (tks.tickets?.[0]?.id || null));
     } catch {
@@ -313,7 +352,8 @@ export function AdminPortal({
   useEffect(() => {
     if (!authed) return;
     loadData();
-    const timer = setInterval(loadData, 2500);
+    const pollIntervalMs = isFirebaseDirectMode() ? 12000 : 2500;
+    const timer = setInterval(loadData, pollIntervalMs);
     const onFocus = () => loadData();
     window.addEventListener('focus', onFocus);
     return () => {
@@ -466,18 +506,26 @@ export function AdminPortal({
         let firebaseIdToken: string | undefined;
         let firestoreAdminPrimary: any = undefined;
         let firestorePaymentChannels: any = undefined;
+        let firestoreAppSettings: any = undefined;
+        let firestoreProducts: any = undefined;
         let fbNeedsEnroll = false;
         try {
           const fbSign = await signInFirebaseAdmin(cleanPhone, passcode);
           fbNeedsEnroll = fbSign.needsEnroll;
           if (fbSign.idToken && fbSign.uid) {
             firebaseIdToken = fbSign.idToken;
-            const [primaryDoc, channelsDoc] = await Promise.all([
+            const [primaryDoc, channelsDoc, appSettingsDoc, productsDocs] = await Promise.all([
               fetchAdminPrimaryFromFirestore(fbSign.uid).catch(() => null),
               fetchPaymentChannelsFromFirestore().catch(() => null),
+              fetchAppSettingsFromFirestore().catch(() => null),
+              fetchProductsFromFirestore().catch(() => []),
             ]);
             if (primaryDoc) firestoreAdminPrimary = primaryDoc;
             if (channelsDoc) firestorePaymentChannels = channelsDoc;
+            if (appSettingsDoc) firestoreAppSettings = appSettingsDoc;
+            if (Array.isArray(productsDocs) && productsDocs.length > 0) {
+              firestoreProducts = productsDocs;
+            }
           }
         } catch {
           // Proceed with server verification even if client Firebase token was reset via Secret Recovery Code
@@ -493,6 +541,8 @@ export function AdminPortal({
               firebaseIdToken,
               firestoreAdminPrimary,
               firestorePaymentChannels,
+              firestoreAppSettings,
+              firestoreProducts,
             }),
           },
           null
@@ -545,13 +595,25 @@ export function AdminPortal({
       if (
         (url === '/api/admin/settings' ||
           url === '/api/admin/payment-channels' ||
-          url === '/api/admin/security-settings') &&
+          url === '/api/admin/security-settings' ||
+          url === '/api/admin/logo') &&
         res?.settings
       ) {
         setSettingsForm(res.settings);
+        syncAppSettingsToFirestore(res.settings).catch(() => {});
         if (url === '/api/admin/payment-channels' || url === '/api/admin/settings') {
           syncPaymentChannelsToFirestore(res.settings).catch(() => {});
         }
+        if (url === '/api/admin/settings') {
+          syncMaintenanceModeToFirestore(
+            res.settings.maintenance_mode === 'true',
+            res.settings.maintenance_message || '',
+            true
+          ).catch(() => {});
+        }
+      }
+      if (url.startsWith('/api/admin/products') && res?.product) {
+        syncProductToFirestore(res.product).catch(() => {});
       }
       notify(successMsg);
       await loadData();
@@ -632,13 +694,17 @@ export function AdminPortal({
         `/api/admin/members/${memberId}/reset-otp`,
         {
           method: 'POST',
-          body: JSON.stringify({ expiryMinutes: Number(otpExpiryMinutes || 10) }),
+          body: JSON.stringify({
+            expiryMinutes: Number(otpExpiryMinutes || 5),
+            purpose: otpPurpose,
+          }),
         },
         token || undefined
       );
       setGeneratedOtpOnce({
         otpId: res.otpId,
         otpCode: res.otpCode,
+        purpose: res.purpose,
         expiresAt: res.expiresAt,
         memberName: res.memberName,
         memberPhone: res.memberPhone,
@@ -650,6 +716,60 @@ export function AdminPortal({
       notify(err.message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleSelectAdminChatMedia(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.type);
+    const isVideo = /^video\/(mp4|webm|quicktime)$/i.test(file.type);
+    if (!isImage && !isVideo) {
+      notify('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।');
+      return;
+    }
+    const maxBytes = isImage ? 5 * 1024 * 1024 : 20 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      notify(
+        isImage
+          ? 'ছবির আকার সর্বোচ্চ ৫ মেগাবাইট হতে পারবে।'
+          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
+      );
+      return;
+    }
+    setAdminUploadingMedia(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          typeof reader.result === 'string'
+            ? resolve(reader.result)
+            : reject(new Error('ফাইল পড়া যায়নি।'));
+        reader.onerror = () => reject(new Error('ফাইল পড়া যায়নি।'));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiFetch<{
+        mediaUrl: string;
+        mediaType: 'image' | 'video';
+        mediaName: string;
+      }>(
+        '/api/support/media',
+        {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, fileName: file.name, mimeType: file.type }),
+        },
+        getAdminToken() || undefined
+      );
+      setAdminChatMedia({
+        mediaUrl: res.mediaUrl,
+        mediaType: res.mediaType,
+        mediaName: res.mediaName,
+      });
+    } catch (err: any) {
+      notify(err.message);
+    } finally {
+      setAdminUploadingMedia(false);
     }
   }
 
@@ -1152,7 +1272,9 @@ export function AdminPortal({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="font-bold text-sm text-amber-300 flex items-center gap-2">
                       <KeyRound className="w-4 h-4" />
-                      সদস্য পাসওয়ার্ড রিসেট OTP তৈরি হয়েছে (কেবল একবারই প্রদর্শিত)
+                      {generatedOtpOnce.purpose === 'payment_account_change'
+                        ? 'সদস্য বিকাশ/নগদ অ্যাকাউন্ট OTP তৈরি হয়েছে (কেবল একবারই প্রদর্শিত)'
+                        : 'সদস্য পাসওয়ার্ড রিসেট / পরিবর্তন OTP তৈরি হয়েছে (কেবল একবারই প্রদর্শিত)'}
                     </h3>
                     <button
                       type="button"
@@ -1164,8 +1286,13 @@ export function AdminPortal({
                   </div>
                   <p className="text-xs text-emerald-100">
                     সদস্য: <strong>{generatedOtpOnce.memberName}</strong> ({generatedOtpOnce.memberCode} ·{' '}
-                    <span className="font-mono-num">{generatedOtpOnce.memberPhone}</span>) · মেয়াদ:{' '}
-                    {formatDateTimeBn(generatedOtpOnce.expiresAt)}
+                    <span className="font-mono-num">{generatedOtpOnce.memberPhone}</span>) · উদ্দেশ্য:{' '}
+                    <strong>
+                      {generatedOtpOnce.purpose === 'payment_account_change'
+                        ? 'বিকাশ/নগদ নম্বর যোগ/পরিবর্তন'
+                        : 'পাসওয়ার্ড পরিবর্তন / রিসেট'}
+                    </strong>{' '}
+                    · মেয়াদ: {formatDateTimeBn(generatedOtpOnce.expiresAt)}
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-3 bg-white text-slate-900 rounded-xl px-4 py-3">
                     <span className="font-mono-num font-extrabold text-2xl tracking-widest text-emerald-800">
@@ -1207,14 +1334,30 @@ export function AdminPortal({
                       />
                     </div>
                     <select
+                      value={otpPurpose}
+                      onChange={(e) =>
+                        setOtpPurpose(
+                          e.target.value as
+                            | 'admin_password_reset'
+                            | 'payment_account_change'
+                            | 'password_change'
+                        )
+                      }
+                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
+                      title="OTP উদ্দেশ্য"
+                    >
+                      <option value="admin_password_reset">উদ্দেশ্য: পাসওয়ার্ড রিসেট</option>
+                      <option value="password_change">উদ্দেশ্য: পাসওয়ার্ড পরিবর্তন</option>
+                      <option value="payment_account_change">উদ্দেশ্য: বিকাশ/নগদ যোগ/পরিবর্তন</option>
+                    </select>
+                    <select
                       value={otpExpiryMinutes}
                       onChange={(e) => setOtpExpiryMinutes(e.target.value)}
                       className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
                       title="OTP মেয়াদ"
                     >
-                      <option value="10">OTP মেয়াদ: ১০ মিনিট</option>
-                      <option value="15">OTP মেয়াদ: ১৫ মিনিট</option>
-                      <option value="30">OTP মেয়াদ: ৩০ মিনিট</option>
+                      <option value="4">OTP মেয়াদ: ৪ মিনিট</option>
+                      <option value="5">OTP মেয়াদ: ৫ মিনিট</option>
                     </select>
                   </div>
                 </div>
@@ -1978,7 +2121,7 @@ export function AdminPortal({
                     invite_bonus: '120',
                     upload_bonus: '80',
                     logo_badge: '',
-                    image_key: 'miyazaki_mango',
+                    image_key: 'yubari_melon',
                     stock_qty: '20',
                     availability_status: 'available',
                     custom_image_url: '',
@@ -2023,13 +2166,13 @@ export function AdminPortal({
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-600 mb-1">
-                      পণ্যের দাম (৳১,০৮০ – ৳১,৪৫,৮৬৭) *
+                      পণ্যের দাম (৳১,০৮০ – ৳১,৩৪,০০০) *
                     </label>
                     <input
                       required
                       type="number"
                       min={1080}
-                      max={145867}
+                      max={134000}
                       placeholder="1080"
                       value={newProd.price}
                       onChange={(e) => setNewProd({ ...newProd, price: e.target.value })}
@@ -2253,15 +2396,19 @@ export function AdminPortal({
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                adminAction(
+                              disabled={busy}
+                              onClick={async () => {
+                                const delRes = await adminAction(
                                   `/api/admin/products/${p.id}`,
                                   'DELETE',
                                   undefined,
                                   'পণ্য অপসারণ সম্পন্ন হয়েছে (গ্রাহক অ্যাপে স্বয়ংক্রিয়ভাবে আপডেট)।'
-                                )
-                              }
-                              className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-bold"
+                                );
+                                if (delRes?.deleted) {
+                                  deleteProductFromFirestore(delRes.productSlug || p.slug).catch(() => {});
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold"
                             >
                               মুছুন
                             </button>
@@ -2296,12 +2443,12 @@ export function AdminPortal({
                       </div>
                       <div>
                         <label className="block font-semibold text-slate-600 mb-1">
-                          পণ্যের দাম (৳১,০৮০ – ৳১,৪৫,৮৬৭)
+                          পণ্যের দাম (৳১,০৮০ – ৳১,৩৪,০০০)
                         </label>
                         <input
                           type="number"
                           min={1080}
-                          max={145867}
+                          max={134000}
                           value={editingProduct.price}
                           onChange={(e) =>
                             setEditingProduct({ ...editingProduct, price: Number(e.target.value) })
@@ -2710,17 +2857,19 @@ export function AdminPortal({
                           <div className="flex gap-2">
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
                                 adminAction(`/api/admin/topups/${t.id}/verify`, 'POST', {
                                   decision: 'approved',
                                 })
                               }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1"
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" /> অনুমোদন
                             </button>
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() => {
                                 setRejectionModal({
                                   type: 'topup',
@@ -2731,7 +2880,7 @@ export function AdminPortal({
                                 });
                                 setRejectionReason('');
                               }}
-                              className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-bold inline-flex items-center gap-1"
+                              className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
                             >
                               <XCircle className="w-3.5 h-3.5" /> বাতিল
                             </button>
@@ -2770,17 +2919,19 @@ export function AdminPortal({
                           <div className="flex gap-2">
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
                                 adminAction(`/api/admin/withdrawals/${w.id}/verify`, 'POST', {
                                   decision: 'approved',
                                 })
                               }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold"
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold"
                             >
                               পেমেন্ট নিশ্চিত করুন
                             </button>
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() => {
                                 setRejectionModal({
                                   type: 'withdraw',
@@ -2791,7 +2942,7 @@ export function AdminPortal({
                                 });
                                 setRejectionReason('');
                               }}
-                              className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-bold"
+                              className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold"
                             >
                               বাতিল ও ফেরত
                             </button>
@@ -3224,24 +3375,63 @@ export function AdminPortal({
                         </div>
                       </div>
                       <div className="flex-1 overflow-y-auto py-3 space-y-2 max-h-[300px]">
-                        {(selectedTicket.messages || []).map((m) => (
-                          <div key={m.id} className="text-xs p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                            <span className="font-bold text-emerald-800">{m.sender_name}: </span>
-                            <span>{m.content}</span>
-                          </div>
-                        ))}
+                        {(selectedTicket.messages || []).map((m) => {
+                          const mediaSrc = m.media_url ? resolveApiUrl(m.media_url) : '';
+                          return (
+                            <div key={m.id} className="text-xs p-2.5 rounded-xl bg-slate-50 border border-slate-100 space-y-1.5">
+                              <div>
+                                <span className="font-bold text-emerald-800">{m.sender_name}: </span>
+                                {m.content && <span>{m.content}</span>}
+                              </div>
+                              <ChatMediaItem
+                                mediaUrl={m.media_url || undefined}
+                                mediaType={m.media_type as any}
+                                mediaName={m.media_name || undefined}
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
+                      {adminChatMedia && (
+                        <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-xs mb-2">
+                          <span className="truncate font-semibold text-emerald-900">
+                            সংযুক্ত {adminChatMedia.mediaType === 'video' ? 'ভিডিও' : 'ছবি'}: {adminChatMedia.mediaName}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAdminChatMedia(null)}
+                            className="text-red-700 hover:text-red-900 p-0.5"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                       <form
                         onSubmit={(e) => {
                           e.preventDefault();
-                          if (!adminChatReply.trim()) return;
+                          if (!adminChatReply.trim() && !adminChatMedia) return;
                           adminAction(`/api/support-desk/tickets/${selectedTicket.id}/reply`, 'POST', {
                             content: adminChatReply.trim(),
+                            ...(adminChatMedia ? adminChatMedia : {}),
                           });
                           setAdminChatReply('');
+                          setAdminChatMedia(null);
                         }}
-                        className="pt-2 border-t border-slate-100 flex gap-2"
+                        className="pt-2 border-t border-slate-100 flex gap-2 items-center"
                       >
+                        <label className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                          <Paperclip className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">
+                            {adminUploadingMedia ? 'আপলোড...' : 'ছবি/ভিডিও'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                            onChange={handleSelectAdminChatMedia}
+                            disabled={adminUploadingMedia || busy}
+                            className="hidden"
+                          />
+                        </label>
                         <input
                           value={adminChatReply}
                           onChange={(e) => setAdminChatReply(e.target.value)}
@@ -3250,7 +3440,8 @@ export function AdminPortal({
                         />
                         <button
                           type="submit"
-                          className="px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1"
+                          disabled={busy || adminUploadingMedia}
+                          className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
                         >
                           <Send className="w-3.5 h-3.5" /> পাঠান
                         </button>
@@ -4816,20 +5007,26 @@ export function AdminPortal({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => {
+                            onClick={async () => {
                               const nextVal = maintOn ? 'false' : 'true';
+                              const msgVal =
+                                settingsForm.maintenance_message ||
+                                overview?.settings?.maintenance_message ||
+                                '';
                               setSettingsForm((prev) => ({ ...prev, maintenance_mode: nextVal }));
+                              await syncMaintenanceModeToFirestore(
+                                nextVal === 'true',
+                                msgVal,
+                                true
+                              ).catch(() => false);
                               adminAction(
                                 '/api/admin/settings',
                                 'POST',
                                 {
                                   maintenance_mode: nextVal,
-                                  maintenance_message:
-                                    settingsForm.maintenance_message ||
-                                    overview?.settings?.maintenance_message ||
-                                    '',
+                                  maintenance_message: msgVal,
                                 },
-                                `রক্ষণাবেক্ষণ মোড ${nextVal === 'true' ? 'চালু' : 'বন্ধ'} করা হয়েছে।`
+                                `রক্ষণাবেক্ষণ মোড ${nextVal === 'true' ? 'চালু' : 'বন্ধ'} করা হয়েছে (Firebase ও সব ডিভাইসে সিঙ্ক হয়েছে)।`
                               );
                             }}
                             className={`px-3.5 py-1.5 rounded-lg font-bold shrink-0 ${
@@ -4852,14 +5049,18 @@ export function AdminPortal({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() =>
+                            onClick={async () => {
+                              const msgVal = settingsForm.maintenance_message || '';
+                              await syncMaintenanceModeToFirestore(maintOn, msgVal, true).catch(
+                                () => false
+                              );
                               adminAction(
                                 '/api/admin/settings',
                                 'POST',
-                                { maintenance_message: settingsForm.maintenance_message || '' },
-                                'রক্ষণাবেক্ষণ বার্তা সংরক্ষিত হয়েছে।'
-                              )
-                            }
+                                { maintenance_message: msgVal },
+                                'রক্ষণাবেক্ষণ বার্তা সংরক্ষিত ও Firebase-এ সিঙ্ক হয়েছে।'
+                              );
+                            }}
                             className="px-3 py-1.5 rounded-xl bg-slate-900 text-white font-bold"
                           >
                             বার্তা সেভ
@@ -4874,16 +5075,28 @@ export function AdminPortal({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    const secPayload: Record<string, any> = {
+                      currentSecretOrPassword: adminSecurityForm.currentSecretOrPassword,
+                      newPhone: adminSecurityForm.newPhone.trim() || undefined,
+                      newPasscode: adminSecurityForm.newPasscode.trim() || undefined,
+                      newRecoverySecretCode:
+                        adminSecurityForm.newRecoverySecretCode.trim() || undefined,
+                    };
+                    for (const k of [
+                      'password_reset_require_admin',
+                      'otp_require_admin_approval',
+                      'ai_referral_code_share_enabled',
+                      'agent_referral_code_share_enabled',
+                    ] as const) {
+                      const val = settingsForm[k] ?? overview?.settings?.[k];
+                      if (val !== undefined) {
+                        secPayload[k] = val === 'true';
+                      }
+                    }
                     const res = await adminAction(
                       '/api/admin/security-settings',
                       'POST',
-                      {
-                        currentSecretOrPassword: adminSecurityForm.currentSecretOrPassword,
-                        newPhone: adminSecurityForm.newPhone.trim() || undefined,
-                        newPasscode: adminSecurityForm.newPasscode.trim() || undefined,
-                        newRecoverySecretCode:
-                          adminSecurityForm.newRecoverySecretCode.trim() || undefined,
-                      },
+                      secPayload,
                       'গোপন পাসওয়ার্ড যাচাইসহ অ্যাডমিন নিরাপত্তা সেটিংস আপডেট হয়েছে!'
                     );
                     if (res) {
@@ -4912,7 +5125,7 @@ export function AdminPortal({
                       গোপন পাসওয়ার্ড ও অ্যাডমিন নিরাপত্তা সেটিংস
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      অ্যাডমিন মোবাইল নম্বর, অ্যাডমিন পাসওয়ার্ড অথবা গোপন রিকভারি কোড পরিবর্তন করতে বর্তমান অ্যাডমিন পাসওয়ার্ড বা গোপন কোড দিয়ে যাচাই করুন।
+                      অ্যাডমিন মোবাইল নম্বর, অ্যাডমিন পাসওয়ার্ড, গোপন রিকভারি কোড অথবা নিরাপত্তা নীতিমালা পরিবর্তন করতে বর্তমান অ্যাডমিন পাসওয়ার্ড বা গোপন কোড দিয়ে যাচাই করুন।
                     </p>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -4981,6 +5194,38 @@ export function AdminPortal({
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                       />
                     </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-xs">
+                    {(
+                      [
+                        ['password_reset_require_admin', 'পাসওয়ার্ড রিসেটে অ্যাডমিন অনুমোদন বাধ্যতামূলক'],
+                        ['otp_require_admin_approval', 'সদস্য OTP/পেমেন্ট পরিবর্তনে অ্যাডমিন অনুমোদন'],
+                        ['ai_referral_code_share_enabled', 'AI সাপোর্ট যাচাই করে রেফার কোড দিতে পারবে'],
+                        ['agent_referral_code_share_enabled', 'লাইভ এজেন্ট যাচাই করে রেফার কোড দিতে পারবে'],
+                      ] as const
+                    ).map(([secKey, secLabel]) => {
+                      const checked =
+                        (settingsForm[secKey] ?? overview?.settings?.[secKey] ?? 'true') !== 'false';
+                      return (
+                        <label
+                          key={secKey}
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer"
+                        >
+                          <span className="font-semibold text-slate-800">{secLabel}</span>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setSettingsForm((prev) => ({
+                                ...prev,
+                                [secKey]: e.target.checked ? 'true' : 'false',
+                              }))
+                            }
+                            className="w-4 h-4 accent-[#C8102E] shrink-0"
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                   <button
                     type="submit"

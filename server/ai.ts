@@ -11,6 +11,8 @@ const ai = new GoogleGenAI({
 
 export interface SupportAiContext {
   isGuest?: boolean;
+  verifiedMemberId?: number | null;
+  verifiedMemberPhone?: string | null;
   memberName: string;
   memberCode: string;
   walletBalance: number;
@@ -32,6 +34,13 @@ export interface SupportAiContext {
   activeAdminReferralCode?: string | null;
   verifiedGuestPhone?: string | null;
   isPhoneAlreadyRegistered?: boolean;
+  lookupMemberByPhone?: (phone: string) => { id: number; phone: string; name: string; member_code: string } | null;
+  onIssueOtp?: (opts: {
+    userId: number;
+    phone: string;
+    purpose: 'payment_account_change' | 'password_change' | 'admin_password_reset';
+    expiryMinutes: number;
+  }) => { otpCode: string; expiresAt: string; expiryMinutes: number } | null;
 }
 
 export interface SupportAiResult {
@@ -41,13 +50,23 @@ export interface SupportAiResult {
   topicKey: string;
   suggestedAction?: 'forgot_password' | 'escalate_agent' | null;
   referralCodeIssued?: string | null;
+  otpIssued?: boolean;
 }
 
 const CONFIDENTIAL_PATTERN =
-  /(otp|ওটিপি|password|পাসওয়ার্ড|পাসওয়ার্ড|পিন|pin|secret|গোপন|রিকভারি|recovery|trxid|ট্রানজ্যাকশন|অন্য কারো|অন্যের|number দাও|নাম্বার দাও|মার্চেন্ট নম্বর|বিকাশ নম্বর|নগদ নম্বর|অ্যাডমিন পাসওয়ার্ড|এডমিন পাসওয়ার্ড|রিফান্ড কর|টাকা দিয়ে দাও|ব্যালেন্স বাড়াও|bhule|vule|reset)/i;
+  /(secret|গোপন\s*কোড|রিকভারি|recovery|trxid|ট্রানজ্যাকশন|অন্য কারো|অন্যের|number দাও|নাম্বার দাও|মার্চেন্ট নম্বর|অ্যাডমিন পাসওয়ার্ড|এডমিন পাসওয়ার্ড|admin\s*password|রিফান্ড কর|টাকা দিয়ে দাও|ব্যালেন্স বাড়াও)/i;
 
 const FORGOT_PASSWORD_PATTERN =
-  /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|reset|harai|nai|change)|pass\s*vule|pasword)/i;
+  /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
+
+const OTP_REQUEST_PATTERN =
+  /(otp|ওটিপি|ভেরিফিকেশন\s*কোড|ভেরিফাই\s*কোড)/i;
+
+const PAYMENT_ACCOUNT_OTP_PATTERN =
+  /(বিকাশ|নগদ|bkash|nagad|পেমেন্ট|payment|নম্বর যোগ|নম্বর পরিবর্তন|নাম্বার যোগ|নাম্বার পরিবর্তন|number\s*(add|change))/i;
+
+const PASSWORD_OTP_PATTERN =
+  /(পাসওয়ার্ড|পাসওয়ার্ড|password|pass\s*(change|reset)|রিসেট|পরিবর্তন)/i;
 
 const AGENT_HANDOFF_PATTERN =
   /(এজেন্ট|agent|মানুষ|সরাসরি কথা|লাইভ সাপোর্ট|agent er sathe|kotha bolbo|live support)/i;
@@ -60,33 +79,28 @@ function isConfidentialRequest(msg: string): boolean {
 }
 
 export function sanitizeSecretContent(text: string): string {
-  // Never store raw 6-digit OTPs or explicit password/secret strings inside support logs,
+  // Never store explicit password/secret strings inside support logs,
   // while preserving prefixed codes like ADM-123456 or FRV-200201
   return String(text || '')
-    .replace(/(otp|ওটিপি|পাসওয়ার্ড|পাসওয়ার্ড|password|pin)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,24})/gi, '$1: [সুরক্ষিত]')
+    .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|pin)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,24})/gi, '$1: [সুরক্ষিত]')
     .replace(/(?<![A-Za-z]-)\b\d{6}\b/g, '[******]');
+}
+
+function extractPhoneDigits(text: string): string | null {
+  const cleaned = text.replace(/[\s\-+]/g, '');
+  const m = cleaned.match(/(?:88)?(01[3-9]\d{8})/);
+  return m ? m[1] : null;
 }
 
 function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | null {
   const rawMsg = ctx.userMessage.trim();
+  const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
 
-  // 1. Direct Forgot Password flow recognition
-  if (FORGOT_PASSWORD_PATTERN.test(rawMsg)) {
-    return {
-      replyBn:
-        'পাসওয়ার্ড রিসেট করার জন্য নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিয়ে আপনার নিবন্ধিত ফোন নম্বর দিন। একবারের অ্যাডমিন OTP পেতে নিচের "এজেন্টের সাথে কথা বলুন" বাটনেও যোগাযোগ করতে পারেন।',
-      canAnswer: true,
-      needsAgent: true,
-      topicKey: 'forgot_password',
-      suggestedAction: 'forgot_password',
-    };
-  }
-
-  // 2. Confidentiality shield (<1ms): NEVER reveal or process secrets/private data via AI
+  // 1. Confidentiality shield (<1ms): NEVER reveal admin secrets, recovery codes, other users' data, or alter balances
   if (isConfidentialRequest(rawMsg)) {
     return {
       replyBn:
-        'নিরাপত্তার কারণে কোনো গোপন তথ্য (OTP, পাসওয়ার্ড, ব্যক্তিগত অ্যাকাউন্ট তথ্য বা TrxID যাচাই) AI দিতে পারে না। সরাসরি সহায়তার জন্য নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।',
+        'নিরাপত্তার কারণে কোনো অ্যাডমিন গোপন কোড, রিকভারি কোড, অন্যের অ্যাকাউন্ট তথ্য বা TrxID যাচাই AI দিতে পারে না। সরাসরি সহায়তার জন্য নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।',
       canAnswer: false,
       needsAgent: true,
       topicKey: 'confidential',
@@ -94,7 +108,158 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
     };
   }
 
-  // 3. Direct live agent handoff request
+  // 2. Logged-in Member Single-Use 5-Minute OTP Issuance (bKash/Nagad Add/Change or Password Change/Reset)
+  const wasWaitingForMemberOtp = lastAiMsg.includes('OTP পেতে যাচাইয়ের জন্য') || lastAiMsg.includes('কোন কাজের জন্য OTP লাগবে');
+  if (!ctx.isGuest && ctx.verifiedMemberId && ctx.verifiedMemberPhone && (OTP_REQUEST_PATTERN.test(rawMsg) || wasWaitingForMemberOtp)) {
+    const phoneInMsg = extractPhoneDigits(rawMsg);
+    const hasMemberCodeInMsg = Boolean(ctx.memberCode && rawMsg.toUpperCase().includes(ctx.memberCode.toUpperCase()));
+    const prevMemberMsgs = ctx.conversationHistory
+      .filter((m) => m.sender_type === 'member')
+      .slice(-3)
+      .map((m) => m.content)
+      .join(' ');
+    const phoneInRecentHistory = extractPhoneDigits(prevMemberMsgs);
+    const hasMemberCodeInHistory = Boolean(ctx.memberCode && prevMemberMsgs.toUpperCase().includes(ctx.memberCode.toUpperCase()));
+
+    const identityVerified =
+      phoneInMsg === ctx.verifiedMemberPhone ||
+      hasMemberCodeInMsg ||
+      (wasWaitingForMemberOtp && (phoneInRecentHistory === ctx.verifiedMemberPhone || hasMemberCodeInHistory));
+
+    if (phoneInMsg && phoneInMsg !== ctx.verifiedMemberPhone) {
+      return {
+        replyBn:
+          'প্রদত্ত মোবাইল নম্বরটি আপনার বর্তমান লগইন করা অ্যাকাউন্টের সাথে মিলছে না। আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর দিন।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'otp_verify_mismatch',
+      };
+    }
+
+    const combinedText = `${prevMemberMsgs} ${rawMsg}`;
+    const isPaymentOtp = PAYMENT_ACCOUNT_OTP_PATTERN.test(rawMsg) || (!PASSWORD_OTP_PATTERN.test(rawMsg) && PAYMENT_ACCOUNT_OTP_PATTERN.test(combinedText));
+    const isPasswordOtp = PASSWORD_OTP_PATTERN.test(rawMsg) || (!PAYMENT_ACCOUNT_OTP_PATTERN.test(rawMsg) && PASSWORD_OTP_PATTERN.test(combinedText));
+
+    if (!identityVerified) {
+      return {
+        replyBn:
+          '৪–৫ মিনিট মেয়াদি একবারের OTP পেতে যাচাইয়ের জন্য আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) অথবা সদস্য আইডি (FRV-...) এবং কোন কাজের জন্য OTP লাগবে (বিকাশ/নগদ নাকি পাসওয়ার্ড) তা লিখে পাঠান।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'otp_verify_needed',
+      };
+    }
+
+    if (!isPaymentOtp && !isPasswordOtp) {
+      return {
+        replyBn:
+          'আপনার পরিচয় যাচাই হয়েছে। কোন কাজের জন্য OTP লাগবে—বিকাশ/নগদ নম্বর যোগ বা পরিবর্তন, নাকি পাসওয়ার্ড পরিবর্তন? অনুগ্রহ করে লিখে দিন।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'otp_purpose_needed',
+      };
+    }
+
+    const purpose: 'payment_account_change' | 'password_change' = isPaymentOtp
+      ? 'payment_account_change'
+      : 'password_change';
+    const purposeLabel =
+      purpose === 'payment_account_change'
+        ? 'বিকাশ/নগদ অ্যাকাউন্ট যোগ বা পরিবর্তন'
+        : 'পাসওয়ার্ড পরিবর্তন';
+
+    if (ctx.onIssueOtp) {
+      const issued = ctx.onIssueOtp({
+        userId: ctx.verifiedMemberId,
+        phone: ctx.verifiedMemberPhone,
+        purpose,
+        expiryMinutes: 5,
+      });
+      if (issued?.otpCode) {
+        return {
+          replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার ${purposeLabel}-এর জন্য একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। এই কোডটি শুধুমাত্র একবার ব্যবহার করা যাবে—ব্যবহারের সাথে সাথেই এটি বাতিল হয়ে যাবে।`,
+          canAnswer: true,
+          needsAgent: false,
+          topicKey: 'otp_issued',
+          otpIssued: true,
+        };
+      }
+    }
+  }
+
+  // 3. Direct Forgot Password & Guest OTP Issuance flow (requires Phone + Name/MemberID verification)
+  const wasWaitingForGuestOtp =
+    lastAiMsg.includes('পাসওয়ার্ড রিসেটের ৪–৫ মিনিটের একবারের OTP') ||
+    lastAiMsg.includes('অ্যাকাউন্টের পুরো নাম অথবা সদস্য আইডি');
+
+  if (FORGOT_PASSWORD_PATTERN.test(rawMsg) || (ctx.isGuest && (OTP_REQUEST_PATTERN.test(rawMsg) || wasWaitingForGuestOtp))) {
+    const guestPrevText = ctx.conversationHistory
+      .filter((m) => m.sender_type === 'member')
+      .slice(-3)
+      .map((m) => m.content)
+      .join(' ');
+    const phoneInText = extractPhoneDigits(rawMsg) || extractPhoneDigits(guestPrevText) || ctx.verifiedGuestPhone || null;
+
+    if (ctx.isGuest && phoneInText && ctx.lookupMemberByPhone && ctx.onIssueOtp) {
+      const member = ctx.lookupMemberByPhone(phoneInText);
+      if (!member) {
+        return {
+          replyBn: 'এই মোবাইল নম্বরে কোনো নিবন্ধিত FRUVELLA সদস্য অ্যাকাউন্ট পাওয়া যায়নি।',
+          canAnswer: true,
+          needsAgent: false,
+          topicKey: 'forgot_password_not_found',
+          suggestedAction: 'forgot_password',
+        };
+      }
+      const verifyCorpus = `${guestPrevText} ${rawMsg}`.toLowerCase();
+      const codeMatched = verifyCorpus.includes(member.member_code.toLowerCase());
+      const nameParts = String(member.name || '')
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((p) => p.length >= 2);
+      const nameMatched = nameParts.length > 0 && nameParts.every((p) => verifyCorpus.includes(p));
+
+      if (codeMatched || nameMatched) {
+        const issued = ctx.onIssueOtp({
+          userId: member.id,
+          phone: member.phone,
+          purpose: 'admin_password_reset',
+          expiryMinutes: 5,
+        });
+        if (issued?.otpCode) {
+          return {
+            replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার পাসওয়ার্ড রিসেটের একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়ে কোডটি ব্যবহার করুন—একবার ব্যবহারের পরই কোডটি বাতিল হয়ে যাবে।`,
+            canAnswer: true,
+            needsAgent: false,
+            topicKey: 'otp_issued',
+            suggestedAction: 'forgot_password',
+            otpIssued: true,
+          };
+        }
+      }
+
+      return {
+        replyBn:
+          'অ্যাকাউন্ট পাওয়া গেছে। নিরাপত্তার জন্য আপনার অ্যাকাউন্টের পুরো নাম অথবা সদস্য আইডি (FRV-...) লিখে যাচাই সম্পন্ন করুন, অথবা নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিন।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'forgot_password_verify_identity',
+        suggestedAction: 'forgot_password',
+      };
+    }
+
+    return {
+      replyBn:
+        'পাসওয়ার্ড রিসেটের ৪–৫ মিনিটের একবারের OTP নিতে এখানেই আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) এবং অ্যাকাউন্টের নাম অথবা সদস্য আইডি (FRV-...) একসাথে লিখুন। এছাড়া নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়েও রিসেট করতে পারবেন।',
+      canAnswer: true,
+      needsAgent: true,
+      topicKey: 'forgot_password',
+      suggestedAction: 'forgot_password',
+    };
+  }
+
+  // 4. Direct live agent handoff request
   if (AGENT_HANDOFF_PATTERN.test(rawMsg) && !REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
     return {
       replyBn:
@@ -106,8 +271,7 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
     };
   }
 
-  // 4. Verified Admin Referral Code Issuance Flow (Admin-controlled)
-  const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
+  // 5. Verified Admin Referral Code Issuance Flow (Admin-controlled)
   const wasWaitingForReferralVerification =
     lastAiMsg.includes('যাচাইয়ের জন্য আপনার নাম ও ১১ সংখ্যার মোবাইল নম্বর') ||
     lastAiMsg.includes('যাচাইয়ের জন্য আপনার ১১ সংখ্যার মোবাইল নম্বর');
@@ -182,19 +346,19 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
 কঠোর নিয়মাবলি:
 1. সর্বোচ্চ ১–২টি সংক্ষিপ্ত, সহজ ও ভদ্র বাংলা বাক্যে উত্তর দাও (যেন ০ সেকেন্ডেই গ্রাহক উত্তর পায়)।
 2. ব্যবহারকারী ইংরেজি, বাংলা, মিশ্র বাংলিশ বা বানান ভুলে লিখলেও সঠিকভাবে বুঝে বাংলায় উত্তর দাও।
-3. কখনোই গোপন তথ্য (OTP, পাসওয়ার্ড, রিকভারি কোড, ব্যক্তিগত নম্বর, TrxID যাচাই, অন্যের তথ্য) বা অনুমান করে কোনো রেফার কোড দিবে না।
+3. কখনোই অ্যাডমিনের গোপন কোড, রিকভারি কোড, অন্যের তথ্য বা অনুমান করে কোনো কোড/OTP তৈরি করে দিবে না।
 4. গ্রাহকের প্রশ্ন অস্পষ্ট বা অসম্পূর্ণ হলে অনুমান না করে একবারে মাত্র ১টি সংক্ষিপ্ত পাল্টা প্রশ্ন করে বিষয়টি স্পষ্ট করে তারপর সঠিক উত্তর দাও।
 5. সাধারণ প্রশ্নে শুরুতে [OK] লিখবে।
 6. কখনোই "অর্ডার", "কার্ট", "ডেলিভারি" বা "ব্যাংক অ্যাকাউন্ট" শব্দ ব্যবহার করবে না — পরিবর্তে "পণ্য সংগ্রহ", "বিকাশ ও নগদ" ব্যবহার করবে।
-7. কখনোই কোনো সদস্যের অ্যাকাউন্ট তথ্য বা পাসওয়ার্ড/OTP পরিবর্তন/প্রকাশ করবে না।
+7. কখনোই নিজ থেকে পাসওয়ার্ড বা ব্যালেন্স পরিবর্তন করবে না। বিকাশ/নগদ বা পাসওয়ার্ড পরিবর্তনের ৪–৫ মিনিটের OTP চাইলে পরিচয় যাচাই করতে বলবে।
 তথ্য:
 - পেমেন্ট মাধ্যম: শুধুমাত্র বিকাশ ও নগদ।
-- পণ্যসমূহ (মূল্য ৳১,০৮০ থেকে ৳১,৪৫,৮৬৭): ${ctx.productsSummary}।
+- পণ্যসমূহ (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০): ${ctx.productsSummary}।
 - প্রতিটি পণ্য সংগ্রহের প্রতি ২৪ ঘণ্টা পর পর একবার করে অর্থ গ্রহণ করা যায় (২৪ ঘণ্টার আগে নয়)।
 - লগইন বোনাস: নতুন সদস্যদের জন্য ৳${ctx.loginBonusAmount || '200'} একবার প্রমোশনাল লগইন বোনাস।
 - উইথড্র ফি ${ctx.withdrawFeePercent || '9'}%, প্রসেসিং সময় ${ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা'}।
 - নিবন্ধনের জন্য রেফার কোড বাধ্যতামূলক।
-- পাসওয়ার্ড ভুলে গেলে বার্তার নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়ে অনুমোদিত অ্যাডমিনের একবারের OTP দিয়ে রিসেট করা যায়।
+- বিকাশ/নগদ নম্বর যোগ/পরিবর্তন ও পাসওয়ার্ড পরিবর্তনে ৪–৫ মিনিট মেয়াদি একবারের OTP প্রয়োজন হয়, যা অ্যাডমিন বা এই AI সাপোর্ট থেকে পাওয়া যায়।
 নির্দেশনা: ${ctx.aiCustomInstructions || 'সহজ ও সঠিক উত্তর দিন।'}
 ${memberLine}`;
 

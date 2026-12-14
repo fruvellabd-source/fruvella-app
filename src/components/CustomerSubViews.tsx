@@ -14,6 +14,8 @@ import {
   Building2,
   Newspaper,
   X,
+  Headphones,
+  KeyRound,
 } from 'lucide-react';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
@@ -306,7 +308,7 @@ export function NewsFeedView({
       date: '০৫/১২/২০২৬ ১৩:৩৫',
       body:
         'প্রতি সপ্তাহে সোমবার 00:00 থেকে রবিবার 23:59 পর্যন্ত ৩, ৫, ১০, ১৬ এবং ২৫ জন বৈধ সদস্য আমন্ত্রণ জানালে সদস্যরা সরাসরি ৳২৮০ থেকে ৳২,৫০০ পর্যন্ত সাপ্তাহিক বেতন বোনাস সংগ্রহ করতে পারবেন।',
-      img: '/src/assets/images/fruit_crown_melon_1796899501475.jpg',
+      img: '/src/assets/images/fruit_yubari_melon_1797237943008.jpg',
     },
     {
       title: 'FRUVELLA সম্পর্কে — নিরাপদ সদস্য ও প্রিমিয়াম ফল প্ল্যাটফর্ম',
@@ -1413,7 +1415,8 @@ export function WithdrawFlowView({
 }
 
 /* ============================================================================
- * 7. LINK PAYMENT ACCOUNT (bKash & Nagad ONLY, NO OTP), CHANGE PASSWORD & LEDGER
+ * 7. LINK PAYMENT ACCOUNT (bKash & Nagad ONLY + Mandatory Single-Use OTP),
+ *    CHANGE PASSWORD (+ Mandatory Single-Use OTP) & LEDGER
  * ========================================================================== */
 export function LinkPaymentAccountView({
   payMethod,
@@ -1422,6 +1425,9 @@ export function LinkPaymentAccountView({
   setPayHolder,
   payNumber,
   setPayNumber,
+  payOtpCode,
+  setPayOtpCode,
+  onNavigateSupport,
   pendingRequests,
   busy,
   onSubmit,
@@ -1433,11 +1439,16 @@ export function LinkPaymentAccountView({
   setPayHolder: (v: string) => void;
   payNumber: string;
   setPayNumber: (v: string) => void;
+  payOtpCode: string;
+  setPayOtpCode: (v: string) => void;
+  onNavigateSupport?: () => void;
   pendingRequests: PaymentChangeRequest[];
   busy: boolean;
   onSubmit: (e: React.FormEvent) => void;
   onBack: () => void;
 }) {
+  const [showOtpHint, setShowOtpHint] = useState(false);
+
   return (
     <div className="min-h-[82vh] bg-[#F4F5F7]">
       <SubPageHeader title="পেমেন্ট অ্যাকাউন্ট লিঙ্ক করুন" onBack={onBack} />
@@ -1503,6 +1514,46 @@ export function LinkPaymentAccountView({
               />
             </div>
 
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-sm font-semibold text-slate-800">এককালীন OTP কোড *</label>
+                <button
+                  type="button"
+                  onClick={() => setShowOtpHint((prev) => !prev)}
+                  className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-500 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1 shadow-xs"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  OTP
+                </button>
+              </div>
+              {showOtpHint && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-900 space-y-2">
+                  <p className="font-bold text-[#C8102E]">অ্যাডমিন বা AI থেকে OTP গ্রহণ করুন</p>
+                  <p className="text-[11px] text-slate-700">
+                    নিরাপত্তার জন্য এই OTP একবারই ব্যবহার করা যাবে (মেয়াদ ৪–৫ মিনিট)।
+                  </p>
+                  {onNavigateSupport && (
+                    <button
+                      type="button"
+                      onClick={onNavigateSupport}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold"
+                    >
+                      <Headphones className="w-3.5 h-3.5" />
+                      গ্রাহক সেবা (AI / অ্যাডমিন OTP)
+                    </button>
+                  )}
+                </div>
+              )}
+              <input
+                type="text"
+                required
+                value={payOtpCode}
+                onChange={(e) => setPayOtpCode(e.target.value)}
+                placeholder="৬ সংখ্যার OTP লিখুন"
+                className="w-full px-4 py-3 rounded-xl border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#C8102E]"
+              />
+            </div>
+
             <button
               type="submit"
               disabled={busy}
@@ -1523,6 +1574,9 @@ export function ChangePasswordView({
   setCurPass,
   newPass,
   setNewPass,
+  passOtpCode,
+  setPassOtpCode,
+  onNavigateSupport,
   busy,
   onSubmit,
   onBack,
@@ -1532,10 +1586,15 @@ export function ChangePasswordView({
   setCurPass: (v: string) => void;
   newPass: string;
   setNewPass: (v: string) => void;
+  passOtpCode: string;
+  setPassOtpCode: (v: string) => void;
+  onNavigateSupport?: () => void;
   busy: boolean;
   onSubmit: (e: React.FormEvent) => void;
   onBack: () => void;
 }) {
+  const [showOtpHint, setShowOtpHint] = useState(false);
+
   return (
     <div className="min-h-[82vh] bg-[#F4F5F7]">
       <SubPageHeader title="পাসওয়ার্ড পরিবর্তন" onBack={onBack} />
@@ -1576,6 +1635,46 @@ export function ChangePasswordView({
               onChange={(e) => setNewPass(e.target.value)}
               placeholder="নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)"
               className="w-full px-4 py-3 rounded-xl border border-slate-300 text-sm"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-sm font-semibold text-slate-800">এককালীন OTP কোড *</label>
+              <button
+                type="button"
+                onClick={() => setShowOtpHint((prev) => !prev)}
+                className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-500 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1 shadow-xs"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                OTP
+              </button>
+            </div>
+            {showOtpHint && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-900 space-y-2">
+                <p className="font-bold text-[#C8102E]">অ্যাডমিন বা AI থেকে OTP গ্রহণ করুন</p>
+                <p className="text-[11px] text-slate-700">
+                  নিরাপত্তার জন্য এই OTP একবারই ব্যবহার করা যাবে (মেয়াদ ৪–৫ মিনিট)।
+                </p>
+                {onNavigateSupport && (
+                  <button
+                    type="button"
+                    onClick={onNavigateSupport}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold"
+                  >
+                    <Headphones className="w-3.5 h-3.5" />
+                    গ্রাহক সেবা (AI / অ্যাডমিন OTP)
+                  </button>
+                )}
+              </div>
+            )}
+            <input
+              type="text"
+              required
+              value={passOtpCode}
+              onChange={(e) => setPassOtpCode(e.target.value)}
+              placeholder="৬ সংখ্যার OTP লিখুন"
+              className="w-full px-4 py-3 rounded-xl border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#C8102E]"
             />
           </div>
 

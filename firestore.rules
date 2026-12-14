@@ -272,7 +272,182 @@ service cloud.firestore {
         data.config_version.size() >= 1 &&
         data.config_version.size() <= 48 &&
         isValidId(data.updatedByUid) &&
-        data.updatedByUid == request.auth.uid &&
+        (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMaintenanceConfig(data) {
+      return data.keys().hasAll([
+          'maintenance_mode',
+          'maintenance_message',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'maintenance_mode',
+          'maintenance_message',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.maintenance_mode is bool &&
+        data.maintenance_message is string &&
+        data.maintenance_message.size() <= 500 &&
+        isValidId(data.updatedByUid) &&
+        (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProductDoc(data, productSlug) {
+      return data.keys().hasAll([
+          'slug',
+          'name_bn',
+          'name_en',
+          'origin_country',
+          'category',
+          'weight_label',
+          'price',
+          'daily_return',
+          'total_return',
+          'cycle_days',
+          'max_per_user',
+          'invite_bonus',
+          'upload_bonus',
+          'stock_qty',
+          'availability_status',
+          'image_key',
+          'is_active',
+          'sort_order',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'slug',
+          'name_bn',
+          'name_en',
+          'origin_country',
+          'category',
+          'description_bn',
+          'weight_label',
+          'price',
+          'daily_return',
+          'total_return',
+          'cycle_days',
+          'max_per_user',
+          'invite_bonus',
+          'upload_bonus',
+          'logo_badge',
+          'stock_qty',
+          'availability_status',
+          'image_key',
+          'custom_image_url',
+          'is_active',
+          'sort_order',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        (!('id' in data) || data.id is number) &&
+        isValidId(data.slug) &&
+        data.slug == productSlug &&
+        data.name_bn is string && data.name_bn.size() >= 1 && data.name_bn.size() <= 160 &&
+        data.name_en is string && data.name_en.size() >= 1 && data.name_en.size() <= 160 &&
+        data.origin_country is string && data.origin_country.size() >= 1 && data.origin_country.size() <= 120 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        (!('description_bn' in data) || (data.description_bn is string && data.description_bn.size() <= 600)) &&
+        data.weight_label is string && data.weight_label.size() >= 1 && data.weight_label.size() <= 120 &&
+        data.price is number && data.price >= 1080 && data.price <= 134000 &&
+        data.daily_return is number && data.daily_return >= 0 && data.daily_return <= 10000000 &&
+        data.total_return is number && data.total_return >= 0 && data.total_return <= 100000000 &&
+        data.cycle_days is number && data.cycle_days >= 1 && data.cycle_days <= 3650 &&
+        data.max_per_user is number && data.max_per_user >= 1 && data.max_per_user <= 1000 &&
+        data.invite_bonus is number && data.invite_bonus >= 0 && data.invite_bonus <= 1000000 &&
+        data.upload_bonus is number && data.upload_bonus >= 0 && data.upload_bonus <= 1000000 &&
+        (!('logo_badge' in data) || (data.logo_badge is string && data.logo_badge.size() <= 80)) &&
+        data.stock_qty is number && data.stock_qty >= 0 && data.stock_qty <= 1000000 &&
+        data.availability_status in ['available', 'limited', 'out_of_stock'] &&
+        data.image_key is string && data.image_key.size() >= 1 && data.image_key.size() <= 80 &&
+        (!('custom_image_url' in data) || (data.custom_image_url is string && data.custom_image_url.size() <= 700000)) &&
+        data.is_active is bool &&
+        data.sort_order is number && data.sort_order >= 0 && data.sort_order <= 10000 &&
+        isValidId(data.updatedByUid) &&
+        (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppSettingsConfig(data) {
+      return data.keys().hasAll(['config_version', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'app_announcement',
+          'custom_logo_url',
+          'site_base_url',
+          'login_bonus_enabled',
+          'login_bonus_amount',
+          'referral_bonus_enabled',
+          'referral_bonus_amount',
+          'product_bonus_amount',
+          'referral_tier_b_percent',
+          'referral_tier_c_percent',
+          'referral_tier_d_percent',
+          'withdraw_fee_percent',
+          'withdraw_time_label',
+          'min_withdraw',
+          'min_topup',
+          'topup_enabled',
+          'withdraw_enabled',
+          'orders_enabled',
+          'registration_enabled',
+          'weekly_salary_enabled',
+          'live_support_enabled',
+          'ai_enabled',
+          'ai_referral_code_share_enabled',
+          'agent_referral_code_share_enabled',
+          'otp_require_admin_approval',
+          'password_reset_require_admin',
+          'support_agent_wait_seconds',
+          'first_window_hours',
+          'second_window_hours',
+          'missed_window_policy',
+          'ai_custom_instructions',
+          'support_quick_topics',
+          'config_version',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        (!('app_announcement' in data) || (data.app_announcement is string && data.app_announcement.size() <= 500)) &&
+        (!('custom_logo_url' in data) || (data.custom_logo_url is string && data.custom_logo_url.size() <= 700000)) &&
+        (!('site_base_url' in data) || (data.site_base_url is string && data.site_base_url.size() <= 200)) &&
+        (!('login_bonus_enabled' in data) || data.login_bonus_enabled is bool) &&
+        (!('login_bonus_amount' in data) || (data.login_bonus_amount is number && data.login_bonus_amount >= 0)) &&
+        (!('referral_bonus_enabled' in data) || data.referral_bonus_enabled is bool) &&
+        (!('referral_bonus_amount' in data) || (data.referral_bonus_amount is number && data.referral_bonus_amount >= 0)) &&
+        (!('product_bonus_amount' in data) || (data.product_bonus_amount is number && data.product_bonus_amount >= 0)) &&
+        (!('referral_tier_b_percent' in data) || (data.referral_tier_b_percent is number && data.referral_tier_b_percent >= 0 && data.referral_tier_b_percent <= 100)) &&
+        (!('referral_tier_c_percent' in data) || (data.referral_tier_c_percent is number && data.referral_tier_c_percent >= 0 && data.referral_tier_c_percent <= 100)) &&
+        (!('referral_tier_d_percent' in data) || (data.referral_tier_d_percent is number && data.referral_tier_d_percent >= 0 && data.referral_tier_d_percent <= 100)) &&
+        (!('withdraw_fee_percent' in data) || (data.withdraw_fee_percent is number && data.withdraw_fee_percent >= 0 && data.withdraw_fee_percent <= 100)) &&
+        (!('withdraw_time_label' in data) || (data.withdraw_time_label is string && data.withdraw_time_label.size() <= 80)) &&
+        (!('min_withdraw' in data) || (data.min_withdraw is number && data.min_withdraw >= 0)) &&
+        (!('min_topup' in data) || (data.min_topup is number && data.min_topup >= 0)) &&
+        (!('topup_enabled' in data) || data.topup_enabled is bool) &&
+        (!('withdraw_enabled' in data) || data.withdraw_enabled is bool) &&
+        (!('orders_enabled' in data) || data.orders_enabled is bool) &&
+        (!('registration_enabled' in data) || data.registration_enabled is bool) &&
+        (!('weekly_salary_enabled' in data) || data.weekly_salary_enabled is bool) &&
+        (!('live_support_enabled' in data) || data.live_support_enabled is bool) &&
+        (!('ai_enabled' in data) || data.ai_enabled is bool) &&
+        (!('ai_referral_code_share_enabled' in data) || data.ai_referral_code_share_enabled is bool) &&
+        (!('agent_referral_code_share_enabled' in data) || data.agent_referral_code_share_enabled is bool) &&
+        (!('otp_require_admin_approval' in data) || data.otp_require_admin_approval is bool) &&
+        (!('password_reset_require_admin' in data) || data.password_reset_require_admin is bool) &&
+        (!('support_agent_wait_seconds' in data) || (data.support_agent_wait_seconds is number && data.support_agent_wait_seconds >= 5 && data.support_agent_wait_seconds <= 600)) &&
+        (!('first_window_hours' in data) || (data.first_window_hours is number && data.first_window_hours >= 1 && data.first_window_hours <= 720)) &&
+        (!('second_window_hours' in data) || (data.second_window_hours is number && data.second_window_hours >= 1 && data.second_window_hours <= 720)) &&
+        (!('missed_window_policy' in data) || (data.missed_window_policy is string && data.missed_window_policy.size() <= 600)) &&
+        (!('ai_custom_instructions' in data) || (data.ai_custom_instructions is string && data.ai_custom_instructions.size() <= 600)) &&
+        (!('support_quick_topics' in data) || (data.support_quick_topics is list && data.support_quick_topics.size() <= 20)) &&
+        data.config_version is string && data.config_version.size() >= 1 && data.config_version.size() <= 48 &&
+        isValidId(data.updatedByUid) &&
+        (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
         data.updatedAt is timestamp;
     }
 
@@ -287,34 +462,48 @@ service cloud.firestore {
           (
             isOwner(uid) &&
             isAdminAuthEmail() &&
-            !exists(/databases/$(database)/documents/admin_registry/lock) &&
-            !exists(/databases/$(database)/documents/admin_registry/primary) &&
-            existsAfter(/databases/$(database)/documents/admin_registry/lock) &&
-            existsAfter(/databases/$(database)/documents/admin_registry/primary) &&
-            getAfter(/databases/$(database)/documents/admin_registry/primary).data.uid == uid
+            !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
+            !exists(/databases/$(database)/documents/admin_registry/primary_v2) &&
+            existsAfter(/databases/$(database)/documents/admin_registry/lock_v2) &&
+            existsAfter(/databases/$(database)/documents/admin_registry/primary_v2) &&
+            getAfter(/databases/$(database)/documents/admin_registry/primary_v2).data.uid == uid
           )
         );
       allow update: if false;
       allow delete: if isValidId(uid) && isAdmin();
     }
 
-    // --- Singleton Admin Registration Lock & Primary Admin Identity ---
+    // --- Legacy v1 Admin Registry (locked read-only) ---
     match /admin_registry/lock {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    match /admin_registry/primary {
+      allow get: if isSignedIn() && (isOwner(existing().uid) || isAdmin());
+      allow list, write: if false;
+    }
+
+    // --- Active v2 Admin Registration Lock & Primary Admin Identity ---
+    match /admin_registry/lock_v2 {
       allow get: if true;
       allow list: if false;
       allow create: if isSignedIn() &&
         isAdminAuthEmail() &&
         isValidAdminLock(incoming()) &&
         incoming().lockedAt == request.time &&
-        !exists(/databases/$(database)/documents/admin_registry/lock) &&
-        !exists(/databases/$(database)/documents/admin_registry/primary) &&
-        existsAfter(/databases/$(database)/documents/admin_registry/primary) &&
-        getAfter(/databases/$(database)/documents/admin_registry/primary).data.uid == request.auth.uid &&
-        existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+        !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
+        !exists(/databases/$(database)/documents/admin_registry/primary_v2) &&
+        existsAfter(/databases/$(database)/documents/admin_registry/primary_v2) &&
+        getAfter(/databases/$(database)/documents/admin_registry/primary_v2).data.uid == request.auth.uid &&
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
       allow update, delete: if false;
     }
 
-    match /admin_registry/primary {
+    match /admin_registry/primary_v2 {
       allow get: if isSignedIn() && (isOwner(existing().uid) || isAdmin());
       allow list: if false;
       allow create: if isSignedIn() &&
@@ -325,10 +514,13 @@ service cloud.firestore {
         request.auth.token.email == ('admin.' + incoming().phone + '@auth.fruvella.app') &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        !exists(/databases/$(database)/documents/admin_registry/lock) &&
-        !exists(/databases/$(database)/documents/admin_registry/primary) &&
-        existsAfter(/databases/$(database)/documents/admin_registry/lock) &&
-        existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+        !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
+        !exists(/databases/$(database)/documents/admin_registry/primary_v2) &&
+        existsAfter(/databases/$(database)/documents/admin_registry/lock_v2) &&
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
       allow update: if isSignedIn() &&
         isAdmin() &&
         isValidAdminPrimary(incoming()) &&
@@ -342,18 +534,68 @@ service cloud.firestore {
 
     // --- Singleton Live Payment Channels Config ---
     match /public_config/payment_channels {
-      allow get: if isSignedIn();
+      allow get: if true;
       allow list: if false;
-      allow create, update: if isSignedIn() &&
+      allow create: if isValidPaymentChannelsConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || !exists(/databases/$(database)/documents/public_config/payment_channels));
+      allow update: if isSignedIn() &&
         isAdmin() &&
         isValidPaymentChannelsConfig(incoming()) &&
         incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
+    // --- Singleton Global Maintenance Mode Config ---
+    match /public_config/maintenance {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isValidMaintenanceConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || !exists(/databases/$(database)/documents/public_config/maintenance));
+      allow update: if isSignedIn() &&
+        isAdmin() &&
+        isValidMaintenanceConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // --- Singleton Live App Settings Config ---
+    match /public_config/app_settings {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isValidAppSettingsConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || !exists(/databases/$(database)/documents/public_config/app_settings));
+      allow update: if isSignedIn() &&
+        isAdmin() &&
+        isValidAppSettingsConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // --- Collection: /products/{productSlug} ---
+    match /products/{productSlug} {
+      allow get, list: if true;
+      allow create: if isValidId(productSlug) &&
+        isValidProductDoc(incoming(), productSlug) &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || !exists(/databases/$(database)/documents/products/$(productSlug)));
+      allow update: if isValidId(productSlug) &&
+        isSignedIn() &&
+        isAdmin() &&
+        isValidProductDoc(incoming(), productSlug) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(productSlug) && isSignedIn() && isAdmin();
+    }
+
     // --- Collection: /phone_index/{phoneId} ---
     match /phone_index/{phoneId} {
-      allow get: if isValidPhone(phoneId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow get: if isValidPhone(phoneId) && (
+        !isSignedIn() ||
+        existing().uid == request.auth.uid ||
+        isAdmin()
+      );
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) &&
         isSignedIn() &&
@@ -379,6 +621,56 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidPhone(phoneId) && isAdmin();
+    }
+
+    // --- Collection: /legacy_accounts/{phoneId} ---
+    match /legacy_accounts/{phoneId} {
+      allow get: if isValidPhone(phoneId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (
+        isValidPhone(phoneId) &&
+        incoming().phone == phoneId &&
+        !exists(/databases/$(database)/documents/legacy_accounts/$(phoneId))
+      );
+      allow update: if isValidPhone(phoneId) && (
+        isAdmin() ||
+        (
+          isSignedIn() &&
+          incoming().migrated_uid == request.auth.uid &&
+          incoming().is_migrated == true
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /admin_referral_codes/{code} ---
+    match /admin_referral_codes/{code} {
+      allow get, list: if true;
+      allow create: if isValidId(code) && (
+        isAdmin() ||
+        !exists(/databases/$(database)/documents/admin_referral_codes/$(code))
+      );
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        existing().is_active == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['used_count', 'updatedAt'])
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /member_referral_index/{code} ---
+    match /member_referral_index/{code} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && (
+        request.auth.uid == incoming().uid ||
+        isAdmin()
+      );
+      allow update: if isSignedIn() && (
+        request.auth.uid == existing().uid ||
+        isAdmin()
+      );
+      allow delete: if isAdmin();
     }
 
     // --- Collection: /members/{uid} ---
@@ -468,6 +760,225 @@ service cloud.firestore {
 
         allow delete: if isValidId(uid) && isValidId(orderNumber) && isAdmin();
       }
+    }
+
+    // --- Collection: /withdraw_requests/{reqNum} ---
+    match /withdraw_requests/{reqNum} {
+      allow get: if isValidId(reqNum) && (
+        (isSignedIn() && resource.data.uid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn();
+      allow create: if isValidId(reqNum) &&
+        isSignedIn() &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().amount is number && incoming().amount >= 200 &&
+        incoming().method in ['bkash', 'nagad'] &&
+        isValidPhone(incoming().account_number) &&
+        incoming().createdAt is timestamp;
+      // Double processing prevented: ONLY transitions from 'pending' to 'approved' or 'rejected'
+      allow update: if isValidId(reqNum) &&
+        isSignedIn() &&
+        isAdmin() &&
+        existing().status == 'pending' &&
+        incoming().status in ['approved', 'rejected'] &&
+        incoming().uid == existing().uid &&
+        incoming().amount == existing().amount &&
+        incoming().request_number == existing().request_number;
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /topup_requests/{reqNum} ---
+    match /topup_requests/{reqNum} {
+      allow get: if isValidId(reqNum) && (
+        (isSignedIn() && resource.data.uid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn();
+      allow create: if isValidId(reqNum) &&
+        isSignedIn() &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().amount is number && incoming().amount >= 200 &&
+        incoming().method in ['bkash', 'nagad'] &&
+        incoming().createdAt is timestamp;
+      allow update: if isValidId(reqNum) &&
+        isSignedIn() && (
+          (isAdmin() && incoming().status in ['approved', 'rejected']) ||
+          (
+            existing().uid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /otps/{otpId} ---
+    match /otps/{otpId} {
+      allow get: if isValidId(otpId);
+      allow list: if isAdmin();
+      allow create: if isValidId(otpId) && (
+        isAdmin() ||
+        isSignedIn() ||
+        incoming().purpose == 'admin_password_reset'
+      );
+      allow update: if isValidId(otpId) && (
+        isAdmin() ||
+        (
+          existing().used_at == null &&
+          existing().revoked_at == null &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /password_reset_tokens/{tokenId} ---
+    match /password_reset_tokens/{tokenId} {
+      allow get: if isValidId(tokenId);
+      allow list: if isAdmin();
+      allow create: if isValidId(tokenId);
+      allow update: if isValidId(tokenId) && (
+        isAdmin() ||
+        (existing().used_at == null && incoming().diff(existing()).affectedKeys().hasOnly(['used_at']))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /payment_accounts/{docId} ---
+    match /payment_accounts/{docId} {
+      allow get, list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() &&
+        incoming().uid == request.auth.uid &&
+        incoming().method in ['bkash', 'nagad'] &&
+        isValidPhone(incoming().account_number);
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (existing().uid == request.auth.uid && incoming().uid == request.auth.uid)
+      );
+      allow delete: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+    }
+
+    // --- Collection: /payment_change_requests/{reqNum} ---
+    match /payment_change_requests/{reqNum} {
+      allow get, list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && incoming().uid == request.auth.uid;
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /orders/{orderNumber} (Global sync collection) ---
+    match /orders/{orderNumber} {
+      allow get, list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() && (
+        (incoming().uid == request.auth.uid && isValidId(orderNumber)) ||
+        isAdmin()
+      );
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (
+          existing().uid == request.auth.uid &&
+          incoming().uid == existing().uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['days_claimed', 'status', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /transactions/{txNumber} ---
+    match /transactions/{txNumber} {
+      allow get, list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() && (
+        incoming().uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /weekly_salary_claims/{claimId} ---
+    match /weekly_salary_claims/{claimId} {
+      allow get, list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && incoming().uid == request.auth.uid;
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /notifications/{notifId} ---
+    match /notifications/{notifId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() || (
+        isSignedIn() &&
+        resource.data.uid == request.auth.uid
+      );
+    }
+
+    // --- Collection: /support_tickets/{ticketId} ---
+    match /support_tickets/{ticketId} {
+      allow get: if isValidId(ticketId);
+      allow list: if true;
+      allow create: if isValidId(ticketId);
+      allow update: if isValidId(ticketId);
+      allow delete: if isAdmin();
+
+      // Subcollection: /support_tickets/{ticketId}/messages/{msgId}
+      match /messages/{msgId} {
+        allow get, list: if isValidId(ticketId) && isValidId(msgId);
+        allow create: if isValidId(ticketId) && isValidId(msgId);
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // --- Collection: /support_media/{mediaId} ---
+    match /support_media/{mediaId} {
+      allow get, list: if isValidId(mediaId);
+      allow create: if isValidId(mediaId);
+      allow update, delete: if isAdmin();
+
+      // Subcollection: /support_media/{mediaId}/chunks/{chunkIdx}
+      match /chunks/{chunkIdx} {
+        allow get, list: if isValidId(mediaId);
+        allow create: if isValidId(mediaId);
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // --- Sub-Admins, Agents, Audit Logs, Legacy Migrations, Counters ---
+    match /agents/{uid} {
+      allow get, list: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    match /sub_admins/{uid} {
+      allow get, list: if isSignedIn() && (isOwner(uid) || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isSignedIn();
+      allow update, delete: if false;
+    }
+
+    match /legacy_migrations/{migId} {
+      allow get, list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /counters/{counterId} {
+      allow get: if true;
+      allow list, write: if isSignedIn();
     }
 
     // --- Collection: /test/connection (Startup connectivity probe) ---

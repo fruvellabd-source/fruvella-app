@@ -162,6 +162,30 @@ export function clearSessionCookie(res: Response, cookieName: string) {
   );
 }
 
+export function isTrustedOriginUrl(origin: string): boolean {
+  try {
+    const u = new URL(origin);
+    const host = u.hostname.toLowerCase();
+    if (host === 'fruvella.xyz' || host === 'www.fruvella.xyz' || host.endsWith('.fruvella.xyz')) {
+      return u.protocol === 'https:';
+    }
+    if (
+      host.endsWith('.run.app') ||
+      host.endsWith('.web.app') ||
+      host.endsWith('.firebaseapp.com') ||
+      host === 'aistudio.google.com'
+    ) {
+      return u.protocol === 'https:';
+    }
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return u.protocol === 'http:' || u.protocol === 'https:';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function verifyCsrfForCookieMutation(req: Request): boolean {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return true;
   if (req.headers['x-requested-with'] === 'FRUVELLA') return true;
@@ -174,6 +198,9 @@ function verifyCsrfForCookieMutation(req: Request): boolean {
     } catch {
       return false;
     }
+  }
+  if (origin && isTrustedOriginUrl(origin)) {
+    return true;
   }
   return false;
 }

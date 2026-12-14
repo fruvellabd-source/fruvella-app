@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
@@ -37,14 +38,61 @@ import {
   verifyAdminPasscode,
   verifyAdminRecoveryCode,
   verifyFirebaseIdToken,
+  isTrustedOriginUrl,
+  verifySessionToken,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import { generateSupportReply, generateSupportReplyStream, sanitizeSecretContent } from './server/ai.ts';
 
 initDatabase();
 
+const SUPPORT_MEDIA_DIR = path.resolve(process.cwd(), 'data', 'support_media');
+if (!fs.existsSync(SUPPORT_MEDIA_DIR)) {
+  fs.mkdirSync(SUPPORT_MEDIA_DIR, { recursive: true });
+}
+
 const app = express();
 app.set('trust proxy', 1);
+
+function isAllowedCorsOrigin(origin?: string): boolean {
+  if (!origin) return false;
+  if (isTrustedOriginUrl(origin)) return true;
+  const extraUrls = [process.env.APP_URL || '', getSetting('site_base_url', '')];
+  for (const raw of extraUrls) {
+    if (!raw) continue;
+    try {
+      if (new URL(raw).origin === origin) return true;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return false;
+}
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && isAllowedCorsOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Requested-With, X-Guest-Support-Id'
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'X-Guest-Support-Id');
+  }
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  return next();
+});
+
+app.use('/api/support/media', express.json({ limit: '32mb' }));
 app.use(express.json({ limit: '10mb' }));
 
 const captchaStore = new Map<string, { answer: string; exp: number }>();
@@ -402,6 +450,155 @@ app.post('/api/otp/request', (_req, res) => {
     error: 'SMS OTP সম্পূর্ণ বন্ধ রয়েছে। পাসওয়ার্ড রিসেটের জন্য অনুমোদিত অ্যাডমিনের দেওয়া একবারের OTP ব্যবহার করুন।',
   });
 });
+
+function issueSingleUseOtp(opts: {
+  userId: number;
+  phone: string;
+  purpose: 'payment_account_change' | 'password_change' | 'admin_password_reset';
+  expiryMinutes?: number;
+  issuedByAdminId?: number | null;
+  approvalStatus?: 'admin_issued' | 'ai_issued';
+}): { otpId: number; otpCode: string; expiresAt: string; expiryMinutes: number } {
+  const ttlMin = Math.max(4, Math.min(5, Math.round(Number(opts.expiryMinutes || 5))));
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + ttlMin * 60 * 1000).toISOString();
+  const otpCode = String(crypto.randomInt(100000, 999999));
+
+  const revokePurposes =
+    opts.purpose === 'payment_account_change'
+      ? ['payment_account_change']
+      : ['password_change', 'admin_password_reset'];
+
+  db.prepare(
+    `UPDATE otps SET revoked_at = ?
+     WHERE user_id = ? AND purpose IN (${revokePurposes.map(() => '?').join(',')})
+       AND used_at IS NULL AND revoked_at IS NULL`
+  ).run(nowIso, opts.userId, ...revokePurposes);
+
+  const info = db
+    .prepare(
+      `INSERT INTO otps (user_id, phone, purpose, code_hash, expires_at, failed_attempts, max_attempts, issued_by_admin_id, admin_approval_status, approved_by, created_at)
+       VALUES (?, ?, ?, ?, ?, 0, 5, ?, ?, ?, ?)`
+    )
+    .run(
+      opts.userId,
+      opts.phone,
+      opts.purpose,
+      hashOtp(otpCode),
+      expiresAt,
+      opts.issuedByAdminId ?? 0,
+      opts.approvalStatus || 'admin_issued',
+      opts.issuedByAdminId ?? 0,
+      nowIso
+    );
+
+  return {
+    otpId: Number(info.lastInsertRowid),
+    otpCode,
+    expiresAt,
+    expiryMinutes: ttlMin,
+  };
+}
+
+function verifyAndConsumeSingleUseOtp(
+  userId: number,
+  rawOtpCode: string,
+  allowedPurposes: Array<'payment_account_change' | 'password_change' | 'admin_password_reset'>
+): { ok: true; otpId: number } | { ok: false; status: number; error: string } {
+  const otpCode = String(rawOtpCode || '').trim();
+  if (!/^\d{6}$/.test(otpCode)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'অ্যাডমিন বা AI থেকে প্রাপ্ত ৬ সংখ্যার সঠিক OTP কোড লিখুন।',
+    };
+  }
+
+  const placeholders = allowedPurposes.map(() => '?').join(',');
+  const otpRow = db
+    .prepare(
+      `SELECT * FROM otps
+       WHERE user_id = ? AND purpose IN (${placeholders})
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(userId, ...allowedPurposes) as any;
+
+  if (!otpRow) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'আপনার জন্য কোনো সক্রিয় OTP পাওয়া যায়নি। অ্যাডমিন বা AI থেকে ৪–৫ মিনিটের OTP গ্রহণ করুন।',
+    };
+  }
+  if (otpRow.revoked_at) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'এই OTP কোডটি বাতিল হয়ে গেছে। অ্যাডমিন বা AI থেকে নতুন OTP গ্রহণ করুন।',
+    };
+  }
+  if (otpRow.used_at) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'এই OTP কোডটি ইতিমধ্যে একবার ব্যবহৃত হয়েছে—পুনরায় ব্যবহার করা যাবে না। নতুন OTP গ্রহণ করুন।',
+    };
+  }
+  if (new Date(otpRow.expires_at).getTime() <= Date.now()) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'OTP-এর ৪–৫ মিনিটের সময়সীমা শেষ হয়ে গেছে। অনুগ্রহ করে নতুন OTP গ্রহণ করুন।',
+    };
+  }
+  const maxAttempts = Number(otpRow.max_attempts || 5);
+  if (Number(otpRow.failed_attempts || 0) >= maxAttempts) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'ভুল OTP দেওয়ার সীমা পূর্ণ হওয়ায় এই কোডটি বাতিল হয়েছে। নতুন OTP গ্রহণ করুন।',
+    };
+  }
+
+  if (otpRow.code_hash !== hashOtp(otpCode)) {
+    const nextAttempts = Number(otpRow.failed_attempts || 0) + 1;
+    const nowIso = new Date().toISOString();
+    if (nextAttempts >= maxAttempts) {
+      db.prepare(`UPDATE otps SET failed_attempts = ?, revoked_at = ? WHERE id = ?`).run(
+        nextAttempts,
+        nowIso,
+        otpRow.id
+      );
+    } else {
+      db.prepare(`UPDATE otps SET failed_attempts = ? WHERE id = ?`).run(nextAttempts, otpRow.id);
+    }
+    const remaining = Math.max(0, maxAttempts - nextAttempts);
+    return {
+      ok: false,
+      status: 400,
+      error:
+        remaining > 0
+          ? `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন।`
+          : 'ভুল OTP দেওয়ার সীমা শেষ হওয়ায় এই কোডটি বাতিল হয়েছে। নতুন OTP গ্রহণ করুন।',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const consume = db
+    .prepare(`UPDATE otps SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`)
+    .run(nowIso, otpRow.id);
+
+  if (consume.changes === 0) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP গ্রহণ করুন।',
+    };
+  }
+
+  return { ok: true, otpId: Number(otpRow.id) };
+}
 
 function getResetSecret(): string {
   return process.env.SESSION_SECRET || getSetting('persisted_session_secret', '') || 'fruvella-reset-key';
@@ -800,12 +997,13 @@ app.post('/api/auth/login', async (req, res) => {
     firestoreOrders,
   } = req.body || {};
 
-  if (captchaToken) {
-    const entry = captchaStore.get(String(captchaToken));
-    captchaStore.delete(String(captchaToken));
-    if (!entry || entry.exp < Date.now() || entry.answer !== String(captchaAnswer || '').trim()) {
-      return res.status(400).json({ error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' });
-    }
+  if (!captchaToken || !String(captchaAnswer || '').trim()) {
+    return res.status(400).json({ error: 'ক্যাপচা কোড দেওয়া বাধ্যতামূলক।' });
+  }
+  const entry = captchaStore.get(String(captchaToken));
+  captchaStore.delete(String(captchaToken));
+  if (!entry || entry.exp < Date.now() || entry.answer !== String(captchaAnswer || '').trim()) {
+    return res.status(400).json({ error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' });
   }
 
   const phone = normalizeBdPhone(rawPhone);
@@ -975,7 +1173,7 @@ app.post('/api/auth/logout', (_req, res) => {
 });
 
 app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
-  const { currentPassword, newPassword } = req.body || {};
+  const { currentPassword, newPassword, otpCode } = req.body || {};
   if (!currentPassword || !newPassword || String(newPassword).length < 6) {
     return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড ও কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।' });
   }
@@ -984,15 +1182,40 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
     return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড সঠিক নয়।' });
   }
 
-  db.prepare(`UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`).run(
-    hashPassword(String(newPassword)),
-    user.id
-  );
-  res.json({ ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে।' });
+  let otpResult: { ok: true; otpId: number } | { ok: false; status: number; error: string } = {
+    ok: false,
+    status: 400,
+    error: 'OTP যাচাই ব্যর্থ হয়েছে।',
+  };
+  const trx = db.transaction(() => {
+    otpResult = verifyAndConsumeSingleUseOtp(user.id, String(otpCode || ''), [
+      'password_change',
+      'admin_password_reset',
+    ]);
+    if (!otpResult.ok) return;
+    db.prepare(
+      `UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`
+    ).run(hashPassword(String(newPassword)), user.id);
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      user.id,
+      'পাসওয়ার্ড পরিবর্তন সম্পন্ন',
+      'একবারের OTP যাচাইয়ের মাধ্যমে আপনার অ্যাকাউন্টের পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে।',
+      new Date().toISOString()
+    );
+  });
+  trx();
+
+  if (!otpResult.ok) {
+    return res.status(otpResult.status).json({ error: otpResult.error });
+  }
+  bumpConfigVersion();
+  res.json({ ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে।' });
 });
 
 // ============================================================================
-// 8-STEP ADMIN-OTP FORGOT PASSWORD (NO SMS OTP, NO TEMP PASSWORD)
+// 8-STEP ADMIN/AI-OTP FORGOT PASSWORD (NO SMS OTP, NO TEMP PASSWORD)
 // ============================================================================
 
 app.post('/api/auth/forgot-password/check-phone', (req, res) => {
@@ -1009,7 +1232,7 @@ app.post('/api/auth/forgot-password/check-phone', (req, res) => {
   const activeOtp = db
     .prepare(
       `SELECT id, expires_at, failed_attempts, max_attempts FROM otps
-       WHERE user_id = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL
+       WHERE user_id = ? AND purpose IN ('admin_password_reset', 'password_change') AND used_at IS NULL AND revoked_at IS NULL
        ORDER BY id DESC LIMIT 1`
     )
     .get(user.id) as any;
@@ -1027,8 +1250,8 @@ app.post('/api/auth/forgot-password/check-phone', (req, res) => {
     memberHint: `${String(user.name).slice(0, 2)}***`,
     hasActiveOtp: hasValidAdminOtp,
     message: hasValidAdminOtp
-      ? 'আপনার অ্যাকাউন্ট খুঁজে পাওয়া গেছে এবং অনুমোদিত কর্তৃপক্ষের একবারের OTP সক্রিয় আছে। নিচে OTP দিন।'
-      : 'অ্যাকাউন্ট পাওয়া গেছে। অনুগ্রহ করে অনুমোদিত অ্যাডমিনের সাথে যোগাযোগ করে একবারের OTP সংগ্রহ করুন (SMS OTP বন্ধ আছে)।',
+      ? 'আপনার অ্যাকাউন্ট খুঁজে পাওয়া গেছে এবং একবারের ৪–৫ মিনিটের OTP সক্রিয় আছে। নিচে OTP দিন।'
+      : 'অ্যাকাউন্ট পাওয়া গেছে। অ্যাডমিন বা AI থেকে ৪–৫ মিনিটের একবারের OTP গ্রহণ করুন।',
   });
 });
 
@@ -1036,7 +1259,7 @@ app.post('/api/auth/forgot-password/verify-otp', (req, res) => {
   const phone = normalizeBdPhone(req.body?.phone);
   const otpCode = String(req.body?.otpCode || '').trim();
   if (!phone || !otpCode) {
-    return res.status(400).json({ error: 'মোবাইল নম্বর এবং অ্যাডমিনের দেওয়া ৬ সংখ্যার OTP লিখুন।' });
+    return res.status(400).json({ error: 'মোবাইল নম্বর এবং অ্যাডমিন বা AI থেকে প্রাপ্ত ৬ সংখ্যার OTP লিখুন।' });
   }
 
   const user = db
@@ -1049,27 +1272,27 @@ app.post('/api/auth/forgot-password/verify-otp', (req, res) => {
   const otpRow = db
     .prepare(
       `SELECT * FROM otps
-       WHERE user_id = ? AND purpose = 'admin_password_reset'
+       WHERE user_id = ? AND purpose IN ('admin_password_reset', 'password_change')
        ORDER BY id DESC LIMIT 1`
     )
     .get(user.id) as any;
 
   if (!otpRow) {
-    return res.status(400).json({ error: 'আপনার জন্য এখনো কোনো একবারের OTP তৈরি করা হয়নি। অ্যাডমিনের সাথে যোগাযোগ করুন।' });
+    return res.status(400).json({ error: 'আপনার জন্য এখনো কোনো একবারের OTP তৈরি করা হয়নি। অ্যাডমিন বা AI থেকে OTP নিন।' });
   }
   if (otpRow.revoked_at) {
-    return res.status(400).json({ error: 'এই OTP কোডটি বাতিল করা হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।' });
+    return res.status(400).json({ error: 'এই OTP কোডটি বাতিল করা হয়েছে। নতুন OTP গ্রহণ করুন।' });
   }
   if (otpRow.used_at) {
     return res.status(400).json({ error: 'এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।' });
   }
   if (new Date(otpRow.expires_at).getTime() < Date.now()) {
-    return res.status(400).json({ error: 'OTP-এর সময়সীমা শেষ হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।' });
+    return res.status(400).json({ error: 'OTP-এর ৪–৫ মিনিটের সময়সীমা শেষ হয়েছে। নতুন OTP গ্রহণ করুন।' });
   }
   const maxAttempts = Number(otpRow.max_attempts || 5);
   if (Number(otpRow.failed_attempts || 0) >= maxAttempts) {
     return res.status(429).json({
-      error: 'ভুল OTP দেওয়ার সর্বোচ্চ সীমা পূর্ণ হওয়ায় এই OTP বাতিল হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।',
+      error: 'ভুল OTP দেওয়ার সর্বোচ্চ সীমা পূর্ণ হওয়ায় এই OTP বাতিল হয়েছে। নতুন OTP গ্রহণ করুন।',
     });
   }
 
@@ -1081,7 +1304,7 @@ app.post('/api/auth/forgot-password/verify-otp', (req, res) => {
       error:
         remaining > 0
           ? `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন।`
-          : 'ভুল OTP দেওয়ার সীমা শেষ হয়েছে। অনুগ্রহ করে অ্যাডমিনের কাছ থেকে নতুন OTP নিন।',
+          : 'ভুল OTP দেওয়ার সীমা শেষ হয়েছে। নতুন OTP গ্রহণ করুন।',
     });
   }
 
@@ -1402,7 +1625,7 @@ app.post(
 );
 
 app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
-  const { method, accountHolder, accountNumber } = req.body || {};
+  const { method, accountHolder, accountNumber, otpCode } = req.body || {};
   if (!['bkash', 'nagad'].includes(method)) {
     return res.status(400).json({ error: 'শুধুমাত্র বিকাশ অথবা নগদ মাধ্যম নির্বাচন করুন।' });
   }
@@ -1415,43 +1638,65 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
   const now = new Date().toISOString();
 
-  if (getSetting('otp_require_admin_approval', 'false') === 'true') {
-    const reqNum = generateUniqueCode('PCR');
-    db.prepare(
-      `INSERT INTO payment_change_requests (
-        request_number, user_id, method, account_holder, account_number,
-        bank_name, branch_name, routing_number, otp_id, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 'pending_admin', ?)`
-    ).run(reqNum, user.id, method, cleanHolder, normalizedNum, now);
-    bumpConfigVersion();
+  let otpResult: { ok: true; otpId: number } | { ok: false; status: number; error: string } = {
+    ok: false,
+    status: 400,
+    error: 'OTP যাচাই ব্যর্থ হয়েছে।',
+  };
+  let pendingAdminOut = false;
+
+  const trx = db.transaction(() => {
+    otpResult = verifyAndConsumeSingleUseOtp(user.id, String(otpCode || ''), ['payment_account_change']);
+    if (!otpResult.ok) return;
+
+    if (getSetting('otp_require_admin_approval', 'false') === 'true') {
+      const reqNum = generateUniqueCode('PCR');
+      db.prepare(
+        `INSERT INTO payment_change_requests (
+          request_number, user_id, method, account_holder, account_number,
+          bank_name, branch_name, routing_number, otp_id, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 'pending_admin', ?)`
+      ).run(reqNum, user.id, method, cleanHolder, normalizedNum, otpResult.otpId, now);
+      pendingAdminOut = true;
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`)
+      .get(user.id, method) as { id: number } | undefined;
+
+    if (existing) {
+      db.prepare(
+        `UPDATE payment_accounts
+         SET account_holder = ?, account_number = ?, bank_name = NULL, branch_name = NULL, routing_number = NULL, is_primary = 1, verified_via_otp_id = ?, approval_status = 'approved', updated_at = ?
+         WHERE id = ?`
+      ).run(cleanHolder, normalizedNum, otpResult.otpId, now, existing.id);
+    } else {
+      db.prepare(`UPDATE payment_accounts SET is_primary = 0 WHERE user_id = ?`).run(user.id);
+      db.prepare(
+        `INSERT INTO payment_accounts (
+          user_id, method, account_holder, account_number, bank_name, branch_name, routing_number,
+          is_primary, verified_via_otp_id, approval_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 1, ?, 'approved', ?, ?)`
+      ).run(user.id, method, cleanHolder, normalizedNum, otpResult.otpId, now, now);
+    }
+  });
+  trx();
+
+  if (!otpResult.ok) {
+    return res.status(otpResult.status).json({ error: otpResult.error });
+  }
+
+  bumpConfigVersion();
+  if (pendingAdminOut) {
     return res.json({
       ok: true,
       pendingAdmin: true,
-      message: 'আপনার বিকাশ/নগদ অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন অনুমোদনের জন্য জমা হয়েছে।',
+      message: 'OTP যাচাই সম্পন্ন! আপনার বিকাশ/নগদ অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন অনুমোদনের জন্য জমা হয়েছে।',
     });
   }
 
-  const existing = db
-    .prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`)
-    .get(user.id, method) as { id: number } | undefined;
-
-  if (existing) {
-    db.prepare(
-      `UPDATE payment_accounts
-       SET account_holder = ?, account_number = ?, bank_name = NULL, branch_name = NULL, routing_number = NULL, is_primary = 1, approval_status = 'approved', updated_at = ?
-       WHERE id = ?`
-    ).run(cleanHolder, normalizedNum, now, existing.id);
-  } else {
-    db.prepare(`UPDATE payment_accounts SET is_primary = 0 WHERE user_id = ?`).run(user.id);
-    db.prepare(
-      `INSERT INTO payment_accounts (
-        user_id, method, account_holder, account_number, bank_name, branch_name, routing_number,
-        is_primary, verified_via_otp_id, approval_status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 1, NULL, 'approved', ?, ?)`
-    ).run(user.id, method, cleanHolder, normalizedNum, now, now);
-  }
-
-  res.json({ ok: true, message: 'বিকাশ/নগদ অ্যাকাউন্ট সফলভাবে সংরক্ষিত হয়েছে।' });
+  res.json({ ok: true, message: 'OTP যাচাইসহ বিকাশ/নগদ অ্যাকাউন্ট সফলভাবে সংরক্ষিত হয়েছে।' });
 });
 
 export interface MerchantEntry {
@@ -1750,8 +1995,16 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
   const reqNum = generateUniqueCode('WDR');
 
   const trx = db.transaction(() => {
-    const newBal = Math.round((Number(user.wallet_balance) - numericAmount) * 100) / 100;
-    db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(newBal, user.id);
+    const deductRes = db
+      .prepare(
+        `UPDATE users SET wallet_balance = ROUND(wallet_balance - ?, 2) WHERE id = ? AND wallet_balance >= ?`
+      )
+      .run(numericAmount, user.id, numericAmount);
+    if (deductRes.changes === 0) {
+      throw new Error('INSUFFICIENT_BALANCE');
+    }
+    const freshUserRow = db.prepare(`SELECT wallet_balance FROM users WHERE id = ?`).get(user.id) as { wallet_balance: number };
+    const newBal = Number(freshUserRow.wallet_balance);
 
     db.prepare(
       `INSERT INTO withdraw_requests (
@@ -1783,7 +2036,14 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
     );
   });
 
-  trx();
+  try {
+    trx();
+  } catch (err: any) {
+    if (err?.message === 'INSUFFICIENT_BALANCE') {
+      return res.status(400).json({ error: 'আপনার ব্যালেন্স ওয়ালেটে পর্যাপ্ত অর্থ নেই।' });
+    }
+    throw err;
+  }
   bumpConfigVersion();
   const withdrawTimeLabel = getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা');
   res.json({
@@ -2172,8 +2432,129 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
 });
 
 // ============================================================================
-// AI & LIVE AGENT SUPPORT ROUTES
+// AI & LIVE AGENT SUPPORT ROUTES (WITH PHOTO/VIDEO & AI OTP SUPPORT)
 // ============================================================================
+
+const SUPPORT_MEDIA_MIME_EXT: Record<string, { ext: string; type: 'image' | 'video'; maxBytes: number }> = {
+  'image/jpeg': { ext: 'jpg', type: 'image', maxBytes: 5 * 1024 * 1024 },
+  'image/jpg': { ext: 'jpg', type: 'image', maxBytes: 5 * 1024 * 1024 },
+  'image/png': { ext: 'png', type: 'image', maxBytes: 5 * 1024 * 1024 },
+  'image/webp': { ext: 'webp', type: 'image', maxBytes: 5 * 1024 * 1024 },
+  'image/gif': { ext: 'gif', type: 'image', maxBytes: 5 * 1024 * 1024 },
+  'video/mp4': { ext: 'mp4', type: 'video', maxBytes: 20 * 1024 * 1024 },
+  'video/webm': { ext: 'webm', type: 'video', maxBytes: 20 * 1024 * 1024 },
+  'video/quicktime': { ext: 'mov', type: 'video', maxBytes: 20 * 1024 * 1024 },
+};
+
+const SUPPORT_MEDIA_CONTENT_TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+};
+
+function normalizeSupportMediaInput(body: any): {
+  mediaUrl: string | null;
+  mediaType: 'image' | 'video' | null;
+  mediaName: string | null;
+} {
+  const rawUrl = String(body?.mediaUrl || '').trim();
+  if (!rawUrl) {
+    return { mediaUrl: null, mediaType: null, mediaName: null };
+  }
+  const match = rawUrl.match(/^\/api\/support\/media\/([a-f0-9]{24}\.(jpg|jpeg|png|webp|gif|mp4|webm|mov))$/);
+  if (!match) {
+    return { mediaUrl: null, mediaType: null, mediaName: null };
+  }
+  const ext = match[2];
+  const inferredType: 'image' | 'video' = ['mp4', 'webm', 'mov'].includes(ext) ? 'video' : 'image';
+  const rawName = String(body?.mediaName || '').replace(/[^\w.\-\u0980-\u09FF ]/g, '').trim().slice(0, 80);
+  return {
+    mediaUrl: rawUrl,
+    mediaType: inferredType,
+    mediaName: rawName || (inferredType === 'video' ? 'video' : 'photo'),
+  };
+}
+
+function hasValidSupportUploadCaller(req: express.Request): boolean {
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const sessionCookie = parseCookie(req, 'fruvella_session');
+  const adminCookie = parseCookie(req, 'fruvella_admin_session');
+  const agentCookie = parseCookie(req, 'fruvella_agent_session');
+
+  for (const tok of [bearer, sessionCookie, adminCookie, agentCookie]) {
+    if (tok && verifySessionToken(tok)) return true;
+  }
+
+  const guestCookie = parseCookie(req, 'fruvella_guest_support');
+  const guestHeader = String(req.headers['x-guest-support-id'] || '').trim();
+  const guestSid = guestCookie || guestHeader;
+  return Boolean(guestSid && /^[a-zA-Z0-9_-]{12,64}$/.test(guestSid));
+}
+
+app.post('/api/support/media', (req, res) => {
+  if (!hasValidSupportUploadCaller(req)) {
+    return res.status(401).json({ error: 'মিডিয়া আপলোডের অনুমতি পাওয়া যায়নি।' });
+  }
+  const { dataUrl, fileName, mimeType } = req.body || {};
+  const rawDataUrl = String(dataUrl || '').trim();
+  const match = rawDataUrl.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) {
+    return res.status(400).json({ error: 'সঠিক ছবি বা ভিডিও ফাইল নির্বাচন করুন (JPG, PNG, WEBP, GIF, MP4, WEBM, MOV)।' });
+  }
+  const detectedMime = String(mimeType || match[1] || '').toLowerCase();
+  const spec = SUPPORT_MEDIA_MIME_EXT[detectedMime] || SUPPORT_MEDIA_MIME_EXT[match[1].toLowerCase()];
+  if (!spec) {
+    return res.status(400).json({ error: 'সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF, MP4, WEBM বা MOV।' });
+  }
+  const buffer = Buffer.from(match[2], 'base64');
+  if (!buffer.length || buffer.length > spec.maxBytes) {
+    return res.status(400).json({
+      error:
+        spec.type === 'image'
+          ? 'ছবির আকার সর্বোচ্চ ৫ মেগাবাইট হতে পারবে।'
+          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।',
+    });
+  }
+
+  const randomName = `${crypto.randomBytes(12).toString('hex')}.${spec.ext}`;
+  const fullPath = path.join(SUPPORT_MEDIA_DIR, randomName);
+  fs.writeFileSync(fullPath, buffer);
+
+  const safeDisplayName = String(fileName || randomName)
+    .replace(/[^\w.\-\u0980-\u09FF ]/g, '')
+    .trim()
+    .slice(0, 80);
+
+  return res.json({
+    ok: true,
+    mediaUrl: `/api/support/media/${randomName}`,
+    mediaType: spec.type,
+    mediaName: safeDisplayName || randomName,
+  });
+});
+
+app.get('/api/support/media/:filename', (req, res) => {
+  const filename = String(req.params.filename || '').trim();
+  if (!/^[a-f0-9]{24}\.(jpg|jpeg|png|webp|gif|mp4|webm|mov)$/.test(filename)) {
+    return res.status(400).json({ error: 'অবৈধ মিডিয়া ফাইল নাম।' });
+  }
+  const fullPath = path.join(SUPPORT_MEDIA_DIR, filename);
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'মিডিয়া ফাইল পাওয়া যায়নি।' });
+  }
+  const ext = filename.split('.').pop()?.toLowerCase() || '';
+  const contentType = SUPPORT_MEDIA_CONTENT_TYPES[ext] || 'application/octet-stream';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=604800');
+  return res.sendFile(fullPath);
+});
 
 app.get('/api/support/ticket', requireAuth, (req: AuthenticatedRequest, res) => {
   evaluateSupportWaitNotices();
@@ -2235,11 +2616,16 @@ app.post('/api/support/read', requireAuth, (req: AuthenticatedRequest, res) => {
 
 app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, res) => {
   const { content } = req.body || {};
+  const media = normalizeSupportMediaInput(req.body);
   const rawText = String(content || '').trim();
-  if (!rawText) {
-    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  if (!rawText && !media.mediaUrl) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
-  const text = sanitizeSecretContent(rawText);
+  const displayOrDefaultText = rawText
+    ? sanitizeSecretContent(rawText)
+    : media.mediaType === 'video'
+    ? '[ভিডিও সংযুক্ত]'
+    : '[ছবি সংযুক্ত]';
 
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
   let ticket = db
@@ -2253,27 +2639,36 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
         `INSERT INTO support_tickets (ticket_number, user_id, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
          VALUES (?, ?, ?, 'ai_active', 0, 1, ?, ?)`
       )
-      .run(generateUniqueCode('SUP'), user.id, text.slice(0, 80), now, now);
+      .run(generateUniqueCode('SUP'), user.id, displayOrDefaultText.slice(0, 80), now, now);
     ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
   } else {
     if (ticket.status === 'resolved') {
       db.prepare(
         `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
       ticket.status = 'ai_active';
       ticket.ai_paused = 0;
       ticket.unanswered_repeat_count = 0;
     } else {
       db.prepare(
         `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
     }
   }
 
   db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
-     VALUES (?, 'member', ?, ?, ?, ?)`
-  ).run(ticket.id, user.id, user.name, text, now);
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
+     VALUES (?, 'member', ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    ticket.id,
+    user.id,
+    user.name,
+    rawText ? displayOrDefaultText : '',
+    media.mediaUrl,
+    media.mediaType,
+    media.mediaName,
+    now
+  );
 
   // If Agent accepted the request (ai_paused === 1), AI pauses completely
   if (ticket.ai_paused === 1) {
@@ -2304,7 +2699,15 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       .prepare(`SELECT status FROM orders WHERE user_id = ?`)
       .all(user.id) as Array<any>;
 
+    const aiUserPrompt = rawText
+      ? media.mediaUrl
+        ? `${rawText} (সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
+        : rawText
+      : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
+
     const aiRes = await generateSupportReply({
+      verifiedMemberId: user.id,
+      verifiedMemberPhone: user.phone,
       memberName: user.name,
       memberCode: user.member_code,
       walletBalance: user.wallet_balance,
@@ -2323,7 +2726,25 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       loginBonusAmount: getSetting('login_bonus_amount', '200'),
       unansweredRepeatCount: ticket.unanswered_repeat_count,
       conversationHistory: history.slice(0, -1),
-      userMessage: rawText,
+      userMessage: aiUserPrompt,
+      onIssueOtp: (opts) => {
+        const issued = issueSingleUseOtp({
+          userId: opts.userId,
+          phone: opts.phone,
+          purpose: opts.purpose,
+          expiryMinutes: opts.expiryMinutes,
+          issuedByAdminId: 0,
+          approvalStatus: 'ai_issued',
+        });
+        logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+          userId: opts.userId,
+          purpose: opts.purpose,
+          expiryMinutes: issued.expiryMinutes,
+          ticketNumber: ticket.ticket_number,
+        });
+        bumpConfigVersion();
+        return issued;
+      },
     });
 
     const isRepeatTopic =
@@ -2370,11 +2791,16 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
 
 app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRequest, res) => {
   const { content } = req.body || {};
+  const media = normalizeSupportMediaInput(req.body);
   const rawText = String(content || '').trim();
-  if (!rawText) {
-    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  if (!rawText && !media.mediaUrl) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
-  const text = sanitizeSecretContent(rawText);
+  const displayOrDefaultText = rawText
+    ? sanitizeSecretContent(rawText)
+    : media.mediaType === 'video'
+    ? '[ভিডিও সংযুক্ত]'
+    : '[ছবি সংযুক্ত]';
 
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
   let ticket = db
@@ -2388,27 +2814,36 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
         `INSERT INTO support_tickets (ticket_number, user_id, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
          VALUES (?, ?, ?, 'ai_active', 0, 1, ?, ?)`
       )
-      .run(generateUniqueCode('SUP'), user.id, text.slice(0, 80), now, now);
+      .run(generateUniqueCode('SUP'), user.id, displayOrDefaultText.slice(0, 80), now, now);
     ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
   } else {
     if (ticket.status === 'resolved') {
       db.prepare(
         `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
       ticket.status = 'ai_active';
       ticket.ai_paused = 0;
       ticket.unanswered_repeat_count = 0;
     } else {
       db.prepare(
         `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
     }
   }
 
   db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
-     VALUES (?, 'member', ?, ?, ?, ?)`
-  ).run(ticket.id, user.id, user.name, text, now);
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
+     VALUES (?, 'member', ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    ticket.id,
+    user.id,
+    user.name,
+    rawText ? displayOrDefaultText : '',
+    media.mediaUrl,
+    media.mediaType,
+    media.mediaName,
+    now
+  );
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2441,8 +2876,16 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       .all() as Array<any>;
     const orders = db.prepare(`SELECT status FROM orders WHERE user_id = ?`).all(user.id) as Array<any>;
 
+    const aiUserPrompt = rawText
+      ? media.mediaUrl
+        ? `${rawText} (সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
+        : rawText
+      : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
+
     const aiRes = await generateSupportReplyStream(
       {
+        verifiedMemberId: user.id,
+        verifiedMemberPhone: user.phone,
         memberName: user.name,
         memberCode: user.member_code,
         walletBalance: user.wallet_balance,
@@ -2461,7 +2904,25 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
         loginBonusAmount: getSetting('login_bonus_amount', '200'),
         unansweredRepeatCount: ticket.unanswered_repeat_count,
         conversationHistory: history.slice(0, -1),
-        userMessage: rawText,
+        userMessage: aiUserPrompt,
+        onIssueOtp: (opts) => {
+          const issued = issueSingleUseOtp({
+            userId: opts.userId,
+            phone: opts.phone,
+            purpose: opts.purpose,
+            expiryMinutes: opts.expiryMinutes,
+            issuedByAdminId: 0,
+            approvalStatus: 'ai_issued',
+          });
+          logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+            userId: opts.userId,
+            purpose: opts.purpose,
+            expiryMinutes: issued.expiryMinutes,
+            ticketNumber: ticket.ticket_number,
+          });
+          bumpConfigVersion();
+          return issued;
+        },
       },
       (accumulated) => sendEvent('delta', { text: accumulated })
     );
@@ -2658,11 +3119,16 @@ app.get('/api/support/guest/ticket', (req, res) => {
 
 app.post('/api/support/guest/message', async (req, res) => {
   const { content, guestPhone } = req.body || {};
+  const media = normalizeSupportMediaInput(req.body);
   const rawText = String(content || '').trim();
-  if (!rawText) {
-    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  if (!rawText && !media.mediaUrl) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
-  const text = sanitizeSecretContent(rawText);
+  const displayOrDefaultText = rawText
+    ? sanitizeSecretContent(rawText)
+    : media.mediaType === 'video'
+    ? '[ভিডিও সংযুক্ত]'
+    : '[ছবি সংযুক্ত]';
 
   const sid = getOrCreateGuestSupportSessionId(req, res);
   const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
@@ -2680,7 +3146,7 @@ app.post('/api/support/guest/message', async (req, res) => {
         `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
          VALUES (?, NULL, ?, ?, ?, 'ai_active', 0, 1, ?, ?)`
       )
-      .run(generateUniqueCode('SUP'), sid, cleanPhone, text.slice(0, 80), now, now);
+      .run(generateUniqueCode('SUP'), sid, cleanPhone, displayOrDefaultText.slice(0, 80), now, now);
     ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
   } else {
     if (cleanPhone && !ticket.guest_phone) {
@@ -2689,21 +3155,29 @@ app.post('/api/support/guest/message', async (req, res) => {
     if (ticket.status === 'resolved') {
       db.prepare(
         `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
       ticket.status = 'ai_active';
       ticket.ai_paused = 0;
       ticket.unanswered_repeat_count = 0;
     } else {
       db.prepare(
         `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'লগইন-পূর্ব সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
     }
   }
 
   db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
-     VALUES (?, 'member', NULL, ?, ?, ?)`
-  ).run(ticket.id, cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক', text, now);
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
+     VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    ticket.id,
+    cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক',
+    rawText ? displayOrDefaultText : '',
+    media.mediaUrl,
+    media.mediaType,
+    media.mediaName,
+    now
+  );
 
   if (ticket.ai_paused === 1) {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
@@ -2734,7 +3208,6 @@ app.post('/api/support/guest/message', async (req, res) => {
     const activeAiAdminCodes = aiShareEnabled ? getActiveAdminReferralCodes(true) : [];
     const primaryAdminCode = activeAiAdminCodes[0]?.code || null;
 
-    // Extract 11-digit BD phone either from message or guestPhone header
     const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
     const candidatePhone =
       cleanPhone ||
@@ -2748,6 +3221,12 @@ app.post('/api/support/guest/message', async (req, res) => {
     const existingMemberForPhone = candidatePhone
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
       : null;
+
+    const aiUserPrompt = rawText
+      ? media.mediaUrl
+        ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
+        : rawText
+      : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
 
     const aiRes = await generateSupportReply({
       isGuest: true,
@@ -2767,11 +3246,33 @@ app.post('/api/support/guest/message', async (req, res) => {
       aiCustomInstructions: getSetting('ai_custom_instructions', ''),
       unansweredRepeatCount: ticket.unanswered_repeat_count,
       conversationHistory: history.slice(0, -1),
-      userMessage: rawText,
+      userMessage: aiUserPrompt,
       aiReferralShareEnabled: aiShareEnabled,
       activeAdminReferralCode: primaryAdminCode,
       verifiedGuestPhone: candidatePhone,
       isPhoneAlreadyRegistered: Boolean(existingMemberForPhone),
+      lookupMemberByPhone: (p) =>
+        (db
+          .prepare(`SELECT id, phone, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
+          .get(p) as { id: number; phone: string; name: string; member_code: string } | undefined) || null,
+      onIssueOtp: (opts) => {
+        const issued = issueSingleUseOtp({
+          userId: opts.userId,
+          phone: opts.phone,
+          purpose: opts.purpose,
+          expiryMinutes: opts.expiryMinutes,
+          issuedByAdminId: 0,
+          approvalStatus: 'ai_issued',
+        });
+        logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+          userId: opts.userId,
+          purpose: opts.purpose,
+          expiryMinutes: issued.expiryMinutes,
+          ticketNumber: ticket.ticket_number,
+        });
+        bumpConfigVersion();
+        return issued;
+      },
     });
 
     if (aiRes.referralCodeIssued) {
@@ -2819,11 +3320,16 @@ app.post('/api/support/guest/message', async (req, res) => {
 
 app.post('/api/support/guest/message/stream', async (req, res) => {
   const { content, guestPhone } = req.body || {};
+  const media = normalizeSupportMediaInput(req.body);
   const rawText = String(content || '').trim();
-  if (!rawText) {
-    return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তা লিখুন।' });
+  if (!rawText && !media.mediaUrl) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
-  const text = sanitizeSecretContent(rawText);
+  const displayOrDefaultText = rawText
+    ? sanitizeSecretContent(rawText)
+    : media.mediaType === 'video'
+    ? '[ভিডিও সংযুক্ত]'
+    : '[ছবি সংযুক্ত]';
 
   const sid = getOrCreateGuestSupportSessionId(req, res);
   const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
@@ -2841,7 +3347,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
         `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
          VALUES (?, NULL, ?, ?, ?, 'ai_active', 0, 1, ?, ?)`
       )
-      .run(generateUniqueCode('SUP'), sid, cleanPhone, text.slice(0, 80), now, now);
+      .run(generateUniqueCode('SUP'), sid, cleanPhone, displayOrDefaultText.slice(0, 80), now, now);
     ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
   } else {
     if (cleanPhone && !ticket.guest_phone) {
@@ -2850,21 +3356,29 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     if (ticket.status === 'resolved') {
       db.prepare(
         `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
       ticket.status = 'ai_active';
       ticket.ai_paused = 0;
       ticket.unanswered_repeat_count = 0;
     } else {
       db.prepare(
         `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'লগইন-পূর্ব সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
-      ).run(text.slice(0, 80), now, ticket.id);
+      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
     }
   }
 
   db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
-     VALUES (?, 'member', NULL, ?, ?, ?)`
-  ).run(ticket.id, cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক', text, now);
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
+     VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    ticket.id,
+    cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক',
+    rawText ? displayOrDefaultText : '',
+    media.mediaUrl,
+    media.mediaType,
+    media.mediaName,
+    now
+  );
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2915,6 +3429,12 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
       : null;
 
+    const aiUserPrompt = rawText
+      ? media.mediaUrl
+        ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
+        : rawText
+      : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
+
     const aiRes = await generateSupportReplyStream(
       {
         isGuest: true,
@@ -2934,11 +3454,33 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
         aiCustomInstructions: getSetting('ai_custom_instructions', ''),
         unansweredRepeatCount: ticket.unanswered_repeat_count,
         conversationHistory: history.slice(0, -1),
-        userMessage: rawText,
+        userMessage: aiUserPrompt,
         aiReferralShareEnabled: aiShareEnabled,
         activeAdminReferralCode: primaryAdminCode,
         verifiedGuestPhone: candidatePhone,
         isPhoneAlreadyRegistered: Boolean(existingMemberForPhone),
+        lookupMemberByPhone: (p) =>
+          (db
+            .prepare(`SELECT id, phone, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
+            .get(p) as { id: number; phone: string; name: string; member_code: string } | undefined) || null,
+        onIssueOtp: (opts) => {
+          const issued = issueSingleUseOtp({
+            userId: opts.userId,
+            phone: opts.phone,
+            purpose: opts.purpose,
+            expiryMinutes: opts.expiryMinutes,
+            issuedByAdminId: 0,
+            approvalStatus: 'ai_issued',
+          });
+          logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+            userId: opts.userId,
+            purpose: opts.purpose,
+            expiryMinutes: issued.expiryMinutes,
+            ticketNumber: ticket.ticket_number,
+          });
+          bumpConfigVersion();
+          return issued;
+        },
       },
       (accumulated) => sendEvent('delta', { text: accumulated })
     );
@@ -3183,6 +3725,8 @@ app.post('/api/admin/login', async (req, res) => {
     firebaseIdToken,
     firestoreAdminPrimary,
     firestorePaymentChannels,
+    firestoreAppSettings,
+    firestoreProducts,
   } = req.body || {};
 
   const phone = normalizeBdPhone(String(rawPhone || ''));
@@ -3238,8 +3782,120 @@ app.post('/api/admin/login', async (req, res) => {
           if (Array.isArray(firestorePaymentChannels.nagad_entries)) {
             saveChannelMerchantConfig('nagad', firestorePaymentChannels.nagad_entries);
           }
-          bumpConfigVersion();
         }
+        if (firestoreAppSettings && typeof firestoreAppSettings === 'object') {
+          const rehydrateKeys = [
+            'referral_bonus_amount',
+            'product_bonus_amount',
+            'login_bonus_enabled',
+            'login_bonus_amount',
+            'withdraw_fee_percent',
+            'withdraw_time_label',
+            'min_withdraw',
+            'min_topup',
+            'first_window_hours',
+            'second_window_hours',
+            'missed_window_policy',
+            'topup_enabled',
+            'withdraw_enabled',
+            'orders_enabled',
+            'registration_enabled',
+            'referral_bonus_enabled',
+            'weekly_salary_enabled',
+            'live_support_enabled',
+            'maintenance_mode',
+            'maintenance_message',
+            'otp_require_admin_approval',
+            'password_reset_require_admin',
+            'ai_enabled',
+            'ai_custom_instructions',
+            'support_quick_topics',
+            'ai_referral_code_share_enabled',
+            'agent_referral_code_share_enabled',
+            'app_announcement',
+            'admin_referral_code',
+            'site_base_url',
+            'custom_logo_url',
+            'referral_tier_b_percent',
+            'referral_tier_c_percent',
+            'referral_tier_d_percent',
+            'referral_min_product_price',
+            'referral_require_referrer_product',
+            'referral_referrer_min_product_price',
+            'referral_bonus_basis',
+            'support_agent_wait_seconds',
+          ];
+          for (const rk of rehydrateKeys) {
+            if (firestoreAppSettings[rk] !== undefined && firestoreAppSettings[rk] !== null) {
+              setSetting(rk, String(firestoreAppSettings[rk]));
+            }
+          }
+        }
+        if (Array.isArray(firestoreProducts) && firestoreProducts.length > 0) {
+          const nowIso = new Date().toISOString();
+          const upsertFsProd = db.prepare(`
+            INSERT INTO products (
+              slug, name_bn, name_en, origin_country, category, description_bn,
+              weight_label, price, daily_return, total_return, cycle_days, max_per_user,
+              invite_bonus, upload_bonus, logo_badge, stock_qty,
+              availability_status, image_key, custom_image_url, is_active, sort_order,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+              name_bn = excluded.name_bn,
+              name_en = excluded.name_en,
+              origin_country = excluded.origin_country,
+              category = excluded.category,
+              description_bn = excluded.description_bn,
+              weight_label = excluded.weight_label,
+              price = excluded.price,
+              daily_return = excluded.daily_return,
+              total_return = excluded.total_return,
+              cycle_days = excluded.cycle_days,
+              max_per_user = excluded.max_per_user,
+              invite_bonus = excluded.invite_bonus,
+              upload_bonus = excluded.upload_bonus,
+              logo_badge = excluded.logo_badge,
+              stock_qty = excluded.stock_qty,
+              availability_status = excluded.availability_status,
+              image_key = excluded.image_key,
+              custom_image_url = excluded.custom_image_url,
+              is_active = excluded.is_active,
+              sort_order = excluded.sort_order,
+              updated_at = excluded.updated_at
+          `);
+          for (const fp of firestoreProducts) {
+            const pSlug = String(fp?.slug || '').trim();
+            const pPrice = Number(fp?.price);
+            if (!pSlug || !Number.isFinite(pPrice) || pPrice < 1080 || pPrice > 134000) continue;
+            upsertFsProd.run(
+              pSlug,
+              String(fp.name_bn || ''),
+              String(fp.name_en || pSlug),
+              String(fp.origin_country || ''),
+              String(fp.category || 'বিদেশি ফল'),
+              String(fp.description_bn || ''),
+              String(fp.weight_label || '১ প্যাক'),
+              pPrice,
+              Number(fp.daily_return || pPrice),
+              Number(fp.total_return || fp.daily_return || pPrice),
+              Math.max(1, Number(fp.cycle_days || 1)),
+              Math.max(1, Number(fp.max_per_user || 5)),
+              Math.max(0, Number(fp.invite_bonus || 0)),
+              Math.max(0, Number(fp.upload_bonus || 0)),
+              String(fp.logo_badge || fp.name_bn || ''),
+              Math.max(0, Number(fp.stock_qty ?? 10)),
+              String(fp.availability_status || 'available'),
+              String(fp.image_key || 'custom_fruit'),
+              fp.custom_image_url ? String(fp.custom_image_url) : null,
+              fp.is_active === 0 || fp.is_active === false ? 0 : 1,
+              Number(fp.sort_order ?? 99),
+              String(fp.created_at || nowIso),
+              String(fp.updated_at || nowIso)
+            );
+          }
+        }
+        bumpConfigVersion();
       })();
       status = isAdminConfigured();
     }
@@ -3637,8 +4293,10 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     const ticketId = Number(req.params.id);
     const { content } = req.body || {};
-    if (!content || !String(content).trim()) {
-      return res.status(400).json({ error: 'বার্তা লিখুন।' });
+    const media = normalizeSupportMediaInput(req.body);
+    const rawText = String(content || '').trim();
+    if (!rawText && !media.mediaUrl) {
+      return res.status(400).json({ error: 'বার্তা লিখুন অথবা ছবি/ভিডিও সংযুক্ত করুন।' });
     }
     const ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticketId) as any;
     if (!ticket) return res.status(404).json({ error: 'টিকিট পাওয়া যায়নি।' });
@@ -3662,14 +4320,23 @@ app.post(
       ).run(now, ticketId);
     }
 
-    const safeContent = sanitizeSecretContent(String(content).trim());
+    const safeContent = rawText ? sanitizeSecretContent(rawText) : '';
     db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
-       VALUES (?, 'agent', ?, ?, ?, ?)`
-    ).run(ticketId, req.authUser!.id, req.authUser!.name, safeContent, now);
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
+       VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      ticketId,
+      req.authUser!.id,
+      req.authUser!.name,
+      safeContent,
+      media.mediaUrl,
+      media.mediaType,
+      media.mediaName,
+      now
+    );
 
     logAdminAudit(req.authUser!.id, req.authUser!.name, 'AGENT_REPLY', 'support_ticket', ticket.ticket_number, {
-      preview: safeContent.slice(0, 60),
+      preview: (safeContent || media.mediaName || 'media').slice(0, 60),
     });
 
     res.json({ ok: true });
@@ -3921,7 +4588,15 @@ app.post(
   requireAdminPermission('otp_reset'),
   (req: AuthenticatedRequest, res) => {
     const userId = Number(req.params.id);
-    const expiryMinutes = Math.max(5, Math.min(30, Number(req.body?.expiryMinutes || 10)));
+    const expiryMinutes = Math.max(4, Math.min(5, Math.round(Number(req.body?.expiryMinutes || 5))));
+    const rawPurpose = String(req.body?.purpose || 'admin_password_reset').trim();
+    const purpose: 'payment_account_change' | 'password_change' | 'admin_password_reset' =
+      rawPurpose === 'payment_account_change'
+        ? 'payment_account_change'
+        : rawPurpose === 'password_change'
+        ? 'password_change'
+        : 'admin_password_reset';
+
     const member = db
       .prepare(`SELECT id, member_code, name, phone FROM users WHERE id = ? AND role = 'member'`)
       .get(userId) as any;
@@ -3929,47 +4604,39 @@ app.post(
       return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
     }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const expiresAt = new Date(now.getTime() + expiryMinutes * 60 * 1000).toISOString();
-    const otpCode = String(crypto.randomInt(100000, 999999));
-
-    // Revoke any previous unused reset OTPs for this member
-    db.prepare(
-      `UPDATE otps SET revoked_at = ? WHERE user_id = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL`
-    ).run(nowIso, member.id);
-
-    const info = db
-      .prepare(
-        `INSERT INTO otps (user_id, phone, purpose, code_hash, expires_at, failed_attempts, max_attempts, issued_by_admin_id, admin_approval_status, approved_by, created_at)
-         VALUES (?, ?, 'admin_password_reset', ?, ?, 0, 5, ?, 'admin_issued', ?, ?)`
-      )
-      .run(
-        member.id,
-        member.phone,
-        hashOtp(otpCode),
-        expiresAt,
-        req.authUser!.id,
-        req.authUser!.id,
-        nowIso
-      );
+    const issued = issueSingleUseOtp({
+      userId: member.id,
+      phone: member.phone,
+      purpose,
+      expiryMinutes,
+      issuedByAdminId: req.authUser!.id,
+      approvalStatus: 'admin_issued',
+    });
 
     // NEVER write the plaintext OTP into audit logs or notifications
     logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_RESET_OTP_ISSUED', 'user', member.member_code, {
-      otpId: info.lastInsertRowid,
-      expiryMinutes,
+      otpId: issued.otpId,
+      purpose,
+      expiryMinutes: issued.expiryMinutes,
     });
     bumpConfigVersion();
 
+    const purposeLabel =
+      purpose === 'payment_account_change'
+        ? 'বিকাশ/নগদ অ্যাকাউন্ট যোগ ও পরিবর্তন'
+        : 'পাসওয়ার্ড পরিবর্তন / রিসেট';
+
     return res.json({
       ok: true,
-      otpId: info.lastInsertRowid,
-      otpCode,
-      expiresAt,
+      otpId: issued.otpId,
+      otpCode: issued.otpCode,
+      purpose,
+      expiresAt: issued.expiresAt,
+      expiryMinutes: issued.expiryMinutes,
       memberName: member.name,
       memberPhone: member.phone,
       memberCode: member.member_code,
-      message: `${member.name} (${member.phone})-এর জন্য একবারের OTP তৈরি হয়েছে (মেয়াদ ${expiryMinutes} মিনিট)। এটি একবারই দেখানো হচ্ছে—কপি করে সদস্যকে দিন।`,
+      message: `${member.name} (${member.phone})-এর ${purposeLabel}-এর জন্য একবারের OTP তৈরি হয়েছে (মেয়াদ ${issued.expiryMinutes} মিনিট)। এটি একবারই ব্যবহারযোগ্য।`,
     });
   }
 );
@@ -4357,9 +5024,14 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
     return res.status(400).json({ error: 'বাংলা নাম, ইংরেজি নাম, উৎপত্তির দেশ ও মূল্য আবশ্যক।' });
   }
   const numericPrice = Number(price);
-  if (!Number.isFinite(numericPrice) || numericPrice < 1080 || numericPrice > 145867) {
+  if (!Number.isFinite(numericPrice) || numericPrice < 1080 || numericPrice > 134000) {
     return res.status(400).json({
-      error: 'পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৪৫,৮৬৭-এর মধ্যে হতে হবে।',
+      error: 'পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৩৪,০০০-এর মধ্যে হতে হবে।',
+    });
+  }
+  if (custom_image_url !== undefined && custom_image_url !== null && !isSafeLogoUrl(String(custom_image_url))) {
+    return res.status(400).json({
+      error: 'অননুমোদিত ছবির লিংক বা অতিরিক্ত বড় ফাইল।',
     });
   }
 
@@ -4417,6 +5089,7 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
       now
     );
 
+  const createdProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(info.lastInsertRowid);
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_CREATE', 'product', String(info.lastInsertRowid), {
     name_bn,
@@ -4428,7 +5101,7 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
     upload_bonus: upBonusNum,
   });
 
-  res.json({ ok: true, id: info.lastInsertRowid });
+  res.json({ ok: true, id: info.lastInsertRowid, product: createdProduct });
 });
 
 app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
@@ -4439,11 +5112,14 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
   const b = req.body || {};
   if (b.price !== undefined) {
     const nextPrice = Number(b.price);
-    if (!Number.isFinite(nextPrice) || nextPrice < 1080 || nextPrice > 145867) {
+    if (!Number.isFinite(nextPrice) || nextPrice < 1080 || nextPrice > 134000) {
       return res.status(400).json({
-        error: 'পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৪৫,৮৬৭-এর মধ্যে হতে হবে।',
+        error: 'পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৩৪,০০০-এর মধ্যে হতে হবে।',
       });
     }
+  }
+  if (b.custom_image_url !== undefined && b.custom_image_url !== null && !isSafeLogoUrl(String(b.custom_image_url))) {
+    return res.status(400).json({ error: 'অননুমোদিত ছবির লিংক বা অতিরিক্ত বড় ফাইল।' });
   }
   const now = new Date().toISOString();
   const nextStock = b.stock_qty !== undefined ? Number(b.stock_qty) : prod.stock_qty;
@@ -4492,9 +5168,10 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
     id
   );
 
+  const updatedProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_UPDATE', 'product', String(id), b);
-  res.json({ ok: true });
+  res.json({ ok: true, product: updatedProduct });
 });
 
 app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
@@ -4520,7 +5197,7 @@ app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPer
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_REMOVE', 'product', String(id), {
     preservedHistoricalOrders: orderCount > 0,
   });
-  res.json({ ok: true });
+  res.json({ ok: true, deleted: orderCount === 0, productSlug: prod.slug });
 });
 
 // Top-up & Withdraw Verification
@@ -4595,35 +5272,55 @@ app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, require
   if (!['approved', 'rejected'].includes(decision)) {
     return res.status(400).json({ error: 'সঠিক সিদ্ধান্ত দিন।' });
   }
-  const w = db.prepare(`SELECT * FROM withdraw_requests WHERE id = ?`).get(id) as any;
-  if (!w || w.status !== 'pending') {
-    return res.status(400).json({ error: 'প্রত্যাহার অনুরোধটি পাওয়া যায়নি বা নিষ্পন্ন হয়ে গেছে।' });
-  }
 
   const now = new Date().toISOString();
+  let processedRow: any = null;
+  let alreadyProcessed = false;
+
   const trx = db.transaction(() => {
-    db.prepare(
-      `UPDATE withdraw_requests SET status = ?, admin_note = ?, processed_at = ? WHERE id = ?`
-    ).run(decision, adminNote || null, now, id);
+    const w = db.prepare(`SELECT * FROM withdraw_requests WHERE id = ?`).get(id) as any;
+    if (!w) {
+      return;
+    }
+
+    // Atomic single-winner lock: ONLY a row still in 'pending' state can transition once!
+    const upd = db
+      .prepare(
+        `UPDATE withdraw_requests
+         SET status = ?, admin_note = ?, processed_at = ?
+         WHERE id = ? AND status = 'pending'`
+      )
+      .run(decision, adminNote || null, now, id);
+
+    if (upd.changes === 0) {
+      alreadyProcessed = true;
+      return;
+    }
+
+    processedRow = w;
 
     db.prepare(`UPDATE transactions SET status = ? WHERE reference_id = ? AND type = 'withdraw'`).run(
       decision === 'approved' ? 'completed' : 'rejected',
       w.request_number
     );
 
+    // IMPORTANT: When Admin APPROVES a withdrawal, wallet was already deducted on submit — NEVER add back!
+    // Only when Admin REJECTS a pending withdrawal once, refund the deducted amount to wallet_balance.
     if (decision === 'rejected') {
-      const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(w.user_id) as any;
-      const refundedBal = Math.round((Number(user.wallet_balance) + Number(w.amount)) * 100) / 100;
-      db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(refundedBal, user.id);
+      db.prepare(`UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2) WHERE id = ?`).run(
+        Number(w.amount),
+        w.user_id
+      );
+      const userAfter = db.prepare(`SELECT wallet_balance FROM users WHERE id = ?`).get(w.user_id) as { wallet_balance: number };
 
       db.prepare(
         `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
          VALUES (?, ?, 'withdraw_refund', ?, ?, 'completed', ?, ?, ?)`
       ).run(
         generateUniqueCode('RFD'),
-        user.id,
+        w.user_id,
         w.amount,
-        refundedBal,
+        userAfter.wallet_balance,
         w.request_number,
         `প্রত্যাহার ফেরত (${w.request_number})`,
         now
@@ -4643,8 +5340,18 @@ app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, require
   });
 
   trx();
+
+  if (alreadyProcessed) {
+    return res.status(409).json({
+      error: 'এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রক্রিয়াকরণ করা হয়েছে। একই অনুরোধ একাধিকবার প্রসেস করা যাবে না।',
+    });
+  }
+  if (!processedRow) {
+    return res.status(404).json({ error: 'প্রত্যাহার অনুরোধটি পাওয়া যায়নি।' });
+  }
+
   bumpConfigVersion();
-  logAdminAudit(req.authUser!.id, req.authUser!.name, 'WITHDRAW_VERIFY', 'withdraw', w.request_number, {
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'WITHDRAW_VERIFY', 'withdraw', processedRow.request_number, {
     decision,
     adminNote,
   });
@@ -5651,6 +6358,11 @@ async function startServer() {
       console.error('Support wait notice scheduler error:', err);
     }
   }, 5000);
+
+  // Never serve SPA index.html for unknown /api/* paths
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'অনুরোধকৃত API পাওয়া যায়নি।' });
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

@@ -416,6 +416,9 @@ function ensureMigrations() {
   ).run();
 
   ensureColumn('support_messages', 'action_type', 'TEXT');
+  ensureColumn('support_messages', 'media_url', 'TEXT');
+  ensureColumn('support_messages', 'media_type', 'TEXT');
+  ensureColumn('support_messages', 'media_name', 'TEXT');
 
   ensureColumn('products', 'total_return', 'REAL NOT NULL DEFAULT 0');
   ensureColumn('products', 'max_per_user', 'INTEGER NOT NULL DEFAULT 10');
@@ -472,233 +475,233 @@ export function getAllSettings(): Record<string, string> {
 
 const TEN_EXOTIC_FRUITS = [
   {
-    slug: 'japanese-miyazaki-mango',
-    name_bn: 'জাপানি মিয়াজাকি আম',
-    name_en: 'Miyazaki Mango',
-    origin_country: 'জাপান (মিয়াজাকি)',
-    category: 'জাপানি প্রিমিয়াম',
+    slug: 'yubari-king-crown-melon',
+    name_bn: 'হোক্কাইডো ইউবারি কিং মেলন',
+    name_en: 'Hokkaido Yubari King Melon',
+    origin_country: 'জাপান (হোক্কাইডো)',
+    category: 'জাপানি রয়্যাল ফল',
     description_bn:
-      'বিশ্বখ্যাত তাইয়ো নো তামাগো জাতের লালচে-বেগুনি মিয়াজাকি আম। আঁশবিহীন, মধুর মতো মিষ্টি ও সুগন্ধিযুক্ত।',
-    weight_label: '১ পিস (প্রায় ৪৫০-৫০০ গ্রাম)',
-    price: 3800,
-    daily_return: 4000,
-    total_return: 4000,
+      'জাপানের হোক্কাইডোর বিখ্যাত নিখুঁত জালিকাকার খোলসযুক্ত ইউবারি কিং মেলন। উজ্জ্বল কমলা রসালো শাঁস ও রাজকীয় সুঘ্রাণে অনন্য।',
+    weight_label: '১ পিস (প্রায় ১.৮ কেজি)',
+    price: 134000,
+    daily_return: 142000,
+    total_return: 142000,
     cycle_days: 1,
-    max_per_user: 3,
-    invite_bonus: 150,
-    upload_bonus: 100,
-    logo_badge: 'প্রিমিয়াম আম',
-    stock_qty: 18,
-    availability_status: 'available',
-    image_key: 'miyazaki_mango',
-    custom_image_url: '/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg',
+    max_per_user: 2,
+    invite_bonus: 2500,
+    upload_bonus: 1500,
+    logo_badge: 'ইউবারি কিং',
+    stock_qty: 8,
+    availability_status: 'limited',
+    image_key: 'yubari_melon',
+    custom_image_url: '/src/assets/images/fruit_yubari_melon_1797237943008.jpg',
     sort_order: 1,
   },
   {
-    slug: 'japanese-shine-muscat',
-    name_bn: 'জাপানি শাইন মাসকাট আঙুর',
-    name_en: 'Shine Muscat',
-    origin_country: 'জাপান (ওকায়ামা)',
-    category: 'জাপানি প্রিমিয়াম',
+    slug: 'ruby-roman-grapes',
+    name_bn: 'ইশিকাওয়া রুবি রোমান আঙুর',
+    name_en: 'Ishikawa Ruby Roman Grapes',
+    origin_country: 'জাপান (ইশিকাওয়া)',
+    category: 'জাপানি রয়্যাল ফল',
     description_bn:
-      'বীজহীন, খসখসে খোসাসহ রসালো পান্না-সবুজ আঙুর। অনন্য ফ্লোরাল ঘ্রাণ ও প্রাকৃতিক মিষ্টতায় ভরপুর।',
-    weight_label: '১ গুচ্ছ (প্রায় ৭০০ গ্রাম)',
-    price: 2650,
-    daily_return: 2800,
-    total_return: 2800,
+      'বিশ্বের অন্যতম বিরল ও বড় দানার গভীর লাল রুবি রোমান আঙুর। মধুর মতো প্রাকৃতিক মিষ্টতা ও রসালো স্বাদে অতুলনীয়।',
+    weight_label: '১ গুচ্ছ (প্রায় ৮৫০ গ্রাম)',
+    price: 98500,
+    daily_return: 104500,
+    total_return: 104500,
     cycle_days: 1,
-    max_per_user: 5,
-    invite_bonus: 120,
-    upload_bonus: 80,
-    logo_badge: 'পান্না আঙুর',
-    stock_qty: 24,
-    availability_status: 'available',
-    image_key: 'shine_muscat',
-    custom_image_url: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
+    max_per_user: 3,
+    invite_bonus: 1800,
+    upload_bonus: 1100,
+    logo_badge: 'রুবি রোমান',
+    stock_qty: 10,
+    availability_status: 'limited',
+    image_key: 'ruby_roman',
+    custom_image_url: '/src/assets/images/fruit_ruby_roman_1797237942414.jpg',
     sort_order: 2,
   },
   {
-    slug: 'japanese-premium-strawberry',
-    name_bn: 'জাপানি প্রিমিয়াম স্ট্রবেরি',
-    name_en: 'Premium Strawberry',
-    origin_country: 'জাপান (সাগা ও তোচিগি)',
-    category: 'জাপানি প্রিমিয়াম',
+    slug: 'densuke-black-watermelon',
+    name_bn: 'হোক্কাইডো ডেনসুকে ব্ল্যাক তরমুজ',
+    name_en: 'Densuke Black Watermelon',
+    origin_country: 'জাপান (তোহমা)',
+    category: 'জাপানি রয়্যাল ফল',
     description_bn:
-      'হাতে বাছাইকৃত বিরল জাপানি প্রিমিয়াম স্ট্রবেরি, যাতে থাকে সতেজ সুবাস ও নরম মখমলি রসালো স্বাদ।',
-    weight_label: '১২ পিস প্রিমিয়াম ট্রে (৩৫০ গ্রাম)',
-    price: 3200,
-    daily_return: 3380,
-    total_return: 3380,
+      'বিরল চকচকে কালো খোলসের জাপানি ডেনসুকে তরমুজ। ভেতরে গাঢ় লাল খসখসে শাঁস ও সতেজ মিষ্টি রস।',
+    weight_label: '১ পিস (প্রায় ৭ কেজি)',
+    price: 68000,
+    daily_return: 72200,
+    total_return: 72200,
     cycle_days: 1,
-    max_per_user: 4,
-    invite_bonus: 130,
-    upload_bonus: 90,
-    logo_badge: 'সাগা স্ট্রবেরি',
-    stock_qty: 15,
+    max_per_user: 3,
+    invite_bonus: 1200,
+    upload_bonus: 750,
+    logo_badge: 'ডেনসুকে ব্ল্যাক',
+    stock_qty: 12,
     availability_status: 'available',
-    image_key: 'white_strawberry',
-    custom_image_url: '/src/assets/images/fruit_white_strawberry_1796899499116.jpg',
+    image_key: 'densuke_melon',
+    custom_image_url: '/src/assets/images/fruit_densuke_melon_1797237940857.jpg',
     sort_order: 3,
   },
   {
-    slug: 'japanese-cherry',
-    name_bn: 'জাপানি চেরি',
-    name_en: 'Japanese Cherry',
-    origin_country: 'জাপান (ইয়ামাগাতা)',
+    slug: 'sekai-ichi-royal-apple',
+    name_bn: 'আওমোরি সেকাই ইচি রয়্যাল আপেল',
+    name_en: 'Sekai Ichi Royal Apple',
+    origin_country: 'জাপান (আওমোরি)',
     category: 'জাপানি প্রিমিয়াম',
     description_bn:
-      'ইয়ামাগাতা অঞ্চলের বিখ্যাত সাটো-নিশিকি জাপানি চেরি। উজ্জ্বল রত্নের মতো রঙ এবং মিষ্টি-টক ভারসাম্যপূর্ণ রসালো স্বাদ।',
-    weight_label: '৫০০ গ্রাম গিফট বক্স',
-    price: 2950,
-    daily_return: 3120,
-    total_return: 3120,
+      'পৃথিবীর সেরা হিসেবে খ্যাত বৃহৎ আকারের আওমোরি সেকাই ইচি আপেল। মচমচে ক্রিমি শাঁস ও পরিমিত মধুসদৃশ স্বাদ।',
+    weight_label: '১ পিস (প্রায় ৯৫০ গ্রাম)',
+    price: 42000,
+    daily_return: 44800,
+    total_return: 44800,
     cycle_days: 1,
     max_per_user: 4,
-    invite_bonus: 120,
-    upload_bonus: 85,
-    logo_badge: 'রত্ন চেরি',
-    stock_qty: 14,
-    availability_status: 'limited',
-    image_key: 'japanese_cherry',
-    custom_image_url: null,
+    invite_bonus: 850,
+    upload_bonus: 500,
+    logo_badge: 'সেকাই ইচি',
+    stock_qty: 16,
+    availability_status: 'available',
+    image_key: 'sekai_apple',
+    custom_image_url: '/src/assets/images/fruit_sekai_apple_1797237942553.jpg',
     sort_order: 4,
   },
   {
-    slug: 'blueberry',
-    name_bn: 'ব্লুবেরি',
-    name_en: 'Blueberry',
-    origin_country: 'চিলি / পেরু (আমদানিকৃত)',
-    category: 'বেরি ও অর্কিড',
+    slug: 'heligan-saffron-pineapple',
+    name_bn: 'হেলিগান গোল্ডেন কুইন আনারস',
+    name_en: 'Heligan Golden Queen Pineapple',
+    origin_country: 'যুক্তরাজ্য ও মরিশাস',
+    category: 'ইউরোপ ও দ্বীপ ফল',
     description_bn:
-      'অ্যান্টিঅক্সিডেন্টে ভরপুর সতেজ ও বড় দানার প্রিমিয়াম ব্লুবেরি। প্রাতঃরাশ ও স্বাস্থ্যকর পুষ্টির আদর্শ ফল।',
-    weight_label: '২৫০ গ্রাম প্যাক (২ প্যাক)',
-    price: 1250,
-    daily_return: 1330,
-    total_return: 1330,
+      'বিশেষ গ্রিনহাউজে চাষকৃত সোনালি কুইন আনারস। কোমল আঁশবিহীন সোনালি শাঁস ও সুগন্ধি মিষ্টতার জন্য সমাদৃত।',
+    weight_label: '১ পিস (প্রায় ১.৪ কেজি)',
+    price: 24500,
+    daily_return: 26200,
+    total_return: 26200,
     cycle_days: 1,
-    max_per_user: 6,
-    invite_bonus: 80,
-    upload_bonus: 50,
-    logo_badge: 'তাজা ব্লুবেরি',
-    stock_qty: 36,
+    max_per_user: 4,
+    invite_bonus: 550,
+    upload_bonus: 350,
+    logo_badge: 'গোল্ডেন কুইন',
+    stock_qty: 20,
     availability_status: 'available',
-    image_key: 'blueberry',
-    custom_image_url: null,
+    image_key: 'gold_pineapple',
+    custom_image_url: '/src/assets/images/fruit_gold_pineapple_1797237943144.jpg',
     sort_order: 5,
   },
   {
-    slug: 'mangosteen',
-    name_bn: 'ম্যানগোস্টিন',
-    name_en: 'Mangosteen',
-    origin_country: 'থাইল্যান্ড',
-    category: 'থাই ও ট্রপিক্যাল',
+    slug: 'dekopon-sumo-citrus',
+    name_bn: 'কুমামোতো সুমো ডেকোপন কমলা',
+    name_en: 'Dekopon Sumo Citrus',
+    origin_country: 'জাপান (কুমামোতো)',
+    category: 'জাপানি প্রিমিয়াম',
     description_bn:
-      'ফলের রানি খ্যাত থাই ম্যানগোস্টিন। গাঢ় বেগুনি খোসার ভেতর তুষারশুভ্র রসালো কোয়া ও সতেজ স্বাদ।',
-    weight_label: '১ কেজি প্যাক',
-    price: 1350,
-    daily_return: 1440,
-    total_return: 1440,
+      'বীজহীন বড় আকারের জাপানি সুমো ডেকোপন কমলা। সহজে খোসা ছাড়ানো যায় এবং প্রতিটি কোয়া অত্যন্ত রসালো ও মিষ্টি।',
+    weight_label: '৪ পিস বক্স (প্রায় ১.২ কেজি)',
+    price: 12800,
+    daily_return: 13700,
+    total_return: 13700,
     cycle_days: 1,
-    max_per_user: 6,
-    invite_bonus: 90,
-    upload_bonus: 60,
-    logo_badge: 'ফলের রানি',
-    stock_qty: 28,
+    max_per_user: 5,
+    invite_bonus: 320,
+    upload_bonus: 200,
+    logo_badge: 'সুমো কমলা',
+    stock_qty: 24,
     availability_status: 'available',
-    image_key: 'thai_mangosteen',
-    custom_image_url: null,
+    image_key: 'sumo_citrus',
+    custom_image_url: '/src/assets/images/fruit_sumo_citrus_1797237942270.jpg',
     sort_order: 6,
   },
   {
-    slug: 'durian',
-    name_bn: 'ডুরিয়ান',
-    name_en: 'Durian',
-    origin_country: 'থাইল্যান্ড / মালয়েশিয়া (মুসাং কিং)',
-    category: 'থাই ও ট্রপিক্যাল',
+    slug: 'taiyo-tamago-red-mango',
+    name_bn: 'তাইয়ো-নো-তামাগো মিয়াজাকি আম',
+    name_en: 'Taiyo no Tamago Mango',
+    origin_country: 'জাপান (মিয়াজাকি)',
+    category: 'জাপানি প্রিমিয়াম',
     description_bn:
-      'দক্ষিণ-পূর্ব এশিয়ার ফলের রাজা খ্যাত প্রিমিয়াম মুসাং কিং ডুরিয়ান। ক্রিমি, ঘন ও সমৃদ্ধ স্বাদের জন্য বিখ্যাত।',
-    weight_label: '১ কেজি (ভ্যাকুয়াম সিল্ড কোয়া)',
-    price: 3400,
-    daily_return: 3600,
-    total_return: 3600,
+      'সূর্যের ডিম খ্যাত লাল-সোনালি মিয়াজাকি আম। সম্পূর্ণ আঁশবিহীন, মখমলি নরম শাঁস ও চমৎকার প্রাকৃতিক সুবাস।',
+    weight_label: '১ পিস (প্রায় ৫০০ গ্রাম)',
+    price: 6400,
+    daily_return: 6880,
+    total_return: 6880,
     cycle_days: 1,
-    max_per_user: 3,
-    invite_bonus: 140,
-    upload_bonus: 95,
-    logo_badge: 'মুসাং কিং',
-    stock_qty: 12,
-    availability_status: 'limited',
-    image_key: 'durian',
-    custom_image_url: null,
+    max_per_user: 5,
+    invite_bonus: 220,
+    upload_bonus: 140,
+    logo_badge: 'মিয়াজাকি আম',
+    stock_qty: 28,
+    availability_status: 'available',
+    image_key: 'miyazaki_mango',
+    custom_image_url: '/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg',
     sort_order: 7,
   },
   {
-    slug: 'rambutan',
-    name_bn: 'রাম্বুটান',
-    name_en: 'Rambutan',
-    origin_country: 'থাইল্যান্ড / মালয়েশিয়া',
-    category: 'থাই ও ট্রপিক্যাল',
+    slug: 'white-jewel-strawberry',
+    name_bn: 'সাগা হোয়াইট জুয়েল স্ট্রবেরি',
+    name_en: 'White Jewel Strawberry',
+    origin_country: 'জাপান (সাগা)',
+    category: 'জাপানি প্রিমিয়াম',
     description_bn:
-      'টাটকা লাল আঁশযুক্ত থাই রাম্বুটান, লিচুর মতো সাদা স্বচ্ছ শাঁস ও প্রাকৃতিক মধুর মতো মিষ্টতা।',
-    weight_label: '১ কেজি ঝুড়ি',
-    price: 1080,
-    daily_return: 1160,
-    total_return: 1160,
+      'বিরল সাদা-গোলাপি রঙের সাগা হোয়াইট জুয়েল স্ট্রবেরি। কম অ্যাসিড ও ক্রিমি ফ্লোরাল সুবাসযুক্ত রসালো স্বাদ।',
+    weight_label: '১২ পিস ট্রে (৪০০ গ্রাম)',
+    price: 3600,
+    daily_return: 3880,
+    total_return: 3880,
     cycle_days: 1,
-    max_per_user: 8,
-    invite_bonus: 60,
-    upload_bonus: 40,
-    logo_badge: 'থাই রাম্বুটান',
-    stock_qty: 40,
+    max_per_user: 6,
+    invite_bonus: 150,
+    upload_bonus: 100,
+    logo_badge: 'হোয়াইট জুয়েল',
+    stock_qty: 30,
     availability_status: 'available',
-    image_key: 'rambutan',
-    custom_image_url: null,
+    image_key: 'white_strawberry',
+    custom_image_url: '/src/assets/images/fruit_white_strawberry_1796899499116.jpg',
     sort_order: 8,
   },
   {
-    slug: 'kiwi-fruit',
-    name_bn: 'কিউই ফল',
-    name_en: 'Kiwi Fruit',
-    origin_country: 'নিউজিল্যান্ড',
-    category: 'বেরি ও অর্কিড',
+    slug: 'okayama-emerald-muscat',
+    name_bn: 'ওকায়ামা এমারেল্ড মাসকাট আঙুর',
+    name_en: 'Okayama Emerald Muscat',
+    origin_country: 'জাপান (ওকায়ামা)',
+    category: 'জাপানি প্রিমিয়াম',
     description_bn:
-      'ভিটামিন সি-সমৃদ্ধ আসল নিউজিল্যান্ড জেসপ্রি কিউই ফল। টক-মিষ্টি ভারসাম্যপূর্ণ সতেজ স্বাদ।',
-    weight_label: '৬ পিস প্যাক (প্রায় ৬০০ গ্রাম)',
-    price: 1150,
-    daily_return: 1230,
-    total_return: 1230,
+      'বীজহীন পান্না-সবুজ ওকায়ামা শাইন মাসকাট আঙুর। মচমচে খোসা ও মধুসদৃশ ফ্লোরাল ঘ্রাণে ভরপুর।',
+    weight_label: '১ গুচ্ছ (প্রায় ৭৫০ গ্রাম)',
+    price: 1950,
+    daily_return: 2100,
+    total_return: 2100,
     cycle_days: 1,
-    max_per_user: 6,
-    invite_bonus: 75,
-    upload_bonus: 50,
-    logo_badge: 'জেসপ্রি কিউই',
+    max_per_user: 8,
+    invite_bonus: 110,
+    upload_bonus: 70,
+    logo_badge: 'শাইন মাসকাট',
     stock_qty: 35,
     availability_status: 'available',
-    image_key: 'zespri_kiwi',
-    custom_image_url: null,
+    image_key: 'shine_muscat',
+    custom_image_url: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
     sort_order: 9,
   },
   {
-    slug: 'avocado',
-    name_bn: 'অ্যাভোকাডো',
-    name_en: 'Avocado',
-    origin_country: 'মেক্সিকো / অস্ট্রেলিয়া (হাস জাত)',
-    category: 'বেরি ও অর্কিড',
+    slug: 'tropical-ruby-dragon-kiwi',
+    name_bn: 'রেড ড্রাগন ও জেসপ্রি গোল্ডেন কিউই',
+    name_en: 'Red Dragon & Gold Kiwi',
+    origin_country: 'ভিয়েতনাম ও নিউজিল্যান্ড',
+    category: 'এক্সোটিক ট্রপিক্যাল',
     description_bn:
-      'স্বাস্থ্যকর ফ্যাট ও পুষ্টিতে ভরপুর আমদানিকৃত প্রিমিয়াম হাস অ্যাভোকাডো। মাখনের মতো কোমল শাঁস।',
-    weight_label: '১ কেজি (৪-৫ পিস)',
-    price: 1480,
-    daily_return: 1580,
-    total_return: 1580,
+      'অ্যান্টিঅক্সিডেন্ট সমৃদ্ধ ভিয়েতনামি লাল ড্রাগন ফল ও নিউজিল্যান্ড জেসপ্রি গোল্ডেন কিউইয়ের স্বাস্থ্যকর কম্বো প্যাক।',
+    weight_label: '১ কেজি কম্বো প্যাক',
+    price: 1080,
+    daily_return: 1180,
+    total_return: 1180,
     cycle_days: 1,
-    max_per_user: 5,
-    invite_bonus: 95,
-    upload_bonus: 65,
-    logo_badge: 'হাস অ্যাভোকাডো',
-    stock_qty: 30,
+    max_per_user: 10,
+    invite_bonus: 80,
+    upload_bonus: 50,
+    logo_badge: 'ড্রাগন ও কিউই',
+    stock_qty: 45,
     availability_status: 'available',
-    image_key: 'avocado',
-    custom_image_url: null,
+    image_key: 'dragon_kiwi',
+    custom_image_url: '/src/assets/images/fruit_dragon_kiwi_1796899499502.jpg',
     sort_order: 10,
   },
 ];
@@ -815,23 +818,39 @@ function seedInitialSettingsAndCatalog() {
     setSetting('withdraw_fee_9_migrated', 'true');
   }
 
-  // Enforce 1080-145867 product price range on any legacy rambutan or out-of-range seeded rows
+  // One-time Admin registration reset (v2): clears old Admin lock/credentials ONCE while keeping ALL member data untouched
+  if (!getSetting('admin_registration_reset_v2_done', '')) {
+    db.prepare(
+      `DELETE FROM app_settings WHERE key IN ('admin_claimed', 'admin_phone', 'admin_password_hash', 'admin_recovery_code_hash', 'admin_firebase_uid')`
+    ).run();
+    setSetting('admin_claimed', 'false');
+    setSetting('admin_phone', '');
+    setSetting('admin_registration_reset_v2_done', 'true');
+  }
+
+  // Ensure verified 4-5 min single-use OTPs immediately save bKash/Nagad unless Admin turns extra approval queue ON
+  if (!getSetting('otp_payment_direct_v3', '')) {
+    setSetting('otp_require_admin_approval', 'false');
+    setSetting('otp_payment_direct_v3', 'true');
+  }
+
+  // Enforce 1080-134000 product price range on any legacy or out-of-range seeded rows
   db.prepare(
     `UPDATE products SET price = 1080, daily_return = MAX(daily_return, 1160), total_return = MAX(total_return, 1160), updated_at = ?
      WHERE price < 1080`
   ).run(now);
   db.prepare(
-    `UPDATE products SET price = 145867, updated_at = ? WHERE price > 145867`
+    `UPDATE products SET price = 134000, updated_at = ? WHERE price > 134000`
   ).run(now);
 
-  // Ensure the 10 requested exotic fruits are active; preserve any older products referenced by existing orders!
-  const v2Flag = db
-    .prepare(`SELECT value FROM app_settings WHERE key = 'catalog_v2_migrated'`)
+  // Replace previous catalog cleanly with 10 new luxury foreign fruits (1,080 - 1,34,000 BDT); preserve older products ONLY if referenced by existing orders!
+  const v3Flag = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'catalog_v3_migrated'`)
     .get() as { value: string } | undefined;
 
   const productCount = (db.prepare(`SELECT COUNT(*) as c FROM products`).get() as { c: number }).c;
 
-  if (productCount === 0 || !v2Flag) {
+  if (productCount === 0 || !v3Flag) {
     const upsertFruit = db.prepare(`
       INSERT INTO products (
         slug, name_bn, name_en, origin_country, category, description_bn,
@@ -853,27 +872,30 @@ function seedInitialSettingsAndCatalog() {
         category = excluded.category,
         description_bn = excluded.description_bn,
         weight_label = excluded.weight_label,
-        total_return = CASE WHEN products.total_return = 0 THEN excluded.total_return ELSE products.total_return END,
-        max_per_user = CASE WHEN products.max_per_user = 10 THEN excluded.max_per_user ELSE products.max_per_user END,
-        invite_bonus = CASE WHEN products.invite_bonus = 0 THEN excluded.invite_bonus ELSE products.invite_bonus END,
-        upload_bonus = CASE WHEN products.upload_bonus = 0 THEN excluded.upload_bonus ELSE products.upload_bonus END,
-        logo_badge = COALESCE(products.logo_badge, excluded.logo_badge),
+        price = excluded.price,
+        daily_return = excluded.daily_return,
+        total_return = excluded.total_return,
+        cycle_days = excluded.cycle_days,
+        max_per_user = excluded.max_per_user,
+        invite_bonus = excluded.invite_bonus,
+        upload_bonus = excluded.upload_bonus,
+        logo_badge = excluded.logo_badge,
         image_key = excluded.image_key,
-        custom_image_url = COALESCE(excluded.custom_image_url, products.custom_image_url),
+        custom_image_url = excluded.custom_image_url,
         is_active = 1,
         sort_order = excluded.sort_order,
         updated_at = excluded.updated_at
     `);
 
-    const v2Slugs = TEN_EXOTIC_FRUITS.map((f) => f.slug);
+    const v3Slugs = TEN_EXOTIC_FRUITS.map((f) => f.slug);
     const allExisting = db.prepare(`SELECT id, slug FROM products`).all() as Array<{
       id: number;
       slug: string;
     }>;
 
-    // Deactivate old seed items that are not in the new 10 list (NEVER delete rows with orders!)
+    // Remove unused older products cleanly (NEVER delete rows referenced by real orders!)
     for (const ex of allExisting) {
-      if (!v2Slugs.includes(ex.slug)) {
+      if (!v3Slugs.includes(ex.slug)) {
         const orderRefs = (
           db.prepare(`SELECT COUNT(*) as c FROM orders WHERE product_id = ?`).get(ex.id) as {
             c: number;
@@ -890,7 +912,8 @@ function seedInitialSettingsAndCatalog() {
     for (const f of TEN_EXOTIC_FRUITS) {
       upsertFruit.run({ ...f, now });
     }
-    setSetting('catalog_v2_migrated', 'true');
+    setSetting('catalog_v3_migrated', 'true');
+    bumpConfigVersion();
   }
 
   // Backfill total_return for any existing products that had 0
