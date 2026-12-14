@@ -1151,6 +1151,32 @@ export function AdminPortal({
           {/* 1. DASHBOARD */}
           {tab === 'dashboard' && (
             <div className="space-y-6">
+              {/* Secure Admin Credentials Card (Only visible to authenticated admin) */}
+              <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-2xl shadow-sm border border-indigo-900/50 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <p className="text-xs font-bold text-indigo-300 uppercase tracking-wider inline-flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    অ্যাডমিন রেজিস্ট্রেশন তথ্য (শুধুমাত্র আপনার জন্য সুরক্ষিত)
+                  </p>
+                  <div className="text-sm space-y-1 font-mono-num pt-1">
+                    <p>
+                      <span className="text-slate-400">রেজিস্ট্রেশন মোবাইল নম্বর:</span>{' '}
+                      <strong className="text-amber-300">{overview?.adminPrimary?.phone || '01612886777'}</strong>
+                    </p>
+                    <p>
+                      <span className="text-slate-400">অ্যাডমিন ইমেল / আইডি:</span>{' '}
+                      <strong className="text-emerald-300">{overview?.adminPrimary?.email || 'admin.01612886777@auth.fruvella.app'}</strong>
+                    </p>
+                  </div>
+                </div>
+                <div className="text-xs text-slate-300 bg-white/5 border border-white/10 p-3 rounded-xl max-w-sm">
+                  <p className="font-bold text-amber-200">নিরাপত্তা নিশ্চয়তা:</p>
+                  <p className="mt-0.5 leading-relaxed text-[11px]">
+                    অ্যাডমিন লগইন ছাড়া এই পেজ বা ড্যাশবোর্ড খোলা অসম্ভব। কোনো সাধারণ মেম্বার বা অন্য কেউ এই তথ্য দেখতে পাবে না।
+                  </p>
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 {[
                   ['মোট সদস্য', stats.totalMembers ?? 0],

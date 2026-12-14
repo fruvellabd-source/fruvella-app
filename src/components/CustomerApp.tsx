@@ -97,11 +97,11 @@ interface CustomerAppProps {
 }
 
 const WEEKLY_MILESTONES = [
-  { count: 3, reward: 280 },
-  { count: 5, reward: 500 },
-  { count: 10, reward: 1000 },
-  { count: 16, reward: 1500 },
-  { count: 25, reward: 2500 },
+  { count: 5, reward: 400 },
+  { count: 10, reward: 900 },
+  { count: 20, reward: 1900 },
+  { count: 45, reward: 5500 },
+  { count: 100, reward: 15000 },
 ];
 
 export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: CustomerAppProps) {
@@ -603,7 +603,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
 
   // Progress bar percentage for Weekly Salary
   const weekCount = weeklySalary.weeklyInviteCount || 0;
-  const salaryProgressPct = Math.min(100, Math.round((weekCount / 25) * 100));
+  const salaryProgressPct = Math.min(100, Math.round((weekCount / 100) * 100));
 
   const isMaintenanceActive = fbMaint.hasRemoteDoc
     ? fbMaint.maintenance_mode
