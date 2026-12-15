@@ -1,16 +1,39 @@
 import { initializeApp } from 'firebase/app';
-import { browserLocalPersistence, getAuth, setPersistence } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  getAuth,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  inMemoryPersistence,
+  type Auth,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
 
-// Persist member session across browser/app closes in IndexedDB
-export const authPersistenceReady = setPersistence(auth, browserLocalPersistence).catch((err) => {
-  console.error('Firebase auth persistence warning:', err);
-});
+let authInstance: Auth;
+try {
+  authInstance = initializeAuth(app, {
+    persistence: [
+      indexedDBLocalPersistence,
+      browserLocalPersistence,
+      browserSessionPersistence,
+      inMemoryPersistence,
+    ],
+  });
+} catch {
+  authInstance = getAuth(app);
+}
+export const auth = authInstance;
+
+// Wait safely for initial auth state without failing on IndexedDB DB_TIMEOUT
+export const authPersistenceReady: Promise<void> = Promise.race([
+  auth.authStateReady().catch(() => undefined),
+  new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+]);
 
 async function testConnection() {
   try {

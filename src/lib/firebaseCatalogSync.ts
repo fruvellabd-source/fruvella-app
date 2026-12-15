@@ -56,7 +56,8 @@ export async function fetchProductsFromFirestore(): Promise<Product[]> {
     const snap = await getDocs(q);
     return snap.docs
       .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx))
-      .filter((p): p is Product => Boolean(p));
+      .filter((p): p is Product => Boolean(p))
+      .sort((a, b) => Number(a.price) - Number(b.price) || Number(a.sort_order) - Number(b.sort_order));
   } catch {
     return [];
   }
@@ -71,7 +72,8 @@ export function subscribeProductsFromFirestore(onUpdate: (products: Product[]) =
         if (snap.empty) return;
         const parsed = snap.docs
           .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx))
-          .filter((p): p is Product => Boolean(p));
+          .filter((p): p is Product => Boolean(p))
+          .sort((a, b) => Number(a.price) - Number(b.price) || Number(a.sort_order) - Number(b.sort_order));
         if (parsed.length > 0) {
           onUpdate(parsed);
         }

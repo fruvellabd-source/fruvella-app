@@ -1,3 +1,5 @@
+import { handleFirebaseApiRequest } from './lib/firebaseBackend.ts';
+
 // Persistent Bearer token store paired with persistent HttpOnly cookies so reloads/restarts never log out members
 const CUSTOMER_TOKEN_KEY = 'fruvella_customer_token';
 const ADMIN_TOKEN_KEY = 'fruvella_admin_token';
@@ -255,7 +257,6 @@ async function handleClientStreamingResponse(
   options: RequestInit,
   _tokenOverride?: string | null
 ): Promise<Response> {
-  const { handleFirebaseApiRequest } = await import('./lib/firebaseBackend.ts');
   const fallbackEndpoint = path.replace('/stream', '');
   const result = await handleFirebaseApiRequest(fallbackEndpoint, options);
 
@@ -311,7 +312,6 @@ export async function apiFetch<T = any>(
   }
 
   if (cachedFirebaseDirectMode) {
-    const { handleFirebaseApiRequest } = await import('./lib/firebaseBackend.ts');
     return handleFirebaseApiRequest(url, options) as Promise<T>;
   }
 
@@ -329,7 +329,6 @@ export async function apiFetch<T = any>(
   } catch (err: any) {
     if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
       cachedFirebaseDirectMode = true;
-      const { handleFirebaseApiRequest } = await import('./lib/firebaseBackend.ts');
       return handleFirebaseApiRequest(url, options) as Promise<T>;
     }
     throw err;
@@ -344,7 +343,6 @@ export async function apiFetch<T = any>(
       const trimmed = rawText.trim().toLowerCase();
       if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
         cachedFirebaseDirectMode = true;
-        const { handleFirebaseApiRequest } = await import('./lib/firebaseBackend.ts');
         return handleFirebaseApiRequest(url, options) as Promise<T>;
       }
       data = {};

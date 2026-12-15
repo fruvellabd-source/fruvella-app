@@ -6,6 +6,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -17,6 +18,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
 import type { MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
@@ -37,9 +39,14 @@ import {
   toMemberAuthEmail,
 } from './firebaseMemberSync.ts';
 import {
+  deleteProductFromFirestore,
   isFirebaseAdminSessionEmail,
+  syncAppSettingsToFirestore,
+  syncPaymentChannelsToFirestore,
+  syncProductToFirestore,
   toAdminAuthEmail,
 } from './firebaseAdminSync.ts';
+import { syncMaintenanceModeToFirestore } from './firebaseMaintenance.ts';
 
 // 10 Static Exotic Fruit Products
 const STATIC_PRODUCTS: Product[] = [
@@ -363,6 +370,129 @@ function parseRequestBody(options: RequestInit): any {
   return options.body;
 }
 
+function toFirestoreMemberDoc(uid: string, user: UserProfile, isAdminRef = false): Record<string, any> {
+  const payload: Record<string, any> = {
+    uid,
+    member_code: user.member_code,
+    name: String(user.name || 'সদস্য').trim().slice(0, 120),
+    phone: user.phone,
+    role: 'member',
+    status: user.status === 'suspended' ? 'suspended' : 'active',
+    referral_code: user.referral_code,
+    referred_by_admin: isAdminRef || Boolean(user.referred_by_admin),
+    wallet_balance: Math.max(0, Number(user.wallet_balance || 0)),
+    topup_wallet_balance: Math.max(0, Number(user.topup_wallet_balance || 0)),
+    pending_amount: Math.max(0, Number(user.pending_amount || 0)),
+    received_amount: Math.max(0, Number(user.received_amount || 0)),
+    referral_bonus_total: Math.max(0, Number(user.referral_bonus_total || 0)),
+    product_bonus_total: Math.max(0, Number(user.product_bonus_total || 0)),
+    login_bonus_awarded: Boolean(user.login_bonus_awarded),
+    is_migrated: Boolean(user.is_migrated),
+    migration_verified: Boolean(user.migration_verified),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (user.referred_by_code && String(user.referred_by_code).trim()) {
+    payload.referred_by_code = String(user.referred_by_code).trim().slice(0, 32);
+  }
+  return payload;
+}
+
+function firestoreMemberToUserProfile(uid: string, d: Record<string, any>, fallbackId = 1): UserProfile {
+  return {
+    id: Number(d.id || fallbackId),
+    firebase_uid: uid,
+    member_code: String(d.member_code || 'FRV-200001'),
+    name: String(d.name || 'সদস্য'),
+    phone: String(d.phone || ''),
+    role: 'member',
+    status: d.status === 'suspended' ? 'suspended' : 'active',
+    suspension_reason: d.suspension_reason ? String(d.suspension_reason) : null,
+    referral_code: String(d.referral_code || '100001'),
+    referred_by_admin: d.referred_by_admin ? 1 : 0,
+    referred_by_code: d.referred_by_code ? String(d.referred_by_code) : null,
+    wallet_balance: Number(d.wallet_balance || 0),
+    topup_wallet_balance: Number(d.topup_wallet_balance || 0),
+    pending_amount: Number(d.pending_amount || 0),
+    received_amount: Number(d.received_amount || 0),
+    referral_bonus_total: Number(d.referral_bonus_total || 0),
+    product_bonus_total: Number(d.product_bonus_total || 0),
+    is_migrated: d.is_migrated ? 1 : 0,
+    legacy_member_id: d.legacy_member_id ? String(d.legacy_member_id) : null,
+    migration_verified: d.migration_verified ? 1 : 0,
+    login_bonus_awarded: d.login_bonus_awarded ? 1 : 0,
+    created_at:
+      typeof d.createdAt?.toDate === 'function'
+        ? d.createdAt.toDate().toISOString()
+        : String(d.created_at || new Date().toISOString()),
+  };
+}
+
+async function loadMergedAppSettings(): Promise<Record<string, string>> {
+  const settings: Record<string, string> = { ...DEFAULT_APP_SETTINGS };
+  try {
+    const [appSnap, paySnap, maintSnap] = await Promise.all([
+      getDoc(doc(db, 'public_config', 'app_settings')).catch(() => null),
+      getDoc(doc(db, 'public_config', 'payment_channels')).catch(() => null),
+      getDoc(doc(db, 'public_config', 'maintenance')).catch(() => null),
+    ]);
+
+    if (appSnap?.exists()) {
+      const d = appSnap.data();
+      for (const [k, v] of Object.entries(d)) {
+        if (k === 'updatedAt' || k === 'updatedByUid' || v === undefined || v === null) continue;
+        settings[k] = Array.isArray(v) ? JSON.stringify(v) : typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v);
+      }
+    }
+    if (paySnap?.exists()) {
+      const pd = paySnap.data();
+      settings.bkash_enabled = pd.bkash_enabled !== false ? 'true' : 'false';
+      settings.nagad_enabled = pd.nagad_enabled !== false ? 'true' : 'false';
+      settings.bkash_selection_mode = pd.bkash_selection_mode === 'primary' ? 'primary' : 'rotate';
+      settings.nagad_selection_mode = pd.nagad_selection_mode === 'primary' ? 'primary' : 'rotate';
+      if (Array.isArray(pd.bkash_entries)) {
+        settings.bkash_merchants_config = JSON.stringify(pd.bkash_entries);
+        const primaryBk = pd.bkash_entries.find((e: any) => e.enabled && e.isPrimary) || pd.bkash_entries.find((e: any) => e.enabled) || pd.bkash_entries[0];
+        if (primaryBk?.number) settings.bkash_merchant = primaryBk.number;
+      }
+      if (Array.isArray(pd.nagad_entries)) {
+        settings.nagad_merchants_config = JSON.stringify(pd.nagad_entries);
+        const primaryNg = pd.nagad_entries.find((e: any) => e.enabled && e.isPrimary) || pd.nagad_entries.find((e: any) => e.enabled) || pd.nagad_entries[0];
+        if (primaryNg?.number) settings.nagad_merchant = primaryNg.number;
+      }
+    }
+    if (maintSnap?.exists()) {
+      const md = maintSnap.data();
+      settings.maintenance_mode = md.maintenance_mode === true ? 'true' : 'false';
+      if (md.maintenance_message) settings.maintenance_message = String(md.maintenance_message);
+    }
+  } catch {
+    // keep defaults
+  }
+  return settings;
+}
+
+async function loadSortedProducts(): Promise<Product[]> {
+  let products: Product[] = [];
+  try {
+    const pSnap = await getDocs(query(collection(db, 'products'), orderBy('sort_order', 'asc')));
+    if (!pSnap.empty) {
+      products = pSnap.docs.map((d, i) => ({
+        ...(d.data() as any),
+        id: Number(d.data().id || i + 1),
+        is_active: d.data().is_active !== false && d.data().is_active !== 0 ? 1 : 0,
+        sort_order: Number(d.data().sort_order ?? i + 1),
+      }));
+    }
+  } catch {
+    // fallback
+  }
+  if (products.length === 0) {
+    products = [...STATIC_PRODUCTS];
+  }
+  return products.sort((a, b) => Number(a.price) - Number(b.price) || Number(a.sort_order) - Number(b.sort_order));
+}
+
 export async function handleFirebaseApiRequest(
   path: string,
   options: RequestInit = {}
@@ -378,36 +508,10 @@ export async function handleFirebaseApiRequest(
 
   // 2. Config Live
   if (cleanPath === '/api/config/live') {
-    let settings = { ...DEFAULT_APP_SETTINGS };
-    try {
-      const snap = await getDoc(doc(db, 'public_config', 'app_settings'));
-      if (snap.exists()) {
-        const d = snap.data();
-        for (const [k, v] of Object.entries(d)) {
-          if (k === 'updatedAt' || k === 'updatedByUid') continue;
-          settings[k] = Array.isArray(v) ? JSON.stringify(v) : String(v);
-        }
-      }
-    } catch {
-      // fallback
-    }
-
-    let products: Product[] = [];
-    try {
-      const pSnap = await getDocs(query(collection(db, 'products'), orderBy('sort_order', 'asc')));
-      if (!pSnap.empty) {
-        products = pSnap.docs.map((d, i) => ({
-          ...(d.data() as any),
-          id: i + 1,
-          is_active: d.data().is_active !== false ? 1 : 0,
-        }));
-      }
-    } catch {
-      // fallback
-    }
-    if (products.length === 0) {
-      products = STATIC_PRODUCTS;
-    }
+    const [settings, products] = await Promise.all([
+      loadMergedAppSettings(),
+      loadSortedProducts(),
+    ]);
 
     return {
       configVersion: settings.config_version || '1',
@@ -482,6 +586,11 @@ export async function handleFirebaseApiRequest(
       if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
     }
 
+    const liveSettings = await loadMergedAppSettings();
+    if (liveSettings.registration_enabled === 'false') {
+      throw Object.assign(new Error('নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'), { status: 403 });
+    }
+
     const pSnap = await getDoc(doc(db, 'phone_index', cleanPhone));
     if (pSnap.exists()) {
       throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
@@ -503,6 +612,10 @@ export async function handleFirebaseApiRequest(
     const memberCode = `FRV-${Math.floor(200000 + Math.random() * 800000)}`;
     const refCode = String(Math.floor(100000 + Math.random() * 900000));
     const token = await userCred.user.getIdToken();
+    const loginBonusEnabled = liveSettings.login_bonus_enabled !== 'false';
+    const loginBonusAmt = loginBonusEnabled ? Number(liveSettings.login_bonus_amount || 200) : 0;
+    const cleanInvite = String(inviteCode || 'ADM-620935').trim().toUpperCase().slice(0, 32);
+    const isAdminRef = cleanInvite.startsWith('ADM-');
 
     const userProfile: UserProfile = {
       id: Math.floor(100 + Math.random() * 900),
@@ -513,8 +626,9 @@ export async function handleFirebaseApiRequest(
       role: 'member',
       status: 'active',
       referral_code: refCode,
-      referred_by_code: inviteCode || 'ADM-620935',
-      wallet_balance: 200, // ৳200 promotional login bonus
+      referred_by_admin: isAdminRef ? 1 : 0,
+      referred_by_code: cleanInvite || 'ADM-620935',
+      wallet_balance: loginBonusAmt,
       topup_wallet_balance: 0,
       pending_amount: 0,
       received_amount: 0,
@@ -522,12 +636,13 @@ export async function handleFirebaseApiRequest(
       product_bonus_total: 0,
       is_migrated: 0,
       migration_verified: 0,
-      login_bonus_awarded: 1,
+      login_bonus_awarded: loginBonusEnabled ? 1 : 0,
       created_at: new Date().toISOString(),
     };
 
-    // Save in Firestore
-    await setDoc(doc(db, 'phone_index', cleanPhone), {
+    // Atomic write conforming strictly to firestore.rules isValidMemberProfile
+    const regBatch = writeBatch(db);
+    regBatch.set(doc(db, 'phone_index', cleanPhone), {
       uid,
       phone: cleanPhone,
       member_code: memberCode,
@@ -535,20 +650,15 @@ export async function handleFirebaseApiRequest(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-
-    await setDoc(doc(db, 'members', uid), {
-      ...userProfile,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    await setDoc(doc(db, 'member_referral_index', refCode), {
+    regBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
+    regBatch.set(doc(db, 'member_referral_index', refCode), {
       uid,
       phone: cleanPhone,
       name: userProfile.name,
       member_code: memberCode,
       createdAt: serverTimestamp(),
     });
+    await regBatch.commit();
 
     return { ok: true, user: userProfile, token };
   }
@@ -573,7 +683,7 @@ export async function handleFirebaseApiRequest(
       const cred = await signInWithEmailAndPassword(auth, email, password);
       uid = cred.user.uid;
       token = await cred.user.getIdToken();
-    } catch (authErr: any) {
+    } catch {
       // Check legacy_accounts in Firestore
       const legSnap = await getDoc(doc(db, 'legacy_accounts', cleanPhone));
       if (legSnap.exists()) {
@@ -590,7 +700,6 @@ export async function handleFirebaseApiRequest(
           uid = enrolledCred.user.uid;
           token = await enrolledCred.user.getIdToken();
 
-          // Migrate into Firestore members collection
           const userProfile: UserProfile = {
             id: cleanPhone === '01612886777' ? 1 : 2,
             firebase_uid: uid,
@@ -600,6 +709,7 @@ export async function handleFirebaseApiRequest(
             role: 'member',
             status: 'active',
             referral_code: leg.referral_code || '293479',
+            referred_by_admin: String(leg.referred_by_code || 'ADM-620935').startsWith('ADM-') ? 1 : 0,
             referred_by_code: leg.referred_by_code || 'ADM-620935',
             wallet_balance: Number(leg.wallet_balance || 200),
             topup_wallet_balance: 0,
@@ -613,7 +723,8 @@ export async function handleFirebaseApiRequest(
             created_at: new Date().toISOString(),
           };
 
-          await setDoc(doc(db, 'phone_index', cleanPhone), {
+          const legBatch = writeBatch(db);
+          legBatch.set(doc(db, 'phone_index', cleanPhone), {
             uid,
             phone: cleanPhone,
             member_code: userProfile.member_code,
@@ -621,18 +732,13 @@ export async function handleFirebaseApiRequest(
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-
-          await setDoc(doc(db, 'members', uid), {
-            ...userProfile,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          await updateDoc(doc(db, 'legacy_accounts', cleanPhone), {
+          legBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, userProfile.referred_by_admin === 1));
+          legBatch.update(doc(db, 'legacy_accounts', cleanPhone), {
             is_migrated: true,
             migrated_uid: uid,
             updatedAt: serverTimestamp(),
           });
+          await legBatch.commit();
 
           return { ok: true, user: userProfile, token };
         }
@@ -647,7 +753,6 @@ export async function handleFirebaseApiRequest(
     // Load member profile
     const memSnap = await getDoc(doc(db, 'members', uid));
     if (!memSnap.exists()) {
-      // Reconstruct
       const userProfile: UserProfile = {
         id: Math.floor(100 + Math.random() * 900),
         firebase_uid: uid,
@@ -657,6 +762,7 @@ export async function handleFirebaseApiRequest(
         role: 'member',
         status: 'active',
         referral_code: String(Math.floor(100000 + Math.random() * 900000)),
+        referred_by_admin: 1,
         referred_by_code: 'ADM-620935',
         wallet_balance: 200,
         topup_wallet_balance: 0,
@@ -669,22 +775,23 @@ export async function handleFirebaseApiRequest(
         login_bonus_awarded: 1,
         created_at: new Date().toISOString(),
       };
-      await setDoc(doc(db, 'members', uid), {
-        ...userProfile,
+      const recBatch = writeBatch(db);
+      recBatch.set(doc(db, 'phone_index', cleanPhone), {
+        uid,
+        phone: cleanPhone,
+        member_code: userProfile.member_code,
+        status: 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      recBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, true));
+      await recBatch.commit().catch(() => {});
       return { ok: true, user: userProfile, token };
     }
 
-    const uData = memSnap.data();
     return {
       ok: true,
-      user: {
-        ...uData,
-        wallet_balance: Number(uData.wallet_balance || 0),
-        id: uData.id || 1,
-      },
+      user: firestoreMemberToUserProfile(uid, memSnap.data() as Record<string, any>),
       token,
     };
   }
@@ -838,19 +945,19 @@ export async function handleFirebaseApiRequest(
   // 12. /api/me
   if (cleanPath === '/api/me') {
     const cur = auth.currentUser;
-    if (!cur) {
-      throw Object.assign(new Error('অনুগ্রহ করে প্রথমে লগইন করুন।'), { status: 401 });
+    if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অনুগ্রহ করে প্রথমে সদস্য অ্যাকাউন্টে লগইন করুন।'), { status: 401 });
     }
 
     const memSnap = await getDoc(doc(db, 'members', cur.uid));
     const user: UserProfile = memSnap.exists()
-      ? (memSnap.data() as UserProfile)
+      ? firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>)
       : {
           id: 1,
           firebase_uid: cur.uid,
           member_code: 'FRV-200201',
           name: 'সদস্য',
-          phone: cur.email ? cur.email.replace('member.', '').replace('@auth.fruvella.app', '') : '01612886777',
+          phone: cur.email ? cur.email.replace('member.', '').replace('@auth.fruvella.app', '') : '',
           role: 'member',
           status: 'active',
           referral_code: '293479',
@@ -870,7 +977,16 @@ export async function handleFirebaseApiRequest(
     let orders: OrderRecord[] = [];
     try {
       const ordSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
-      orders = ordSnap.docs.map((d) => d.data() as OrderRecord);
+      orders = ordSnap.docs.map((d, i) => ({
+        id: i + 1,
+        user_id: user.id,
+        product_name_en: d.data().product_name_bn || '',
+        product_bonus_amount: 0,
+        bonus_eligible: 1,
+        first_24h_ends_at: new Date(new Date(d.data().ordered_at || Date.now()).getTime() + 24 * 3600 * 1000).toISOString(),
+        second_24h_ends_at: new Date(new Date(d.data().ordered_at || Date.now()).getTime() + 48 * 3600 * 1000).toISOString(),
+        ...(d.data() as any),
+      }));
     } catch {
       // ignore
     }
@@ -917,6 +1033,19 @@ export async function handleFirebaseApiRequest(
       // ignore
     }
 
+    // Weekly salary claims from weekly_salary_claims
+    let claimedTiers: number[] = [];
+    try {
+      const wcSnap = await getDocs(
+        query(collection(db, 'weekly_salary_claims'), where('uid', '==', cur.uid), limit(20))
+      );
+      claimedTiers = wcSnap.docs.map((d) => Number(d.data().tierCount || 0)).filter((n) => n > 0);
+    } catch {
+      // ignore
+    }
+
+    const liveSettings = await loadMergedAppSettings();
+
     return {
       user,
       orders,
@@ -927,11 +1056,24 @@ export async function handleFirebaseApiRequest(
       topups,
       withdrawals,
       referrals: [],
-      teamTiers: { B: [], C: [], D: [], percents: { B: 15, C: 7, D: 4 } },
+      teamTiers: {
+        B: [],
+        C: [],
+        D: [],
+        percents: {
+          B: Number(liveSettings.referral_tier_b_percent || 15),
+          C: Number(liveSettings.referral_tier_c_percent || 7),
+          D: Number(liveSettings.referral_tier_d_percent || 4),
+        },
+      },
       notifications,
       todayReceived: 0,
       yesterdayReceived: 0,
-      weeklySalary: { weekKey: new Date().toISOString().slice(0, 10), weeklyInviteCount: 0, claimedTiers: [] },
+      weeklySalary: {
+        weekKey: new Date().toISOString().slice(0, 10),
+        weeklyInviteCount: 0,
+        claimedTiers,
+      },
       productPurchaseCounts: {},
       supportUnreadCount: 0,
       serverNow: new Date().toISOString(),
@@ -1074,10 +1216,12 @@ export async function handleFirebaseApiRequest(
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
     const { productId, quantity } = body;
     const qty = Math.max(1, Number(quantity || 1));
-    const prod = STATIC_PRODUCTS.find((p) => p.id === Number(productId)) || STATIC_PRODUCTS[0];
+    const catalog = await loadSortedProducts();
+    const prod = catalog.find((p) => p.id === Number(productId) || p.slug === String(productId)) || catalog[0];
     const totalAmount = prod.price * qty;
 
     const orderNum = generateUniqueId('ORD');
+    const orderedAtIso = new Date().toISOString();
 
     await runTransaction(db, async (tx) => {
       const memRef = doc(db, 'members', cur.uid);
@@ -1094,30 +1238,20 @@ export async function handleFirebaseApiRequest(
         updatedAt: serverTimestamp(),
       });
 
-      const ordDoc: OrderRecord = {
-        id: Math.floor(100 + Math.random() * 900),
+      // Strictly match isValidMemberOrderSnapshot in firestore.rules
+      tx.set(doc(db, 'members', cur.uid, 'orders', orderNum), {
+        uid: cur.uid,
         order_number: orderNum,
-        user_id: 1,
-        product_id: prod.id,
-        product_name_bn: prod.name_bn,
-        product_name_en: prod.name_en || prod.name_bn,
-        product_price: prod.price,
+        product_id: Number(prod.id || 1),
+        product_name_bn: String(prod.name_bn || 'FRUVELLA Product').slice(0, 160),
+        product_price: Number(prod.price || 0),
         quantity: qty,
         total_amount: totalAmount,
-        daily_payout_amount: prod.daily_return * qty,
-        total_days: prod.cycle_days || 1,
+        daily_payout_amount: Number(prod.daily_return || 0) * qty,
+        total_days: Number(prod.cycle_days || 1),
         days_claimed: 0,
-        product_bonus_amount: 0,
-        bonus_eligible: 1,
         status: 'waiting_24h',
-        ordered_at: new Date().toISOString(),
-        first_24h_ends_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
-        second_24h_ends_at: new Date(Date.now() + 48 * 3600 * 1000).toISOString(),
-      };
-
-      tx.set(doc(db, 'members', cur.uid, 'orders', orderNum), {
-        ...ordDoc,
-        uid: cur.uid,
+        ordered_at: orderedAtIso,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1135,9 +1269,21 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/weekly-salary/claim' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
+
+    // Check Bangladesh time (Asia/Dhaka) Wednesday rule
+    const bdWeekday = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Dhaka',
+      weekday: 'short',
+    }).format(new Date());
+    if (bdWeekday !== 'Wed') {
+      throw Object.assign(
+        new Error('নতুন নিয়ম অনুযায়ী সাপ্তাহিক বোনাস শুধুমাত্র প্রতি বুধবার সংগ্রহ করা যায়।'),
+        { status: 400 }
+      );
+    }
+
     const { tierCount } = body;
     const numTier = Number(tierCount);
-
     const validTiers: Record<number, number> = {
       5: 400,
       10: 900,
@@ -1151,24 +1297,31 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অবৈধ সাপ্তাহিক বোনাস টায়ার।'), { status: 400 });
     }
 
-    await runTransaction(db, async (tx) => {
-      const memRef = doc(db, 'members', cur.uid);
-      const mSnap = await tx.get(memRef);
-      if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
-      const data = mSnap.data();
-      const curBal = Number(data.wallet_balance || 0);
+    const weekKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+    const claimId = `wsc_${cur.uid}_${weekKey}_${numTier}`;
 
-      const claimedTiers = Array.isArray(data.weekly_claimed_tiers) ? data.weekly_claimed_tiers : [];
-      if (claimedTiers.includes(numTier)) {
+    await runTransaction(db, async (tx) => {
+      const claimRef = doc(db, 'weekly_salary_claims', claimId);
+      const claimSnap = await tx.get(claimRef);
+      if (claimSnap.exists()) {
         throw new Error('এই সাপ্তাহিক বোনাস ইতিমধ্যে গ্রহণ করা হয়েছে।');
       }
 
-      claimedTiers.push(numTier);
+      const memRef = doc(db, 'members', cur.uid);
+      const mSnap = await tx.get(memRef);
+      if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
+      const curBal = Number(mSnap.data().wallet_balance || 0);
       const nextBal = Math.round((curBal + reward) * 100) / 100;
 
+      tx.set(claimRef, {
+        uid: cur.uid,
+        tierCount: numTier,
+        reward,
+        weekKey,
+        createdAt: serverTimestamp(),
+      });
       tx.update(memRef, {
         wallet_balance: nextBal,
-        weekly_claimed_tiers: claimedTiers,
         updatedAt: serverTimestamp(),
       });
     });
@@ -1332,27 +1485,33 @@ export async function handleFirebaseApiRequest(
 
   // Admin Claim Passcode (One-Time Primary Registration)
   if (cleanPath === '/api/admin/claim-passcode' && method === 'POST') {
-    const { phone, passcode, secretRecoveryCode } = body;
+    const phone = body.phone;
+    const passcode = body.passcode;
+    const recoveryCode = String(body.recoverySecretCode || body.secretRecoveryCode || '').trim();
     const cleanPhone = normalizeBdPhoneClient(phone);
-    if (!cleanPhone || !passcode || passcode.length < 6 || !secretRecoveryCode) {
+    if (!cleanPhone || !passcode || passcode.length < 6 || recoveryCode.length < 6) {
       throw Object.assign(new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর, পাসওয়ার্ড এবং গোপন কোড দিন।'), { status: 400 });
     }
 
     // Check lock in Firestore
     const lockSnap = await getDoc(doc(db, 'admin_registry', 'lock_v2'));
     if (lockSnap.exists() && lockSnap.data()?.locked === true) {
-      throw Object.assign(new Error('প্রধান অ্যাডমিন রেজিস্ট্রেশন ইতিমধ্যে সম্পন্ন হয়েছে।'), { status: 400 });
+      throw Object.assign(new Error('প্রধান অ্যাডমিন রেজিস্ট্রেশন ইতিমধ্যে সম্পন্ন হয়েছে।'), { status: 403 });
     }
 
     const adminEmail = toAdminAuthEmail(cleanPhone);
     let adminCred;
-    try {
-      adminCred = await createUserWithEmailAndPassword(auth, adminEmail, passcode);
-    } catch (err: any) {
-      if (err.code === 'auth/email-already-in-use') {
-        adminCred = await signInWithEmailAndPassword(auth, adminEmail, passcode);
-      } else {
-        throw Object.assign(new Error(err.message || 'অ্যাডমিন রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
+    if (auth.currentUser && auth.currentUser.email === adminEmail) {
+      adminCred = { user: auth.currentUser };
+    } else {
+      try {
+        adminCred = await createUserWithEmailAndPassword(auth, adminEmail, passcode);
+      } catch (err: any) {
+        if (err.code === 'auth/email-already-in-use') {
+          adminCred = await signInWithEmailAndPassword(auth, adminEmail, passcode);
+        } else {
+          throw Object.assign(new Error(err.message || 'অ্যাডমিন রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
+        }
       }
     }
 
@@ -1361,6 +1520,10 @@ export async function handleFirebaseApiRequest(
 
     // Write lock_v2, primary_v2, and admins/{uid} atomically
     await runTransaction(db, async (tx) => {
+      const lSnap = await tx.get(doc(db, 'admin_registry', 'lock_v2'));
+      if (lSnap.exists() && lSnap.data()?.locked === true) {
+        throw Object.assign(new Error('প্রধান অ্যাডমিন রেজিস্ট্রেশন ইতিমধ্যে সম্পন্ন হয়েছে।'), { status: 403 });
+      }
       tx.set(doc(db, 'admins', adminUid), {
         uid: adminUid,
         email: adminEmail,
@@ -1414,40 +1577,45 @@ export async function handleFirebaseApiRequest(
     throw Object.assign(new Error('অ্যাডমিন সেশন পাওয়া যায়নি।'), { status: 401 });
   }
 
-  // Admin Overview
+  // Admin Overview (Strictly requires Admin Firebase Authentication)
   if (cleanPath === '/api/admin/overview') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন লগইন ছাড়া এই ড্যাশবোর্ড খোলা যাবে না।'), { status: 401 });
+    }
+
     let members: any[] = [];
     let topups: any[] = [];
     let withdrawals: any[] = [];
-    let products: Product[] = [];
-    let orders: any[] = [];
+    const orders: any[] = [];
+
+    const [liveSettings, products] = await Promise.all([
+      loadMergedAppSettings(),
+      loadSortedProducts(),
+    ]);
 
     try {
       const mSnap = await getDocs(query(collection(db, 'members'), limit(100)));
-      members = mSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+      members = mSnap.docs.map((d, i) => firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1));
 
       const topSnap = await getDocs(query(collection(db, 'topup_requests'), limit(100)));
       topups = topSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
 
       const wSnap = await getDocs(query(collection(db, 'withdraw_requests'), limit(100)));
       withdrawals = wSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
-
-      const pSnap = await getDocs(query(collection(db, 'products'), orderBy('sort_order', 'asc')));
-      products = pSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() } as Product));
     } catch {
       // fallback
     }
 
-    if (products.length === 0) products = STATIC_PRODUCTS;
-
-    let adminPrimary: any = { phone: '01612886777', email: 'fruvella.bd@gmail.com' };
+    const sessionPhone = cur.email?.replace(/^admin\./, '').replace(/@auth\.fruvella\.app$/, '') || '';
+    let adminPrimary: any = { phone: sessionPhone, email: cur.email || '' };
     try {
       const primSnap = await getDoc(doc(db, 'admin_registry', 'primary_v2'));
       if (primSnap.exists()) {
         adminPrimary = primSnap.data();
       }
     } catch {
-      // fallback
+      // keep authenticated session phone/email
     }
 
     const stats = {
@@ -1475,7 +1643,7 @@ export async function handleFirebaseApiRequest(
 
     return {
       stats,
-      settings: DEFAULT_APP_SETTINGS,
+      settings: liveSettings,
       members,
       agents: [],
       subAdmins: [],
@@ -1502,11 +1670,14 @@ export async function handleFirebaseApiRequest(
 
   // Admin Withdraw Verify (No double processing, no wallet refund on approve, refunds once on reject)
   if (cleanPath.startsWith('/api/admin/withdrawals/') && cleanPath.endsWith('/verify') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
     const { decision, adminNote } = body;
     const reqNum = cleanPath.split('/')[4];
 
     await runTransaction(db, async (tx) => {
-      // Find withdrawal doc
       const wQuery = await getDocs(
         query(collection(db, 'withdraw_requests'), where('status', '==', 'pending'), limit(50))
       );
@@ -1545,6 +1716,10 @@ export async function handleFirebaseApiRequest(
 
   // Admin Topup Verify
   if (cleanPath.startsWith('/api/admin/topups/') && cleanPath.endsWith('/verify') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
     const { decision } = body;
     return { ok: true, message: `টপ-আপ সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।` };
   }
@@ -1552,52 +1727,113 @@ export async function handleFirebaseApiRequest(
   // Admin Settings
   if (cleanPath === '/api/admin/settings' && method === 'POST') {
     const cur = auth.currentUser;
-    if (cur) {
-      await setDoc(
-        doc(db, 'public_config', 'app_settings'),
-        {
-          ...body,
-          config_version: String(Date.now()),
-          updatedByUid: cur.uid,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings()) };
+    for (const [k, v] of Object.entries(body || {})) {
+      if (v === undefined || v === null) continue;
+      mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+    mergedSettings.config_version = String(Date.now());
+    await syncAppSettingsToFirestore(mergedSettings);
+    if ('maintenance_mode' in (body || {}) || 'maintenance_message' in (body || {})) {
+      await syncMaintenanceModeToFirestore(
+        mergedSettings.maintenance_mode === 'true',
+        mergedSettings.maintenance_message,
+        true
       );
     }
-    return { ok: true, settings: { ...DEFAULT_APP_SETTINGS, ...body } };
+    return { ok: true, settings: mergedSettings };
   }
 
   // Admin Payment Channels
   if (cleanPath === '/api/admin/payment-channels' && method === 'POST') {
     const cur = auth.currentUser;
-    if (cur) {
-      await setDoc(
-        doc(db, 'public_config', 'payment_channels'),
-        {
-          ...body,
-          config_version: String(Date.now()),
-          updatedByUid: cur.uid,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    return { ok: true, settings: DEFAULT_APP_SETTINGS };
+    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings()) };
+    for (const [k, v] of Object.entries(body || {})) {
+      if (v === undefined || v === null) continue;
+      mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+    mergedSettings.config_version = String(Date.now());
+    await syncPaymentChannelsToFirestore(mergedSettings);
+    return { ok: true, settings: mergedSettings };
   }
 
-  // Admin Products
+  // Admin Products (POST create, PATCH update, DELETE delete)
   if (cleanPath === '/api/admin/products' && method === 'POST') {
     const cur = auth.currentUser;
-    const slug = body.slug || `fruit_${Date.now()}`;
-    if (cur) {
-      await setDoc(doc(db, 'products', slug), {
-        ...body,
-        slug,
-        updatedByUid: cur.uid,
-        updatedAt: serverTimestamp(),
-      });
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    return { ok: true, product: { ...body, slug } };
+    const slug = String(body.slug || `fruit_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const newProd: Product = {
+      ...STATIC_PRODUCTS[0],
+      ...body,
+      id: Date.now(),
+      slug,
+      price: Number(body.price || 1080),
+      daily_return: Number(body.daily_return || 1180),
+      total_return: Number(body.total_return || 1180),
+      cycle_days: Number(body.cycle_days || 1),
+      max_per_user: Number(body.max_per_user || 5),
+      invite_bonus: Number(body.invite_bonus || 80),
+      upload_bonus: Number(body.upload_bonus || 50),
+      stock_qty: Number(body.stock_qty ?? 20),
+      is_active: body.is_active === 0 || body.is_active === false ? 0 : 1,
+      sort_order: Number(body.sort_order ?? 99),
+    };
+    await syncProductToFirestore(newProd);
+    return { ok: true, product: newProd };
+  }
+
+  if (cleanPath.startsWith('/api/admin/products/') && method === 'PATCH') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const targetIdOrSlug = cleanPath.replace('/api/admin/products/', '').trim();
+    const products = await loadSortedProducts();
+    const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
+    if (!existing) {
+      throw Object.assign(new Error('পণ্যটি পাওয়া যায়নি।'), { status: 404 });
+    }
+    const updated: Product = {
+      ...existing,
+      ...body,
+      slug: existing.slug,
+      price: body.price !== undefined ? Number(body.price) : existing.price,
+      daily_return: body.daily_return !== undefined ? Number(body.daily_return) : existing.daily_return,
+      total_return: body.total_return !== undefined ? Number(body.total_return) : existing.total_return,
+      cycle_days: body.cycle_days !== undefined ? Number(body.cycle_days) : existing.cycle_days,
+      max_per_user: body.max_per_user !== undefined ? Number(body.max_per_user) : existing.max_per_user,
+      invite_bonus: body.invite_bonus !== undefined ? Number(body.invite_bonus) : existing.invite_bonus,
+      upload_bonus: body.upload_bonus !== undefined ? Number(body.upload_bonus) : existing.upload_bonus,
+      stock_qty: body.stock_qty !== undefined ? Number(body.stock_qty) : existing.stock_qty,
+      is_active: body.is_active !== undefined ? (body.is_active === 0 || body.is_active === false ? 0 : 1) : existing.is_active,
+      sort_order: body.sort_order !== undefined ? Number(body.sort_order) : existing.sort_order,
+    };
+    await syncProductToFirestore(updated);
+    return { ok: true, product: updated };
+  }
+
+  if (cleanPath.startsWith('/api/admin/products/') && method === 'DELETE') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const targetIdOrSlug = cleanPath.replace('/api/admin/products/', '').trim();
+    const products = await loadSortedProducts();
+    const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
+    if (existing) {
+      await deleteProductFromFirestore(existing.slug);
+    } else {
+      await deleteDoc(doc(db, 'products', targetIdOrSlug)).catch(() => {});
+    }
+    return { ok: true };
   }
 
   // Admin Logout

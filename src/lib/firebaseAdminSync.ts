@@ -129,6 +129,10 @@ export async function lockPrimaryAdminInFirestore(
   const adminRef = doc(db, 'admins', uid);
 
   try {
+    const existingLock = await getDoc(lockRef);
+    if (existingLock.exists() && existingLock.data()?.locked === true) {
+      return;
+    }
     const batch = writeBatch(db);
     batch.set(adminRef, {
       uid,

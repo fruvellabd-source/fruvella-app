@@ -1782,8 +1782,8 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
               </div>
 
               <div className="rounded-xl bg-black/25 p-3 text-xs space-y-1">
-                <p className="font-bold text-amber-300">প্রতি সপ্তাহে</p>
-                <p>সোমবার 00:00 থেকে রবিবার 23:59 পর্যন্ত</p>
+                <p className="font-bold text-amber-300">প্রতি সপ্তাহে (শুধুমাত্র বুধবার)</p>
+                <p>প্রতি বুধবার ০0:০০ থেকে ২৩:৫৯ পর্যন্ত ফিক্সড সাপ্তাহিক বোনাস সংগ্রহ করা যাবে</p>
               </div>
 
               <div className="rounded-xl bg-[#FFF7E6] text-slate-900 p-3 text-[11px] text-left leading-relaxed">
