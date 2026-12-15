@@ -1465,18 +1465,18 @@ export async function handleFirebaseApiRequest(
       // fallback
     }
 
-    const userMsg: SupportMessage = {
+    const userMsg: any = {
       id: Date.now(),
       ticket_id: 1,
       sender_type: 'member',
       sender_name: memberProfile?.name || senderName,
       content: sanitizeSecretContent(content || ''),
-      media_url: mediaUrl || undefined,
-      media_type: mediaType || undefined,
-      media_name: mediaName || undefined,
       is_unanswered_by_ai: 0,
       created_at: new Date().toISOString(),
     };
+    if (mediaUrl) userMsg.media_url = mediaUrl;
+    if (mediaType) userMsg.media_type = mediaType;
+    if (mediaName) userMsg.media_name = mediaName;
 
     const msgId = `msg_${Date.now()}_u`;
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', msgId), {
