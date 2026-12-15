@@ -1211,26 +1211,44 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                   </div>
                 </div>
 
-                {/* FRUVELLA Fresh Video/Showcase Banner (matches 09-04-44 top media) */}
-                <div className="rounded-2xl overflow-hidden bg-[#0A0A0C] text-white relative h-44 sm:h-52 shadow-sm">
-                  <img
-                    src="/src/assets/images/fruit_yubari_melon_1797237943008.jpg"
-                    alt="FRUVELLA তাজা সংগ্রহ"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover opacity-55"
-                  />
-                  <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
+                {/* FRUVELLA Fresh Video & Garden Showcase Section */}
+                <div className="rounded-3xl overflow-hidden bg-gradient-to-br from-slate-900 via-zinc-900 to-black text-white relative shadow-md border border-slate-800">
+                  <div className="absolute inset-0 z-0">
+                    <img
+                      src="/src/assets/images/fruit_yubari_melon_1797237943008.jpg"
+                      alt="FRUVELLA তাজা সংগ্রহ"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover opacity-50 filter brightness-90 scale-105"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-black/30" />
+                  </div>
+
+                  <div className="relative z-10 p-6 sm:p-8 flex flex-col items-center justify-center text-center space-y-4 min-h-[240px]">
+                    {/* Top Header Text */}
+                    <p className="text-xs sm:text-sm font-bold tracking-wider text-amber-300 drop-shadow uppercase bg-black/40 backdrop-blur px-4 py-1.5 rounded-full border border-amber-500/30">
+                      সবসময় তাজা ও নিরাপদ • Always Fresh FRUVELLA
+                    </p>
+
+                    {/* Centered Large Play Button */}
                     <button
                       type="button"
                       onClick={() => setTab('products')}
-                      className="w-12 h-12 rounded-full bg-white/90 text-slate-950 flex items-center justify-center shadow-lg hover:scale-105 transition-transform mb-2"
-                      aria-label="পণ্য দেখুন"
+                      className="group relative w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white flex items-center justify-center shadow-2xl hover:scale-110 transition-all duration-300 border-2 border-white/40 my-1"
+                      aria-label="ভিডিও দেখুন ও পণ্য ব্রাউজ করুন"
                     >
-                      <Play className="w-5 h-5 fill-current ml-0.5" />
+                      <div className="absolute inset-0 rounded-full bg-white/20 animate-ping opacity-75 pointer-events-none" />
+                      <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-1 text-white drop-shadow" />
                     </button>
-                    <p className="font-bold text-base sm:text-lg text-white drop-shadow">
-                      সবসময় তাজা ও নিরাপদ · Always Fresh FRUVELLA
-                    </p>
+
+                    {/* Bottom Garden Description */}
+                    <div className="space-y-1 pt-1">
+                      <h3 className="text-base sm:text-lg font-extrabold text-white tracking-tight drop-shadow-md">
+                        তাজা ফল, সরাসরি বাগান থেকে
+                      </h3>
+                      <p className="text-[11px] sm:text-xs text-rose-100/90 font-medium max-w-xs mx-auto">
+                        সরাসরি বিশ্বখ্যাত বাগান থেকে সংগৃহীত সেরা প্রিমিয়াম ফলের সত্যতা ও গুণগত মান যাচাই করুন।
+                      </p>
+                    </div>
                   </div>
                 </div>
 
