@@ -16,6 +16,9 @@ import {
   X,
   Headphones,
   KeyRound,
+  Award,
+  Sparkles,
+  Users,
 } from 'lucide-react';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
@@ -31,6 +34,7 @@ import {
   WithdrawRequest,
 } from '../types.ts';
 import { FruitVisual, FruvellaLogo } from './FruitVisual.tsx';
+import { usePWAInstall } from '../hooks/usePWAInstall.ts';
 
 export function SubPageHeader({
   title,
@@ -68,9 +72,36 @@ export function SubPageHeader({
 }
 
 /* ============================================================================
- * 1. APP DOWNLOAD VIEW — EXACT USER WORDING ONLY
+ * 1. APP DOWNLOAD VIEW — REAL IN-APP PWA INSTALL FLOW
  * ========================================================================== */
 export function AppDownloadView({ onBack }: { onBack: () => void }) {
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [installing, setInstalling] = useState(false);
+  const [installFeedback, setInstallFeedback] = useState<'accepted' | 'ios' | 'manual' | null>(null);
+
+  async function handleInstallClick() {
+    if (installing) return;
+    if (isIOS) {
+      setInstallFeedback('ios');
+      return;
+    }
+    if (!isInstallable) {
+      setInstallFeedback('manual');
+      return;
+    }
+    setInstalling(true);
+    try {
+      const outcome = await install();
+      if (outcome === 'accepted') {
+        setInstallFeedback('accepted');
+      } else if (outcome === 'unavailable') {
+        setInstallFeedback('manual');
+      }
+    } finally {
+      setInstalling(false);
+    }
+  }
+
   return (
     <div className="min-h-[82vh] bg-white flex flex-col">
       <div className="px-4 pt-3">
@@ -84,11 +115,50 @@ export function AppDownloadView({ onBack }: { onBack: () => void }) {
         </button>
       </div>
       <div className="flex-1 flex items-center justify-center p-6 sm:p-10">
-        <p className="max-w-xl text-center text-xl sm:text-2xl font-bold leading-relaxed text-slate-900">
-          আমরা আন্তরিকভাবে দুঃখিত, এই সাইটটি একদম নতুন তাই অ্যাপের কাজ এখনো সম্পূর্ণ হয় নাই। তাই
-          আন্তরিকভাবে দুঃখিত, খুব শীঘ্রই অ্যাপ চালু হবে। আপনারা অফিসিয়াল নোটিশের উপরে নজর রাখবেন।
-          ধন্যবাদ।
-        </p>
+        <div className="w-full max-w-sm rounded-3xl bg-[#F7FAF7] border border-slate-200 p-7 text-center space-y-5 shadow-sm">
+          <img
+            src="/pwa-192x192.png"
+            alt="FRUVELLA"
+            className="w-20 h-20 rounded-2xl mx-auto shadow-md"
+          />
+          <div className="space-y-1">
+            <h2 className="text-xl font-extrabold text-slate-900">FRUVELLA</h2>
+            <p className="text-xs text-slate-600">
+              হোম স্ক্রিন থেকে সরাসরি ব্যবহারের জন্য অ্যাপটি ইনস্টল করুন
+            </p>
+          </div>
+
+          {isInstalled || installFeedback === 'accepted' ? (
+            <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-sm font-bold text-emerald-800 flex items-center justify-center gap-2">
+              <CheckCircle2 className="w-5 h-5 shrink-0" />
+              <span>FRUVELLA অ্যাপ ইনস্টল সম্পন্ন হয়েছে</span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={handleInstallClick}
+              disabled={installing}
+              className="w-full py-3.5 px-6 rounded-2xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-extrabold text-base shadow-sm transition-colors min-h-[50px]"
+            >
+              {installing ? 'Installing...' : 'Install'}
+            </button>
+          )}
+
+          {installFeedback === 'ios' && (
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 text-left text-xs text-slate-700 space-y-1.5">
+              <p className="font-bold text-slate-900">iPhone / iPad-এ Install নিয়ম:</p>
+              <p>১. নিচে Safari-এর Share বাটনে চাপ দিন।</p>
+              <p>২. Add to Home Screen নির্বাচন করে Add চাপুন।</p>
+            </div>
+          )}
+
+          {installFeedback === 'manual' && !isInstalled && (
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 text-left text-xs text-slate-700 space-y-1.5">
+              <p className="font-bold text-slate-900">হোম স্ক্রিনে Install করতে:</p>
+              <p>ব্রাউজারের মেনু (⋮) থেকে &ldquo;Install app&rdquo; বা &ldquo;Add to Home screen&rdquo;-এ চাপ দিন।</p>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -1131,6 +1201,7 @@ export function WithdrawFlowView({
   withdrawals,
   busy,
   withdrawEnabled = true,
+  ordersCount = 0,
   onCopy,
   onSubmitWithdraw,
   onGoToLinkPayment,
@@ -1148,12 +1219,14 @@ export function WithdrawFlowView({
   withdrawals: WithdrawRequest[];
   busy: boolean;
   withdrawEnabled?: boolean;
+  ordersCount?: number;
   onCopy: (v: string) => void;
   onSubmitWithdraw: (e: React.FormEvent) => void;
   onGoToLinkPayment: () => void;
   onBackToAccount: () => void;
 }) {
   const [selectedDetail, setSelectedDetail] = useState<WithdrawRequest | null>(null);
+  const [purchaseBlockMsg, setPurchaseBlockMsg] = useState<string>('');
 
   if (selectedDetail) {
     return (
@@ -1367,18 +1440,33 @@ export function WithdrawFlowView({
           </div>
         </div>
 
-        <form onSubmit={onSubmitWithdraw} className="space-y-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (ordersCount === 0) {
+              setPurchaseBlockMsg(
+                'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ'
+              );
+              return;
+            }
+            onSubmitWithdraw(e);
+          }}
+          className="space-y-4"
+        >
           <div>
-            <label className="block text-sm font-bold text-slate-900 mb-2">ক্রেডিট সীমা</label>
+            <label className="block text-sm font-bold text-slate-900 mb-2">200 - 50000</label>
             <div className="flex items-center border border-slate-300 rounded-xl px-4 py-2.5 bg-white">
               <input
                 type="number"
                 required
-                min={minWithdraw}
-                max={user.wallet_balance}
+                min={200}
+                max={50000}
                 value={withdrawAmount}
-                onChange={(e) => setWithdrawAmount(e.target.value)}
-                placeholder="অনুগ্রহ করে টাকার পরিমাণ লিখুন।"
+                onChange={(e) => {
+                  setWithdrawAmount(e.target.value);
+                  if (purchaseBlockMsg) setPurchaseBlockMsg('');
+                }}
+                placeholder="200 - 50000"
                 className="w-full font-mono-num text-sm focus:outline-none"
               />
               <span className="text-slate-600 font-bold ml-2">৳</span>
@@ -1387,6 +1475,9 @@ export function WithdrawFlowView({
               <span>উইথড্র ফি: {feePercent}%</span>
               <span>সময়: {withdrawTimeLabel}</span>
             </div>
+            <div className="mt-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+              যতবার খুশি ততবার উত্তোলন দিতে পারবেন
+            </div>
             {Number(withdrawAmount) > 0 && (
               <p className="text-xs font-mono-num text-[#C8102E] font-bold mt-1">
                 প্রাপ্ত প্রকৃত পরিমাণ:{' '}
@@ -1394,6 +1485,12 @@ export function WithdrawFlowView({
               </p>
             )}
           </div>
+
+          {(purchaseBlockMsg || ordersCount === 0) && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-900 leading-relaxed">
+              এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ
+            </div>
+          )}
 
           {!withdrawEnabled && (
             <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700">
@@ -1728,6 +1825,324 @@ export function FundLedgerView({
             </div>
           ))
         )}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * WEEKLY BONUS VIEW (বুধবার ফিক্সড টাকা ও মেম্বার হিসাব)
+ * ========================================================================== */
+export function WeeklyBonusView({
+  weeklySalary,
+  referrals,
+  weeklySalaryEnabled,
+  onClaim,
+  busy,
+  inviteLink,
+  copiedText,
+  onCopy,
+  onBack,
+}: {
+  weeklySalary: {
+    weekKey: string;
+    weeklyInviteCount: number;
+    claimedTiers: number[];
+  };
+  referrals: any[];
+  weeklySalaryEnabled: boolean;
+  onClaim: (tierCount: number) => Promise<void>;
+  busy: boolean;
+  inviteLink: string;
+  copiedText: string;
+  onCopy: (val: string) => void;
+  onBack: () => void;
+}) {
+  const bdWeekday = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Dhaka',
+    weekday: 'short',
+  }).format(new Date());
+  const isWednesday = bdWeekday === 'Wed';
+
+  const TIERS = [
+    { count: 5, reward: 400, label: '৫ জন সদস্য', color: 'from-amber-500 to-amber-600' },
+    { count: 10, reward: 900, label: '১০ জন সদস্য', color: 'from-orange-500 to-orange-600' },
+    { count: 20, reward: 1900, label: '২০ জন সদস্য', color: 'from-rose-500 to-red-600' },
+    { count: 45, reward: 5500, label: '৪৫ জন সদস্য', color: 'from-purple-500 to-indigo-600' },
+    { count: 100, reward: 15000, label: '১০০ জন সদস্য', color: 'from-emerald-500 to-teal-600' },
+  ];
+
+  const weekCount = weeklySalary?.weeklyInviteCount || 0;
+  const claimedTiers = weeklySalary?.claimedTiers || [];
+
+  const nextTier = TIERS.find((t) => t.count > weekCount) || TIERS[TIERS.length - 1];
+  const maxTier = TIERS[TIERS.length - 1].count;
+  const progressPct = Math.min(100, Math.round((weekCount / maxTier) * 100));
+
+  return (
+    <div className="min-h-[85vh] bg-[#F4F5F7] pb-24">
+      <SubPageHeader title="সাপ্তাহিক বোনাস" onBack={onBack} crimson />
+
+      <div className="max-w-lg mx-auto p-4 space-y-4">
+        {/* Top Banner Card */}
+        <div className="rounded-3xl bg-gradient-to-br from-[#800A1D] via-[#C8102E] to-[#600615] text-white p-5 shadow-lg relative overflow-hidden">
+          <div className="absolute top-0 right-0 -mr-6 -mt-6 w-32 h-32 rounded-full bg-white/10 blur-xl pointer-events-none" />
+
+          <div className="flex items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/30 backdrop-blur border border-white/20 text-xs font-bold text-amber-300">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>বুধবার বিশেষ ফিক্সড অফার</span>
+            </div>
+            <span className="text-xs font-mono-num font-semibold text-white/80">
+              {weeklySalary?.weekKey ? `সপ্তাহ: ${weeklySalary.weekKey}` : ''}
+            </span>
+          </div>
+
+          <div className="mt-3.5 space-y-1">
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
+              সাপ্তাহিক রেফারেল বোনাস
+            </h1>
+            <p className="text-xs text-rose-100/90 leading-relaxed">
+              সদস্যদের আমন্ত্রণ জানান এবং প্রতি বুধবার নিশ্চিত ফিক্সড ক্যাশ বোনাস সংগ্রহ করুন।
+            </p>
+          </div>
+
+          {/* Wednesday Status Pill */}
+          <div className="mt-4 p-3 rounded-2xl bg-black/40 backdrop-blur border border-white/10 flex items-center gap-3">
+            <div
+              className={`w-3.5 h-3.5 rounded-full shrink-0 ${
+                isWednesday ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+              }`}
+            />
+            <div className="text-xs">
+              {isWednesday ? (
+                <span className="text-emerald-300 font-bold">
+                  আজ বুধবার — সাপ্তাহিক বোনাস দাবি কার্যক্রম সক্রিয় রয়েছে!
+                </span>
+              ) : (
+                <span className="text-amber-200 font-medium">
+                  সাপ্তাহিক বোনাস শুধুমাত্র প্রতি বুধবার (০০:০০ - ২৩:৫৯) ক্লেইম করা যায়।
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* This Week Invite Stats & Progress */}
+          <div className="mt-4 bg-white/10 rounded-2xl p-4 space-y-2 border border-white/15">
+            <div className="flex justify-between items-center text-xs">
+              <span className="text-white/80 font-medium">চলতি সপ্তাহের আমন্ত্রণ:</span>
+              <span className="font-extrabold text-amber-300 font-mono-num text-sm">
+                {weekCount} জন সদস্য
+              </span>
+            </div>
+            <div className="w-full h-3 rounded-full bg-black/40 overflow-hidden p-0.5">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all duration-500"
+                style={{ width: `${Math.max(6, progressPct)}%` }}
+              />
+            </div>
+            {weekCount < maxTier && (
+              <p className="text-[11px] text-amber-200/90 text-right">
+                পরবর্তী ধাপে পৌঁছাতে আরও {Math.max(0, nextTier.count - weekCount)} জন আমন্ত্রণ প্রয়োজন
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* 5 Fixed Tiers List */}
+        <div className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+              <Award className="w-4 h-4 text-[#C8102E]" />
+              ফিক্সড বোনাস ধাপ ও সংগ্রহ
+            </h2>
+            <span className="text-xs text-slate-500">৫টি নিশ্চিত ধাপ</span>
+          </div>
+
+          <div className="space-y-2.5">
+            {TIERS.map((tier) => {
+              const unlocked = weekCount >= tier.count;
+              const claimed = claimedTiers.includes(tier.count);
+
+              return (
+                <div
+                  key={tier.count}
+                  className={`bg-white rounded-2xl p-4 border transition-all shadow-sm flex items-center justify-between gap-3 ${
+                    claimed
+                      ? 'border-emerald-200 bg-emerald-50/30'
+                      : unlocked
+                      ? 'border-amber-300 ring-1 ring-amber-200'
+                      : 'border-slate-200 opacity-90'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div
+                      className={`w-11 h-11 rounded-2xl flex items-center justify-center font-extrabold text-sm text-white shadow-sm bg-gradient-to-br ${tier.color}`}
+                    >
+                      {tier.count}
+                    </div>
+                    <div>
+                      <p className="font-bold text-slate-900 text-sm">
+                        {tier.label}
+                      </p>
+                      <p className="text-xs font-mono-num font-extrabold text-[#C8102E]">
+                        ফিক্সড বোনাস: ৳{tier.reward}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="shrink-0">
+                    {claimed ? (
+                      <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        গৃহীত
+                      </span>
+                    ) : !weeklySalaryEnabled ? (
+                      <span className="inline-flex items-center px-3 py-1.5 rounded-full bg-slate-100 text-slate-500 text-xs font-medium">
+                        বন্ধ
+                      </span>
+                    ) : !unlocked ? (
+                      <span className="inline-flex items-center px-3 py-1.5 rounded-full bg-slate-100 text-slate-600 text-xs font-semibold">
+                        আরও {tier.count - weekCount} জন
+                      </span>
+                    ) : isWednesday ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onClaim(tier.count)}
+                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-400 hover:from-amber-600 hover:to-yellow-500 text-slate-950 text-xs font-extrabold shadow transition-all active:scale-95 disabled:opacity-50"
+                      >
+                        {busy ? 'দাবি হচ্ছে...' : 'গ্রহণ করুন'}
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
+                        বুধবার ক্লেইম করুন
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Rules & Conditions Card */}
+        <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm space-y-3">
+          <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#C8102E]" />
+            সাপ্তাহিক বোনাসের নিয়ম ও শর্তাবলী
+          </h3>
+          <div className="space-y-2 text-xs text-slate-600 leading-relaxed">
+            <div className="flex items-start gap-2">
+              <span className="w-5 h-5 rounded-full bg-rose-50 text-[#C8102E] font-bold flex items-center justify-center shrink-0 text-[11px]">
+                ১
+              </span>
+              <p>
+                <strong className="text-slate-800">শুধুমাত্র বুধবার কার্যকর:</strong> নতুন নিয়মে সাপ্তাহিক বোনাস প্রতি বুধবার ০০:০০ টা থেকে রাত ২৩:৫৯ টা পর্যন্ত চালু থাকে। অন্য দিনগুলোতে সদস্য বাড়িয়ে ধাপ পূরণ করতে পারবেন।
+              </p>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="w-5 h-5 rounded-full bg-rose-50 text-[#C8102E] font-bold flex items-center justify-center shrink-0 text-[11px]">
+                ২
+              </span>
+              <p>
+                <strong className="text-slate-800">ফিক্সড টাকা বণ্টন:</strong> ৫ জন আমন্ত্রণ = ৳৪০০, ১০ জন = ৳৯০০, ২০ জন = ৳১,৯০০, ৪৫ জন = ৳৫,৫০০ এবং ১০০ জন = ৳১৫,০০০।
+              </p>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="w-5 h-5 rounded-full bg-rose-50 text-[#C8102E] font-bold flex items-center justify-center shrink-0 text-[11px]">
+                ৩
+              </span>
+              <p>
+                <strong className="text-slate-800">তাৎক্ষণিক ব্যালেন্সে যুক্ত:</strong> বুধবার বোনাস গ্রহণ করার সাথে সাথে টাকা সরাসরি আপনার মূল ওয়ালেট ব্যালেন্সে যুক্ত হয়ে যায়।
+              </p>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="w-5 h-5 rounded-full bg-rose-50 text-[#C8102E] font-bold flex items-center justify-center shrink-0 text-[11px]">
+                ৪
+              </span>
+              <p>
+                <strong className="text-slate-800">মেম্বারদের বৈধতা:</strong> প্রতিটি আমন্ত্রিত সদস্যকে সফলভাবে ফ্রুভেলা অ্যাপে নিবন্ধিত হতে হবে।
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Member Referral List & Calculation */}
+        <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#C8102E]" />
+              আমন্ত্রিত মেম্বারদের তালিকা ও হিসাব
+            </h3>
+            <span className="text-xs font-mono-num font-bold text-[#C8102E]">
+              মোট {referrals.length} জন
+            </span>
+          </div>
+
+          {referrals.length === 0 ? (
+            <div className="text-center py-6 px-4 bg-slate-50 rounded-2xl border border-dashed border-slate-200 space-y-2">
+              <p className="text-xs text-slate-500 font-medium">
+                এখনও কোনো সদস্য আমন্ত্রণ করেননি।
+              </p>
+              <p className="text-[11px] text-slate-400">
+                নিচের রেফার লিংক বন্ধুদের সাথে শেয়ার করে সহজে মেম্বার যুক্ত করুন।
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto pr-1">
+              {referrals.map((m: any, idx: number) => {
+                const phoneStr = String(m.phone || '');
+                const maskedPhone =
+                  phoneStr.length > 7
+                    ? `${phoneStr.slice(0, 3)}****${phoneStr.slice(-4)}`
+                    : phoneStr;
+                return (
+                  <div key={m.id || idx} className="py-2.5 flex items-center justify-between text-xs">
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-slate-800">
+                        {m.name || `সদস্য #${m.member_code || idx + 1}`}
+                      </p>
+                      <p className="text-[11px] font-mono-num text-slate-400">
+                        {maskedPhone} · কোড: {m.member_code || '---'}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold">
+                        সফল নিবন্ধন
+                      </span>
+                      {m.created_at && (
+                        <p className="text-[10px] text-slate-400 font-mono-num mt-0.5">
+                          {formatDateTimeBn(m.created_at).slice(0, 10)}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Quick Copy Link Box */}
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <p className="text-xs font-semibold text-slate-700">আপনার রেফারেল লিংক:</p>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                readOnly
+                value={inviteLink}
+                className="flex-1 bg-slate-50 border border-slate-200 text-xs font-mono-num px-3 py-2 rounded-xl text-slate-700 focus:outline-none select-all"
+              />
+              <button
+                type="button"
+                onClick={() => onCopy(inviteLink)}
+                className="px-3.5 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white text-xs font-bold shrink-0 transition-colors"
+              >
+                {copiedText === inviteLink ? 'কপি হয়েছে' : 'কপি করুন'}
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

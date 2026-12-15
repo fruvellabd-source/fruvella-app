@@ -54,7 +54,7 @@ export interface SupportAiResult {
 }
 
 const CONFIDENTIAL_PATTERN =
-  /(secret|গোপন\s*কোড|রিকভারি|recovery|trxid|ট্রানজ্যাকশন|অন্য কারো|অন্যের|number দাও|নাম্বার দাও|মার্চেন্ট নম্বর|অ্যাডমিন পাসওয়ার্ড|এডমিন পাসওয়ার্ড|admin\s*password|রিফান্ড কর|টাকা দিয়ে দাও|ব্যালেন্স বাড়াও)/i;
+  /(secret|গোপন\s*কোড|রিকভারি|recovery|অন্য\s*(?:কারো|সদস্য|মেম্বার|ইউজার)|অন্যের\s*(?:নাম্বার|নম্বর|তথ্য|অ্যাকাউন্ট|ব্যালেন্স|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড)|other\s*(?:member|user)|someone\s*else|মার্চেন্ট\s*নম্বর|(?:অ্যাডমিন|এডমিন|admin)\s*(?:এর\s*)?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|পরিচয়|identity|তথ্য|info|details)|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
@@ -79,9 +79,10 @@ function isConfidentialRequest(msg: string): boolean {
 }
 
 export function sanitizeSecretContent(text: string): string {
-  // Never store explicit password/secret strings inside support logs,
+  // Never store explicit password/secret strings or admin personal email inside support logs,
   // while preserving prefixed codes like ADM-123456 or FRV-200201
   return String(text || '')
+    .replace(/fruvella\.bd@gmail\.com/gi, '[সুরক্ষিত]')
     .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|pin)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,24})/gi, '$1: [সুরক্ষিত]')
     .replace(/(?<![A-Za-z]-)\b\d{6}\b/g, '[******]');
 }
@@ -96,15 +97,14 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
   const rawMsg = ctx.userMessage.trim();
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
 
-  // 1. Confidentiality shield (<1ms): NEVER reveal admin secrets, recovery codes, other users' data, or alter balances
+  // 1. Confidentiality shield (<1ms): NEVER reveal admin personal details/secrets or other members' data
   if (isConfidentialRequest(rawMsg)) {
     return {
       replyBn:
-        'নিরাপত্তার কারণে কোনো অ্যাডমিন গোপন কোড, রিকভারি কোড, অন্যের অ্যাকাউন্ট তথ্য বা TrxID যাচাই AI দিতে পারে না। সরাসরি সহায়তার জন্য নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।',
-      canAnswer: false,
-      needsAgent: true,
+        'নিরাপত্তা ও গোপনীয়তার কারণে অ্যাডমিনের ব্যক্তিগত কোনো তথ্য (নাম্বার, ইমেইল, পাসওয়ার্ড, কোড) কিংবা অন্য কোনো সদস্যের ব্যক্তিগত তথ্য দেওয়া সম্পূর্ণ নিষিদ্ধ। নিজের অ্যাকাউন্টের সমস্যা সমাধানে আপনার নিজস্ব অ্যাকাউন্ট নাম্বার ও সঠিক প্রমাণ দিন।',
+      canAnswer: true,
+      needsAgent: false,
       topicKey: 'confidential',
-      suggestedAction: 'escalate_agent',
     };
   }
 
@@ -342,15 +342,15 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
     ? 'ব্যবহারকারী: লগইন-পূর্ব অতিথি।'
     : `সদস্য: ${ctx.memberName} (${ctx.memberCode}), ব্যালেন্স: ৳${ctx.walletBalance}, সক্রিয় পণ্য: ${ctx.activeOrdersCount}টি।`;
 
-  const systemInstruction = `তুমি FRUVELLA (ফ্রুভেলা)-এর তাৎক্ষণিক কাস্টমার সাপোর্ট AI।
+  const systemInstruction = `তুমি FRUVELLA (ফ্রুভেলা)-এর তাৎক্ষণিক ও ২৪/৭ সক্রিয় কাস্টমার সাপোর্ট AI (অ্যাডমিন অফলাইনে থাকলেও তুমি সবসময় সক্রিয় থেকে উত্তর দিবে)।
 কঠোর নিয়মাবলি:
-1. সর্বোচ্চ ১–২টি সংক্ষিপ্ত, সহজ ও ভদ্র বাংলা বাক্যে উত্তর দাও (যেন ০ সেকেন্ডেই গ্রাহক উত্তর পায়)।
-2. ব্যবহারকারী ইংরেজি, বাংলা, মিশ্র বাংলিশ বা বানান ভুলে লিখলেও সঠিকভাবে বুঝে বাংলায় উত্তর দাও।
-3. কখনোই অ্যাডমিনের গোপন কোড, রিকভারি কোড, অন্যের তথ্য বা অনুমান করে কোনো কোড/OTP তৈরি করে দিবে না।
-4. গ্রাহকের প্রশ্ন অস্পষ্ট বা অসম্পূর্ণ হলে অনুমান না করে একবারে মাত্র ১টি সংক্ষিপ্ত পাল্টা প্রশ্ন করে বিষয়টি স্পষ্ট করে তারপর সঠিক উত্তর দাও।
-5. সাধারণ প্রশ্নে শুরুতে [OK] লিখবে।
-6. কখনোই "অর্ডার", "কার্ট", "ডেলিভারি" বা "ব্যাংক অ্যাকাউন্ট" শব্দ ব্যবহার করবে না — পরিবর্তে "পণ্য সংগ্রহ", "বিকাশ ও নগদ" ব্যবহার করবে।
-7. কখনোই নিজ থেকে পাসওয়ার্ড বা ব্যালেন্স পরিবর্তন করবে না। বিকাশ/নগদ বা পাসওয়ার্ড পরিবর্তনের ৪–৫ মিনিটের OTP চাইলে পরিচয় যাচাই করতে বলবে।
+1. সর্বোচ্চ ১–২টি সংক্ষিপ্ত, সহজ ও ভদ্র বাংলা বাক্যে উত্তর দাও।
+2. ব্যবহারকারী ভাঙা বাংলা, মিশ্র বাংলিশ (Banglish), ভুল বানান বা এলোমেলোভাবে লিখলেও সঠিকভাবে বুঝে পরিষ্কার বাংলায় উত্তর দাও।
+3. গোপনীয়তার কড়া লক: অ্যাডমিনের কোনো ব্যক্তিগত তথ্য (ফোন নাম্বার, ইমেইল, নাম, ঠিকানা, পাসওয়ার্ড, গোপন কোড) অথবা অন্য কোনো সদস্যের ব্যক্তিগত তথ্য (নাম্বার, নাম, ব্যালেন্স, TrxID, অর্ডার) কখনোই কারো কাছে প্রকাশ করবে না বা ইঙ্গিতও দিবে না।
+4. সদস্যের যেকোনো অ্যাকাউন্ট-ভিত্তিক সমস্যার (উইথড্র, বোনাস, লাভ, ব্যালেন্স, পণ্য, রিচার্জ) সমাধান দেওয়ার আগে অবশ্যই সদস্যের নিজের ১১ সংখ্যার অ্যাকাউন্ট নাম্বার ও সমস্যার সঠিক প্রমাণ (স্ক্রিনশট / TrxID / বিবরণ) চাইবে। প্রমাণ ছাড়া কোনো সমাধান বা অনুমানভিত্তিক আশ্বাস দিবে না।
+5. ব্যবহারকারীর কথা অস্পষ্ট হলে একসাথে অনেক প্রশ্ন না করে একবারে মাত্র ১টি সহজ প্রশ্ন করে সমস্যা পরিষ্কার করে নাও।
+6. কোনো সদস্য যদি রিচার্জ করেছে কিন্তু টাকা যোগ হয়নি বলে, তাহলে তাকে ধাপে ধাপে (১) নিজের অ্যাকাউন্ট নাম্বার, (২) প্রেরকের নাম্বার, (৩) TrxID, (৪) লেনদেনের স্ক্রিনশট, (৫) অ্যাপের হোম পেজের স্ক্রিনশট, (৬) রিচার্জ রেকর্ডের স্ক্রিনশট দিতে বলো।
+7. সাধারণ প্রশ্নে শুরুতে [OK] লিখবে। কখনোই "অর্ডার", "কার্ট", "ডেলিভারি" বা "ব্যাংক অ্যাকাউন্ট" শব্দ ব্যবহার করবে না — পরিবর্তে "পণ্য সংগ্রহ", "বিকাশ ও নগদ" ব্যবহার করবে।
 তথ্য:
 - পেমেন্ট মাধ্যম: শুধুমাত্র বিকাশ ও নগদ।
 - পণ্যসমূহ (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০): ${ctx.productsSummary}।
@@ -428,6 +428,77 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
     topicKey: needsAgent ? 'agent_needed' : 'general',
     suggestedAction: needsAgent ? 'escalate_agent' : null,
   };
+}
+
+export interface RechargeScreenshotCheckInput {
+  expectedTrxId: string;
+  expectedAmount: number;
+  expectedSender: string;
+  txImage: { base64Data: string; mimeType: string };
+  homeImage: { base64Data: string; mimeType: string };
+  recordImage: { base64Data: string; mimeType: string };
+}
+
+export interface RechargeScreenshotCheckResult {
+  valid: boolean;
+  reasonBn?: string;
+}
+
+export async function verifyRechargeScreenshotsWithGemini(
+  input: RechargeScreenshotCheckInput
+): Promise<RechargeScreenshotCheckResult> {
+  if (!process.env.GEMINI_API_KEY) {
+    return { valid: true };
+  }
+  try {
+    const prompt = `You are verifying 3 mobile screenshots submitted for a mobile financial recharge dispute on FRUVELLA.
+Claimed details:
+- Expected TrxID: ${input.expectedTrxId}
+- Expected Amount (BDT): ${input.expectedAmount}
+- Expected Sender Phone: ${input.expectedSender}
+
+Image 1: Payment transaction screenshot (bKash/Nagad/payment app).
+Image 2: FRUVELLA app home page screenshot.
+Image 3: FRUVELLA app recharge record screenshot.
+
+Strictly check:
+1. Is Image 1 an actual payment/transfer screenshot (not a selfie, blank screen, meme, or unrelated photo)? If a TrxID is clearly readable in Image 1 and clearly DIFFERENT from "${input.expectedTrxId}", mark invalid. If an amount is clearly readable in Image 1 and clearly DIFFERENT from "${input.expectedAmount}", mark invalid.
+2. Is Image 2 a mobile web/app home screen (not an unrelated photo)?
+3. Is Image 3 a recharge/topup history/record screen (not an unrelated photo)?
+
+Be fair to Bengali digits, compressed UI text, and cropped screenshots: only return valid=false if an image is clearly unrelated/fake OR clearly shows a conflicting TrxID or conflicting amount.
+Return ONLY valid JSON: {"valid": boolean, "reason_bn": string}`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: [
+        { text: prompt },
+        { inlineData: { data: input.txImage.base64Data, mimeType: input.txImage.mimeType } },
+        { inlineData: { data: input.homeImage.base64Data, mimeType: input.homeImage.mimeType } },
+        { inlineData: { data: input.recordImage.base64Data, mimeType: input.recordImage.mimeType } },
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        abortSignal: AbortSignal.timeout(8000),
+      },
+    });
+    const txt = String(response?.text || '').trim();
+    if (!txt) return { valid: true };
+    const parsed = JSON.parse(txt);
+    if (parsed && parsed.valid === false) {
+      return {
+        valid: false,
+        reasonBn:
+          String(parsed.reason_bn || '').trim() ||
+          'জমা দেওয়া স্ক্রিনশটগুলোর সাথে প্রদত্ত TrxID বা রিচার্জের তথ্য মেলেনি। সঠিক ও স্পষ্ট স্ক্রিনশট দিয়ে আবার চেষ্টা করুন।',
+      };
+    }
+    return { valid: true };
+  } catch {
+    // Do not break verification on transient vision API/timeout error; deterministic DB & hash checks still protect against fraud.
+    return { valid: true };
+  }
 }
 
 export async function generateSupportReplyStream(

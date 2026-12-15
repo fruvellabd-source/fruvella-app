@@ -126,7 +126,6 @@ export function AdminPortal({
   const [confirmResetPasscode, setConfirmResetPasscode] = useState('');
   const [authError, setAuthError] = useState('');
   const [authSuccess, setAuthSuccess] = useState('');
-  const [showAdminCredPass, setShowAdminCredPass] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>(initialTab);
   const [overview, setOverview] = useState<any>(null);
@@ -616,8 +615,15 @@ export function AdminPortal({
           ).catch(() => {});
         }
       }
-      if (url.startsWith('/api/admin/products') && res?.product) {
-        syncProductToFirestore(res.product).catch(() => {});
+      if (url.startsWith('/api/admin/products')) {
+        if (Array.isArray(res?.products) && res.products.length > 0) {
+          syncAllProductsToFirestore(res.products, true).catch(() => {});
+        } else if (res?.product) {
+          syncProductToFirestore(res.product).catch(() => {});
+        }
+        if (res?.deleted && res?.productSlug) {
+          deleteProductFromFirestore(res.productSlug).catch(() => {});
+        }
       }
       notify(successMsg);
       await loadData();
@@ -1062,7 +1068,12 @@ export function AdminPortal({
   const members: UserProfile[] = overview?.members || [];
   const agents: UserProfile[] = overview?.agents || [];
   const subAdmins: any[] = overview?.subAdmins || [];
-  const products: Product[] = overview?.products || [];
+  const products: Product[] = [...(overview?.products || [])].sort(
+    (a: Product, b: Product) =>
+      Number(a.price) - Number(b.price) ||
+      Number(a.sort_order ?? 9999) - Number(b.sort_order ?? 9999) ||
+      Number(a.id ?? 0) - Number(b.id ?? 0)
+  );
   const orders: OrderRecord[] = overview?.orders || [];
   const topups: TopupRequest[] = overview?.topups || [];
   const withdrawals: WithdrawRequest[] = overview?.withdrawals || [];
@@ -1158,44 +1169,38 @@ export function AdminPortal({
               {/* Secure Admin Credentials Card (Only visible to authenticated admin) */}
               {authed && (
                 <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-2xl shadow-sm border border-indigo-900/50 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <p className="text-xs font-bold text-indigo-300 uppercase tracking-wider inline-flex items-center gap-1.5">
                       <ShieldCheck className="w-4 h-4 text-emerald-400" />
                       অ্যাডমিন রেজিস্ট্রেশন তথ্য (শুধুমাত্র আপনার জন্য সুরক্ষিত)
                     </p>
-                    <div className="text-sm space-y-1 font-mono-num pt-1">
-                      <p>
-                        <span className="text-slate-400">রেজিস্ট্রেশন মোবাইল নম্বর:</span>{' '}
-                        <strong className="text-amber-300">
+                    <div className="text-sm space-y-1.5 font-mono-num pt-1">
+                      <p className="flex items-center gap-2">
+                        <span className="text-slate-400 text-xs">রেজিস্ট্রেশন মোবাইল নম্বর:</span>{' '}
+                        <strong className="text-amber-300 font-semibold tracking-wide">
                           {overview?.adminPrimary?.phone || adminLoginPhone || 'নিবন্ধিত প্রধান অ্যাডমিন'}
                         </strong>
                       </p>
-                      <div className="flex items-center gap-2">
-                        <span className="text-slate-400">অ্যাডমিন পাসওয়ার্ড:</span>
-                        <strong className="text-emerald-300">
-                          {passcode
-                            ? showAdminCredPass
-                              ? passcode
-                              : '••••••••'
-                            : '•••••••• (লগইন সেশনে সুরক্ষিত)'}
-                        </strong>
-                        {passcode && (
-                          <button
-                            type="button"
-                            onClick={() => setShowAdminCredPass((v) => !v)}
-                            className="p-1 rounded-md bg-white/10 hover:bg-white/20 text-slate-200"
-                            title={showAdminCredPass ? 'লুকান' : 'দেখুন'}
-                          >
-                            {showAdminCredPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                        )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-slate-400 text-xs">ক্রেডেনশিয়াল ব্যবস্থাপনা:</span>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                          নিরাপদ ক্রিপ্টোগ্রাফিক হ্যাশে সংরক্ষিত (অপ্রকাশ্য)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setTab('settings_notices')}
+                          className="px-2.5 py-1 rounded-md bg-indigo-600/60 hover:bg-indigo-600 text-xs font-medium text-white transition-colors"
+                        >
+                          পাসওয়ার্ড পরিবর্তন
+                        </button>
                       </div>
                     </div>
                   </div>
                   <div className="text-xs text-slate-300 bg-white/5 border border-white/10 p-3 rounded-xl max-w-sm">
-                    <p className="font-bold text-amber-200">নিরাপত্তা নিশ্চয়তা:</p>
-                    <p className="mt-0.5 leading-relaxed text-[11px]">
-                      অ্যাডমিন লগইন ছাড়া এই পেজ বা ড্যাশবোর্ড খোলা অসম্ভব। কোনো সাধারণ মেম্বার বা অন্য কেউ এই তথ্য দেখতে পাবে না।
+                    <p className="font-bold text-emerald-300">নিরাপত্তা নিশ্চয়তা:</p>
+                    <p className="mt-0.5 leading-relaxed text-[11px] text-slate-300">
+                      অ্যাডমিন লগইন ছাড়া Admin Dashboard-এর ব্যক্তিগত পেজ খোলা অসম্ভব। পাসওয়ার্ড কখনো ডেটাবেসে বা কারও কাছে সরাসরি প্রকাশ করা হয় না। কোনো সাধারণ সদস্য বা বাইরের ব্যক্তি অ্যাডমিনের ব্যক্তিগত তথ্যের নাগাল পাবে না।
                     </p>
                   </div>
                 </div>
@@ -2894,12 +2899,12 @@ export function AdminPortal({
                       <div key={t.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <p className="font-bold">
-                            {t.member_name} ({t.member_code}) · {formatBdt(t.amount)}
+                            {t.member_name || 'সদস্য'} ({t.member_code || 'FRV-200001'}) · {formatBdt(t.amount)}
                           </p>
                           <p className="text-xs text-slate-500 font-mono-num">
-                            {t.channel.toUpperCase()} ({t.wallet_number}) · TrxID: {t.trx_id} · {formatDateTimeBn(t.created_at)}
+                            {(t.channel || t.method || 'bkash').toUpperCase()} ({t.wallet_number || t.target_number || 'সক্রিয় নম্বর'}) · TrxID: {t.trx_id} · {formatDateTimeBn(t.created_at)}
                           </p>
-                          {t.admin_note && (
+                          {t.status === 'rejected' && t.admin_note && (
                             <p className="text-xs text-red-700 font-semibold">কারণ: {t.admin_note}</p>
                           )}
                         </div>
@@ -2935,8 +2940,14 @@ export function AdminPortal({
                               <XCircle className="w-3.5 h-3.5" /> বাতিল
                             </button>
                           </div>
+                        ) : t.status === 'approved' ? (
+                          <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Success
+                          </span>
                         ) : (
-                          <span className="text-xs font-bold text-slate-600">{t.status}</span>
+                          <span className="px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-extrabold inline-flex items-center gap-1">
+                            <XCircle className="w-3.5 h-3.5" /> বাতিল
+                          </span>
                         )}
                       </div>
                     ))}

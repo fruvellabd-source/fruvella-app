@@ -26,17 +26,21 @@ import {
   Play,
   Users,
   MessageSquare,
+  ChevronRight,
 } from 'lucide-react';
 import { apiFetch, formatBdt, isFirebaseDirectMode, setCustomerToken } from '../api.ts';
 import { auth } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
+  subscribeMemberFromFirestore,
   syncFirebasePassword,
   syncMemberSnapshotToFirestore,
 } from '../lib/firebaseMemberSync.ts';
 import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
 import {
+  sortProductsByPrice,
   subscribeAppSettingsFromFirestore,
+  subscribePaymentChannelsFromFirestore,
   subscribeProductsFromFirestore,
 } from '../lib/firebaseCatalogSync.ts';
 import {
@@ -70,6 +74,7 @@ import {
   SubPageHeader,
   TeamAndInviteView,
   TopupFlowView,
+  WeeklyBonusView,
   WithdrawFlowView,
 } from './CustomerSubViews.tsx';
 
@@ -80,6 +85,7 @@ type SubPage =
   | 'live_chat'
   | 'invite'
   | 'my_products'
+  | 'weekly_salary'
   | 'topup'
   | 'topup_cashier'
   | 'topup_pending'
@@ -249,7 +255,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       }>('/api/config/live', {}, null);
       setSettings(cfg.settings);
       setBrandLogoUrl(cfg.settings?.custom_logo_url || '');
-      setProducts(cfg.products);
+      setProducts(sortProductsByPrice((cfg.products || []).filter((p) => p.is_active !== 0)));
       setConfigVersion((prev) => (prev !== cfg.configVersion ? cfg.configVersion : prev));
       if (lastConfigVersionRef.current !== cfg.configVersion) {
         lastConfigVersionRef.current = cfg.configVersion;
@@ -309,13 +315,41 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       if (fsSettings.custom_logo_url !== undefined) {
         setBrandLogoUrl(fsSettings.custom_logo_url || '');
       }
-    });
-    const unsubFbProducts = subscribeProductsFromFirestore((fsProducts) => {
-      const activeList = fsProducts.filter((p) => p.is_active !== 0);
-      if (activeList.length > 0) {
-        setProducts((prev) => (prev.length === 0 ? activeList : prev));
+      if (fsSettings.config_version) {
+        setConfigVersion(fsSettings.config_version);
       }
     });
+    const unsubFbChannels = subscribePaymentChannelsFromFirestore((chSettings) => {
+      setSettings((prev) => ({ ...prev, ...chSettings }));
+      loadActiveTopupNumbers(false);
+    });
+    const unsubFbProducts = subscribeProductsFromFirestore((fsProducts) => {
+      const activeList = sortProductsByPrice(fsProducts.filter((p) => p.is_active !== 0));
+      if (activeList.length > 0) {
+        setProducts(activeList);
+        setOrderModalProduct((prev) =>
+          prev ? activeList.find((x) => x.slug === prev.slug || x.id === prev.id) || prev : null
+        );
+      }
+    });
+    const activeFbUid = auth.currentUser?.uid || '';
+    const unsubFbMember = activeFbUid
+      ? subscribeMemberFromFirestore(activeFbUid, (fbMember) => {
+          setUser((prev) => ({
+            ...prev,
+            name: fbMember.name || prev.name,
+            status: fbMember.status,
+            suspension_reason: fbMember.suspension_reason ?? prev.suspension_reason,
+            wallet_balance: fbMember.wallet_balance,
+            topup_wallet_balance: fbMember.topup_wallet_balance,
+            pending_amount: fbMember.pending_amount,
+            received_amount: fbMember.received_amount,
+            referral_bonus_total: fbMember.referral_bonus_total,
+            product_bonus_total: fbMember.product_bonus_total,
+            login_bonus_awarded: fbMember.login_bonus_awarded ? 1 : 0,
+          }));
+        })
+      : () => {};
     loadLiveConfig();
     loadMe();
     const refreshAll = () => {
@@ -333,12 +367,14 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
     return () => {
       unsubMaint();
       unsubFbSettings();
+      unsubFbChannels();
       unsubFbProducts();
+      unsubFbMember();
       clearInterval(poll);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadLiveConfig, loadMe]);
+  }, [loadLiveConfig, loadMe, loadActiveTopupNumbers]);
 
   useEffect(() => {
     if (subPage === 'topup' || subPage === 'topup_cashier') {
@@ -464,6 +500,13 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   async function handleWithdrawSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
+    if (orders.length === 0) {
+      showToast(
+        'err',
+        'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ'
+      );
+      return;
+    }
     setBusy(true);
     try {
       const res = await apiFetch<{ message: string }>('/api/withdrawals', {
@@ -545,8 +588,8 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   const feePercent = Number(settings.withdraw_fee_percent || 9);
   const withdrawTimeLabel = settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা';
   const minWithdraw = Number(settings.min_withdraw || 200);
-  const siteBaseUrl = (settings.site_base_url || 'https://fruvella.xyz').replace(/\/+$/, '');
-  const inviteLink = `${siteBaseUrl}/?ref=${user.referral_code}`;
+  const siteBaseUrl = 'https://fruvella.xyz';
+  const inviteLink = `https://fruvella.xyz/?ref=${user.referral_code}`;
 
   const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);
   const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 7);
@@ -776,6 +819,20 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
           />
         )}
 
+        {subPage === 'weekly_salary' && (
+          <WeeklyBonusView
+            weeklySalary={weeklySalary}
+            referrals={referrals}
+            weeklySalaryEnabled={weeklySalaryEnabled}
+            onClaim={handleClaimWeeklySalary}
+            busy={busy}
+            inviteLink={inviteLink}
+            copiedText={copiedText}
+            onCopy={copyValue}
+            onBack={() => setSubPage(null)}
+          />
+        )}
+
         {subPage === 'my_products' && (
           <MyProductsView
             orders={orders}
@@ -864,6 +921,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
             withdrawals={withdrawals}
             busy={busy}
             withdrawEnabled={withdrawEnabled}
+            ordersCount={orders.length}
             onCopy={copyValue}
             onSubmitWithdraw={handleWithdrawSubmit}
             onGoToLinkPayment={() => setSubPage('link_payment')}
@@ -970,7 +1028,20 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                 </div>
 
                 {/* Dark Charcoal 4-Icon Quick Action Bar (#0A0A0C matching screenshot 09-04-41) */}
-                <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-3 shadow-sm">
+                <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-5 gap-1 sm:gap-2 shadow-sm">
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('weekly_salary')}
+                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-gradient-to-br from-amber-500 to-[#C8102E] flex items-center justify-center shadow">
+                      <Gift className="w-5 h-5 text-white" />
+                    </div>
+                    <span className="text-[11px] sm:text-xs font-bold text-center leading-tight truncate max-w-full px-0.5 text-amber-300">
+                      সাপ্তাহিক বোনাস
+                    </span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => setTelegramModalOpen(true)}
@@ -1029,13 +1100,43 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                   </button>
                 </div>
 
+                {/* Dedicated Weekly Bonus Card on Member App First Page */}
+                <div
+                  onClick={() => setSubPage('weekly_salary')}
+                  className="cursor-pointer rounded-2xl bg-gradient-to-r from-[#800A1D] via-[#C8102E] to-[#990D23] text-white p-4 shadow-md hover:shadow-lg transition-all border border-rose-900/40 relative overflow-hidden group"
+                >
+                  <div className="absolute top-0 right-0 -mr-4 -mt-4 w-28 h-28 rounded-full bg-white/10 blur-xl pointer-events-none group-hover:scale-125 transition-transform" />
+                  <div className="flex items-center justify-between gap-3 relative z-10">
+                    <div className="space-y-1">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/40 text-[11px] font-bold text-amber-300">
+                        <Gift className="w-3.5 h-3.5 text-amber-300" />
+                        <span>সাপ্তাহিক বোনাস (শুধু বুধবার)</span>
+                      </div>
+                      <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
+                        ফিক্সড বোনাস: ৫ জনে ৪০০ | ১০ জনে ৯০০ | ১০০ জনে ১৫,০০০ ৳
+                      </h3>
+                      <p className="text-[11px] text-rose-100/90 flex items-center gap-1">
+                        <span>সম্পূর্ণ নিয়ম, শর্তাবলী ও মেম্বারদের হিসাব দেখতে ক্লিক করুন</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </p>
+                    </div>
+                    <div className="shrink-0 w-10 h-10 rounded-2xl bg-white/20 backdrop-blur flex items-center justify-center text-amber-300 group-hover:bg-white/30 transition-colors">
+                      <ChevronRight className="w-5 h-5" />
+                    </div>
+                  </div>
+                </div>
+
                 {/* Weekly Salary & Rules Card (Exact layout matching 09-04-41) */}
                 <div className="rounded-2xl overflow-hidden shadow-sm">
                   {/* Split Header Tabs */}
                   <div className="flex items-stretch">
-                    <div className="w-[42%] bg-[#C8102E] text-white py-2.5 px-4 font-bold text-sm sm:text-base underline underline-offset-4 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setSubPage('weekly_salary')}
+                      className="w-[42%] bg-[#C8102E] text-white py-2.5 px-4 font-bold text-sm sm:text-base underline underline-offset-4 text-center cursor-pointer"
+                    >
                       Weekly Salary
-                    </div>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setRulesModalOpen(true)}
@@ -1546,18 +1647,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
           </main>
         )}
 
-        {onOpenAdminPortal && (
-          <div className="px-4 pt-1 pb-2 flex justify-end">
-            <button
-              type="button"
-              onClick={onOpenAdminPortal}
-              className="text-[11px] font-medium text-slate-400 hover:text-[#C8102E] px-2 py-1 rounded transition-colors"
-              title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
-            >
-              Admin App
-            </button>
-          </div>
-        )}
+
 
         {/* Fixed 5-Tab Bottom Navigation Bar constrained to Member App width */}
         <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-5 h-16">

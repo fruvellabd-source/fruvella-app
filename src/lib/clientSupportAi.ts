@@ -43,7 +43,7 @@ export interface ClientSupportAiResult {
 }
 
 const CONFIDENTIAL_PATTERN =
-  /(secret|গোপন\s*কোড|রিকভারি|recovery|trxid|ট্রানজ্যাকশন|অন্য কারো|অন্যের|number দাও|নাম্বার দাও|মার্চেন্ট নম্বর|অ্যাডমিন পাসওয়ার্ড|এডমিন পাসওয়ার্ড|admin\s*password|রিফান্ড কর|টাকা দিয়ে দাও|ব্যালেন্স বাড়াও)/i;
+  /(secret|গোপন\s*কোড|রিকভারি|recovery|অন্য\s*(?:কারো|সদস্য|মেম্বার|ইউজার)|অন্যের\s*(?:নাম্বার|নম্বর|তথ্য|অ্যাকাউন্ট|ব্যালেন্স|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড)|other\s*(?:member|user)|someone\s*else|মার্চেন্ট\s*নম্বর|(?:অ্যাডমিন|এডমিন|admin)\s*(?:এর\s*)?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|পরিচয়|identity|তথ্য|info|details)|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
@@ -72,8 +72,12 @@ const WITHDRAW_QUESTION_PATTERN =
 const ORDER_CYCLE_PATTERN =
   /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
 
+const PROBLEM_PROOF_PATTERN =
+  /(সমস্যা|problem|prob|somossa|somosha|টাকা\s*(?:আস|পাই|যোগ|কাট|কম)|ব্যালেন্স|balance|বোনাস|bonus|কমিশন|commission|পেন্ডিং|pending|ভুল|হয়\s*নাই|hoy\s*nai|paini|aseni|পাই\s*নি|অ্যাকাউন্ট|account|acount|লগইন|login|trx)/i;
+
 export function sanitizeSecretContent(text: string): string {
   return String(text || '')
+    .replace(/fruvella\.bd@gmail\.com/gi, '[সুরক্ষিত]')
     .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|pin)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,24})/gi, '$1: [সুরক্ষিত]')
     .replace(/(?<![A-Za-z]-)\b\d{6}\b/g, '[******]');
 }
@@ -94,11 +98,10 @@ export async function generateClientSupportReply(
   if (CONFIDENTIAL_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'নিরাপত্তার কারণে কোনো অ্যাডমিন গোপন কোড, রিকভারি কোড, অন্যের অ্যাকাউন্ট তথ্য বা TrxID যাচাই AI দিতে পারে না। সরাসরি সহায়তার জন্য নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।',
-      canAnswer: false,
-      needsAgent: true,
+        'নিরাপত্তা ও গোপনীয়তার কারণে অ্যাডমিনের ব্যক্তিগত কোনো তথ্য (নাম্বার, ইমেইল, পাসওয়ার্ড, কোড) কিংবা অন্য কোনো সদস্যের ব্যক্তিগত তথ্য দেওয়া সম্পূর্ণ নিষিদ্ধ। নিজের অ্যাকাউন্টের সমস্যা সমাধানে আপনার নিজস্ব অ্যাকাউন্ট নাম্বার ও সঠিক প্রমাণ দিন।',
+      canAnswer: true,
+      needsAgent: false,
       topicKey: 'confidential',
-      suggestedAction: 'escalate_agent',
     };
   }
 
@@ -374,12 +377,71 @@ export async function generateClientSupportReply(
     };
   }
 
-  // 9. Default polite Bengali answer
-  const memberContext = ctx.isGuest
-    ? ''
-    : ` আপনার বর্তমান ব্যালেন্স ৳${ctx.walletBalance}।`;
+  // 9. Problem verification / proof gate (one question at a time)
+  const phoneInMsg = extractPhoneDigits(rawMsg);
+  const wasWaitingForProblemPhone =
+    lastAiMsg.includes('আপনার নিজের ১১ সংখ্যার অ্যাকাউন্ট নাম্বারটি লিখুন') ||
+    lastAiMsg.includes('নিজের অ্যাকাউন্ট নাম্বার ও সমস্যার');
+  const wasWaitingForProblemProof =
+    lastAiMsg.includes('সমস্যার সঠিক প্রমাণ') ||
+    lastAiMsg.includes('স্ক্রিনশট বা বিস্তারিত প্রমাণ পাঠান');
+
+  if (!ctx.isGuest && ctx.verifiedMemberPhone && phoneInMsg && phoneInMsg !== ctx.verifiedMemberPhone) {
+    return {
+      replyBn:
+        'প্রদত্ত মোবাইল নাম্বারটি আপনার নিজের অ্যাকাউন্টের সাথে মিলছে না। যাচাইয়ের জন্য অনুগ্রহ করে আপনার নিজের নিবন্ধিত ১১ সংখ্যার অ্যাকাউন্ট নাম্বারটি দিন।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'problem_phone_mismatch',
+    };
+  }
+
+  if (PROBLEM_PROOF_PATTERN.test(rawMsg) || wasWaitingForProblemPhone || wasWaitingForProblemProof) {
+    const recentMemberCorpus = ctx.conversationHistory
+      .filter((m) => m.sender_type === 'member')
+      .slice(-4)
+      .map((m) => m.content)
+      .join(' ');
+    const matchedOwnPhone =
+      (!ctx.isGuest &&
+        ctx.verifiedMemberPhone &&
+        (phoneInMsg === ctx.verifiedMemberPhone || extractPhoneDigits(recentMemberCorpus) === ctx.verifiedMemberPhone)) ||
+      Boolean(ctx.isGuest && phoneInMsg);
+
+    if (!matchedOwnPhone) {
+      return {
+        replyBn:
+          'আপনার সমস্যাটি যাচাই ও সমাধানের জন্য প্রথমে আপনার নিজের ১১ সংখ্যার অ্যাকাউন্ট নাম্বারটি লিখুন।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'problem_ask_phone',
+      };
+    }
+
+    const hasImageAttachedInMsg = rawMsg.includes('[ছবি') || rawMsg.includes('[ভিডিও') || rawMsg.includes('http');
+    const hasTrxOrDetails = /\b[A-Za-z0-9]{6,}\b/.test(rawMsg.replace(/01[3-9]\d{8}/g, '')) && rawMsg.length > 15;
+    if (!hasImageAttachedInMsg && !hasTrxOrDetails) {
+      return {
+        replyBn:
+          'আপনার অ্যাকাউন্ট নাম্বার পাওয়া গেছে। এখন সমস্যার সঠিক প্রমাণ হিসেবে স্ক্রিনশট অথবা লেনদেনের বিস্তারিত তথ্য (TrxID/তারিখ/পরিমাণ) পাঠান। প্রমাণ ছাড়া সমাধান দেওয়া সম্ভব নয়।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'problem_ask_proof',
+      };
+    }
+
+    return {
+      replyBn: `ধন্যবাদ, আপনার অ্যাকাউন্ট নাম্বার ও প্রমাণ গ্রহণ করা হয়েছে। আপনার বর্তমান ব্যালেন্স ৳${ctx.walletBalance} (পেন্ডিং: ৳${ctx.pendingAmount}, প্রাপ্ত: ৳${ctx.receivedAmount})। আপনার তথ্য যাচাই করে পরবর্তী পদক্ষেপ নেওয়া হচ্ছে।`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'problem_proof_received',
+    };
+  }
+
+  // 10. Default polite one-question clarification (handles messy/unclear Bangla or Banglish)
   return {
-    replyBn: `FRUVELLA গ্রাহক সেবায় স্বাগতম!${memberContext} আপনার যেকোনো প্রশ্ন, বিকাশ/নগদ পেমেন্ট অথবা সহায়তার জন্য বিস্তারিত লিখুন অথবা সরাসরি কথা বলতে "এজেন্টের সাথে কথা বলুন" চাপুন।`,
+    replyBn:
+      'FRUVELLA গ্রাহক সেবায় স্বাগতম! আপনার কী সমস্যা হচ্ছে (যেমন—রিচার্জ, উইথড্র, বোনাস বা অ্যাকাউন্ট) তা ছোট করে লিখে জানান, সাথে আপনার অ্যাকাউন্ট নাম্বার দিন।',
     canAnswer: true,
     needsAgent: false,
     topicKey: 'general',

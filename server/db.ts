@@ -367,6 +367,36 @@ export function initDatabase() {
       revoked_at TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS support_media_hashes (
+      media_url TEXT PRIMARY KEY,
+      sha256 TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS used_screenshot_hashes (
+      sha256 TEXT PRIMARY KEY,
+      ticket_id INTEGER,
+      trx_id TEXT,
+      user_id INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS support_recharge_sessions (
+      ticket_id INTEGER PRIMARY KEY,
+      user_id INTEGER,
+      stage TEXT NOT NULL DEFAULT 'idle',
+      account_phone TEXT,
+      sender_number TEXT,
+      trx_id TEXT,
+      tx_screenshot_url TEXT,
+      tx_screenshot_hash TEXT,
+      home_screenshot_url TEXT,
+      home_screenshot_hash TEXT,
+      record_screenshot_url TEXT,
+      record_screenshot_hash TEXT,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   ensureMigrations();
@@ -401,6 +431,9 @@ function ensureMigrations() {
   ensureColumn('otps', 'revoked_at', 'TEXT');
 
   ensureColumn('payment_accounts', 'approval_status', "TEXT NOT NULL DEFAULT 'approved'");
+
+  ensureColumn('topup_requests', 'sender_number', 'TEXT');
+  ensureColumn('topup_requests', 'verified_by', 'TEXT');
 
   ensureColumn('support_tickets', 'guest_session_id', 'TEXT');
   ensureColumn('support_tickets', 'guest_phone', 'TEXT');

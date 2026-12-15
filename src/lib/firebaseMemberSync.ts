@@ -11,6 +11,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -217,6 +218,54 @@ export async function fetchMemberFromFirestore(uid: string): Promise<FirestoreMe
   } catch (err: any) {
     console.warn(`Firestore member fetch skipped (${path}):`, err?.message || err);
     return null;
+  }
+}
+
+export function subscribeMemberFromFirestore(
+  uid: string,
+  onUpdate: (member: FirestoreMemberSnapshot) => void
+): () => void {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return () => {};
+  try {
+    return onSnapshot(
+      doc(db, 'members', uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as Record<string, any>;
+        let createdAtIso: string | undefined;
+        if (data.createdAt && typeof data.createdAt.toDate === 'function') {
+          createdAtIso = data.createdAt.toDate().toISOString();
+        }
+        onUpdate({
+          uid: String(data.uid || uid),
+          member_code: String(data.member_code || ''),
+          name: String(data.name || ''),
+          phone: String(data.phone || ''),
+          role: 'member',
+          status: data.status === 'suspended' ? 'suspended' : 'active',
+          suspension_reason: data.suspension_reason ? String(data.suspension_reason) : undefined,
+          referral_code: String(data.referral_code || ''),
+          referred_by_code: data.referred_by_code ? String(data.referred_by_code) : undefined,
+          referred_by_admin: Boolean(data.referred_by_admin),
+          wallet_balance: Number(data.wallet_balance || 0),
+          topup_wallet_balance: Number(data.topup_wallet_balance || 0),
+          pending_amount: Number(data.pending_amount || 0),
+          received_amount: Number(data.received_amount || 0),
+          referral_bonus_total: Number(data.referral_bonus_total || 0),
+          product_bonus_total: Number(data.product_bonus_total || 0),
+          login_bonus_awarded: Boolean(data.login_bonus_awarded),
+          is_migrated: Boolean(data.is_migrated),
+          legacy_member_id: data.legacy_member_id ? String(data.legacy_member_id) : undefined,
+          migration_verified: Boolean(data.migration_verified),
+          created_at: createdAtIso,
+        });
+      },
+      () => {
+        // Non-blocking fallback
+      }
+    );
+  } catch {
+    return () => {};
   }
 }
 

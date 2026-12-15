@@ -243,6 +243,7 @@
       "type": "object",
       "properties": {
         "app_announcement": { "type": "string", "maxLength": 500 },
+        "admin_referral_code": { "type": "string", "maxLength": 64 },
         "custom_logo_url": { "type": "string", "maxLength": 1600000 },
         "site_base_url": { "type": "string", "maxLength": 200 },
         "login_bonus_enabled": { "type": "boolean" },
@@ -253,6 +254,10 @@
         "referral_tier_b_percent": { "type": "number" },
         "referral_tier_c_percent": { "type": "number" },
         "referral_tier_d_percent": { "type": "number" },
+        "referral_min_product_price": { "type": "number" },
+        "referral_require_referrer_product": { "type": "boolean" },
+        "referral_referrer_min_product_price": { "type": "number" },
+        "referral_bonus_basis": { "type": "string", "enum": ["daily_return", "total_return", "product_price"] },
         "withdraw_fee_percent": { "type": "number" },
         "withdraw_time_label": { "type": "string", "maxLength": 80 },
         "min_withdraw": { "type": "number" },
@@ -332,16 +337,38 @@
         "member_code": { "type": "string", "minLength": 3, "maxLength": 32 },
         "amount": { "type": "number" },
         "method": { "type": "string", "enum": ["bkash", "nagad"] },
+        "channel": { "type": "string", "enum": ["bkash", "nagad"] },
         "receiver_number": { "type": "string" },
+        "wallet_number": { "type": "string" },
+        "target_number": { "type": "string" },
         "sender_number": { "type": "string" },
         "trx_id": { "type": "string" },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "verified_by": { "type": "string", "enum": ["ADMIN", "AI"] },
         "admin_note": { "type": "string" },
+        "tx_screenshot_hash": { "type": "string" },
+        "home_screenshot_hash": { "type": "string" },
+        "record_screenshot_hash": { "type": "string" },
+        "verified_at": { "type": "string" },
         "processed_at": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["request_number", "uid", "member_code", "amount", "method", "status", "createdAt"]
+    },
+    "UsedRechargeProof": {
+      "title": "UsedRechargeProof",
+      "description": "Immutable write-once sentinel locking every credited TrxID and screenshot SHA-256 hash against reuse.",
+      "type": "object",
+      "properties": {
+        "proofType": { "type": "string", "enum": ["trx", "screenshot"] },
+        "trx_id": { "type": "string", "maxLength": 80 },
+        "image_hash": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "topup_request_number": { "type": "string", "maxLength": 48 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["proofType", "uid", "createdAt"]
     },
     "OtpDocument": {
       "title": "OtpDocument",
@@ -381,6 +408,7 @@
         "unread_for_member": { "type": "number" },
         "agent_replied": { "type": "boolean" },
         "assigned_agent_id": { "type": "string" },
+        "recharge_flow": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -396,6 +424,7 @@
         "fileName": { "type": "string" },
         "fileSize": { "type": "number" },
         "chunkCount": { "type": "number" },
+        "imageHash": { "type": "string", "maxLength": 128 },
         "directDataUrl": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -474,7 +503,11 @@
     },
     "/topup_requests/{reqNum}": {
       "schema": { "$ref": "#/entities/TopupRequest" },
-      "description": "Top-up requests with unique TrxID and admin verification."
+      "description": "Top-up requests with unique TrxID and admin or AI screenshot verification."
+    },
+    "/used_recharge_proofs/{proofId}": {
+      "schema": { "$ref": "#/entities/UsedRechargeProof" },
+      "description": "Write-once proof registry preventing reuse of any credited TrxID or screenshot hash."
     },
     "/payment_accounts/{docId}": {
       "description": "Member bKash and Nagad payment accounts."

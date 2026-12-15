@@ -11,8 +11,68 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase.ts';
 import { resolveApiUrl } from '../api.ts';
+import { sha256Hex } from './scryptVerifier.ts';
 
 const blobUrlCache = new Map<string, string>();
+const mediaHashCache = new Map<string, string>();
+
+export async function getMediaHashFromUrl(rawUrl?: string | null): Promise<string> {
+  if (!rawUrl) return '';
+  const trimmed = rawUrl.trim();
+  const cached = mediaHashCache.get(trimmed);
+  if (cached) return cached;
+  if (!trimmed.startsWith('fbmedia://')) return '';
+  const mediaId = trimmed.replace('fbmedia://', '').trim();
+  try {
+    const snap = await getDoc(doc(db, 'support_media', mediaId));
+    if (!snap.exists()) return '';
+    const d = snap.data();
+    const hash = String(d.imageHash || (d.dataUrl ? await sha256Hex(d.dataUrl) : '') || '');
+    if (hash) mediaHashCache.set(trimmed, hash);
+    return hash;
+  } catch {
+    return '';
+  }
+}
+
+export async function uploadMediaDataUrlToFirestore(
+  dataUrl: string,
+  fileName = 'image.jpg',
+  mimeType = 'image/jpeg'
+): Promise<{ mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string; imageHash?: string }> {
+  const isVideo = mimeType.startsWith('video/');
+  const mediaType: 'image' | 'video' = isVideo ? 'video' : 'image';
+  const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const cleanName = String(fileName || mediaType).slice(0, 80);
+
+  if (!isVideo) {
+    const imageHash = await sha256Hex(dataUrl);
+    const mediaRef = doc(db, 'support_media', mediaId);
+    await setDoc(mediaRef, {
+      mediaId,
+      mediaType: 'image',
+      mimeType,
+      fileName: cleanName,
+      dataUrl,
+      imageHash,
+      createdAt: serverTimestamp(),
+    });
+    const protocolUrl = `fbmedia://${mediaId}`;
+    blobUrlCache.set(protocolUrl, dataUrl);
+    mediaHashCache.set(protocolUrl, imageHash);
+    return {
+      mediaUrl: protocolUrl,
+      mediaType: 'image',
+      mediaName: cleanName,
+      imageHash,
+    };
+  }
+
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  const file = new File([blob], cleanName, { type: mimeType });
+  return uploadMediaToFirestore(file);
+}
 
 export async function compressImageToDataUrl(
   file: File,
@@ -59,7 +119,7 @@ export async function compressImageToDataUrl(
 export async function uploadMediaToFirestore(
   file: File,
   onProgress?: (percent: number) => void
-): Promise<{ mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string }> {
+): Promise<{ mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string; imageHash?: string }> {
   const isVideo = file.type.startsWith('video/');
   const mediaType: 'image' | 'video' = isVideo ? 'video' : 'image';
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -68,6 +128,7 @@ export async function uploadMediaToFirestore(
   if (!isVideo) {
     onProgress?.(25);
     const { dataUrl, mimeType } = await compressImageToDataUrl(file);
+    const imageHash = await sha256Hex(dataUrl);
     onProgress?.(60);
 
     const mediaRef = doc(db, 'support_media', mediaId);
@@ -77,16 +138,19 @@ export async function uploadMediaToFirestore(
       mimeType,
       fileName: cleanName,
       dataUrl,
+      imageHash,
       createdAt: serverTimestamp(),
     });
     onProgress?.(100);
 
     const protocolUrl = `fbmedia://${mediaId}`;
     blobUrlCache.set(protocolUrl, dataUrl);
+    mediaHashCache.set(protocolUrl, imageHash);
     return {
       mediaUrl: protocolUrl,
       mediaType: 'image',
       mediaName: cleanName,
+      imageHash,
     };
   }
 

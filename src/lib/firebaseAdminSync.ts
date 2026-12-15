@@ -400,33 +400,57 @@ export async function deleteProductFromFirestore(slug: string): Promise<void> {
 
 let lastSyncedProductsFingerprint = '';
 
-export async function syncAllProductsToFirestore(products: Product[]): Promise<void> {
+export async function syncAllProductsToFirestore(
+  products: Product[],
+  force = false
+): Promise<void> {
   await authPersistenceReady;
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminSessionEmail(user.email) || !Array.isArray(products) || products.length === 0) {
     return;
   }
+
+  const activeSorted = [...products]
+    .filter((p) => p.is_active !== 0 && (p.is_active as any) !== false)
+    .sort(
+      (a, b) =>
+        Number(a.price) - Number(b.price) ||
+        Number(a.sort_order ?? 9999) - Number(b.sort_order ?? 9999) ||
+        Number(a.id ?? 0) - Number(b.id ?? 0)
+    )
+    .map((p, idx) => ({ ...p, sort_order: idx + 1 }));
+
+  const inactiveSorted = [...products]
+    .filter((p) => p.is_active === 0 || (p.is_active as any) === false)
+    .map((p) => ({ ...p, sort_order: 9999 }));
+
+  const normalizedProducts = [...activeSorted, ...inactiveSorted];
+
   const fp = JSON.stringify(
-    products.map((p) => [
+    normalizedProducts.map((p) => [
       p.slug,
       p.name_bn,
       p.price,
       p.daily_return,
       p.total_return,
       p.cycle_days,
+      p.max_per_user,
+      p.invite_bonus,
+      p.upload_bonus,
       p.stock_qty,
       p.is_active,
+      p.sort_order,
       p.image_key,
       p.custom_image_url || '',
       p.logo_badge || '',
     ])
   );
-  if (lastSyncedProductsFingerprint === fp) return;
+  if (!force && lastSyncedProductsFingerprint === fp) return;
 
   try {
     const batch = writeBatch(db);
     let count = 0;
-    for (const p of products) {
+    for (const p of normalizedProducts) {
       const payload = sanitizeProductDocPayload(p, user.uid);
       if (!payload) continue;
       batch.set(doc(db, 'products', payload.slug), payload);
@@ -469,6 +493,11 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     }
   }
 
+  const rawBasis = String(settings.referral_bonus_basis || 'daily_return');
+  const referralBasis = ['daily_return', 'total_return', 'product_price'].includes(rawBasis)
+    ? rawBasis
+    : 'daily_return';
+
   const customLogo = String(settings.custom_logo_url || '').trim();
   const payload: Record<string, any> = {
     app_announcement: String(settings.app_announcement || '').slice(0, 500),
@@ -481,6 +510,10 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     referral_tier_b_percent: toNum(settings.referral_tier_b_percent, 15, 0, 100),
     referral_tier_c_percent: toNum(settings.referral_tier_c_percent, 7, 0, 100),
     referral_tier_d_percent: toNum(settings.referral_tier_d_percent, 4, 0, 100),
+    referral_min_product_price: toNum(settings.referral_min_product_price, 0, 0, 10000000),
+    referral_require_referrer_product: settings.referral_require_referrer_product === 'true',
+    referral_referrer_min_product_price: toNum(settings.referral_referrer_min_product_price, 0, 0, 10000000),
+    referral_bonus_basis: referralBasis,
     withdraw_fee_percent: toNum(settings.withdraw_fee_percent, 9, 0, 100),
     withdraw_time_label: String(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা').slice(0, 80),
     min_withdraw: toNum(settings.min_withdraw, 200, 0, 1000000),
@@ -507,6 +540,9 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     updatedAt: serverTimestamp(),
   };
 
+  if (settings.admin_referral_code && String(settings.admin_referral_code).trim()) {
+    payload.admin_referral_code = String(settings.admin_referral_code).trim().slice(0, 64);
+  }
   if (customLogo.length <= 700000) {
     payload.custom_logo_url = customLogo;
   }

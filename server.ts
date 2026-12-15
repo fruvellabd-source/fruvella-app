@@ -42,7 +42,16 @@ import {
   verifySessionToken,
   type AuthenticatedRequest,
 } from './server/auth.ts';
-import { generateSupportReply, generateSupportReplyStream, sanitizeSecretContent } from './server/ai.ts';
+import {
+  generateSupportReply,
+  generateSupportReplyStream,
+  sanitizeSecretContent,
+  verifyRechargeScreenshotsWithGemini,
+} from './server/ai.ts';
+import {
+  advanceRechargeFlow,
+  type RechargeFlowState,
+} from './src/lib/rechargeFlowShared.ts';
 
 initDatabase();
 
@@ -335,10 +344,21 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'FRUVELLA', timestamp: new Date().toISOString() });
 });
 
+function recomputeProductSortOrders() {
+  const active = db
+    .prepare(`SELECT id FROM products WHERE is_active = 1 ORDER BY price ASC, id ASC`)
+    .all() as Array<{ id: number }>;
+  const upd = db.prepare(`UPDATE products SET sort_order = ? WHERE id = ?`);
+  active.forEach((row, idx) => {
+    upd.run(idx + 1, row.id);
+  });
+  db.prepare(`UPDATE products SET sort_order = 9999 WHERE is_active != 1`).run();
+}
+
 app.get('/api/config/live', (_req, res) => {
   const settings = sanitizePublicSettings(getAllSettings());
   const products = db
-    .prepare(`SELECT * FROM products WHERE is_active = 1 ORDER BY sort_order ASC, id ASC`)
+    .prepare(`SELECT * FROM products WHERE is_active = 1 ORDER BY price ASC, sort_order ASC, id ASC`)
     .all();
   const globalNotices = db
     .prepare(`SELECT * FROM notifications WHERE user_id IS NULL ORDER BY id DESC LIMIT 10`)
@@ -1533,21 +1553,31 @@ app.get('/api/me', requireAuth, (req: AuthenticatedRequest, res) => {
 });
 
 const WEEKLY_SALARY_TIERS: Record<number, number> = {
-  3: 280,
-  5: 500,
-  10: 1000,
-  16: 1500,
-  25: 2500,
+  5: 400,
+  10: 900,
+  20: 1900,
+  45: 5500,
+  100: 15000,
 };
 
 app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
   if (getSetting('weekly_salary_enabled', 'true') !== 'true') {
-    return res.status(403).json({ error: 'বর্তমানে সাপ্তাহিক আমন্ত্রণ বেতন কার্যক্রম সাময়িকভাবে বন্ধ রয়েছে।' });
+    return res.status(403).json({ error: 'বর্তমানে সাপ্তাহিক আমন্ত্রণ বোনাস কার্যক্রম সাময়িকভাবে বন্ধ রয়েছে।' });
   }
+
+  // Wednesday check in Bangladesh Time (Asia/Dhaka)
+  const bdWeekday = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Dhaka',
+    weekday: 'short',
+  }).format(new Date());
+  if (bdWeekday !== 'Wed') {
+    return res.status(400).json({ error: 'নতুন নিয়ম অনুযায়ী সাপ্তাহিক বোনাস শুধুমাত্র প্রতি বুধবার সংগ্রহ করা যায়।' });
+  }
+
   const tierCount = Number(req.body?.tierCount);
   const rewardAmount = WEEKLY_SALARY_TIERS[tierCount];
   if (!rewardAmount) {
-    return res.status(400).json({ error: 'অবৈধ সাপ্তাহিক বেতন ধাপ।' });
+    return res.status(400).json({ error: 'অবৈধ সাপ্তাহিক বোনাস ধাপ।' });
   }
 
   const nowDate = new Date();
@@ -1851,7 +1881,7 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   if (getSetting('topup_enabled', 'true') !== 'true') {
     return res.status(403).json({ error: 'বর্তমানে টপ-আপ সেবা সাময়িকভাবে বন্ধ রয়েছে।' });
   }
-  const { amount, channel, trxId, submittedWalletNumber } = req.body || {};
+  const { amount, channel, trxId, submittedWalletNumber, senderNumber } = req.body || {};
   const numericAmount = Number(amount);
   const minTopup = Number(getSetting('min_topup', '200'));
   if (!numericAmount || numericAmount < minTopup) {
@@ -1864,6 +1894,7 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   if (cleanTrx.length < 4) {
     return res.status(400).json({ error: 'সঠিক ট্রানজ্যাকশন আইডি (TrxID) দিন।' });
   }
+  const cleanSender = senderNumber ? normalizeBdPhone(String(senderNumber)) || String(senderNumber).trim() : null;
 
   // Prevent Duplicate / Reused TrxID across pending & approved requests
   const duplicateTrx = db
@@ -1909,10 +1940,10 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
 
   const info = db
     .prepare(
-      `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, trx_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
+      `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, sender_number, trx_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
     )
-    .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanTrx, now);
+    .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, now);
 
   bumpConfigVersion();
   res.json({
@@ -1964,8 +1995,17 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
   const minWithdraw = Number(getSetting('min_withdraw', '200'));
   const feePercent = Number(getSetting('withdraw_fee_percent', '9'));
 
-  if (!numericAmount || numericAmount < minWithdraw) {
-    return res.status(400).json({ error: `সর্বনিম্ন প্রত্যাহার পরিমাণ ৳${minWithdraw}।` });
+  if (!numericAmount || numericAmount < minWithdraw || numericAmount > 50000) {
+    return res.status(400).json({ error: `উত্তোলন সীমা ${minWithdraw} - 50000 টাকা হতে হবে।` });
+  }
+
+  const userOrderCount = (
+    db.prepare(`SELECT COUNT(*) as cnt FROM orders WHERE user_id = ?`).get(req.authUser!.id) as { cnt: number }
+  )?.cnt || 0;
+  if (userOrderCount === 0) {
+    return res.status(400).json({
+      error: 'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ',
+    });
   }
 
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
@@ -2526,6 +2566,12 @@ app.post('/api/support/media', (req, res) => {
   const fullPath = path.join(SUPPORT_MEDIA_DIR, randomName);
   fs.writeFileSync(fullPath, buffer);
 
+  const mediaUrl = `/api/support/media/${randomName}`;
+  const fileSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  db.prepare(
+    `INSERT OR REPLACE INTO support_media_hashes (media_url, sha256, created_at) VALUES (?, ?, ?)`
+  ).run(mediaUrl, fileSha256, new Date().toISOString());
+
   const safeDisplayName = String(fileName || randomName)
     .replace(/[^\w.\-\u0980-\u09FF ]/g, '')
     .trim()
@@ -2533,11 +2579,359 @@ app.post('/api/support/media', (req, res) => {
 
   return res.json({
     ok: true,
-    mediaUrl: `/api/support/media/${randomName}`,
+    mediaUrl,
     mediaType: spec.type,
     mediaName: safeDisplayName || randomName,
   });
 });
+
+function resolveSupportMediaFileAndHash(mediaUrl?: string | null): {
+  sha256: string | null;
+  readBase64AndMime: () => { base64Data: string; mimeType: string } | null;
+} {
+  const cleanUrl = String(mediaUrl || '').trim();
+  const m = cleanUrl.match(/^\/api\/support\/media\/([a-f0-9]{24}\.(jpg|jpeg|png|webp|gif|mp4|webm|mov))$/);
+  if (!m) {
+    return { sha256: null, readBase64AndMime: () => null };
+  }
+  const filename = m[1];
+  const ext = m[2].toLowerCase();
+  const fullPath = path.resolve(SUPPORT_MEDIA_DIR, filename);
+  if (!fullPath.startsWith(SUPPORT_MEDIA_DIR + path.sep) || !fs.existsSync(fullPath)) {
+    return { sha256: null, readBase64AndMime: () => null };
+  }
+  const existing = db
+    .prepare(`SELECT sha256 FROM support_media_hashes WHERE media_url = ?`)
+    .get(cleanUrl) as any;
+  let sha256: string | null = existing?.sha256 || null;
+  if (!sha256) {
+    try {
+      const buf = fs.readFileSync(fullPath);
+      sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      db.prepare(
+        `INSERT OR REPLACE INTO support_media_hashes (media_url, sha256, created_at) VALUES (?, ?, ?)`
+      ).run(cleanUrl, sha256, new Date().toISOString());
+    } catch {
+      sha256 = null;
+    }
+  }
+  return {
+    sha256,
+    readBase64AndMime: () => {
+      try {
+        const buf = fs.readFileSync(fullPath);
+        const mimeType = SUPPORT_MEDIA_CONTENT_TYPES[ext] || 'image/jpeg';
+        return { base64Data: buf.toString('base64'), mimeType };
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+async function handleMemberSupportRechargeStep(params: {
+  user: any;
+  ticket: any;
+  rawText: string;
+  media: { mediaUrl: string | null; mediaType: 'image' | 'video' | null };
+}): Promise<{ handled: boolean; replyBn?: string; topicKey?: string; canAnswer?: boolean; needsAgent?: boolean }> {
+  const { user, ticket, rawText, media } = params;
+  const sessionRow = db
+    .prepare(`SELECT state_json FROM support_recharge_sessions WHERE ticket_id = ?`)
+    .get(ticket.id) as any;
+  let curState: RechargeFlowState = { stage: 'idle' };
+  if (sessionRow?.state_json) {
+    try {
+      curState = JSON.parse(sessionRow.state_json);
+    } catch {
+      curState = { stage: 'idle' };
+    }
+  }
+
+  // Do not hijack explicit live-agent or privacy/OTP queries if not waiting for a recharge image
+  if (
+    curState.stage !== 'idle' &&
+    /(এজেন্ট|agent|সরাসরি কথা|লাইভ সাপোর্ট)/i.test(rawText) &&
+    !media.mediaUrl
+  ) {
+    db.prepare(`DELETE FROM support_recharge_sessions WHERE ticket_id = ?`).run(ticket.id);
+    return { handled: false };
+  }
+
+  const imageHash =
+    media.mediaUrl && media.mediaType === 'image'
+      ? resolveSupportMediaFileAndHash(media.mediaUrl).sha256
+      : null;
+
+  const flowOut = advanceRechargeFlow({
+    state: curState,
+    isGuest: false,
+    memberRegisteredPhone: user.phone,
+    userMessage: rawText,
+    media: {
+      mediaUrl: media.mediaUrl,
+      mediaType: media.mediaType,
+      imageHash,
+    },
+  });
+
+  if (!flowOut.handled) {
+    return { handled: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  const resetSession = () => {
+    db.prepare(
+      `INSERT INTO support_recharge_sessions (ticket_id, user_id, stage, state_json, updated_at)
+       VALUES (?, ?, 'idle', ?, ?)
+       ON CONFLICT(ticket_id) DO UPDATE SET stage = 'idle', state_json = excluded.state_json, updated_at = excluded.updated_at`
+    ).run(ticket.id, user.id, JSON.stringify({ stage: 'idle', updated_at: nowIso }), nowIso);
+  };
+
+  if (!flowOut.readyToVerify) {
+    db.prepare(
+      `INSERT INTO support_recharge_sessions (ticket_id, user_id, stage, state_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(ticket_id) DO UPDATE SET stage = excluded.stage, state_json = excluded.state_json, updated_at = excluded.updated_at`
+    ).run(ticket.id, user.id, flowOut.nextState.stage, JSON.stringify(flowOut.nextState), nowIso);
+
+    return {
+      handled: true,
+      replyBn: flowOut.replyBn,
+      topicKey: flowOut.topicKey || 'recharge_flow',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  // All 6 steps collected -> run strict verification checks!
+  const senderNumber = normalizeBdPhone(flowOut.nextState.sender_number || '') || '';
+  const trxId = String(flowOut.nextState.trx_id || '').trim();
+  const txHash = String(flowOut.nextState.tx_screenshot_hash || '').trim();
+  const homeHash = String(flowOut.nextState.home_screenshot_hash || '').trim();
+  const recordHash = String(flowOut.nextState.record_screenshot_hash || '').trim();
+
+  if (!senderNumber || !trxId || !txHash || !homeHash || !recordHash) {
+    resetSession();
+    return {
+      handled: true,
+      replyBn: 'জমা দেওয়া তথ্য অসম্পূর্ণ রয়েছে। সঠিক প্রমাণসহ পুনরায় চেষ্টা করুন।',
+      topicKey: 'recharge_incomplete',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  // 1. Check TrxID was never previously credited
+  const alreadyCredited = db
+    .prepare(`SELECT id FROM topup_requests WHERE LOWER(trx_id) = LOWER(?) AND status = 'approved'`)
+    .get(trxId);
+  if (alreadyCredited) {
+    resetSession();
+    return {
+      handled: true,
+      replyBn:
+        'এই ট্রানজ্যাকশন আইডি (TrxID) দিয়ে আগেই টাকা যোগ করা হয়েছে। একই TrxID দিয়ে দ্বিতীয়বার টাকা যোগ করা যাবে না।',
+      topicKey: 'recharge_already_credited',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  // 2. Check none of the 3 screenshots were previously used
+  const reusedHash = db
+    .prepare(`SELECT sha256 FROM used_screenshot_hashes WHERE sha256 IN (?, ?, ?) LIMIT 1`)
+    .get(txHash, homeHash, recordHash) as any;
+  if (reusedHash) {
+    resetSession();
+    return {
+      handled: true,
+      replyBn:
+        'জমা দেওয়া স্ক্রিনশটগুলোর মধ্যে অন্তত একটি আগেও ব্যবহৃত হয়েছে। পুরোনো বা একই স্ক্রিনশট দিয়ে পুনরায় টাকা যোগ করা যাবে না।',
+      topicKey: 'recharge_screenshot_reused',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  // 3. Find matching topup_requests belonging to THIS member
+  const topup = db
+    .prepare(
+      `SELECT * FROM topup_requests WHERE user_id = ? AND LOWER(trx_id) = LOWER(?) ORDER BY id DESC LIMIT 1`
+    )
+    .get(user.id, trxId) as any;
+
+  if (!topup) {
+    resetSession();
+    return {
+      handled: true,
+      replyBn:
+        'আপনার অ্যাকাউন্টে এই ট্রানজ্যাকশন আইডি (TrxID)-এর কোনো অমীমাংসিত (Pending) রিচার্জ অনুরোধ পাওয়া যায়নি। রিচার্জ পেজে সঠিক TrxID জমা দিয়ে তারপর যাচাই করুন।',
+      topicKey: 'recharge_not_found',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  if (topup.status === 'rejected') {
+    resetSession();
+    return {
+      handled: true,
+      replyBn: 'এই ট্রানজ্যাকশন আইডি (TrxID)-এর রিচার্জ অনুরোধটি যাচাইয়ে বাতিল রয়েছে।',
+      topicKey: 'recharge_rejected',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  if (topup.sender_number) {
+    const storedSender = normalizeBdPhone(String(topup.sender_number)) || String(topup.sender_number).trim();
+    if (storedSender !== senderNumber) {
+      resetSession();
+      return {
+        handled: true,
+        replyBn:
+          'প্রেরকের নাম্বারটি আপনার রিচার্জ অনুরোধের প্রেরকের নাম্বারের সাথে মিলছে না। সঠিক প্রমাণ ছাড়া টাকা যোগ করা সম্ভব নয়।',
+        topicKey: 'recharge_sender_mismatch',
+        canAnswer: true,
+        needsAgent: false,
+      };
+    }
+  }
+
+  // 4. Optional AI Vision inspection of the 3 screenshots
+  const txImg = resolveSupportMediaFileAndHash(flowOut.nextState.tx_screenshot_url).readBase64AndMime();
+  const homeImg = resolveSupportMediaFileAndHash(flowOut.nextState.home_screenshot_url).readBase64AndMime();
+  const recImg = resolveSupportMediaFileAndHash(flowOut.nextState.record_screenshot_url).readBase64AndMime();
+  if (txImg && homeImg && recImg) {
+    const vision = await verifyRechargeScreenshotsWithGemini({
+      expectedTrxId: trxId,
+      expectedAmount: Number(topup.amount),
+      expectedSender: senderNumber,
+      txImage: txImg,
+      homeImage: homeImg,
+      recordImage: recImg,
+    });
+    if (!vision.valid) {
+      resetSession();
+      return {
+        handled: true,
+        replyBn:
+          vision.reasonBn ||
+          'জমা দেওয়া স্ক্রিনশটগুলোর সাথে প্রদত্ত TrxID বা রিচার্জের তথ্য মেলেনি। সঠিক স্ক্রিনশট দিন।',
+        topicKey: 'recharge_vision_mismatch',
+        canAnswer: true,
+        needsAgent: false,
+      };
+    }
+  }
+
+  // 5. Atomic verification lock + topup approval + wallet credit
+  let creditedAmount = Number(topup.amount);
+  try {
+    const txCommit = db.transaction(() => {
+      const freshTopup = db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(topup.id) as any;
+      if (!freshTopup || freshTopup.status !== 'pending') {
+        throw new Error('ALREADY_PROCESSED');
+      }
+      const dupTrx = db
+        .prepare(`SELECT id FROM topup_requests WHERE LOWER(trx_id) = LOWER(?) AND status = 'approved'`)
+        .get(trxId);
+      if (dupTrx) {
+        throw new Error('TRX_ALREADY_USED');
+      }
+      const dupHash = db
+        .prepare(`SELECT sha256 FROM used_screenshot_hashes WHERE sha256 IN (?, ?, ?) LIMIT 1`)
+        .get(txHash, homeHash, recordHash);
+      if (dupHash) {
+        throw new Error('HASH_REUSED');
+      }
+
+      db.prepare(
+        `INSERT INTO used_screenshot_hashes (sha256, topup_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)`
+      ).run(txHash, topup.id, user.id, 'tx', nowIso);
+      db.prepare(
+        `INSERT INTO used_screenshot_hashes (sha256, topup_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)`
+      ).run(homeHash, topup.id, user.id, 'home', nowIso);
+      db.prepare(
+        `INSERT INTO used_screenshot_hashes (sha256, topup_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)`
+      ).run(recordHash, topup.id, user.id, 'record', nowIso);
+
+      db.prepare(
+        `UPDATE topup_requests
+         SET status = 'approved', sender_number = ?, verified_by = 'AI', admin_note = 'Success', verified_at = ?
+         WHERE id = ? AND status = 'pending'`
+      ).run(senderNumber, nowIso, topup.id);
+
+      const freshUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
+      const newTopupBal =
+        Math.round((Number(freshUser.topup_wallet_balance || 0) + Number(freshTopup.amount)) * 100) / 100;
+      creditedAmount = Number(freshTopup.amount);
+
+      db.prepare(`UPDATE users SET topup_wallet_balance = ? WHERE id = ?`).run(newTopupBal, user.id);
+
+      db.prepare(
+        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+         VALUES (?, ?, 'topup', ?, ?, 'approved', ?, ?, ?)`
+      ).run(
+        generateUniqueCode('TOP'),
+        user.id,
+        creditedAmount,
+        newTopupBal,
+        freshTopup.request_number,
+        `AI যাচাইকৃত টপ-আপ (${String(freshTopup.channel || 'bkash').toUpperCase()} TrxID: ${freshTopup.trx_id})`,
+        nowIso
+      );
+
+      db.prepare(
+        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+      ).run(
+        user.id,
+        'রিচার্জ টাকা যোগ হয়েছে',
+        `AI প্রমাণ যাচাই সম্পন্ন হওয়ায় আপনার ৳${creditedAmount} (TrxID: ${freshTopup.trx_id}) সরাসরি ব্যালেন্সে যোগ করা হয়েছে।`,
+        nowIso
+      );
+
+      resetSession();
+    });
+    txCommit();
+  } catch (err: any) {
+    resetSession();
+    const code = String(err?.message || '');
+    if (code === 'HASH_REUSED') {
+      return {
+        handled: true,
+        replyBn: 'এই স্ক্রিনশট আগেই ব্যবহৃত হয়েছে। নতুন ও আসল প্রমাণ ছাড়া টাকা যোগ করা যাবে না।',
+        topicKey: 'recharge_screenshot_reused',
+        canAnswer: true,
+        needsAgent: false,
+      };
+    }
+    return {
+      handled: true,
+      replyBn: 'এই রিচার্জের টাকা আগেই যোগ করা হয়েছে। দ্বিতীয়বার যোগ করা সম্ভব নয়।',
+      topicKey: 'recharge_already_credited',
+      canAnswer: true,
+      needsAgent: false,
+    };
+  }
+
+  bumpConfigVersion();
+  logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_TOPUP_AUTO_APPROVED', 'topup', topup.request_number, {
+    userId: user.id,
+    amount: creditedAmount,
+    trxId,
+    senderNumber,
+  });
+
+  return {
+    handled: true,
+    replyBn: `ধন্যবাদ! আপনার অ্যাকাউন্ট নাম্বার, প্রেরকের নাম্বার, TrxID (${trxId}) এবং ৩টি স্ক্রিনশট সফলভাবে যাচাই হয়েছে। আপনার ৳${creditedAmount} সরাসরি আপনার ব্যালেন্সে যোগ করা হয়েছে।`,
+    topicKey: 'recharge_auto_credited',
+    canAnswer: true,
+    needsAgent: false,
+  };
+}
 
 app.get('/api/support/media/:filename', (req, res) => {
   const filename = String(req.params.filename || '').trim();
@@ -2689,6 +3083,13 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
   }
 
   try {
+    const rechargeStep = await handleMemberSupportRechargeStep({
+      user,
+      ticket,
+      rawText,
+      media,
+    });
+
     const history = db
       .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
       .all(ticket.id) as Array<any>;
@@ -2705,47 +3106,55 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
         : rawText
       : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
 
-    const aiRes = await generateSupportReply({
-      verifiedMemberId: user.id,
-      verifiedMemberPhone: user.phone,
-      memberName: user.name,
-      memberCode: user.member_code,
-      walletBalance: user.wallet_balance,
-      pendingAmount: user.pending_amount,
-      receivedAmount: user.received_amount,
-      activeOrdersCount: orders.filter(
-        (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
-      ).length,
-      claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
-      productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
-      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-      productBonusAmount: getSetting('product_bonus_amount', '80'),
-      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
-      loginBonusAmount: getSetting('login_bonus_amount', '200'),
-      unansweredRepeatCount: ticket.unanswered_repeat_count,
-      conversationHistory: history.slice(0, -1),
-      userMessage: aiUserPrompt,
-      onIssueOtp: (opts) => {
-        const issued = issueSingleUseOtp({
-          userId: opts.userId,
-          phone: opts.phone,
-          purpose: opts.purpose,
-          expiryMinutes: opts.expiryMinutes,
-          issuedByAdminId: 0,
-          approvalStatus: 'ai_issued',
+    const aiRes = rechargeStep.handled
+      ? {
+          replyBn: rechargeStep.replyBn || '',
+          canAnswer: rechargeStep.canAnswer ?? true,
+          needsAgent: rechargeStep.needsAgent ?? false,
+          topicKey: rechargeStep.topicKey || 'recharge_flow',
+          suggestedAction: null as 'forgot_password' | 'escalate_agent' | null,
+        }
+      : await generateSupportReply({
+          verifiedMemberId: user.id,
+          verifiedMemberPhone: user.phone,
+          memberName: user.name,
+          memberCode: user.member_code,
+          walletBalance: user.wallet_balance,
+          pendingAmount: user.pending_amount,
+          receivedAmount: user.received_amount,
+          activeOrdersCount: orders.filter(
+            (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
+          ).length,
+          claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
+          productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+          referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+          productBonusAmount: getSetting('product_bonus_amount', '80'),
+          withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+          withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+          aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+          loginBonusAmount: getSetting('login_bonus_amount', '200'),
+          unansweredRepeatCount: ticket.unanswered_repeat_count,
+          conversationHistory: history.slice(0, -1),
+          userMessage: aiUserPrompt,
+          onIssueOtp: (opts) => {
+            const issued = issueSingleUseOtp({
+              userId: opts.userId,
+              phone: opts.phone,
+              purpose: opts.purpose,
+              expiryMinutes: opts.expiryMinutes,
+              issuedByAdminId: 0,
+              approvalStatus: 'ai_issued',
+            });
+            logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+              userId: opts.userId,
+              purpose: opts.purpose,
+              expiryMinutes: issued.expiryMinutes,
+              ticketNumber: ticket.ticket_number,
+            });
+            bumpConfigVersion();
+            return issued;
+          },
         });
-        logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
-          userId: opts.userId,
-          purpose: opts.purpose,
-          expiryMinutes: issued.expiryMinutes,
-          ticketNumber: ticket.ticket_number,
-        });
-        bumpConfigVersion();
-        return issued;
-      },
-    });
 
     const isRepeatTopic =
       !aiRes.canAnswer ||
@@ -2868,6 +3277,13 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
   }
 
   try {
+    const rechargeStep = await handleMemberSupportRechargeStep({
+      user,
+      ticket,
+      rawText,
+      media,
+    });
+
     const history = db
       .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
       .all(ticket.id) as Array<any>;
@@ -2882,50 +3298,69 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
         : rawText
       : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
 
-    const aiRes = await generateSupportReplyStream(
-      {
-        verifiedMemberId: user.id,
-        verifiedMemberPhone: user.phone,
-        memberName: user.name,
-        memberCode: user.member_code,
-        walletBalance: user.wallet_balance,
-        pendingAmount: user.pending_amount,
-        receivedAmount: user.received_amount,
-        activeOrdersCount: orders.filter(
-          (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
-        ).length,
-        claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
-        productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
-        referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-        productBonusAmount: getSetting('product_bonus_amount', '80'),
-        withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-        withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-        aiCustomInstructions: getSetting('ai_custom_instructions', ''),
-        loginBonusAmount: getSetting('login_bonus_amount', '200'),
-        unansweredRepeatCount: ticket.unanswered_repeat_count,
-        conversationHistory: history.slice(0, -1),
-        userMessage: aiUserPrompt,
-        onIssueOtp: (opts) => {
-          const issued = issueSingleUseOtp({
-            userId: opts.userId,
-            phone: opts.phone,
-            purpose: opts.purpose,
-            expiryMinutes: opts.expiryMinutes,
-            issuedByAdminId: 0,
-            approvalStatus: 'ai_issued',
-          });
-          logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
-            userId: opts.userId,
-            purpose: opts.purpose,
-            expiryMinutes: issued.expiryMinutes,
-            ticketNumber: ticket.ticket_number,
-          });
-          bumpConfigVersion();
-          return issued;
+    let aiRes: {
+      replyBn: string;
+      canAnswer: boolean;
+      needsAgent: boolean;
+      topicKey: string;
+      suggestedAction?: 'forgot_password' | 'escalate_agent' | null;
+    };
+    if (rechargeStep.handled) {
+      const replyText = rechargeStep.replyBn || '';
+      sendEvent('delta', { text: replyText });
+      aiRes = {
+        replyBn: replyText,
+        canAnswer: rechargeStep.canAnswer ?? true,
+        needsAgent: rechargeStep.needsAgent ?? false,
+        topicKey: rechargeStep.topicKey || 'recharge_flow',
+        suggestedAction: null,
+      };
+    } else {
+      aiRes = await generateSupportReplyStream(
+        {
+          verifiedMemberId: user.id,
+          verifiedMemberPhone: user.phone,
+          memberName: user.name,
+          memberCode: user.member_code,
+          walletBalance: user.wallet_balance,
+          pendingAmount: user.pending_amount,
+          receivedAmount: user.received_amount,
+          activeOrdersCount: orders.filter(
+            (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
+          ).length,
+          claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
+          productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+          referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+          productBonusAmount: getSetting('product_bonus_amount', '80'),
+          withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+          withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+          aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+          loginBonusAmount: getSetting('login_bonus_amount', '200'),
+          unansweredRepeatCount: ticket.unanswered_repeat_count,
+          conversationHistory: history.slice(0, -1),
+          userMessage: aiUserPrompt,
+          onIssueOtp: (opts) => {
+            const issued = issueSingleUseOtp({
+              userId: opts.userId,
+              phone: opts.phone,
+              purpose: opts.purpose,
+              expiryMinutes: opts.expiryMinutes,
+              issuedByAdminId: 0,
+              approvalStatus: 'ai_issued',
+            });
+            logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+              userId: opts.userId,
+              purpose: opts.purpose,
+              expiryMinutes: issued.expiryMinutes,
+              ticketNumber: ticket.ticket_number,
+            });
+            bumpConfigVersion();
+            return issued;
+          },
         },
-      },
-      (accumulated) => sendEvent('delta', { text: accumulated })
-    );
+        (accumulated) => sendEvent('delta', { text: accumulated })
+      );
+    }
 
     const isRepeatTopic =
       !aiRes.canAnswer ||
@@ -4405,7 +4840,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     .prepare(`SELECT * FROM users WHERE role = 'admin' ORDER BY id DESC`)
     .all()
     .map(sanitizeUser);
-  const products = db.prepare(`SELECT * FROM products ORDER BY sort_order ASC, id ASC`).all();
+  const products = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   const orders = db
     .prepare(
       `SELECT o.*, u.name as member_name, u.phone as member_phone, u.member_code
@@ -5089,7 +5524,9 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
       now
     );
 
+  recomputeProductSortOrders();
   const createdProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(info.lastInsertRowid);
+  const allProducts = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_CREATE', 'product', String(info.lastInsertRowid), {
     name_bn,
@@ -5101,7 +5538,7 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
     upload_bonus: upBonusNum,
   });
 
-  res.json({ ok: true, id: info.lastInsertRowid, product: createdProduct });
+  res.json({ ok: true, id: info.lastInsertRowid, product: createdProduct, products: allProducts });
 });
 
 app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
@@ -5168,10 +5605,12 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
     id
   );
 
+  recomputeProductSortOrders();
   const updatedProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
+  const allProducts = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_UPDATE', 'product', String(id), b);
-  res.json({ ok: true, product: updatedProduct });
+  res.json({ ok: true, product: updatedProduct, products: allProducts });
 });
 
 app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
@@ -5193,11 +5632,13 @@ app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPer
     db.prepare(`DELETE FROM products WHERE id = ?`).run(id);
   }
 
+  recomputeProductSortOrders();
+  const allProducts = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_REMOVE', 'product', String(id), {
     preservedHistoricalOrders: orderCount > 0,
   });
-  res.json({ ok: true, deleted: orderCount === 0, productSlug: prod.slug });
+  res.json({ ok: true, deleted: orderCount === 0, productSlug: prod.slug, products: allProducts });
 });
 
 // Top-up & Withdraw Verification
@@ -5215,8 +5656,8 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
   const now = new Date().toISOString();
   const trx = db.transaction(() => {
     db.prepare(
-      `UPDATE topup_requests SET status = ?, admin_note = ?, verified_at = ? WHERE id = ?`
-    ).run(decision, adminNote || null, now, id);
+      `UPDATE topup_requests SET status = ?, verified_by = 'ADMIN', admin_note = ?, verified_at = ? WHERE id = ?`
+    ).run(decision, decision === 'approved' ? 'Success' : adminNote || null, now, id);
 
     if (decision === 'approved') {
       const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(topup.user_id) as any;
@@ -6364,6 +6805,26 @@ async function startServer() {
     res.status(404).json({ error: 'অনুরোধকৃত API পাওয়া যায়নি।' });
   });
 
+  const serverBootVersion = process.env.VITE_APP_VERSION || String(Date.now());
+  const serverBootIso = new Date().toISOString();
+
+  app.get('/version.json', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    const distVersionPath = path.resolve(process.cwd(), 'dist', 'version.json');
+    if (fs.existsSync(distVersionPath)) {
+      try {
+        const raw = fs.readFileSync(distVersionPath, 'utf8');
+        res.type('application/json').send(raw);
+        return;
+      } catch {
+        // fallback to boot version
+      }
+    }
+    res.json({ version: serverBootVersion, builtAt: serverBootIso });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -6372,8 +6833,29 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/version.json') ||
+            normalized.endsWith('/manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

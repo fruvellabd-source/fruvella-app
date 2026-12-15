@@ -1,6 +1,20 @@
-import { collection, doc, getDoc, getDocs, onSnapshot, orderBy, query } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase.ts';
 import type { Product } from '../types.ts';
+
+export function sortProductsByPrice(list: Product[]): Product[] {
+  return [...list]
+    .sort(
+      (a, b) =>
+        Number(a.price) - Number(b.price) ||
+        Number(a.sort_order ?? 9999) - Number(b.sort_order ?? 9999) ||
+        Number(a.id ?? 0) - Number(b.id ?? 0)
+    )
+    .map((p, idx) => ({
+      ...p,
+      sort_order: idx + 1,
+    }));
+}
 
 function docToProduct(data: Record<string, any>, idx: number): Product | null {
   const slug = String(data.slug || '').trim();
@@ -30,7 +44,7 @@ function docToProduct(data: Record<string, any>, idx: number): Product | null {
     image_key: String(data.image_key || slug),
     custom_image_url: data.custom_image_url ? String(data.custom_image_url) : null,
     is_active: data.is_active === false || data.is_active === 0 ? 0 : 1,
-    sort_order: Number(data.sort_order ?? idx),
+    sort_order: Number(data.sort_order ?? idx + 1),
   };
 }
 
@@ -50,14 +64,41 @@ function docToAppSettings(data: Record<string, any>): Record<string, string> {
   return out;
 }
 
+function docToPaymentSettings(data: Record<string, any>): Record<string, string> {
+  const out: Record<string, string> = {};
+  out.bkash_enabled = data.bkash_enabled !== false ? 'true' : 'false';
+  out.nagad_enabled = data.nagad_enabled !== false ? 'true' : 'false';
+  out.bkash_selection_mode = data.bkash_selection_mode === 'primary' ? 'primary' : 'rotate';
+  out.nagad_selection_mode = data.nagad_selection_mode === 'primary' ? 'primary' : 'rotate';
+  if (Array.isArray(data.bkash_entries)) {
+    out.bkash_merchants_config = JSON.stringify(data.bkash_entries);
+    const primaryBk =
+      data.bkash_entries.find((e: any) => e?.enabled !== false && e?.isPrimary) ||
+      data.bkash_entries.find((e: any) => e?.enabled !== false) ||
+      data.bkash_entries[0];
+    if (primaryBk?.number) out.bkash_merchant = String(primaryBk.number);
+  }
+  if (Array.isArray(data.nagad_entries)) {
+    out.nagad_merchants_config = JSON.stringify(data.nagad_entries);
+    const primaryNg =
+      data.nagad_entries.find((e: any) => e?.enabled !== false && e?.isPrimary) ||
+      data.nagad_entries.find((e: any) => e?.enabled !== false) ||
+      data.nagad_entries[0];
+    if (primaryNg?.number) out.nagad_merchant = String(primaryNg.number);
+  }
+  if (data.config_version) {
+    out.config_version = String(data.config_version);
+  }
+  return out;
+}
+
 export async function fetchProductsFromFirestore(): Promise<Product[]> {
   try {
-    const q = query(collection(db, 'products'), orderBy('sort_order', 'asc'));
-    const snap = await getDocs(q);
-    return snap.docs
+    const snap = await getDocs(collection(db, 'products'));
+    const parsed = snap.docs
       .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx))
-      .filter((p): p is Product => Boolean(p))
-      .sort((a, b) => Number(a.price) - Number(b.price) || Number(a.sort_order) - Number(b.sort_order));
+      .filter((p): p is Product => Boolean(p));
+    return sortProductsByPrice(parsed);
   } catch {
     return [];
   }
@@ -65,21 +106,19 @@ export async function fetchProductsFromFirestore(): Promise<Product[]> {
 
 export function subscribeProductsFromFirestore(onUpdate: (products: Product[]) => void): () => void {
   try {
-    const q = query(collection(db, 'products'), orderBy('sort_order', 'asc'));
     return onSnapshot(
-      q,
+      collection(db, 'products'),
       (snap) => {
         if (snap.empty) return;
         const parsed = snap.docs
           .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx))
-          .filter((p): p is Product => Boolean(p))
-          .sort((a, b) => Number(a.price) - Number(b.price) || Number(a.sort_order) - Number(b.sort_order));
+          .filter((p): p is Product => Boolean(p));
         if (parsed.length > 0) {
-          onUpdate(parsed);
+          onUpdate(sortProductsByPrice(parsed));
         }
       },
       () => {
-        // Non-blocking fallback to backend SQLite stream
+        // Non-blocking fallback
       }
     );
   } catch {
@@ -108,7 +147,26 @@ export function subscribeAppSettingsFromFirestore(
         onUpdate(docToAppSettings(snap.data() as Record<string, any>));
       },
       () => {
-        // Non-blocking fallback to backend SQLite stream
+        // Non-blocking fallback
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export function subscribePaymentChannelsFromFirestore(
+  onUpdate: (channelSettings: Record<string, string>) => void
+): () => void {
+  try {
+    return onSnapshot(
+      doc(db, 'public_config', 'payment_channels'),
+      (snap) => {
+        if (!snap.exists()) return;
+        onUpdate(docToPaymentSettings(snap.data() as Record<string, any>));
+      },
+      () => {
+        // Non-blocking fallback
       }
     );
   } catch {

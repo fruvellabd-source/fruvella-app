@@ -33,7 +33,15 @@ import {
   generateClientSupportReplyStream,
   sanitizeSecretContent,
 } from './clientSupportAi.ts';
-import { uploadMediaToFirestore } from './firebaseMedia';
+import {
+  getMediaHashFromUrl,
+  uploadMediaDataUrlToFirestore,
+  uploadMediaToFirestore,
+} from './firebaseMedia';
+import {
+  advanceRechargeFlow,
+  type RechargeFlowState,
+} from './rechargeFlowShared.ts';
 import {
   normalizeBdPhoneClient,
   toMemberAuthEmail,
@@ -41,6 +49,7 @@ import {
 import {
   deleteProductFromFirestore,
   isFirebaseAdminSessionEmail,
+  syncAllProductsToFirestore,
   syncAppSettingsToFirestore,
   syncPaymentChannelsToFirestore,
   syncProductToFirestore,
@@ -313,6 +322,11 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   referral_tier_b_percent: '15',
   referral_tier_c_percent: '7',
   referral_tier_d_percent: '4',
+  referral_min_product_price: '0',
+  referral_require_referrer_product: 'false',
+  referral_referrer_min_product_price: '0',
+  referral_bonus_basis: 'daily_return',
+  admin_referral_code: 'ADM-620935',
   withdraw_fee_percent: '9',
   withdraw_time_label: '২৪ থেকে ৪৮ ঘণ্টা',
   min_withdraw: '200',
@@ -472,10 +486,26 @@ async function loadMergedAppSettings(): Promise<Record<string, string>> {
   return settings;
 }
 
+function sortAndIndexProducts(list: Product[]): Product[] {
+  const active = list
+    .filter((p) => p.is_active !== 0 && (p.is_active as any) !== false)
+    .sort(
+      (a, b) =>
+        Number(a.price) - Number(b.price) ||
+        Number(a.sort_order ?? 9999) - Number(b.sort_order ?? 9999) ||
+        Number(a.id ?? 0) - Number(b.id ?? 0)
+    )
+    .map((p, idx) => ({ ...p, sort_order: idx + 1 }));
+  const inactive = list
+    .filter((p) => p.is_active === 0 || (p.is_active as any) === false)
+    .map((p) => ({ ...p, sort_order: 9999 }));
+  return [...active, ...inactive];
+}
+
 async function loadSortedProducts(): Promise<Product[]> {
   let products: Product[] = [];
   try {
-    const pSnap = await getDocs(query(collection(db, 'products'), orderBy('sort_order', 'asc')));
+    const pSnap = await getDocs(collection(db, 'products'));
     if (!pSnap.empty) {
       products = pSnap.docs.map((d, i) => ({
         ...(d.data() as any),
@@ -490,7 +520,7 @@ async function loadSortedProducts(): Promise<Product[]> {
   if (products.length === 0) {
     products = [...STATIC_PRODUCTS];
   }
-  return products.sort((a, b) => Number(a.price) - Number(b.price) || Number(a.sort_order) - Number(b.sort_order));
+  return sortAndIndexProducts(products);
 }
 
 export async function handleFirebaseApiRequest(
@@ -1140,8 +1170,21 @@ export async function handleFirebaseApiRequest(
 
     const { amount, paymentAccountId } = body;
     const numAmt = Number(amount);
-    if (!numAmt || numAmt < 200) {
-      throw Object.assign(new Error('সর্বনিম্ন প্রত্যাহার পরিমাণ ৳২০০।'), { status: 400 });
+    if (!numAmt || numAmt < 200 || numAmt > 50000) {
+      throw Object.assign(new Error('উত্তোলন সীমা 200 - 50000 টাকা হতে হবে।'), { status: 400 });
+    }
+
+    // Check if member has purchased at least 1 product
+    const ordersSnap = await getDocs(
+      query(collection(db, 'orders'), where('uid', '==', cur.uid))
+    );
+    if (ordersSnap.empty) {
+      throw Object.assign(
+        new Error(
+          'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ'
+        ),
+        { status: 400 }
+      );
     }
 
     const feeAmount = Math.round(numAmt * 0.09 * 100) / 100;
@@ -1331,13 +1374,16 @@ export async function handleFirebaseApiRequest(
 
   // 20. Support Media Upload
   if (cleanPath === '/api/support/media' && method === 'POST') {
-    // If sent as FormData or JSON
+    if (body?.dataUrl) {
+      const uploaded = await uploadMediaDataUrlToFirestore(body.dataUrl, body.fileName, body.mimeType);
+      return uploaded;
+    }
     const file = body instanceof FormData ? (body.get('file') as File) : null;
     if (file) {
       const uploaded = await uploadMediaToFirestore(file);
       return uploaded;
     }
-    return { mediaUrl: body.mediaUrl || '', mediaType: body.mediaType || 'image', mediaName: body.mediaName || 'Media' };
+    return { mediaUrl: body?.mediaUrl || '', mediaType: body?.mediaType || 'image', mediaName: body?.mediaName || 'Media' };
   }
 
   // 21. Support Tickets & Messages
@@ -1392,16 +1438,38 @@ export async function handleFirebaseApiRequest(
     const isGuest = cleanPath.includes('/guest');
     const guestId = options.headers ? (options.headers as any)['X-Guest-Support-Id'] : null;
     const ticketId = isGuest ? `tkt_guest_${guestId || 'anon'}` : `tkt_mem_${auth.currentUser?.uid || 'guest'}`;
-    const { content, mediaUrl, mediaType, mediaName } = body;
+    const { content, mediaUrl, mediaType, mediaName } = body || {};
 
     const cur = auth.currentUser;
     const senderName = isGuest ? 'অতিথি' : 'সদস্য';
+
+    let memberProfile: UserProfile | null = null;
+    if (cur && !isGuest) {
+      try {
+        const memSnap = await getDoc(doc(db, 'members', cur.uid));
+        if (memSnap.exists()) {
+          memberProfile = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
+        }
+      } catch {
+        // fallback
+      }
+    }
+
+    let ticketDocData: Record<string, any> = {};
+    try {
+      const tSnap = await getDoc(doc(db, 'support_tickets', ticketId));
+      if (tSnap.exists()) {
+        ticketDocData = tSnap.data();
+      }
+    } catch {
+      // fallback
+    }
 
     const userMsg: SupportMessage = {
       id: Date.now(),
       ticket_id: 1,
       sender_type: 'member',
-      sender_name: senderName,
+      sender_name: memberProfile?.name || senderName,
       content: sanitizeSecretContent(content || ''),
       media_url: mediaUrl || undefined,
       media_type: mediaType || undefined,
@@ -1410,57 +1478,263 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
     };
 
-    // Save user message in Firestore
     const msgId = `msg_${Date.now()}_u`;
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', msgId), {
       ...userMsg,
       createdAt: serverTimestamp(),
     }).catch(() => {});
 
-    // Generate AI Reply
-    const aiRes = await generateClientSupportReply({
-      isGuest,
-      verifiedMemberId: cur ? 1 : null,
-      verifiedMemberPhone: cur?.email ? cur.email.replace('member.', '').replace('@auth.fruvella.app', '') : null,
-      memberName: senderName,
-      memberCode: 'FRV-200201',
-      walletBalance: 200,
-      pendingAmount: 0,
-      receivedAmount: 0,
-      activeOrdersCount: 0,
-      claimableOrdersCount: 0,
-      productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
-      referralBonusAmount: '120',
-      productBonusAmount: '80',
-      unansweredRepeatCount: 0,
-      conversationHistory: [],
+    let imageHash = '';
+    if (mediaUrl) {
+      imageHash = await getMediaHashFromUrl(mediaUrl);
+    }
+
+    const rechargeFlowOut = advanceRechargeFlow({
+      state: ticketDocData.recharge_flow as RechargeFlowState,
+      isGuest: isGuest || !cur,
+      memberRegisteredPhone: memberProfile?.phone,
       userMessage: content || '',
-      aiReferralShareEnabled: true,
-      activeAdminReferralCode: 'ADM-620935',
-      onIssueOtp: async (opts) => {
-        const otpCode = String(Math.floor(100000 + Math.random() * 900000));
-        const otpHash = await sha256Hex(otpCode);
-        const otpId = `otp_${Date.now()}`;
-        await setDoc(doc(db, 'otps', otpId), {
-          otpId,
-          userId: opts.userId,
-          phone: opts.phone,
-          purpose: opts.purpose,
-          code_hash: otpHash,
-          used_at: null,
-          failed_attempts: 0,
-          createdAt: serverTimestamp(),
-        });
-        return { otpCode, expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(), expiryMinutes: 5 };
+      media: {
+        mediaUrl,
+        mediaType,
+        imageHash,
       },
     });
+
+    let aiReplyText = '';
+    let aiTopicKey = 'general';
+
+    if (rechargeFlowOut.handled) {
+      if (!rechargeFlowOut.readyToVerify) {
+        await setDoc(
+          doc(db, 'support_tickets', ticketId),
+          {
+            recharge_flow: rechargeFlowOut.nextState,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+
+        aiReplyText = rechargeFlowOut.replyBn || '';
+        aiTopicKey = rechargeFlowOut.topicKey || 'recharge_flow';
+      } else {
+        const nextState = rechargeFlowOut.nextState;
+        const senderNum = nextState.sender_number || '';
+        const trxId = nextState.trx_id || '';
+        const txHash = nextState.tx_screenshot_hash || '';
+        const homeHash = nextState.home_screenshot_hash || '';
+        const recHash = nextState.record_screenshot_hash || '';
+        const safeTrx = trxId.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+
+        let autoCreditSuccess = false;
+        let creditedAmount = 0;
+        let failureReason = '';
+
+        if (!cur) {
+          failureReason = 'লগইন সেশন পাওয়া যায়নি। অনুগ্রহ করে লগইন করুন।';
+        } else {
+          try {
+            await runTransaction(db, async (tx) => {
+              const trxProofRef = doc(db, 'used_recharge_proofs', `trx_${safeTrx}`);
+              const trxProofSnap = await tx.get(trxProofRef);
+              if (trxProofSnap.exists()) {
+                throw new Error('TRX_ALREADY_USED');
+              }
+
+              const txProofRef = doc(db, 'used_recharge_proofs', `img_${txHash}`);
+              const homeProofRef = doc(db, 'used_recharge_proofs', `img_${homeHash}`);
+              const recProofRef = doc(db, 'used_recharge_proofs', `img_${recHash}`);
+
+              const [txSnap, homeSnap, recSnap] = await Promise.all([
+                tx.get(txProofRef),
+                tx.get(homeProofRef),
+                tx.get(recProofRef),
+              ]);
+
+              if (txSnap.exists() || homeSnap.exists() || recSnap.exists()) {
+                throw new Error('HASH_REUSED');
+              }
+
+              const topSnap = await getDocs(
+                query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(50))
+              );
+              const matchingTopupDoc = topSnap.docs.find(
+                (d) =>
+                  String(d.data().trx_id || '').trim().toLowerCase() === trxId.toLowerCase() &&
+                  d.data().status === 'pending'
+              );
+
+              if (!matchingTopupDoc) {
+                throw new Error('TOPUP_NOT_FOUND');
+              }
+
+              const topupData = matchingTopupDoc.data();
+              creditedAmount = Number(topupData.amount || 0);
+
+              tx.set(trxProofRef, {
+                proofType: 'trx',
+                trx_id: trxId,
+                uid: cur.uid,
+                topup_request_number: matchingTopupDoc.id,
+                createdAt: serverTimestamp(),
+              });
+              tx.set(txProofRef, {
+                proofType: 'screenshot',
+                image_hash: txHash,
+                uid: cur.uid,
+                topup_request_number: matchingTopupDoc.id,
+                createdAt: serverTimestamp(),
+              });
+              tx.set(homeProofRef, {
+                proofType: 'screenshot',
+                image_hash: homeHash,
+                uid: cur.uid,
+                topup_request_number: matchingTopupDoc.id,
+                createdAt: serverTimestamp(),
+              });
+              tx.set(recProofRef, {
+                proofType: 'screenshot',
+                image_hash: recHash,
+                uid: cur.uid,
+                topup_request_number: matchingTopupDoc.id,
+                createdAt: serverTimestamp(),
+              });
+
+              const nowIso = new Date().toISOString();
+              tx.update(matchingTopupDoc.ref, {
+                status: 'approved',
+                sender_number: senderNum,
+                trx_id: trxId,
+                verified_by: 'AI',
+                admin_note: 'Success',
+                verified_at: nowIso,
+                processed_at: nowIso,
+                tx_screenshot_hash: txHash,
+                home_screenshot_hash: homeHash,
+                record_screenshot_hash: recHash,
+                trx_proof_id: `trx_${safeTrx}`,
+                tx_proof_id: `img_${txHash}`,
+                home_proof_id: `img_${homeHash}`,
+                record_proof_id: `img_${recHash}`,
+                updatedAt: serverTimestamp(),
+              });
+
+              const memRef = doc(db, 'members', cur.uid);
+              const curMemSnap = await tx.get(memRef);
+              if (curMemSnap.exists()) {
+                const curTopBal = Number(curMemSnap.data().topup_wallet_balance || 0);
+                const nextTopBal = Math.round((curTopBal + creditedAmount) * 100) / 100;
+                tx.update(memRef, {
+                  topup_wallet_balance: nextTopBal,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+
+              const txNum = `TX-${Date.now()}`;
+              tx.set(doc(db, 'transactions', txNum), {
+                tx_number: txNum,
+                uid: cur.uid,
+                type: 'topup',
+                amount: creditedAmount,
+                status: 'approved',
+                reference_id: matchingTopupDoc.id,
+                description_bn: `AI যাচাইকৃত টপ-আপ (TrxID: ${trxId})`,
+                createdAt: serverTimestamp(),
+              });
+
+              const notifId = `notif_${Date.now()}`;
+              tx.set(doc(db, 'notifications', notifId), {
+                notif_id: notifId,
+                uid: cur.uid,
+                title_bn: 'রিচার্জ টাকা যোগ হয়েছে',
+                body_bn: `AI প্রমাণ যাচাই সম্পন্ন হওয়ায় আপনার ৳${creditedAmount} (TrxID: ${trxId}) সরাসরি ব্যালেন্সে যোগ করা হয়েছে।`,
+                category: 'payment',
+                createdAt: serverTimestamp(),
+              });
+            });
+
+            autoCreditSuccess = true;
+          } catch (err: any) {
+            const errStr = String(err?.message || '');
+            if (errStr.includes('TRX_ALREADY_USED')) {
+              failureReason =
+                'এই ট্রানজ্যাকশন আইডি (TrxID) দিয়ে আগেই টাকা যোগ করা হয়েছে। একই TrxID দিয়ে দ্বিতীয়বার টাকা যোগ করা যাবে না।';
+            } else if (errStr.includes('HASH_REUSED')) {
+              failureReason =
+                'জমা দেওয়া স্ক্রিনশটগুলোর মধ্যে অন্তত একটি আগেও ব্যবহৃত হয়েছে। পুরোনো বা একই স্ক্রিনশট দিয়ে পুনরায় টাকা যোগ করা যাবে না।';
+            } else if (errStr.includes('TOPUP_NOT_FOUND')) {
+              failureReason =
+                'আপনার অ্যাকাউন্টে এই ট্রানজ্যাকশন আইডি (TrxID)-এর কোনো অমীমাংসিত (Pending) রিচার্জ অনুরোধ পাওয়া যায়নি। রিচার্জ পেজে সঠিক TrxID জমা দিয়ে তারপর যাচাই করুন।';
+            } else {
+              failureReason = 'যাচাই প্রক্রিয়া সম্পন্ন করা যায়নি। অনুগ্রহ করে কিছুক্ষণ পর চেষ্টা করুন।';
+            }
+          }
+        }
+
+        await setDoc(
+          doc(db, 'support_tickets', ticketId),
+          {
+            recharge_flow: { stage: 'idle', updated_at: new Date().toISOString() },
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+
+        if (autoCreditSuccess) {
+          aiReplyText = `ধন্যবাদ! আপনার অ্যাকাউন্ট নাম্বার, প্রেরকের নাম্বার, TrxID (${trxId}) এবং ৩টি স্ক্রিনশট সফলভাবে যাচাই হয়েছে। আপনার ৳${creditedAmount} সরাসরি আপনার ব্যালেন্সে যোগ করা হয়েছে।`;
+          aiTopicKey = 'recharge_auto_credited';
+        } else {
+          aiReplyText = failureReason;
+          aiTopicKey = 'recharge_verification_failed';
+        }
+      }
+    } else {
+      const aiRes = await generateClientSupportReply({
+        isGuest,
+        verifiedMemberId: cur ? 1 : null,
+        verifiedMemberPhone: memberProfile?.phone || null,
+        memberName: memberProfile?.name || senderName,
+        memberCode: memberProfile?.member_code || 'FRV-200201',
+        walletBalance: memberProfile?.wallet_balance ?? 200,
+        pendingAmount: memberProfile?.pending_amount ?? 0,
+        receivedAmount: memberProfile?.received_amount ?? 0,
+        activeOrdersCount: 0,
+        claimableOrdersCount: 0,
+        productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+        referralBonusAmount: '120',
+        productBonusAmount: '80',
+        unansweredRepeatCount: 0,
+        conversationHistory: [],
+        userMessage: content || '',
+        aiReferralShareEnabled: true,
+        activeAdminReferralCode: 'ADM-620935',
+        onIssueOtp: async (opts) => {
+          const otpCode = String(Math.floor(100000 + Math.random() * 900000));
+          const otpHash = await sha256Hex(otpCode);
+          const otpId = `otp_${Date.now()}`;
+          await setDoc(doc(db, 'otps', otpId), {
+            otpId,
+            userId: opts.userId,
+            phone: opts.phone,
+            purpose: opts.purpose,
+            code_hash: otpHash,
+            used_at: null,
+            failed_attempts: 0,
+            createdAt: serverTimestamp(),
+          });
+          return { otpCode, expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(), expiryMinutes: 5 };
+        },
+      });
+      aiReplyText = aiRes.replyBn;
+      aiTopicKey = aiRes.topicKey;
+    }
 
     const aiMsg: SupportMessage = {
       id: Date.now() + 1,
       ticket_id: 1,
       sender_type: 'ai',
       sender_name: 'FRUVELLA AI',
-      content: aiRes.replyBn,
+      content: aiReplyText,
       is_unanswered_by_ai: 0,
       created_at: new Date().toISOString(),
     };
@@ -1471,7 +1745,12 @@ export async function handleFirebaseApiRequest(
       createdAt: serverTimestamp(),
     }).catch(() => {});
 
-    return { ok: true, userMessage: userMsg, replyMessage: aiMsg, aiResult: aiRes };
+    return {
+      ok: true,
+      userMessage: userMsg,
+      replyMessage: aiMsg,
+      aiResult: { replyBn: aiReplyText, canAnswer: true, needsAgent: false, topicKey: aiTopicKey },
+    };
   }
 
   // 22. Admin Routes
@@ -1597,12 +1876,35 @@ export async function handleFirebaseApiRequest(
     try {
       const mSnap = await getDocs(query(collection(db, 'members'), limit(100)));
       members = mSnap.docs.map((d, i) => firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1));
+      const memberMap = new Map<string, any>(
+        members.map((m) => [m.firebase_uid || String(m.id), m])
+      );
 
       const topSnap = await getDocs(query(collection(db, 'topup_requests'), limit(100)));
-      topups = topSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+      topups = topSnap.docs.map((d, i) => {
+        const data = d.data();
+        const mem = memberMap.get(data.uid) || {};
+        return {
+          id: i + 1,
+          request_number: d.id,
+          member_name: mem.name || 'সদস্য',
+          member_code: mem.member_code || 'FRV-200001',
+          ...data,
+        };
+      });
 
       const wSnap = await getDocs(query(collection(db, 'withdraw_requests'), limit(100)));
-      withdrawals = wSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+      withdrawals = wSnap.docs.map((d, i) => {
+        const data = d.data();
+        const mem = memberMap.get(data.uid) || {};
+        return {
+          id: i + 1,
+          request_number: d.id,
+          member_name: mem.name || 'সদস্য',
+          member_code: mem.member_code || 'FRV-200001',
+          ...data,
+        };
+      });
     } catch {
       // fallback
     }
@@ -1720,7 +2022,47 @@ export async function handleFirebaseApiRequest(
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    const { decision } = body;
+    const { decision, adminNote } = body || {};
+    const reqNum = cleanPath.split('/')[4];
+
+    await runTransaction(db, async (tx) => {
+      const topQuery = await getDocs(
+        query(collection(db, 'topup_requests'), where('status', '==', 'pending'), limit(50))
+      );
+      const topDoc = topQuery.docs.find((d) => d.data().request_number === reqNum || d.id === reqNum);
+      if (!topDoc) {
+        throw new Error('টপ-আপ অনুরোধ পাওয়া যায়নি অথবা ইতিমধ্যে নিষ্পন্ন হয়েছে।');
+      }
+
+      const topData = topDoc.data();
+      if (topData.status !== 'pending') {
+        throw new Error('টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।');
+      }
+
+      const note = decision === 'approved' ? 'Success' : (adminNote || '');
+
+      tx.update(topDoc.ref, {
+        status: decision,
+        verified_by: 'ADMIN',
+        admin_note: note,
+        processed_at: serverTimestamp(),
+        verified_at: new Date().toISOString(),
+      });
+
+      if (decision === 'approved') {
+        const memRef = doc(db, 'members', topData.uid);
+        const mSnap = await tx.get(memRef);
+        if (mSnap.exists()) {
+          const curTopupBal = Number(mSnap.data().topup_wallet_balance || 0);
+          const newTopupBal = Math.round((curTopupBal + Number(topData.amount)) * 100) / 100;
+          tx.update(memRef, {
+            topup_wallet_balance: newTopupBal,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    });
+
     return { ok: true, message: `টপ-আপ সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।` };
   }
 
@@ -1769,6 +2111,7 @@ export async function handleFirebaseApiRequest(
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
+    const existingList = await loadSortedProducts();
     const slug = String(body.slug || `fruit_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
     const newProd: Product = {
       ...STATIC_PRODUCTS[0],
@@ -1786,8 +2129,10 @@ export async function handleFirebaseApiRequest(
       is_active: body.is_active === 0 || body.is_active === false ? 0 : 1,
       sort_order: Number(body.sort_order ?? 99),
     };
-    await syncProductToFirestore(newProd);
-    return { ok: true, product: newProd };
+    const resorted = sortAndIndexProducts([...existingList, newProd]);
+    const finalProd = resorted.find((p) => p.slug === slug) || newProd;
+    await syncAllProductsToFirestore(resorted, true);
+    return { ok: true, product: finalProd, products: resorted };
   }
 
   if (cleanPath.startsWith('/api/admin/products/') && method === 'PATCH') {
@@ -1801,11 +2146,15 @@ export async function handleFirebaseApiRequest(
     if (!existing) {
       throw Object.assign(new Error('পণ্যটি পাওয়া যায়নি।'), { status: 404 });
     }
+    const nextPrice = body.price !== undefined ? Number(body.price) : existing.price;
+    if (!Number.isFinite(nextPrice) || nextPrice < 1080 || nextPrice > 134000) {
+      throw Object.assign(new Error('পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৩৪,০০০-এর মধ্যে হতে হবে।'), { status: 400 });
+    }
     const updated: Product = {
       ...existing,
       ...body,
       slug: existing.slug,
-      price: body.price !== undefined ? Number(body.price) : existing.price,
+      price: nextPrice,
       daily_return: body.daily_return !== undefined ? Number(body.daily_return) : existing.daily_return,
       total_return: body.total_return !== undefined ? Number(body.total_return) : existing.total_return,
       cycle_days: body.cycle_days !== undefined ? Number(body.cycle_days) : existing.cycle_days,
@@ -1816,8 +2165,12 @@ export async function handleFirebaseApiRequest(
       is_active: body.is_active !== undefined ? (body.is_active === 0 || body.is_active === false ? 0 : 1) : existing.is_active,
       sort_order: body.sort_order !== undefined ? Number(body.sort_order) : existing.sort_order,
     };
-    await syncProductToFirestore(updated);
-    return { ok: true, product: updated };
+    const replaced = products.map((p) => (p.slug === existing.slug ? updated : p));
+    const resorted = sortAndIndexProducts(replaced);
+    const finalProd = resorted.find((p) => p.slug === existing.slug) || updated;
+    await syncAllProductsToFirestore(resorted, true);
+    await syncProductToFirestore(finalProd);
+    return { ok: true, product: finalProd, products: resorted };
   }
 
   if (cleanPath.startsWith('/api/admin/products/') && method === 'DELETE') {
@@ -1830,10 +2183,15 @@ export async function handleFirebaseApiRequest(
     const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
     if (existing) {
       await deleteProductFromFirestore(existing.slug);
+      const remaining = sortAndIndexProducts(products.filter((p) => p.slug !== existing.slug));
+      if (remaining.length > 0) {
+        await syncAllProductsToFirestore(remaining, true);
+      }
+      return { ok: true, deleted: true, productSlug: existing.slug, products: remaining };
     } else {
       await deleteDoc(doc(db, 'products', targetIdOrSlug)).catch(() => {});
+      return { ok: true, deleted: true, productSlug: targetIdOrSlug };
     }
-    return { ok: true };
   }
 
   // Admin Logout

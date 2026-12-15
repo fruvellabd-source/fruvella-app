@@ -378,6 +378,7 @@ service cloud.firestore {
       return data.keys().hasAll(['config_version', 'updatedByUid', 'updatedAt']) &&
         data.keys().hasOnly([
           'app_announcement',
+          'admin_referral_code',
           'custom_logo_url',
           'site_base_url',
           'login_bonus_enabled',
@@ -388,6 +389,10 @@ service cloud.firestore {
           'referral_tier_b_percent',
           'referral_tier_c_percent',
           'referral_tier_d_percent',
+          'referral_min_product_price',
+          'referral_require_referrer_product',
+          'referral_referrer_min_product_price',
+          'referral_bonus_basis',
           'withdraw_fee_percent',
           'withdraw_time_label',
           'min_withdraw',
@@ -414,6 +419,7 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         (!('app_announcement' in data) || (data.app_announcement is string && data.app_announcement.size() <= 500)) &&
+        (!('admin_referral_code' in data) || (data.admin_referral_code is string && data.admin_referral_code.size() <= 64)) &&
         (!('custom_logo_url' in data) || (data.custom_logo_url is string && data.custom_logo_url.size() <= 700000)) &&
         (!('site_base_url' in data) || (data.site_base_url is string && data.site_base_url.size() <= 200)) &&
         (!('login_bonus_enabled' in data) || data.login_bonus_enabled is bool) &&
@@ -424,6 +430,10 @@ service cloud.firestore {
         (!('referral_tier_b_percent' in data) || (data.referral_tier_b_percent is number && data.referral_tier_b_percent >= 0 && data.referral_tier_b_percent <= 100)) &&
         (!('referral_tier_c_percent' in data) || (data.referral_tier_c_percent is number && data.referral_tier_c_percent >= 0 && data.referral_tier_c_percent <= 100)) &&
         (!('referral_tier_d_percent' in data) || (data.referral_tier_d_percent is number && data.referral_tier_d_percent >= 0 && data.referral_tier_d_percent <= 100)) &&
+        (!('referral_min_product_price' in data) || (data.referral_min_product_price is number && data.referral_min_product_price >= 0)) &&
+        (!('referral_require_referrer_product' in data) || data.referral_require_referrer_product is bool) &&
+        (!('referral_referrer_min_product_price' in data) || (data.referral_referrer_min_product_price is number && data.referral_referrer_min_product_price >= 0)) &&
+        (!('referral_bonus_basis' in data) || data.referral_bonus_basis in ['daily_return', 'total_return', 'product_price']) &&
         (!('withdraw_fee_percent' in data) || (data.withdraw_fee_percent is number && data.withdraw_fee_percent >= 0 && data.withdraw_fee_percent <= 100)) &&
         (!('withdraw_time_label' in data) || (data.withdraw_time_label is string && data.withdraw_time_label.size() <= 80)) &&
         (!('min_withdraw' in data) || (data.min_withdraw is number && data.min_withdraw >= 0)) &&
@@ -810,9 +820,70 @@ service cloud.firestore {
             existing().uid == request.auth.uid &&
             existing().status == 'pending' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
+          ) ||
+          (
+            existing().uid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'approved' &&
+            incoming().verified_by == 'AI' &&
+            incoming().admin_note == 'Success' &&
+            incoming().uid == existing().uid &&
+            incoming().amount == existing().amount &&
+            incoming().request_number == existing().request_number &&
+            incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
+            incoming().sender_number is string && incoming().sender_number.size() >= 11 && incoming().sender_number.size() <= 15 &&
+            incoming().tx_screenshot_hash is string && incoming().tx_screenshot_hash.size() >= 16 && incoming().tx_screenshot_hash.size() <= 128 &&
+            incoming().home_screenshot_hash is string && incoming().home_screenshot_hash.size() >= 16 && incoming().home_screenshot_hash.size() <= 128 &&
+            incoming().record_screenshot_hash is string && incoming().record_screenshot_hash.size() >= 16 && incoming().record_screenshot_hash.size() <= 128 &&
+            incoming().tx_screenshot_hash != incoming().home_screenshot_hash &&
+            incoming().tx_screenshot_hash != incoming().record_screenshot_hash &&
+            incoming().home_screenshot_hash != incoming().record_screenshot_hash &&
+            isValidId(incoming().trx_proof_id) &&
+            isValidId(incoming().tx_proof_id) &&
+            isValidId(incoming().home_proof_id) &&
+            isValidId(incoming().record_proof_id) &&
+            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().trx_proof_id)) &&
+            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().tx_proof_id)) &&
+            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().home_proof_id)) &&
+            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().record_proof_id)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'sender_number',
+              'trx_id',
+              'verified_by',
+              'admin_note',
+              'verified_at',
+              'processed_at',
+              'tx_screenshot_hash',
+              'home_screenshot_hash',
+              'record_screenshot_hash',
+              'trx_proof_id',
+              'tx_proof_id',
+              'home_proof_id',
+              'record_proof_id',
+              'updatedAt'
+            ])
           )
         );
       allow delete: if isAdmin();
+    }
+
+    // --- Collection: /used_recharge_proofs/{proofId} (Write-once anti-reuse lock) ---
+    match /used_recharge_proofs/{proofId} {
+      allow get: if isValidId(proofId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(proofId) &&
+        isSignedIn() &&
+        incoming().uid == request.auth.uid &&
+        incoming().keys().hasAll(['proofType', 'uid', 'createdAt']) &&
+        incoming().keys().hasOnly(['proofType', 'trx_id', 'image_hash', 'uid', 'topup_request_number', 'createdAt']) &&
+        incoming().proofType in ['trx', 'screenshot'] &&
+        (!('trx_id' in incoming()) || (incoming().trx_id is string && incoming().trx_id.size() <= 80)) &&
+        (!('image_hash' in incoming()) || (incoming().image_hash is string && incoming().image_hash.size() <= 128)) &&
+        (!('topup_request_number' in incoming()) || (incoming().topup_request_number is string && incoming().topup_request_number.size() <= 48)) &&
+        incoming().createdAt == request.time &&
+        !exists(/databases/$(database)/documents/used_recharge_proofs/$(proofId));
+      allow update, delete: if false;
     }
 
     // --- Collection: /otps/{otpId} ---
@@ -918,7 +989,11 @@ service cloud.firestore {
     // --- Collection: /notifications/{notifId} ---
     match /notifications/{notifId} {
       allow get, list: if true;
-      allow create, update, delete: if isAdmin() || (
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        incoming().uid == request.auth.uid
+      );
+      allow update, delete: if isAdmin() || (
         isSignedIn() &&
         resource.data.uid == request.auth.uid
       );

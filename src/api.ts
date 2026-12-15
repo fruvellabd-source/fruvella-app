@@ -274,10 +274,13 @@ async function handleClientStreamingResponse(
           await new Promise((r) => setTimeout(r, 20));
         }
 
-        const messages = [
-          ...(result.userMessage ? [result.userMessage] : []),
-          ...(result.replyMessage ? [result.replyMessage] : []),
-        ];
+        const messages =
+          Array.isArray(result.messages) && result.messages.length > 0
+            ? result.messages
+            : [
+                ...(result.userMessage ? [result.userMessage] : []),
+                ...(result.replyMessage ? [result.replyMessage] : []),
+              ];
         const donePayload = JSON.stringify({
           ticket: result.ticket || { id: 1, status: 'ai_active' },
           messages,

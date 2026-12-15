@@ -168,13 +168,21 @@ export interface PasswordResetRequest {
 export interface TopupRequest {
   id: number;
   request_number: string;
-  user_id: number;
+  user_id?: number;
+  uid?: string;
   amount: number;
-  channel: 'bkash' | 'nagad';
-  wallet_number: string;
+  channel?: 'bkash' | 'nagad';
+  method?: 'bkash' | 'nagad';
+  wallet_number?: string;
+  target_number?: string;
+  sender_number?: string | null;
   trx_id: string;
   status: 'pending' | 'approved' | 'rejected';
+  verified_by?: 'ADMIN' | 'AI' | string;
   admin_note?: string | null;
+  tx_screenshot_hash?: string;
+  home_screenshot_hash?: string;
+  record_screenshot_hash?: string;
   created_at: string;
   verified_at?: string | null;
   member_name?: string;
