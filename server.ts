@@ -841,17 +841,17 @@ app.post('/api/auth/register', async (req, res) => {
   }
 
   const cleanInvite = String(inviteCode || '').trim();
-  if (!cleanInvite) {
-    return res.status(400).json({
-      error: 'রেফার কোড ছাড়া নতুন অ্যাকাউন্ট খোলা যাবে না। অনুগ্রহ করে সঠিক রেফার কোড দিন।',
-    });
-  }
+  let resolvedRef: { valid: boolean; isAdminCode?: boolean; referrer?: any; code?: string; adminCodeRow?: any; reason?: string } = {
+    valid: true,
+    isAdminCode: false,
+  };
 
-  const resolvedRef = resolveValidReferralCode(cleanInvite);
-  if (!resolvedRef.valid) {
-    return res.status(400).json({
-      error: resolvedRef.reason || 'ভুল, মেয়াদোত্তীর্ণ বা বাতিল রেফার কোড দিয়ে নিবন্ধন করা যাবে না।',
-    });
+  if (cleanInvite) {
+    resolvedRef = resolveValidReferralCode(cleanInvite);
+    if (!resolvedRef.valid) {
+      // If code is invalid, instead of blocking registration, allow registration as standalone member without referrer
+      resolvedRef = { valid: true, isAdminCode: false };
+    }
   }
 
   const referrer: any = resolvedRef.isAdminCode ? null : resolvedRef.referrer || null;
@@ -859,7 +859,7 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: 'নিজের মোবাইল নম্বরের রেফার কোড ব্যবহার করা যাবে না।' });
   }
   const referredByAdmin = resolvedRef.isAdminCode ? 1 : 0;
-  const referredByCode: string = resolvedRef.code || cleanInvite;
+  const referredByCode: string | null = resolvedRef.code || cleanInvite || null;
   const adminRefCode = getSetting('admin_referral_code', '');
 
   const now = new Date().toISOString();
