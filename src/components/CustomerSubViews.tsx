@@ -34,7 +34,7 @@ import {
   WithdrawRequest,
 } from '../types.ts';
 import { FruitVisual, FruvellaLogo } from './FruitVisual.tsx';
-import { usePWAInstall } from '../hooks/usePWAInstall.ts';
+
 
 export function SubPageHeader({
   title,
@@ -75,33 +75,6 @@ export function SubPageHeader({
  * 1. APP DOWNLOAD VIEW — REAL IN-APP PWA INSTALL FLOW
  * ========================================================================== */
 export function AppDownloadView({ onBack }: { onBack: () => void }) {
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-  const [installing, setInstalling] = useState(false);
-  const [installFeedback, setInstallFeedback] = useState<'accepted' | 'ios' | 'manual' | null>(null);
-
-  async function handleInstallClick() {
-    if (installing) return;
-    if (isIOS) {
-      setInstallFeedback('ios');
-      return;
-    }
-    if (!isInstallable) {
-      setInstallFeedback('manual');
-      return;
-    }
-    setInstalling(true);
-    try {
-      const outcome = await install();
-      if (outcome === 'accepted') {
-        setInstallFeedback('accepted');
-      } else if (outcome === 'unavailable') {
-        setInstallFeedback('manual');
-      }
-    } finally {
-      setInstalling(false);
-    }
-  }
-
   return (
     <div className="min-h-[82vh] bg-white flex flex-col">
       <div className="px-4 pt-3">
@@ -122,42 +95,26 @@ export function AppDownloadView({ onBack }: { onBack: () => void }) {
             className="w-20 h-20 rounded-2xl mx-auto shadow-md"
           />
           <div className="space-y-1">
-            <h2 className="text-xl font-extrabold text-slate-900">FRUVELLA</h2>
-            <p className="text-xs text-slate-600">
-              হোম স্ক্রিন থেকে সরাসরি ব্যবহারের জন্য অ্যাপটি ইনস্টল করুন
+            <h2 className="text-xl font-extrabold text-slate-900">FRUVELLA মোবাইল অ্যাপ</h2>
+            <p className="text-xs text-slate-700 leading-relaxed font-semibold">
+              আমাদের ডেডিকেটেড মোবাইল অ্যাপ এখনো তৈরি বা প্লে স্টোরে মুক্তি পায়নি। বর্তমানের জন্য ওয়েবসাইট থেকেই সরাসরি ব্রাউজ ও অর্ডার করতে পারবেন।
             </p>
           </div>
 
-          {isInstalled || installFeedback === 'accepted' ? (
-            <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-sm font-bold text-emerald-800 flex items-center justify-center gap-2">
-              <CheckCircle2 className="w-5 h-5 shrink-0" />
-              <span>FRUVELLA অ্যাপ ইনস্টল সম্পন্ন হয়েছে</span>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={handleInstallClick}
-              disabled={installing}
-              className="w-full py-3.5 px-6 rounded-2xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-extrabold text-base shadow-sm transition-colors min-h-[50px]"
-            >
-              {installing ? 'Installing...' : 'Install'}
-            </button>
-          )}
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900 leading-relaxed space-y-1.5">
+            <p className="text-amber-950 font-extrabold">সচেতনতামূলক তথ্য:</p>
+            <p>
+              অ্যাপ এখনো আসে নাই। খুব শীঘ্রই আমাদের অফিসিয়াল অ্যাপ প্লে স্টোরে প্রকাশিত হবে। ধন্যবাদ।
+            </p>
+          </div>
 
-          {installFeedback === 'ios' && (
-            <div className="rounded-2xl bg-white border border-slate-200 p-4 text-left text-xs text-slate-700 space-y-1.5">
-              <p className="font-bold text-slate-900">iPhone / iPad-এ Install নিয়ম:</p>
-              <p>১. নিচে Safari-এর Share বাটনে চাপ দিন।</p>
-              <p>২. Add to Home Screen নির্বাচন করে Add চাপুন।</p>
-            </div>
-          )}
-
-          {installFeedback === 'manual' && !isInstalled && (
-            <div className="rounded-2xl bg-white border border-slate-200 p-4 text-left text-xs text-slate-700 space-y-1.5">
-              <p className="font-bold text-slate-900">হোম স্ক্রিনে Install করতে:</p>
-              <p>ব্রাউজারের মেনু (⋮) থেকে &ldquo;Install app&rdquo; বা &ldquo;Add to Home screen&rdquo;-এ চাপ দিন।</p>
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={onBack}
+            className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm shadow transition-all"
+          >
+            ওয়েবসাইটে ফিরে যান
+          </button>
         </div>
       </div>
     </div>

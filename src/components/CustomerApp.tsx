@@ -1135,7 +1135,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                       onClick={() => setSubPage('weekly_salary')}
                       className="w-[42%] bg-[#C8102E] text-white py-2.5 px-4 font-bold text-sm sm:text-base underline underline-offset-4 text-center cursor-pointer"
                     >
-                      Weekly Salary
+                      সাপ্তাহিক বোনাস
                     </button>
                     <button
                       type="button"
