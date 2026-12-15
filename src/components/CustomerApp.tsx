@@ -1665,6 +1665,19 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
           </main>
         )}
 
+        {onOpenAdminPortal && (
+          <div className="px-4 pt-1 pb-2 flex justify-end">
+            <button
+              type="button"
+              onClick={onOpenAdminPortal}
+              className="text-[11px] font-medium text-slate-400 hover:text-[#C8102E] px-2 py-1 rounded transition-colors"
+              title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
+            >
+              Admin App
+            </button>
+          </div>
+        )}
+
 
 
         {/* Fixed 5-Tab Bottom Navigation Bar constrained to Member App width */}

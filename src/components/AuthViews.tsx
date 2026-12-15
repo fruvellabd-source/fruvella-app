@@ -753,8 +753,16 @@ export function AuthViews({
           )}
         </main>
 
-        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-center text-xs text-emerald-100/80">
+        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between gap-2 text-xs text-emerald-100/80">
           <span>© ২০২৬ FRUVELLA (ফ্রুভেলা) · নিরাপদ প্ল্যাটফর্ম</span>
+          <button
+            type="button"
+            onClick={onOpenAdminPortal}
+            className="text-[11px] font-semibold text-amber-200/80 hover:text-amber-200 underline-offset-2 hover:underline px-1.5 py-0.5 rounded transition-colors shrink-0"
+            title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
+          >
+            Admin App
+          </button>
         </footer>
       </div>
     </div>
