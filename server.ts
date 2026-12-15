@@ -678,10 +678,13 @@ function rehydrateMemberFromFirestore(opts: {
   if (!fp) return null;
 
   const now = new Date().toISOString();
-  const safeMemberCode =
+  let safeMemberCode =
     typeof fp.member_code === 'string' && fp.member_code.trim().length >= 3
       ? fp.member_code.trim().slice(0, 32)
       : generateMemberCode();
+  while (db.prepare(`SELECT id FROM users WHERE member_code = ?`).get(safeMemberCode)) {
+    safeMemberCode = generateMemberCode();
+  }
   const safeName =
     typeof fp.name === 'string' && fp.name.trim().length >= 2
       ? fp.name.trim().slice(0, 120)
