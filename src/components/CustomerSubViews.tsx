@@ -34,6 +34,7 @@ import {
   WithdrawRequest,
 } from '../types.ts';
 import { FruitVisual, FruvellaLogo } from './FruitVisual.tsx';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 
 export function SubPageHeader({
@@ -94,24 +95,28 @@ export function AppDownloadView({ onBack }: { onBack: () => void }) {
             alt="FRUVELLA"
             className="w-20 h-20 rounded-2xl mx-auto shadow-md"
           />
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <h2 className="text-xl font-extrabold text-slate-900">FRUVELLA মোবাইল অ্যাপ</h2>
             <p className="text-xs text-slate-700 leading-relaxed font-semibold">
-              আমাদের ডেডিকেটেড মোবাইল অ্যাপ এখনো তৈরি বা প্লে স্টোরে মুক্তি পায়নি। বর্তমানের জন্য ওয়েবসাইট থেকেই সরাসরি ব্রাউজ ও অর্ডার করতে পারবেন।
+              Android Chrome ও iPhone Safari থেকে সরাসরি FRUVELLA অ্যাপ আপনার ফোনের হোম স্ক্রিনে ইনস্টল করুন। অ্যাপের নিজস্ব লোগো, Splash Screen, Standalone Mode ও অফলাইন সাপোর্ট পাবেন।
             </p>
           </div>
 
-          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900 leading-relaxed space-y-1.5">
-            <p className="text-amber-950 font-extrabold">সচেতনতামূলক তথ্য:</p>
-            <p>
-              অ্যাপ এখনো আসে নাই। খুব শীঘ্রই আমাদের অফিসিয়াল অ্যাপ প্লে স্টোরে প্রকাশিত হবে। ধন্যবাদ।
-            </p>
+          <div className="p-3.5 rounded-2xl bg-white border border-slate-200 text-left text-xs text-slate-700 space-y-1.5">
+            <p className="font-extrabold text-slate-900">ইনস্টলেশন সুবিধা:</p>
+            <ul className="list-disc pl-4 space-y-1">
+              <li>ব্রাউজার বার ছাড়া পূর্ণাঙ্গ Standalone অ্যাপ মোড</li>
+              <li>Firebase অ্যাকাউন্ট, ব্যালেন্স ও অর্ডার রিয়েল-টাইম সিঙ্ক</li>
+              <li>অফলাইন পেজ ও ইন্টারনেট ফিরলে স্বয়ংক্রিয় সিঙ্ক</li>
+            </ul>
           </div>
+
+          <PWAInstallButton variant="primary" />
 
           <button
             type="button"
             onClick={onBack}
-            className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm shadow transition-all"
+            className="w-full py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition-all"
           >
             ওয়েবসাইটে ফিরে যান
           </button>

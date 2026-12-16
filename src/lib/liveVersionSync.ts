@@ -69,17 +69,27 @@ async function checkRemoteVersion(): Promise<void> {
   }
 }
 
-export function initLiveVersionSync(): void {
+export function initLiveVersionSync(options?: { swPath?: string; swScope?: string }): void {
   if (started || typeof window === 'undefined') return;
   started = true;
 
+  const isAdminPath = window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin');
+  const swPath = options?.swPath || (isAdminPath ? '/admin-sw.js' : '/sw.js');
+  const swScope = options?.swScope || (isAdminPath ? '/admin' : '/');
+
   if (!import.meta.env.PROD) {
-    // Ensure stale production service workers never interfere during Vite dev preview
+    // In Vite dev preview, register the dev-sw module worker for Member App
+    // and the static vanilla /admin-sw.js worker for standalone Admin App PWA installability.
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker
-        .getRegistrations()
-        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
-        .catch(() => {});
+      if (isAdminPath) {
+        navigator.serviceWorker
+          .register('/admin-sw.js', { scope: '/admin', updateViaCache: 'none' })
+          .catch(() => {});
+      } else {
+        navigator.serviceWorker
+          .register('/dev-sw.js?dev-sw', { scope: '/', type: 'module', updateViaCache: 'none' })
+          .catch(() => {});
+      }
     }
     return;
   }
@@ -98,7 +108,7 @@ export function initLiveVersionSync(): void {
     });
 
     navigator.serviceWorker
-      .register('/sw.js', { updateViaCache: 'none' })
+      .register(swPath, { scope: swScope, updateViaCache: 'none' })
       .then((reg) => {
         reg.update().catch(() => {});
       })
@@ -109,7 +119,7 @@ export function initLiveVersionSync(): void {
     void checkRemoteVersion();
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker
-        .getRegistration()
+        .getRegistration(swScope)
         .then((reg) => reg?.update().catch(() => {}))
         .catch(() => {});
     }

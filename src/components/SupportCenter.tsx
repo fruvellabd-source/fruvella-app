@@ -19,10 +19,16 @@ import {
   formatDateTimeBn,
   getGuestSupportId,
   resolveApiUrl,
+  SERVER_BUSY_BN,
   setGuestSupportId,
 } from '../api.ts';
 import { SupportMessage, SupportTicket } from '../types.ts';
-import { ChatMediaItem, PendingMediaThumb } from '../lib/firebaseMedia';
+import {
+  ChatMediaItem,
+  compressImageToDataUrl,
+  PendingMediaThumb,
+  uploadMediaDataUrlToFirestore,
+} from '../lib/firebaseMedia';
 
 interface SupportCenterProps {
   mode?: 'customer' | 'guest' | 'guest_reset';
@@ -184,11 +190,11 @@ export function SupportCenter({
       setError('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।');
       return;
     }
-    const maxBytes = isImage ? 5 * 1024 * 1024 : 20 * 1024 * 1024;
+    const maxBytes = isImage ? 10 * 1024 * 1024 : 20 * 1024 * 1024;
     if (file.size > maxBytes) {
       setError(
         isImage
-          ? 'ছবির আকার সর্বোচ্চ ৫ মেগাবাইট হতে পারবে।'
+          ? 'ছবির আকার সর্বোচ্চ ১০ মেগাবাইট হতে পারবে।'
           : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
       );
       return;
@@ -196,40 +202,89 @@ export function SupportCenter({
 
     setUploadingMedia(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () =>
-          typeof reader.result === 'string'
-            ? resolve(reader.result)
-            : reject(new Error('ফাইল পড়া যায়নি।'));
-        reader.onerror = () => reject(new Error('ফাইল পড়া যায়নি।'));
-        reader.readAsDataURL(file);
-      });
+      let dataUrl = '';
+      let finalMime = file.type;
+      if (isImage && !/gif$/i.test(file.type)) {
+        try {
+          const compressed = await compressImageToDataUrl(file, 1280, 0.78);
+          dataUrl = compressed.dataUrl;
+          finalMime = compressed.mimeType;
+        } catch {
+          dataUrl = '';
+        }
+      }
 
-      const uploaded = await apiFetch<{
-        ok: boolean;
+      if (!dataUrl) {
+        dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () =>
+            typeof reader.result === 'string'
+              ? resolve(reader.result)
+              : reject(new Error('ফাইল পড়া যায়নি।'));
+          reader.onerror = () => reject(new Error('ফাইল পড়া যায়নি।'));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      if (isImage && dataUrl.length > 6.5 * 1024 * 1024) {
+        throw new Error('ছবির আকার অনেক বড়। অনুগ্রহ করে তুলনামূলক ছোট ছবি দিন।');
+      }
+
+      let uploaded: {
         mediaUrl: string;
         mediaType: 'image' | 'video';
         mediaName: string;
-      }>(
-        '/api/support/media',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            dataUrl,
-            fileName: file.name,
-            mimeType: file.type,
-          }),
-        },
-        isGuest ? null : undefined
-      );
+      } | null = null;
+      let lastUploadErr: any = null;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          if (attempt > 0) {
+            await new Promise((r) => setTimeout(r, 900));
+          }
+          uploaded = await apiFetch<{
+            ok: boolean;
+            mediaUrl: string;
+            mediaType: 'image' | 'video';
+            mediaName: string;
+          }>(
+            '/api/support/media',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                dataUrl,
+                fileName: file.name,
+                mimeType: finalMime,
+              }),
+            },
+            isGuest ? null : undefined
+          );
+          if (uploaded?.mediaUrl) break;
+        } catch (attemptErr: any) {
+          lastUploadErr = attemptErr;
+        }
+      }
+
+      if (!uploaded?.mediaUrl) {
+        try {
+          uploaded = await uploadMediaDataUrlToFirestore(dataUrl, file.name, finalMime);
+        } catch {
+          throw lastUploadErr || new Error(SERVER_BUSY_BN);
+        }
+      }
+
       setPendingMedia({
         mediaUrl: uploaded.mediaUrl,
         mediaType: uploaded.mediaType,
         mediaName: uploaded.mediaName,
       });
     } catch (err: any) {
-      setError(err.message || 'ছবি বা ভিডিও আপলোড করা যায়নি।');
+      const rawMsg = String(err?.message || '');
+      const looksTechnical =
+        /json|unexpected token|syntaxerror|failed to fetch|network|timeout|503|502|429/i.test(
+          rawMsg
+        );
+      setError(looksTechnical || !rawMsg ? SERVER_BUSY_BN : rawMsg);
     } finally {
       setUploadingMedia(false);
     }
@@ -278,19 +333,48 @@ export function SupportCenter({
         ? { ...basePayload, guestPhone: guestPhoneInput.trim() || resetPhone.trim() || undefined }
         : basePayload;
 
-      const res = await apiStreamFetch(
-        streamEndpoint,
-        {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        },
-        isGuest ? null : undefined
-      );
+      let res: Response | null = null;
+      let streamBusyErr: Error | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await new Promise((r) => setTimeout(r, 1100));
+        }
+        try {
+          res = await apiStreamFetch(
+            streamEndpoint,
+            {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            },
+            isGuest ? null : undefined
+          );
+          if (res.ok || (res.status !== 429 && res.status < 500)) {
+            break;
+          }
+          streamBusyErr = new Error(SERVER_BUSY_BN);
+        } catch (err: any) {
+          streamBusyErr = err;
+        }
+      }
+
+      if (!res) {
+        throw streamBusyErr || new Error(SERVER_BUSY_BN);
+      }
 
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'বার্তা পাঠাতে সমস্যা হয়েছে।');
+        const rawErrText = await res.text().catch(() => '');
+        let parsedErr: any = {};
+        try {
+          parsedErr = rawErrText ? JSON.parse(rawErrText) : {};
+        } catch {
+          parsedErr = {};
+        }
+        throw new Error(
+          typeof parsedErr.error === 'string' && parsedErr.error.trim()
+            ? parsedErr.error
+            : SERVER_BUSY_BN
+        );
       }
 
       if (contentType.includes('text/event-stream') && res.body) {
@@ -345,7 +429,7 @@ export function SupportCenter({
                 if (parsed.ticket) setTicket(parsed.ticket);
                 if (Array.isArray(parsed.messages)) setMessages(parsed.messages);
               } else if (eventName === 'error') {
-                throw new Error(parsed.error || 'AI উত্তর দিতে পারেনি।');
+                throw new Error(parsed.error || SERVER_BUSY_BN);
               }
             } catch (parseErr: any) {
               if (eventName === 'error') throw parseErr;
@@ -372,8 +456,16 @@ export function SupportCenter({
         setMessages(data.messages);
       }
     } catch (err: any) {
-      setMessages((prev) => prev.filter((m) => m.id !== -999999));
-      setError(err.message);
+      setMessages((prev) => prev.filter((m) => m.id !== -999999 && m.id !== optimisticMsg.id));
+      if (activeMedia && !mediaOverride) {
+        setPendingMedia(activeMedia);
+      }
+      const rawMsg = String(err?.message || '');
+      const looksTechnical =
+        /json|unexpected token|syntaxerror|failed to fetch|network|timeout|503|502|429/i.test(
+          rawMsg
+        );
+      setError(looksTechnical || !rawMsg ? SERVER_BUSY_BN : rawMsg);
     } finally {
       streamingRef.current = false;
       setSending(false);

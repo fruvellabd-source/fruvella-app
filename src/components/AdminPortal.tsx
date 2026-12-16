@@ -78,16 +78,20 @@ import {
   syncAllProductsToFirestore,
   syncAppSettingsToFirestore,
   syncFirebaseAdminPassword,
+  syncMemberToFirestoreByAdmin,
   syncPaymentChannelsToFirestore,
   syncProductToFirestore,
 } from '../lib/firebaseAdminSync.ts';
 import {
   fetchAppSettingsFromFirestore,
   fetchProductsFromFirestore,
+  fetchProductsWithMetaFromFirestore,
+  getIsoTimeMs,
 } from '../lib/firebaseCatalogSync.ts';
 import { syncMaintenanceModeToFirestore } from '../lib/firebaseMaintenance.ts';
 import { normalizeBdPhoneClient } from '../lib/firebaseMemberSync.ts';
 import { ChatMediaItem } from '../lib/firebaseMedia';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 type AdminTab =
   | 'dashboard'
@@ -103,11 +107,14 @@ type AdminTab =
 
 export function AdminPortal({
   initialTab = 'dashboard',
+  standalone = false,
   onBackToCustomer,
 }: {
   initialTab?: AdminTab;
-  onBackToCustomer: () => void;
+  standalone?: boolean;
+  onBackToCustomer?: () => void;
 }) {
+  const adminActionLockRef = useRef(false);
   const [authed, setAuthed] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
   const [needsClaim, setNeedsClaim] = useState(false);
@@ -270,6 +277,7 @@ export function AdminPortal({
   const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<number | null>(null);
   const [logoUrlInput, setLogoUrlInput] = useState('');
   const logoInitializedRef = useRef(false);
+  const firestoreReconciledRef = useRef(false);
   const tabRef = useRef<AdminTab>(initialTab);
   tabRef.current = tab;
   const [simCalc, setSimCalc] = useState({ price: '2500', daily: '45', days: '36' });
@@ -315,6 +323,70 @@ export function AdminPortal({
     });
   }, []);
 
+  const reconcileFirestoreOnce = useCallback(async (ov: any, token: string | null) => {
+    if (firestoreReconciledRef.current || !ov) return;
+    firestoreReconciledRef.current = true;
+    try {
+      const [{ products: fsProducts, maxUpdatedAtMs: fsMaxMs }, fsSettings, fsChannels] = await Promise.all([
+        fetchProductsWithMetaFromFirestore().catch(() => ({ products: [], maxUpdatedAtMs: 0 })),
+        fetchAppSettingsFromFirestore().catch(() => null),
+        fetchPaymentChannelsFromFirestore().catch(() => null),
+      ]);
+
+      const sqlProducts: Product[] = Array.isArray(ov.products) ? ov.products : [];
+      const sqlConfigVer = String(ov.settings?.config_version || '1');
+      const hasProductAuditMutation = Array.isArray(ov.auditLogs)
+        ? ov.auditLogs.some((l: any) =>
+            String(l?.action || '').startsWith('PRODUCT_') || l?.action === 'SETTINGS_UPDATE'
+          )
+        : false;
+      const sqlMaxMs = sqlProducts.reduce((m, p) => Math.max(m, getIsoTimeMs(p.updated_at)), 0);
+
+      // If Firestore has no products yet, seed Firestore from current SQLite once.
+      if (fsProducts.length === 0 && sqlProducts.length > 0) {
+        await syncAllProductsToFirestore(sqlProducts, true).catch(() => {});
+        if (ov.settings) {
+          await syncAppSettingsToFirestore(ov.settings).catch(() => {});
+          await syncPaymentChannelsToFirestore(ov.settings).catch(() => {});
+        }
+        return;
+      }
+
+      // If SQLite booted fresh with seed defaults (config_version === '1' & no mutations in audit logs)
+      // OR Firestore has strictly newer updatedAt timestamps, hydrate SQLite from Firestore!
+      const shouldHydrateSqliteFromFirestore =
+        fsProducts.length > 0 &&
+        ((sqlConfigVer === '1' && !hasProductAuditMutation) || fsMaxMs > sqlMaxMs + 1000);
+
+      if (shouldHydrateSqliteFromFirestore) {
+        const hydrated = await apiFetch<{ ok: boolean; products?: Product[] }>(
+          '/api/admin/hydrate-from-firestore',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              firestoreProducts: fsProducts,
+              firestoreAppSettings: fsSettings,
+              firestorePaymentChannels: fsChannels,
+            }),
+          },
+          token || undefined
+        ).catch(() => null);
+        if (hydrated?.ok) {
+          const freshOv = await apiFetch<any>('/api/admin/overview', {}, token || undefined).catch(() => null);
+          if (freshOv) {
+            setOverview(freshOv);
+            if (freshOv.settings) {
+              setSettingsForm(freshOv.settings);
+              setBrandLogoUrl(freshOv.settings.custom_logo_url || '');
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-blocking reconciliation
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     const token = getAdminToken();
     try {
@@ -323,16 +395,8 @@ export function AdminPortal({
         apiFetch<{ tickets: SupportTicket[] }>('/api/support-desk/tickets', {}, token || undefined),
       ]);
       setOverview(ov);
-      if (ov?.settings) {
-        syncPaymentChannelsToFirestore(ov.settings).catch(() => {});
-        syncAppSettingsToFirestore(ov.settings).catch(() => {});
-        syncMaintenanceModeToFirestore(
-          ov.settings.maintenance_mode === 'true',
-          ov.settings.maintenance_message || ''
-        ).catch(() => {});
-      }
-      if (Array.isArray(ov?.products) && ov.products.length > 0) {
-        syncAllProductsToFirestore(ov.products).catch(() => {});
+      if (!firestoreReconciledRef.current) {
+        void reconcileFirestoreOnce(ov, token);
       }
       setSettingsForm((prev) =>
         Object.keys(prev).length === 0 ||
@@ -347,10 +411,11 @@ export function AdminPortal({
       }
       setTickets(tks.tickets || []);
       setSelectedTicketId((prev) => prev ?? (tks.tickets?.[0]?.id || null));
+      return ov;
     } catch {
-      // ignore poll failure
+      return null;
     }
-  }, []);
+  }, [reconcileFirestoreOnce]);
 
   useEffect(() => {
     if (!authed) return;
@@ -587,6 +652,8 @@ export function AdminPortal({
   }
 
   async function adminAction(url: string, method = 'POST', body?: any, successMsg = 'সম্পন্ন হয়েছে।') {
+    if (adminActionLockRef.current) return null;
+    adminActionLockRef.current = true;
     const token = getAdminToken();
     setBusy(true);
     try {
@@ -603,35 +670,63 @@ export function AdminPortal({
         res?.settings
       ) {
         setSettingsForm(res.settings);
-        syncAppSettingsToFirestore(res.settings).catch(() => {});
-        if (url === '/api/admin/payment-channels' || url === '/api/admin/settings') {
-          syncPaymentChannelsToFirestore(res.settings).catch(() => {});
-        }
-        if (url === '/api/admin/settings') {
-          syncMaintenanceModeToFirestore(
-            res.settings.maintenance_mode === 'true',
-            res.settings.maintenance_message || '',
-            true
-          ).catch(() => {});
-        }
+        await Promise.all([
+          syncAppSettingsToFirestore(res.settings).catch(() => {}),
+          url === '/api/admin/payment-channels' || url === '/api/admin/settings'
+            ? syncPaymentChannelsToFirestore(res.settings).catch(() => {})
+            : Promise.resolve(),
+          url === '/api/admin/settings'
+            ? syncMaintenanceModeToFirestore(
+                res.settings.maintenance_mode === 'true',
+                res.settings.maintenance_message || '',
+                true
+              ).catch(() => {})
+            : Promise.resolve(),
+        ]);
       }
       if (url.startsWith('/api/admin/products')) {
         if (Array.isArray(res?.products) && res.products.length > 0) {
-          syncAllProductsToFirestore(res.products, true).catch(() => {});
+          await syncAllProductsToFirestore(res.products, true).catch(() => {});
         } else if (res?.product) {
-          syncProductToFirestore(res.product).catch(() => {});
+          await syncProductToFirestore(res.product).catch(() => {});
         }
         if (res?.deleted && res?.productSlug) {
-          deleteProductFromFirestore(res.productSlug).catch(() => {});
+          await deleteProductFromFirestore(res.productSlug).catch(() => {});
         }
       }
       notify(successMsg);
-      await loadData();
+      const freshOv = await loadData();
+      if (
+        freshOv?.members &&
+        (url.startsWith('/api/admin/members/') ||
+          url.startsWith('/api/admin/topups/') ||
+          url.startsWith('/api/admin/withdrawals/'))
+      ) {
+        const memMatch = url.match(/\/api\/admin\/members\/(\d+)/);
+        const topupMatch = url.match(/\/api\/admin\/topups\/(\d+)/);
+        const withdrawMatch = url.match(/\/api\/admin\/withdrawals\/(\d+)/);
+        let targetMemberId = memMatch ? Number(memMatch[1]) : 0;
+        if (!targetMemberId && topupMatch) {
+          const tRow = (freshOv.topups || []).find((x: any) => Number(x.id) === Number(topupMatch[1]));
+          if (tRow) targetMemberId = Number(tRow.user_id);
+        }
+        if (!targetMemberId && withdrawMatch) {
+          const wRow = (freshOv.withdrawals || []).find((x: any) => Number(x.id) === Number(withdrawMatch[1]));
+          if (wRow) targetMemberId = Number(wRow.user_id);
+        }
+        if (targetMemberId > 0) {
+          const targetMember = (freshOv.members || []).find((m: any) => Number(m.id) === targetMemberId);
+          if (targetMember?.firebase_uid) {
+            syncMemberToFirestoreByAdmin(targetMember).catch(() => {});
+          }
+        }
+      }
       return res;
     } catch (err: any) {
       notify(err.message);
       return null;
     } finally {
+      adminActionLockRef.current = false;
       setBusy(false);
     }
   }
@@ -832,7 +927,12 @@ export function AdminPortal({
               <ArrowLeft className="w-4 h-4" />
               গ্রাহক অ্যাপে ফিরুন
             </button>
-            <span className="text-xs font-bold text-amber-300">FRUVELLA অ্যাডমিন অ্যাপ</span>
+            <PWAInstallButton
+              variant="admin-pill"
+              label="Admin App ইনস্টল"
+              appTitle="FRUVELLA Admin"
+              iconSrc="/admin-pwa-192x192.png"
+            />
           </div>
 
           <div className="text-center space-y-2">
@@ -1122,12 +1222,25 @@ export function AdminPortal({
           ))}
         </nav>
         <div className="p-3 border-t border-slate-800 flex lg:flex-col gap-2">
+          <PWAInstallButton
+            variant="admin-pill"
+            label="অ্যাডমিন অ্যাপ ইনস্টল"
+            appTitle="FRUVELLA Admin"
+            iconSrc="/admin-pwa-192x192.png"
+            className="w-full"
+          />
           <button
             type="button"
-            onClick={onBackToCustomer}
+            onClick={() => {
+              if (onBackToCustomer) {
+                onBackToCustomer();
+              } else {
+                window.location.assign('/');
+              }
+            }}
             className="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
           >
-            গ্রাহক অ্যাপ দেখুন
+            {standalone ? 'সদস্য ওয়েবসাইট (/)' : 'গ্রাহক অ্যাপ দেখুন'}
           </button>
           <button
             type="button"
@@ -1147,13 +1260,20 @@ export function AdminPortal({
 
       {/* Main Workspace */}
       <div className="flex-1 lg:pl-64 flex flex-col">
-        <header className="bg-white border-b border-slate-200 px-6 h-14 flex items-center justify-between">
-          <p className="text-sm font-bold text-slate-800">
+        <header className="bg-white border-b border-slate-200 px-6 h-14 flex items-center justify-between gap-3">
+          <p className="text-sm font-bold text-slate-800 truncate">
             FRUVELLA অ্যাডমিন নিয়ন্ত্রণ · {navItems.find((n) => n.id === tab)?.label}
           </p>
-          <span className="text-xs text-emerald-700 font-semibold">
-            স্বয়ংক্রিয় সিঙ্ক সক্রিয় (Config v{overview?.settings?.config_version?.slice(-5) || '1'})
-          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            {standalone && (
+              <span className="hidden sm:inline-block px-2 py-0.5 rounded-md bg-slate-900 text-amber-300 text-[10px] font-bold">
+                Standalone Admin
+              </span>
+            )}
+            <span className="text-xs text-emerald-700 font-semibold">
+              স্বয়ংক্রিয় সিঙ্ক সক্রিয় (Config v{overview?.settings?.config_version?.slice(-5) || '1'})
+            </span>
+          </div>
         </header>
 
         {toast && (
@@ -1890,6 +2010,7 @@ export function AdminPortal({
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
+                        const clientRequestId = `adm_cr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
                         const res = await adminAction(
                           `/api/admin/members/${memberDetails.member.id}/credit`,
                           'POST',
@@ -1897,10 +2018,12 @@ export function AdminPortal({
                             walletType: creditForm.walletType,
                             amount: Number(creditForm.amount),
                             note: creditForm.note,
+                            clientRequestId,
                           },
                           'সদস্যের ওয়ালেটে সরাসরি টাকা সমন্বয়/যোগ করা হয়েছে!'
                         );
                         if (res) {
+                          setCreditForm((prev) => ({ ...prev, amount: '', note: '' }));
                           await openMemberDetails(memberDetails.member.id);
                         }
                       }}

@@ -38,6 +38,9 @@ import {
 } from '../lib/firebaseMemberSync.ts';
 import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
 import {
+  fetchAppSettingsFromFirestore,
+  fetchProductsFromFirestore,
+  getIsoTimeMs,
   sortProductsByPrice,
   subscribeAppSettingsFromFirestore,
   subscribePaymentChannelsFromFirestore,
@@ -64,6 +67,8 @@ import {
 import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
 import { readSavedMemberCreds, saveMemberCreds } from './AuthViews.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
+import { OfflineBanner } from './OfflineBanner.tsx';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 import {
   AppDownloadView,
   ChangePasswordView,
@@ -99,7 +104,6 @@ type SubPage =
 interface CustomerAppProps {
   initialUser: UserProfile;
   onLogout: () => void;
-  onOpenAdminPortal?: () => void;
 }
 
 const WEEKLY_MILESTONES = [
@@ -110,7 +114,7 @@ const WEEKLY_MILESTONES = [
   { count: 100, reward: 15000 },
 ];
 
-export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: CustomerAppProps) {
+export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [tab, setTab] = useState<CustomerTab>('home');
   const [subPage, setSubPage] = useState<SubPage>(null);
   const [lang, setLang] = useState<'bn' | 'en'>('bn');
@@ -159,6 +163,19 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   const [noticesModalOpen, setNoticesModalOpen] = useState(false);
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [bonusModalOpen, setBonusModalOpen] = useState(false);
+  const [timedBonusStatus, setTimedBonusStatus] = useState<{
+    activeCode: string | null;
+    slotHourLabel: string;
+    remainingClaims: number;
+    maxClaims: number;
+    alreadyClaimed: boolean;
+    claimedReward: number | null;
+    nextDropLabel: string;
+    scheduleLabels: string[];
+  } | null>(null);
+  const [timedBonusCodeInput, setTimedBonusCodeInput] = useState('');
+  const [timedBonusLoading, setTimedBonusLoading] = useState(false);
+  const [syncingOnReconnect, setSyncingOnReconnect] = useState(false);
   const [orderModalProduct, setOrderModalProduct] = useState<Product | null>(null);
   const [orderQty, setOrderQty] = useState(1);
 
@@ -191,6 +208,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   const [passOtpCode, setPassOtpCode] = useState('');
 
   const [busy, setBusy] = useState(false);
+  const inFlightActionRef = useRef(false);
 
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
@@ -198,6 +216,8 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   }, []);
 
   const lastConfigVersionRef = useRef<string>('');
+  const firestoreProductsMapRef = useRef<Record<string, Product>>({});
+  const firestoreHasSettingsRef = useRef(false);
 
   const loadActiveTopupNumbers = useCallback(async (rotate = false) => {
     try {
@@ -253,9 +273,35 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
         settings: Record<string, string>;
         products: Product[];
       }>('/api/config/live', {}, null);
-      setSettings(cfg.settings);
-      setBrandLogoUrl(cfg.settings?.custom_logo_url || '');
-      setProducts(sortProductsByPrice((cfg.products || []).filter((p) => p.is_active !== 0)));
+      const fsMap = firestoreProductsMapRef.current;
+      const fsSlugs = Object.keys(fsMap);
+      const isFreshDefaultSqlite = String(cfg.configVersion || '1') === '1';
+
+      if (!isFreshDefaultSqlite || !firestoreHasSettingsRef.current) {
+        setSettings((prev) => ({ ...cfg.settings, ...(firestoreHasSettingsRef.current ? prev : {}) }));
+        if (cfg.settings?.custom_logo_url) {
+          setBrandLogoUrl(cfg.settings.custom_logo_url);
+        }
+      }
+
+      const sqlProducts = (cfg.products || []).filter((p) => p.is_active !== 0);
+      if (fsSlugs.length > 0 && isFreshDefaultSqlite) {
+        // Fresh container restart default SQLite (version=1): keep Firestore authoritative catalog
+        const fsActive = sortProductsByPrice(
+          Object.values(fsMap).filter((p) => p.is_active !== 0)
+        );
+        if (fsActive.length > 0) setProducts(fsActive);
+      } else {
+        const merged = sqlProducts.map((sp) => {
+          const fp = fsMap[sp.slug];
+          if (fp && getIsoTimeMs(fp.updated_at) > getIsoTimeMs(sp.updated_at)) {
+            return fp;
+          }
+          return sp;
+        });
+        setProducts(sortProductsByPrice(merged.filter((p) => p.is_active !== 0)));
+      }
+
       setConfigVersion((prev) => (prev !== cfg.configVersion ? cfg.configVersion : prev));
       if (lastConfigVersionRef.current !== cfg.configVersion) {
         lastConfigVersionRef.current = cfg.configVersion;
@@ -292,7 +338,9 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
 
       if (data.user && data.user.role === 'member' && auth.currentUser) {
         const fbUid = auth.currentUser.uid;
-        syncMemberSnapshotToFirestore(fbUid, data.user, data.orders || []).catch(() => {});
+        if (!isFirebaseDirectMode()) {
+          syncMemberSnapshotToFirestore(fbUid, data.user, data.orders || []).catch(() => {});
+        }
         fetchMemberFromFirestore(fbUid)
           .then((fbDoc) => {
             if (fbDoc && fbDoc.status === 'suspended' && data.user.status !== 'suspended') {
@@ -307,10 +355,43 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   }, []);
 
   useEffect(() => {
+    const applyFirestoreProducts = (fsProducts: Product[]) => {
+      const nextMap: Record<string, Product> = {};
+      for (const fp of fsProducts) {
+        nextMap[fp.slug] = fp;
+      }
+      firestoreProductsMapRef.current = nextMap;
+      const activeList = sortProductsByPrice(fsProducts.filter((p) => p.is_active !== 0));
+      if (activeList.length > 0) {
+        setProducts(activeList);
+        setOrderModalProduct((prev) =>
+          prev ? activeList.find((x) => x.slug === prev.slug || x.id === prev.id) || prev : null
+        );
+      }
+    };
+
+    fetchProductsFromFirestore()
+      .then((fsProds) => {
+        if (fsProds.length > 0) applyFirestoreProducts(fsProds);
+      })
+      .catch(() => {});
+    fetchAppSettingsFromFirestore()
+      .then((fsSettings) => {
+        if (fsSettings) {
+          firestoreHasSettingsRef.current = true;
+          setSettings((prev) => ({ ...prev, ...fsSettings }));
+          if (fsSettings.custom_logo_url !== undefined) {
+            setBrandLogoUrl(fsSettings.custom_logo_url || '');
+          }
+        }
+      })
+      .catch(() => {});
+
     const unsubMaint = subscribeMaintenanceState((st) => {
       setFbMaint(st);
     });
     const unsubFbSettings = subscribeAppSettingsFromFirestore((fsSettings) => {
+      firestoreHasSettingsRef.current = true;
       setSettings((prev) => ({ ...prev, ...fsSettings }));
       if (fsSettings.custom_logo_url !== undefined) {
         setBrandLogoUrl(fsSettings.custom_logo_url || '');
@@ -320,17 +401,12 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       }
     });
     const unsubFbChannels = subscribePaymentChannelsFromFirestore((chSettings) => {
+      firestoreHasSettingsRef.current = true;
       setSettings((prev) => ({ ...prev, ...chSettings }));
       loadActiveTopupNumbers(false);
     });
     const unsubFbProducts = subscribeProductsFromFirestore((fsProducts) => {
-      const activeList = sortProductsByPrice(fsProducts.filter((p) => p.is_active !== 0));
-      if (activeList.length > 0) {
-        setProducts(activeList);
-        setOrderModalProduct((prev) =>
-          prev ? activeList.find((x) => x.slug === prev.slug || x.id === prev.id) || prev : null
-        );
-      }
+      applyFirestoreProducts(fsProducts);
     });
     const activeFbUid = auth.currentUser?.uid || '';
     const unsubFbMember = activeFbUid
@@ -356,6 +432,19 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       loadLiveConfig();
       loadMe();
     };
+    const handleOnlineSync = async () => {
+      setSyncingOnReconnect(true);
+      try {
+        await Promise.all([
+          loadLiveConfig(),
+          loadMe(),
+          loadActiveTopupNumbers(false),
+        ]);
+        showToast('ok', 'ইন্টারনেট সংযোগ ফিরেছে — ডেটা স্বয়ংক্রিয়ভাবে সিঙ্ক হয়েছে!');
+      } finally {
+        setTimeout(() => setSyncingOnReconnect(false), 1200);
+      }
+    };
     const pollIntervalMs = isFirebaseDirectMode() ? 10000 : 2000;
     const poll = setInterval(refreshAll, pollIntervalMs);
     const onFocus = () => refreshAll();
@@ -363,6 +452,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       if (document.visibilityState === 'visible') refreshAll();
     };
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', handleOnlineSync);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       unsubMaint();
@@ -372,9 +462,37 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       unsubFbMember();
       clearInterval(poll);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', handleOnlineSync);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadLiveConfig, loadMe, loadActiveTopupNumbers]);
+  }, [loadLiveConfig, loadMe, loadActiveTopupNumbers, showToast]);
+
+  const loadTimedBonusStatus = useCallback(async () => {
+    setTimedBonusLoading(true);
+    try {
+      const data = await apiFetch<{
+        activeCode: string | null;
+        slotHourLabel: string;
+        remainingClaims: number;
+        maxClaims: number;
+        alreadyClaimed: boolean;
+        claimedReward: number | null;
+        nextDropLabel: string;
+        scheduleLabels: string[];
+      }>('/api/bonus-codes/status');
+      setTimedBonusStatus(data);
+    } catch {
+      // ignore transient status load errors
+    } finally {
+      setTimedBonusLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (bonusModalOpen) {
+      loadTimedBonusStatus();
+    }
+  }, [bonusModalOpen, loadTimedBonusStatus]);
 
   useEffect(() => {
     if (subPage === 'topup' || subPage === 'topup_cashier') {
@@ -395,12 +513,14 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   }
 
   async function handleConfirmOrder() {
-    if (!orderModalProduct || busy) return;
+    if (!orderModalProduct || busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
+      const clientRequestId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const res = await apiFetch<{ message: string }>('/api/orders', {
         method: 'POST',
-        body: JSON.stringify({ productId: orderModalProduct.id, quantity: orderQty }),
+        body: JSON.stringify({ productId: orderModalProduct.id, quantity: orderQty, clientRequestId }),
       });
       showToast('ok', res.message);
       setOrderModalProduct(null);
@@ -411,49 +531,82 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleClaimOrder(orderId: number) {
-    if (busy) return;
+    if (busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
+      const clientRequestId = `clm_${orderId}_${new Date().toISOString().slice(0, 10)}`;
       const res = await apiFetch<{ message: string }>(`/api/orders/${orderId}/claim`, {
         method: 'POST',
+        body: JSON.stringify({ clientRequestId }),
       });
       showToast('ok', res.message);
       await loadMe();
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleClaimWeeklySalary(tierCount: number) {
-    if (busy) return;
+    if (busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
+      const clientRequestId = `wsl_${tierCount}_${Date.now()}`;
       const res = await apiFetch<{ message: string }>('/api/weekly-salary/claim', {
         method: 'POST',
-        body: JSON.stringify({ tierCount }),
+        body: JSON.stringify({ tierCount, clientRequestId }),
       });
       showToast('ok', res.message);
       await loadMe();
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
+      inFlightActionRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function handleClaimTimedBonus(e: React.FormEvent) {
+    e.preventDefault();
+    const code = (timedBonusCodeInput || timedBonusStatus?.activeCode || '').trim().toUpperCase();
+    if (!code || busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    setBusy(true);
+    try {
+      const clientRequestId = `tbc_${code}_${Date.now()}`;
+      const res = await apiFetch<{ message: string }>('/api/bonus-codes/claim', {
+        method: 'POST',
+        body: JSON.stringify({ code, clientRequestId }),
+      });
+      showToast('ok', res.message);
+      setTimedBonusCodeInput('');
+      await Promise.all([loadMe(), loadTimedBonusStatus()]);
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleTopupSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
       const submittedWalletNumber = activeDepositNumbers[topupChannel] || '';
+      const clientRequestId = `top_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const res = await apiFetch<{ topup: TopupRequest }>('/api/topups', {
         method: 'POST',
         body: JSON.stringify({
@@ -461,6 +614,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
           channel: topupChannel,
           trxId: topupTrxId,
           submittedWalletNumber,
+          clientRequestId,
         }),
       });
       setActivePendingTopup(res.topup);
@@ -472,12 +626,14 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleUpdatePendingTrx() {
-    if (!activePendingTopup || !editTrxInput.trim() || busy) return;
+    if (!activePendingTopup || !editTrxInput.trim() || busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
       const res = await apiFetch<{ topup: TopupRequest }>(
@@ -493,13 +649,14 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleWithdrawSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || inFlightActionRef.current) return;
     if (orders.length === 0) {
       showToast(
         'err',
@@ -507,13 +664,16 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
       );
       return;
     }
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
+      const clientRequestId = `wdr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const res = await apiFetch<{ message: string }>('/api/withdrawals', {
         method: 'POST',
         body: JSON.stringify({
           amount: Number(withdrawAmount),
           paymentAccountId: primaryPayAccount?.id,
+          clientRequestId,
         }),
       });
       showToast('ok', res.message);
@@ -523,6 +683,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
@@ -588,8 +749,14 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   const feePercent = Number(settings.withdraw_fee_percent || 9);
   const withdrawTimeLabel = settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা';
   const minWithdraw = Number(settings.min_withdraw || 200);
-  const siteBaseUrl = 'https://fruvella.xyz';
-  const inviteLink = `https://fruvella.xyz/?ref=${user.referral_code}`;
+  const isFruvellaProdHost =
+    typeof window !== 'undefined' && window.location.hostname.endsWith('fruvella.xyz');
+  const inviteBaseUrl = isFruvellaProdHost
+    ? 'https://fruvella.xyz'
+    : typeof window !== 'undefined'
+    ? window.location.origin
+    : 'https://fruvella.xyz';
+  const inviteLink = `${inviteBaseUrl}/?ref=${encodeURIComponent(user.referral_code)}`;
 
   const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);
   const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 7);
@@ -685,15 +852,6 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
             <button
               type="button"
               onClick={() => {
-                window.location.search = '?portal=admin';
-              }}
-              className="w-full py-2.5 rounded-full bg-slate-900 text-amber-300 font-bold text-xs"
-            >
-              অ্যাডমিন প্যানেল খুলুন
-            </button>
-            <button
-              type="button"
-              onClick={() => {
                 setCustomerToken(null);
                 onLogout();
               }}
@@ -714,6 +872,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
   return (
     <div className="min-h-screen bg-slate-200/80 flex justify-center" data-cfg={configVersion}>
       <div className="w-full max-w-[460px] min-h-screen bg-[#F4F5F7] text-slate-900 shadow-2xl relative flex flex-col pb-20">
+        <OfflineBanner syncing={syncingOnReconnect} />
         {/* Top Crimson App Bar on Primary Tabs (hidden when inside SubPage that renders its own < ফেরত header) */}
         {!subPage && tab !== 'profile' && (
           <header className="sticky top-0 z-20 bg-[#C8102E] text-white h-14 px-4 flex items-center justify-between gap-3 shadow-sm">
@@ -1530,6 +1689,9 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                   </button>
                 </div>
 
+                {/* Offline/Standalone PWA Install Banner (auto-hidden once installed) */}
+                <PWAInstallButton variant="compact" />
+
                 {/* 3 Quick Action Bar: টপ আপ | প্রত্যাহার | তহবিলের বিবরণ */}
                 <div className="rounded-2xl bg-slate-200/75 py-4 px-2 grid grid-cols-3 gap-2">
                   <button
@@ -1657,21 +1819,6 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
             )}
           </main>
         )}
-
-        {onOpenAdminPortal && (
-          <div className="px-4 pt-1 pb-2 flex justify-end">
-            <button
-              type="button"
-              onClick={onOpenAdminPortal}
-              className="text-[11px] font-medium text-slate-400 hover:text-[#C8102E] px-2 py-1 rounded transition-colors"
-              title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
-            >
-              Admin App
-            </button>
-          </div>
-        )}
-
-
 
         {/* Fixed 5-Tab Bottom Navigation Bar constrained to Member App width */}
         <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-5 h-16">
@@ -1940,21 +2087,82 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
         </div>
       )}
 
-      {/* Bonus, Login Bonus & Bonus History Modal */}
+      {/* Bonus, Timed Bonus Code & Bonus History Modal */}
       {bonusModalOpen && (() => {
         const bonusHistory = transactions.filter((tx) =>
-          ['login_bonus', 'referral_bonus', 'product_bonus', 'weekly_salary'].includes(tx.type)
+          ['login_bonus', 'referral_bonus', 'product_bonus', 'weekly_salary', 'timed_bonus'].includes(tx.type)
         );
         return (
           <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
             <div className="w-full max-w-md bg-white rounded-3xl p-6 space-y-4 max-h-[85vh] flex flex-col">
               <div className="flex items-center justify-between">
-                <h3 className="font-bold text-base text-slate-900">বোনাস ও পুরস্কার বিবরণ</h3>
+                <h3 className="font-bold text-base text-slate-900">বোনাস ও পুরস্কার</h3>
                 <button type="button" onClick={() => setBonusModalOpen(false)}>
                   <X className="w-5 h-5 text-slate-500" />
                 </button>
               </div>
-              <div className="space-y-2.5 text-sm overflow-y-auto pr-1">
+              <div className="space-y-3 text-sm overflow-y-auto pr-1">
+                {/* Daily Timed Bonus Code Card (10:00 AM, 5:00 PM, 9:00 PM BD Time) */}
+                <div className="p-4 rounded-2xl bg-gradient-to-br from-[#FFF7E6] to-[#FEF2F2] border border-amber-200 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
+                      দৈনিক বোনাস কোড
+                    </span>
+                    <span className="text-[11px] font-bold text-[#C8102E]">
+                      সকাল ১০:০০ · বিকাল ৫:০০ · রাত ৯:০০
+                    </span>
+                  </div>
+
+                  {timedBonusLoading && !timedBonusStatus ? (
+                    <p className="text-xs text-slate-500">লোড হচ্ছে...</p>
+                  ) : timedBonusStatus?.activeCode ? (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 bg-white rounded-xl border border-amber-300 px-3 py-2">
+                        <span className="font-mono-num font-extrabold text-sm tracking-wider text-[#C8102E]">
+                          {timedBonusStatus.activeCode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            copyValue(timedBonusStatus.activeCode || '');
+                            setTimedBonusCodeInput(timedBonusStatus.activeCode || '');
+                          }}
+                          className="px-3 py-1 rounded-lg bg-[#0A0A0C] text-white text-[11px] font-bold"
+                        >
+                          {copiedText === timedBonusStatus.activeCode ? 'কপি হয়েছে' : 'কপি'}
+                        </button>
+                      </div>
+
+                      {timedBonusStatus.alreadyClaimed ? (
+                        <div className="px-3 py-2 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold text-center">
+                          এই সময়ের বোনাস (৳{Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: {timedBonusStatus.nextDropLabel}
+                        </div>
+                      ) : (
+                        <form onSubmit={handleClaimTimedBonus} className="flex gap-2">
+                          <input
+                            type="text"
+                            value={timedBonusCodeInput}
+                            onChange={(e) => setTimedBonusCodeInput(e.target.value.toUpperCase())}
+                            placeholder={timedBonusStatus.activeCode}
+                            className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono-num uppercase focus:outline-none focus:border-[#C8102E]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={busy}
+                            className="shrink-0 px-4 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white text-xs font-bold"
+                          >
+                            {busy ? '...' : 'গ্রহণ'}
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs font-semibold text-slate-700">
+                      পরবর্তী কোড: {timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}
+                    </p>
+                  )}
+                </div>
+
                 <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex justify-between items-center">
                   <span className="text-slate-800 font-semibold">প্রোমোশনাল লগইন বোনাস</span>
                   <strong className="font-mono-num text-emerald-700">

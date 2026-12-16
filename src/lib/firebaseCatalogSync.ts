@@ -16,9 +16,34 @@ export function sortProductsByPrice(list: Product[]): Product[] {
     }));
 }
 
+function extractIsoTimestamp(raw: any): string | undefined {
+  if (!raw) return undefined;
+  try {
+    if (typeof raw?.toDate === 'function') {
+      return raw.toDate().toISOString();
+    }
+    if (typeof raw === 'string' && !Number.isNaN(Date.parse(raw))) {
+      return new Date(raw).toISOString();
+    }
+    if (typeof raw?.seconds === 'number') {
+      return new Date(raw.seconds * 1000).toISOString();
+    }
+  } catch {
+    // ignore malformed timestamp
+  }
+  return undefined;
+}
+
+export function getIsoTimeMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function docToProduct(data: Record<string, any>, idx: number): Product | null {
   const slug = String(data.slug || '').trim();
   if (!slug) return null;
+  const updatedAt = extractIsoTimestamp(data.updatedAt) || extractIsoTimestamp(data.updated_at);
   return {
     id: Number(data.id || idx + 1),
     slug,
@@ -45,6 +70,7 @@ function docToProduct(data: Record<string, any>, idx: number): Product | null {
     custom_image_url: data.custom_image_url ? String(data.custom_image_url) : null,
     is_active: data.is_active === false || data.is_active === 0 ? 0 : 1,
     sort_order: Number(data.sort_order ?? idx + 1),
+    ...(updatedAt ? { updated_at: updatedAt } : {}),
   };
 }
 
@@ -104,6 +130,19 @@ export async function fetchProductsFromFirestore(): Promise<Product[]> {
   }
 }
 
+export async function fetchProductsWithMetaFromFirestore(): Promise<{
+  products: Product[];
+  maxUpdatedAtMs: number;
+}> {
+  const products = await fetchProductsFromFirestore();
+  let maxUpdatedAtMs = 0;
+  for (const p of products) {
+    const ms = getIsoTimeMs(p.updated_at);
+    if (ms > maxUpdatedAtMs) maxUpdatedAtMs = ms;
+  }
+  return { products, maxUpdatedAtMs };
+}
+
 export function subscribeProductsFromFirestore(onUpdate: (products: Product[]) => void): () => void {
   try {
     return onSnapshot(
@@ -131,6 +170,24 @@ export async function fetchAppSettingsFromFirestore(): Promise<Record<string, st
     const snap = await getDoc(doc(db, 'public_config', 'app_settings'));
     if (!snap.exists()) return null;
     return docToAppSettings(snap.data() as Record<string, any>);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAppSettingsWithMetaFromFirestore(): Promise<{
+  settings: Record<string, string>;
+  updatedAtMs: number;
+} | null> {
+  try {
+    const snap = await getDoc(doc(db, 'public_config', 'app_settings'));
+    if (!snap.exists()) return null;
+    const raw = snap.data() as Record<string, any>;
+    const iso = extractIsoTimestamp(raw.updatedAt);
+    return {
+      settings: docToAppSettings(raw),
+      updatedAtMs: getIsoTimeMs(iso),
+    };
   } catch {
     return null;
   }

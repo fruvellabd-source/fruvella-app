@@ -141,6 +141,47 @@ function sanitizeUser(u: any) {
   return rest;
 }
 
+function extractIdempotencyKey(req: AuthenticatedRequest): string | null {
+  const raw =
+    (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key']) ||
+    (req.body && typeof req.body.clientRequestId === 'string' ? req.body.clientRequestId : '');
+  const clean = raw.trim().replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 80);
+  return clean.length >= 6 ? clean : null;
+}
+
+function getIdempotentReplay(route: string, actorId: number, rawKey: string | null): { statusCode: number; payload: any } | null {
+  if (!rawKey) return null;
+  const scopedKey = `${route}:${actorId}:${rawKey}`;
+  const row = db
+    .prepare(`SELECT status_code, response_json FROM idempotency_keys WHERE idempotency_key = ?`)
+    .get(scopedKey) as { status_code: number; response_json: string } | undefined;
+  if (!row) return null;
+  try {
+    return { statusCode: row.status_code, payload: JSON.parse(row.response_json) };
+  } catch {
+    return null;
+  }
+}
+
+function saveIdempotencyResponse(
+  route: string,
+  actorId: number,
+  rawKey: string | null,
+  statusCode: number,
+  payload: any
+) {
+  if (!rawKey) return;
+  const scopedKey = `${route}:${actorId}:${rawKey}`;
+  try {
+    db.prepare(
+      `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, route, actor_id, status_code, response_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(scopedKey, route, actorId, statusCode, JSON.stringify(payload), new Date().toISOString());
+  } catch {
+    // Non-blocking fallback
+  }
+}
+
 function isSafeLogoUrl(raw: string): boolean {
   const val = String(raw || '').trim();
   if (!val) return true;
@@ -859,7 +900,8 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: 'নিজের মোবাইল নম্বরের রেফার কোড ব্যবহার করা যাবে না।' });
   }
   const referredByAdmin = resolvedRef.isAdminCode ? 1 : 0;
-  const referredByCode: string | null = resolvedRef.code || cleanInvite || null;
+  const referredByCode: string | null =
+    (resolvedRef.referrer || resolvedRef.isAdminCode) && resolvedRef.code ? resolvedRef.code : null;
   const adminRefCode = getSetting('admin_referral_code', '');
 
   const now = new Date().toISOString();
@@ -1564,6 +1606,12 @@ const WEEKLY_SALARY_TIERS: Record<number, number> = {
 };
 
 app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay('/api/weekly-salary/claim', req.authUser!.id, idemKey);
+  if (replay) {
+    return res.status(replay.statusCode).json(replay.payload);
+  }
+
   if (getSetting('weekly_salary_enabled', 'true') !== 'true') {
     return res.status(403).json({ error: 'বর্তমানে সাপ্তাহিক আমন্ত্রণ বোনাস কার্যক্রম সাময়িকভাবে বন্ধ রয়েছে।' });
   }
@@ -1644,7 +1692,227 @@ app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: Aut
   });
 
   trx();
-  res.json({ ok: true, message: `অভিনন্দন! সাপ্তাহিক বেতন ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।` });
+  const respPayload = { ok: true, message: `অভিনন্দন! সাপ্তাহিক বেতন ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
+  saveIdempotencyResponse('/api/weekly-salary/claim', req.authUser!.id, idemKey, 200, respPayload);
+  res.json(respPayload);
+});
+
+const TIMED_BONUS_HOURS = [10, 17, 21] as const;
+
+function getDhakaParts(date = new Date()): { dateStr: string; hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hourNum = Number(map.hour === '24' ? '0' : map.hour || 0);
+  return {
+    dateStr: `${map.year}-${map.month}-${map.day}`,
+    hour: hourNum,
+    minute: Number(map.minute || 0),
+  };
+}
+
+function getCurrentAndNextTimedSlot(): {
+  slotKey: string;
+  dropDate: string;
+  slotHour: number;
+  slotLabel: string;
+  nextSlotLabel: string;
+} {
+  const now = new Date();
+  const dhaka = getDhakaParts(now);
+
+  let dropDate = dhaka.dateStr;
+  let slotHour = 21;
+  let nextSlotLabel = 'সকাল ১০:০০';
+
+  if (dhaka.hour >= 21) {
+    slotHour = 21;
+    nextSlotLabel = 'আগামীকাল সকাল ১০:০০';
+  } else if (dhaka.hour >= 17) {
+    slotHour = 17;
+    nextSlotLabel = 'রাত ৯:০০';
+  } else if (dhaka.hour >= 10) {
+    slotHour = 10;
+    nextSlotLabel = 'বিকাল ৫:০০';
+  } else {
+    // Before 10:00 AM Dhaka time -> previous day's 21:00 drop remains active until 10:00 AM
+    const yest = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    dropDate = getDhakaParts(yest).dateStr;
+    slotHour = 21;
+    nextSlotLabel = 'আজ সকাল ১০:০০';
+  }
+
+  const slotLabel =
+    slotHour === 10 ? 'সকাল ১০:০০' : slotHour === 17 ? 'বিকাল ৫:০০' : 'রাত ৯:০০';
+
+  return {
+    slotKey: `${dropDate}_${slotHour}`,
+    dropDate,
+    slotHour,
+    slotLabel,
+    nextSlotLabel,
+  };
+}
+
+function ensureActiveTimedBonusCode() {
+  const info = getCurrentAndNextTimedSlot();
+  let row = db.prepare(`SELECT * FROM timed_bonus_codes WHERE slot_key = ?`).get(info.slotKey) as any;
+  if (!row) {
+    let candidate = '';
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const digits = crypto.randomInt(10000, 100000);
+      const code = `FRUVELLA${digits}`;
+      const exists = db.prepare(`SELECT id FROM timed_bonus_codes WHERE UPPER(code) = UPPER(?)`).get(code);
+      if (!exists) {
+        candidate = code;
+        break;
+      }
+    }
+    if (!candidate) {
+      candidate = `FRUVELLA${String(Date.now()).slice(-5)}`;
+    }
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO timed_bonus_codes (code, slot_key, drop_date, slot_hour, max_claims, claimed_count, created_at)
+       VALUES (?, ?, ?, ?, 50000, 0, ?)`
+    ).run(candidate, info.slotKey, info.dropDate, info.slotHour, nowIso);
+    row = db.prepare(`SELECT * FROM timed_bonus_codes WHERE slot_key = ?`).get(info.slotKey) as any;
+  }
+  return { ...info, row };
+}
+
+app.get('/api/bonus-codes/status', requireAuth, requirePasswordChanged, (req: AuthenticatedRequest, res) => {
+  const { slotLabel, nextSlotLabel, row } = ensureActiveTimedBonusCode();
+  const claim = db
+    .prepare(`SELECT amount, claimed_at FROM timed_bonus_claims WHERE code_id = ? AND user_id = ?`)
+    .get(row.id, req.authUser!.id) as { amount: number; claimed_at: string } | undefined;
+
+  res.json({
+    ok: true,
+    activeCode: row.code,
+    slotLabel,
+    nextSlotLabel,
+    maxClaims: Number(row.max_claims || 50000),
+    claimedCount: Number(row.claimed_count || 0),
+    remainingClaims: Math.max(0, Number(row.max_claims || 50000) - Number(row.claimed_count || 0)),
+    claimedByMe: Boolean(claim),
+    claimedAmount: claim ? Number(claim.amount) : 0,
+    scheduleLabels: ['সকাল ১০:০০', 'বিকাল ৫:০০', 'রাত ৯:০০'],
+  });
+});
+
+app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay('/api/bonus-codes/claim', req.authUser!.id, idemKey);
+  if (replay) {
+    return res.status(replay.statusCode).json(replay.payload);
+  }
+
+  const entered = String(req.body?.code || '').trim().toUpperCase();
+  if (!entered) {
+    return res.status(400).json({ error: 'অনুগ্রহ করে বোনাস কোডটি লিখুন।' });
+  }
+
+  const active = ensureActiveTimedBonusCode();
+  const targetRow =
+    (db.prepare(`SELECT * FROM timed_bonus_codes WHERE UPPER(code) = UPPER(?)`).get(entered) as any) ||
+    null;
+
+  if (!targetRow || targetRow.slot_key !== active.row.slot_key) {
+    return res.status(400).json({
+      error: 'এই কোডটি বর্তমানে সক্রিয় নয় অথবা সময়সীমা শেষ হয়েছে।',
+    });
+  }
+
+  const already = db
+    .prepare(`SELECT id, amount FROM timed_bonus_claims WHERE code_id = ? AND user_id = ?`)
+    .get(targetRow.id, req.authUser!.id) as { id: number; amount: number } | undefined;
+  if (already) {
+    return res.status(400).json({
+      error: `এই কোড থেকে আপনি ইতিমধ্যে ৳${Number(already.amount).toFixed(2)} গ্রহণ করেছেন।`,
+    });
+  }
+
+  // Strictly 1.00 to 5.00 BDT (never > 5)
+  const rewardPaisa = crypto.randomInt(100, 501);
+  const rewardAmount = Math.round(rewardPaisa) / 100;
+  const now = new Date().toISOString();
+
+  let claimedBalance = 0;
+  let limitReached = false;
+
+  const trx = db.transaction(() => {
+    const upd = db
+      .prepare(
+        `UPDATE timed_bonus_codes
+         SET claimed_count = claimed_count + 1
+         WHERE id = ? AND claimed_count < max_claims`
+      )
+      .run(targetRow.id);
+
+    if (upd.changes === 0) {
+      limitReached = true;
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO timed_bonus_claims (code_id, code, user_id, amount, claimed_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(targetRow.id, targetRow.code, req.authUser!.id, rewardAmount, now);
+
+    const user = db.prepare(`SELECT wallet_balance FROM users WHERE id = ?`).get(req.authUser!.id) as {
+      wallet_balance: number;
+    };
+    claimedBalance = Math.round((Number(user.wallet_balance) + rewardAmount) * 100) / 100;
+    db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(claimedBalance, req.authUser!.id);
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'product_bonus', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      generateUniqueCode('BNC'),
+      req.authUser!.id,
+      rewardAmount,
+      claimedBalance,
+      targetRow.code,
+      `দৈনিক বোনাস কোড (${targetRow.code})`,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+       VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      req.authUser!.id,
+      'বোনাস কোড পুরস্কার যুক্ত হয়েছে',
+      `অভিনন্দন! কোড ${targetRow.code} ব্যবহার করে ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+      now
+    );
+  });
+
+  trx();
+  if (limitReached) {
+    return res.status(400).json({ error: 'এই কোডের ৫০,০০০ সীমা ইতিমধ্যে পূর্ণ হয়েছে। পরবর্তী কোডের জন্য অপেক্ষা করুন।' });
+  }
+
+  const respPayload = {
+    ok: true,
+    amount: rewardAmount,
+    walletBalance: claimedBalance,
+    message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+  };
+  saveIdempotencyResponse('/api/bonus-codes/claim', req.authUser!.id, idemKey, 200, respPayload);
+  res.json(respPayload);
 });
 
 app.post(
@@ -1876,6 +2144,10 @@ app.get('/api/topups/active-numbers', requireAuth, (_req, res) => {
 });
 
 app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay('topup_create', req.authUser!.id, idemKey);
+  if (replay) return res.status(replay.statusCode).json(replay.payload);
+
   if (getSetting('maintenance_mode', 'false') === 'true') {
     return res.status(503).json({
       error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
@@ -1949,10 +2221,12 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
     .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, now);
 
   bumpConfigVersion();
-  res.json({
+  const payload = {
     ok: true,
     topup: db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(info.lastInsertRowid),
-  });
+  };
+  saveIdempotencyResponse('topup_create', req.authUser!.id, idemKey, 200, payload);
+  res.json(payload);
 });
 
 app.patch('/api/topups/:id/trx', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
@@ -1985,6 +2259,10 @@ app.patch('/api/topups/:id/trx', requireAuth, requireActiveMember, (req: Authent
 });
 
 app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay('withdraw_create', req.authUser!.id, idemKey);
+  if (replay) return res.status(replay.statusCode).json(replay.payload);
+
   if (getSetting('maintenance_mode', 'false') === 'true') {
     return res.status(503).json({
       error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
@@ -2089,13 +2367,18 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
   }
   bumpConfigVersion();
   const withdrawTimeLabel = getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা');
-  res.json({
+  const payload = {
     ok: true,
     message: `প্রত্যাহার অনুরোধ সফলভাবে জমা হয়েছে (${feePercent}% ফি)। ${withdrawTimeLabel}-এর মধ্যে প্রেরণ করা হবে।`,
-  });
+  };
+  saveIdempotencyResponse('withdraw_create', req.authUser!.id, idemKey, 200, payload);
+  res.json(payload);
 });
 
 app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay('order_create', req.authUser!.id, idemKey);
+  if (replay) return res.status(replay.statusCode).json(replay.payload);
   if (getSetting('maintenance_mode', 'false') === 'true') {
     return res.status(503).json({
       error: getSetting('maintenance_message', 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
@@ -2352,17 +2635,23 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
 
   const orderId = trx();
   bumpConfigVersion();
-  res.json({
+  const payload = {
     ok: true,
     order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId),
     message:
       productBonusAmount > 0
         ? `পণ্য সংগ্রহ সম্পন্ন হয়েছে এবং ৳${productBonusAmount} আপলোড বোনাস অটো যুক্ত হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।`
         : 'পণ্য সংগ্রহ সফলভাবে সম্পন্ন হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।',
-  });
+  };
+  saveIdempotencyResponse('order_create', req.authUser!.id, idemKey, 200, payload);
+  res.json(payload);
 });
 
 app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay(`order_claim_${req.params.id}`, req.authUser!.id, idemKey);
+  if (replay) return res.status(replay.statusCode).json(replay.payload);
+
   evaluateOrderWindows(req.authUser!.id);
   const ord = db
     .prepare(`SELECT * FROM orders WHERE id = ? AND user_id = ?`)
@@ -2465,13 +2754,15 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
 
   trx();
   bumpConfigVersion();
-  res.json({
+  const payload = {
     ok: true,
     order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ord.id),
     message: isFinalDay
       ? `৳${ord.daily_payout_amount} সফলভাবে আপনার ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
       : `৳${ord.daily_payout_amount} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।`,
-  });
+  };
+  saveIdempotencyResponse(`order_claim_${req.params.id}`, req.authUser!.id, idemKey, 200, payload);
+  res.json(payload);
 });
 
 // ============================================================================
@@ -5261,6 +5552,10 @@ app.get('/api/admin/members/:id/details', requireAuth, requireAdmin, (req: Authe
 });
 
 app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const idemKey = extractIdempotencyKey(req);
+  const replay = getIdempotentReplay(`admin_credit_${req.params.id}`, req.authUser!.id, idemKey);
+  if (replay) return res.status(replay.statusCode).json(replay.payload);
+
   const userId = Number(req.params.id);
   const { amount, walletType = 'wallet_balance', note } = req.body || {};
   const creditAmt = Number(amount);
@@ -5314,7 +5609,9 @@ app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdmi
     note: cleanNote,
   });
 
-  res.json({ ok: true, balanceAfter: nextVal });
+  const payload = { ok: true, balanceAfter: nextVal };
+  saveIdempotencyResponse(`admin_credit_${req.params.id}`, req.authUser!.id, idemKey, 200, payload);
+  res.json(payload);
 });
 
 app.post('/api/admin/members/:id/status', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
@@ -5657,10 +5954,18 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
   }
 
   const now = new Date().toISOString();
+  let alreadyProcessed = false;
   const trx = db.transaction(() => {
-    db.prepare(
-      `UPDATE topup_requests SET status = ?, verified_by = 'ADMIN', admin_note = ?, verified_at = ? WHERE id = ?`
-    ).run(decision, decision === 'approved' ? 'Success' : adminNote || null, now, id);
+    const upd = db
+      .prepare(
+        `UPDATE topup_requests SET status = ?, verified_by = 'ADMIN', admin_note = ?, verified_at = ? WHERE id = ? AND status = 'pending'`
+      )
+      .run(decision, decision === 'approved' ? 'Success' : adminNote || null, now, id);
+
+    if (upd.changes === 0) {
+      alreadyProcessed = true;
+      return;
+    }
 
     if (decision === 'approved') {
       const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(topup.user_id) as any;
@@ -5702,6 +6007,9 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
   });
 
   trx();
+  if (alreadyProcessed) {
+    return res.status(400).json({ error: 'টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।' });
+  }
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'TOPUP_VERIFY', 'topup', topup.request_number, {
     decision,
@@ -6803,6 +7111,182 @@ async function startServer() {
     }
   }, 5000);
 
+  app.post('/api/admin/hydrate-from-firestore', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const { firestoreProducts, firestoreAppSettings, firestorePaymentChannels } = req.body || {};
+    let updatedProductsCount = 0;
+    let updatedSettingsCount = 0;
+
+    db.transaction(() => {
+      if (firestorePaymentChannels && typeof firestorePaymentChannels === 'object') {
+        if (typeof firestorePaymentChannels.bkash_enabled === 'boolean') {
+          setSetting('bkash_enabled', firestorePaymentChannels.bkash_enabled ? 'true' : 'false');
+          updatedSettingsCount++;
+        }
+        if (typeof firestorePaymentChannels.nagad_enabled === 'boolean') {
+          setSetting('nagad_enabled', firestorePaymentChannels.nagad_enabled ? 'true' : 'false');
+          updatedSettingsCount++;
+        }
+        if (
+          firestorePaymentChannels.bkash_selection_mode === 'primary' ||
+          firestorePaymentChannels.bkash_selection_mode === 'rotate'
+        ) {
+          setSetting('bkash_selection_mode', firestorePaymentChannels.bkash_selection_mode);
+        }
+        if (
+          firestorePaymentChannels.nagad_selection_mode === 'primary' ||
+          firestorePaymentChannels.nagad_selection_mode === 'rotate'
+        ) {
+          setSetting('nagad_selection_mode', firestorePaymentChannels.nagad_selection_mode);
+        }
+        if (Array.isArray(firestorePaymentChannels.bkash_entries)) {
+          saveChannelMerchantConfig('bkash', firestorePaymentChannels.bkash_entries);
+        }
+        if (Array.isArray(firestorePaymentChannels.nagad_entries)) {
+          saveChannelMerchantConfig('nagad', firestorePaymentChannels.nagad_entries);
+        }
+      }
+
+      if (firestoreAppSettings && typeof firestoreAppSettings === 'object') {
+        const rehydrateKeys = [
+          'referral_bonus_amount',
+          'product_bonus_amount',
+          'login_bonus_enabled',
+          'login_bonus_amount',
+          'withdraw_fee_percent',
+          'withdraw_time_label',
+          'min_withdraw',
+          'min_topup',
+          'first_window_hours',
+          'second_window_hours',
+          'missed_window_policy',
+          'topup_enabled',
+          'withdraw_enabled',
+          'orders_enabled',
+          'registration_enabled',
+          'referral_bonus_enabled',
+          'weekly_salary_enabled',
+          'live_support_enabled',
+          'maintenance_mode',
+          'maintenance_message',
+          'otp_require_admin_approval',
+          'password_reset_require_admin',
+          'ai_enabled',
+          'ai_custom_instructions',
+          'support_quick_topics',
+          'ai_referral_code_share_enabled',
+          'agent_referral_code_share_enabled',
+          'app_announcement',
+          'admin_referral_code',
+          'site_base_url',
+          'custom_logo_url',
+          'referral_tier_b_percent',
+          'referral_tier_c_percent',
+          'referral_tier_d_percent',
+          'referral_min_product_price',
+          'referral_require_referrer_product',
+          'referral_referrer_min_product_price',
+          'referral_bonus_basis',
+          'support_agent_wait_seconds',
+        ];
+        for (const rk of rehydrateKeys) {
+          if (firestoreAppSettings[rk] !== undefined && firestoreAppSettings[rk] !== null) {
+            setSetting(rk, String(firestoreAppSettings[rk]));
+            updatedSettingsCount++;
+          }
+        }
+      }
+
+      if (Array.isArray(firestoreProducts) && firestoreProducts.length > 0) {
+        const nowIso = new Date().toISOString();
+        const upsertFsProd = db.prepare(`
+          INSERT INTO products (
+            slug, name_bn, name_en, origin_country, category, description_bn,
+            weight_label, price, daily_return, total_return, cycle_days, max_per_user,
+            invite_bonus, upload_bonus, logo_badge, stock_qty,
+            availability_status, image_key, custom_image_url, is_active, sort_order,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(slug) DO UPDATE SET
+            name_bn = excluded.name_bn,
+            name_en = excluded.name_en,
+            origin_country = excluded.origin_country,
+            category = excluded.category,
+            description_bn = excluded.description_bn,
+            weight_label = excluded.weight_label,
+            price = excluded.price,
+            daily_return = excluded.daily_return,
+            total_return = excluded.total_return,
+            cycle_days = excluded.cycle_days,
+            max_per_user = excluded.max_per_user,
+            invite_bonus = excluded.invite_bonus,
+            upload_bonus = excluded.upload_bonus,
+            logo_badge = excluded.logo_badge,
+            stock_qty = excluded.stock_qty,
+            availability_status = excluded.availability_status,
+            image_key = excluded.image_key,
+            custom_image_url = excluded.custom_image_url,
+            is_active = excluded.is_active,
+            sort_order = excluded.sort_order,
+            updated_at = excluded.updated_at
+        `);
+        for (const fp of firestoreProducts) {
+          const pSlug = String(fp?.slug || '').trim();
+          const pPrice = Number(fp?.price);
+          if (!pSlug || !Number.isFinite(pPrice) || pPrice < 1080 || pPrice > 134000) continue;
+          upsertFsProd.run(
+            pSlug,
+            String(fp.name_bn || ''),
+            String(fp.name_en || pSlug),
+            String(fp.origin_country || ''),
+            String(fp.category || 'বিদেশি ফল'),
+            String(fp.description_bn || ''),
+            String(fp.weight_label || '১ প্যাক'),
+            pPrice,
+            Number(fp.daily_return || pPrice),
+            Number(fp.total_return || fp.daily_return || pPrice),
+            Math.max(1, Number(fp.cycle_days || 1)),
+            Math.max(1, Number(fp.max_per_user || 5)),
+            Math.max(0, Number(fp.invite_bonus || 0)),
+            Math.max(0, Number(fp.upload_bonus || 0)),
+            String(fp.logo_badge || fp.name_bn || ''),
+            Math.max(0, Number(fp.stock_qty ?? 10)),
+            String(fp.availability_status || 'available'),
+            String(fp.image_key || 'custom_fruit'),
+            fp.custom_image_url ? String(fp.custom_image_url) : null,
+            fp.is_active === 0 || fp.is_active === false ? 0 : 1,
+            Number(fp.sort_order ?? 99),
+            String(fp.created_at || nowIso),
+            String(fp.updated_at || nowIso)
+          );
+          updatedProductsCount++;
+        }
+        recomputeProductSortOrders();
+      }
+      bumpConfigVersion();
+    })();
+
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'HYDRATE_FROM_FIRESTORE', 'system', 'catalog', {
+      updatedProductsCount,
+      updatedSettingsCount,
+    });
+    const products = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
+    res.json({ ok: true, updatedProductsCount, updatedSettingsCount, products });
+  });
+
+  // Never serve HTML for API body/server errors
+  app.use('/api', (err: any, _req: any, res: any, _next: any) => {
+    if (res.headersSent) return;
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({ error: 'ফাইলের আকার অনেক বড়। অনুগ্রহ করে ছোট ছবি বা ভিডিও দিন।' });
+    }
+    if (err instanceof SyntaxError || err?.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।' });
+    }
+    return res.status(err?.status || 503).json({
+      error: 'সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।',
+    });
+  });
+
   // Never serve SPA index.html for unknown /api/* paths
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'অনুরোধকৃত API পাওয়া যায়নি।' });
@@ -6828,11 +7312,71 @@ async function startServer() {
     res.json({ version: serverBootVersion, builtAt: serverBootIso });
   });
 
+  // Redirect legacy ?portal=admin bookmark to standalone Admin App
+  app.use((req, res, next) => {
+    if (req.method === 'GET' && !req.path.startsWith('/api/') && req.query.portal === 'admin') {
+      return res.redirect('/admin');
+    }
+    return next();
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
+
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) return next();
+        const patchedCode = result.code
+          .replace('let isConnected = !invokeableTransport.connect;', 'let isConnected = true;')
+          .replace(
+            /let\s+wsTransport\s*=\s*createWebSocketModuleRunnerTransport\(\{[\s\S]*?\}\);/,
+            'let wsTransport = { async connect() {}, async disconnect() {}, send() {} };'
+          );
+        return res
+          .status(200)
+          .set({
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'no-store',
+          })
+          .send(patchedCode);
+      } catch {
+        return next();
+      }
+    });
+
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res
+        .status(200)
+        .set({
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store',
+        })
+        .send('export default function registerDevSW() {}\n');
+    });
+
+    app.get(['/admin', '/admin/*', '/admin.html'], async (req, res, next) => {
+      try {
+        const adminHtmlPath = path.resolve(process.cwd(), 'admin.html');
+        if (!fs.existsSync(adminHtmlPath)) {
+          return next();
+        }
+        const rawHtml = fs.readFileSync(adminHtmlPath, 'utf8');
+        const html = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res.status(200).set({
+          'Content-Type': 'text/html',
+          'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+          Pragma: 'no-cache',
+          Expires: '0',
+        }).end(html);
+      } catch (e) {
+        next(e);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -6842,9 +7386,13 @@ async function startServer() {
           const normalized = filePath.replace(/\\/g, '/');
           if (
             normalized.endsWith('/index.html') ||
+            normalized.endsWith('/offline.html') ||
+            normalized.endsWith('/admin.html') ||
             normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/admin-sw.js') ||
             normalized.endsWith('/version.json') ||
-            normalized.endsWith('/manifest.webmanifest')
+            normalized.endsWith('/manifest.webmanifest') ||
+            normalized.endsWith('/admin-manifest.webmanifest')
           ) {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
             res.setHeader('Pragma', 'no-cache');
@@ -6855,6 +7403,16 @@ async function startServer() {
         },
       })
     );
+    app.get(['/admin', '/admin/*', '/admin.html'], (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      const adminDistPath = path.join(distDir, 'admin.html');
+      if (fs.existsSync(adminDistPath)) {
+        return res.sendFile(adminDistPath);
+      }
+      return res.status(404).send('Standalone Admin App bundle not found.');
+    });
     app.get('*', (_req, res) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.setHeader('Pragma', 'no-cache');

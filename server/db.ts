@@ -397,6 +397,38 @@ export function initDatabase() {
       record_screenshot_hash TEXT,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      idempotency_key TEXT PRIMARY KEY,
+      route TEXT NOT NULL,
+      actor_id INTEGER NOT NULL,
+      status_code INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS timed_bonus_codes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      slot_key TEXT UNIQUE NOT NULL,
+      drop_date TEXT NOT NULL,
+      slot_hour INTEGER NOT NULL,
+      max_claims INTEGER NOT NULL DEFAULT 50000,
+      claimed_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS timed_bonus_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code_id INTEGER NOT NULL,
+      code TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      claimed_at TEXT NOT NULL,
+      UNIQUE(code_id, user_id),
+      FOREIGN KEY (code_id) REFERENCES timed_bonus_codes(id),
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
   `);
 
   ensureMigrations();

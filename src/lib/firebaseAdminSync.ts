@@ -557,3 +557,46 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     console.warn('Firestore app_settings sync skipped:', err?.message || err);
   }
 }
+
+export async function syncMemberToFirestoreByAdmin(member: {
+  firebase_uid?: string | null;
+  name?: string;
+  status?: 'active' | 'suspended';
+  suspension_reason?: string | null;
+  wallet_balance?: number;
+  topup_wallet_balance?: number;
+  pending_amount?: number;
+  received_amount?: number;
+  referral_bonus_total?: number;
+  product_bonus_total?: number;
+}): Promise<void> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(member?.firebase_uid || '').trim();
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid) return;
+  try {
+    const ref = doc(db, 'members', uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const updates: Record<string, any> = {
+      status: member.status === 'suspended' ? 'suspended' : 'active',
+      wallet_balance: Math.max(0, Number(member.wallet_balance || 0)),
+      topup_wallet_balance: Math.max(0, Number(member.topup_wallet_balance || 0)),
+      pending_amount: Math.max(0, Number(member.pending_amount || 0)),
+      received_amount: Math.max(0, Number(member.received_amount || 0)),
+      referral_bonus_total: Math.max(0, Number(member.referral_bonus_total || 0)),
+      product_bonus_total: Math.max(0, Number(member.product_bonus_total || 0)),
+      updatedAt: serverTimestamp(),
+    };
+    if (member.name && String(member.name).trim().length >= 2) {
+      updates.name = String(member.name).trim().slice(0, 120);
+    }
+    if (member.suspension_reason && String(member.suspension_reason).trim()) {
+      updates.suspension_reason = String(member.suspension_reason).trim().slice(0, 300);
+    }
+    await updateDoc(ref, updates);
+  } catch (err: any) {
+    console.warn(`Firestore admin member mirror skipped (members/${uid}):`, err?.message || err);
+  }
+}
+

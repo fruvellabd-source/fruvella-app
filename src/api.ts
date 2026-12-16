@@ -76,6 +76,16 @@ export function resolveApiUrl(path: string, baseOverride?: string): string {
   return base ? `${base}${normalizedPath}` : normalizedPath;
 }
 
+export const SERVER_BUSY_BN = 'সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।';
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
 function isHtmlOrNonJsonContentType(contentType: string | null): boolean {
   const ct = String(contentType || '').toLowerCase();
   if (!ct) return false;
@@ -144,7 +154,8 @@ function buildApiHeaders(
 async function fetchWithBaseResolution(
   path: string,
   options: RequestInit,
-  expectEventStream = false
+  expectEventStream = false,
+  maxRetries = 2
 ): Promise<Response> {
   const configuredBase = getConfiguredRemoteApiBase();
   const currentOrigin =
@@ -164,56 +175,100 @@ async function fetchWithBaseResolution(
     }
   }
 
+  const uniqueBases = Array.from(new Set(tryBases));
   let lastError: any = null;
-  for (const base of Array.from(new Set(tryBases))) {
-    const targetUrl = resolveApiUrl(path, base);
-    try {
-      const res = await fetch(targetUrl, {
-        ...options,
-        credentials: 'include',
-      });
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      const gotHtmlFallback =
-        isHtmlOrNonJsonContentType(ct) && (!expectEventStream || !ct.includes('text/event-stream'));
 
-      if (gotHtmlFallback) {
-        lastError = Object.assign(
-          new Error(
-            'সার্ভার API সংযোগ সক্রিয় নয় (ডোমেইনে ব্যাকএন্ড পাওয়া যায়নি)। অনুগ্রহ করে কিছুক্ষণ পর পুনরায় চেষ্টা করুন।'
-          ),
-          { status: 503, isBackendUnavailable: true }
-        );
-        continue;
-      }
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0) {
+      await waitMs(700 * attempt);
+    }
+    for (const base of uniqueBases) {
+      const targetUrl = resolveApiUrl(path, base);
+      try {
+        const res = await fetch(targetUrl, {
+          ...options,
+          credentials: 'include',
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const gotHtmlFallback =
+          isHtmlOrNonJsonContentType(ct) && (!expectEventStream || !ct.includes('text/event-stream'));
 
-      if (base && cachedActiveApiBase !== base) {
-        cachedActiveApiBase = base;
+        if (gotHtmlFallback) {
+          lastError = Object.assign(new Error(SERVER_BUSY_BN), {
+            status: res.status >= 400 ? res.status : 503,
+            isBackendUnavailable: true,
+            isBusy: true,
+          });
+          continue;
+        }
+
+        if (isRetryableStatus(res.status) && attempt < maxRetries) {
+          lastError = Object.assign(new Error(SERVER_BUSY_BN), {
+            status: res.status,
+            isBusy: true,
+          });
+          continue;
+        }
+
+        if (base && cachedActiveApiBase !== base) {
+          cachedActiveApiBase = base;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
       }
-      return res;
-    } catch (err) {
-      lastError = err;
     }
   }
 
-  if (lastError && (lastError.isBackendUnavailable || lastError.status === 503)) {
+  if (lastError && (lastError.isBackendUnavailable || lastError.status === 503 || lastError.isBusy)) {
     throw lastError;
   }
-  const netErr = new Error(
-    'সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। আপনার ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
-  ) as Error & { status?: number; isNetworkError?: boolean; isBackendUnavailable?: boolean };
+  const netErr = new Error(SERVER_BUSY_BN) as Error & {
+    status?: number;
+    isNetworkError?: boolean;
+    isBackendUnavailable?: boolean;
+    isBusy?: boolean;
+  };
   netErr.isNetworkError = true;
   netErr.isBackendUnavailable = true;
+  netErr.isBusy = true;
   throw netErr;
 }
 
 let cachedFirebaseDirectMode = false;
+let permanentStaticDirectMode = false;
+let lastDirectFallbackAt = 0;
+const DIRECT_REPROBE_INTERVAL_MS = 30000;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    if (!permanentStaticDirectMode) {
+      cachedFirebaseDirectMode = false;
+    }
+  });
+}
+
+function shouldUseFirebaseDirectNow(): boolean {
+  if (permanentStaticDirectMode) return true;
+  if (!cachedFirebaseDirectMode) return false;
+  if (Date.now() - lastDirectFallbackAt >= DIRECT_REPROBE_INTERVAL_MS) {
+    cachedFirebaseDirectMode = false;
+    return false;
+  }
+  return true;
+}
 
 export function isFirebaseDirectMode(): boolean {
-  return cachedFirebaseDirectMode;
+  return shouldUseFirebaseDirectNow();
 }
 
 export function setFirebaseDirectMode(enabled: boolean) {
   cachedFirebaseDirectMode = enabled;
+  if (enabled) {
+    lastDirectFallbackAt = Date.now();
+  } else {
+    permanentStaticDirectMode = false;
+  }
 }
 
 export async function apiStreamFetch(
@@ -229,7 +284,7 @@ export async function apiStreamFetch(
     throw offlineErr;
   }
 
-  if (cachedFirebaseDirectMode) {
+  if (shouldUseFirebaseDirectNow()) {
     return handleClientStreamingResponse(path, options, tokenOverride);
   }
 
@@ -241,11 +296,13 @@ export async function apiStreamFetch(
         ...options,
         headers,
       },
-      true
+      true,
+      2
     );
   } catch (err: any) {
     if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
       cachedFirebaseDirectMode = true;
+      lastDirectFallbackAt = Date.now();
       return handleClientStreamingResponse(path, options, tokenOverride);
     }
     throw err;
@@ -288,7 +345,7 @@ async function handleClientStreamingResponse(
         });
         controller.enqueue(enc.encode(`event: done\ndata: ${donePayload}\n\n`));
       } catch (err: any) {
-        controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify({ error: err?.message || 'ত্রুটি' })}\n\n`));
+        controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify({ error: err?.message || SERVER_BUSY_BN })}\n\n`));
       } finally {
         controller.close();
       }
@@ -314,7 +371,7 @@ export async function apiFetch<T = any>(
     throw offlineErr;
   }
 
-  if (cachedFirebaseDirectMode) {
+  if (shouldUseFirebaseDirectNow()) {
     return handleFirebaseApiRequest(url, options) as Promise<T>;
   }
 
@@ -327,11 +384,14 @@ export async function apiFetch<T = any>(
         ...options,
         headers,
       },
-      false
+      false,
+      2
     );
+    cachedFirebaseDirectMode = false;
   } catch (err: any) {
     if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
       cachedFirebaseDirectMode = true;
+      lastDirectFallbackAt = Date.now();
       return handleFirebaseApiRequest(url, options) as Promise<T>;
     }
     throw err;
@@ -339,13 +399,17 @@ export async function apiFetch<T = any>(
 
   const rawText = await res.text().catch(() => '');
   let data: any = {};
+  let jsonParseFailed = false;
   if (rawText) {
     try {
       data = JSON.parse(rawText);
     } catch {
+      jsonParseFailed = true;
       const trimmed = rawText.trim().toLowerCase();
       if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+        permanentStaticDirectMode = true;
         cachedFirebaseDirectMode = true;
+        lastDirectFallbackAt = Date.now();
         return handleFirebaseApiRequest(url, options) as Promise<T>;
       }
       data = {};
@@ -355,11 +419,16 @@ export async function apiFetch<T = any>(
   if (data && typeof data.guestSessionId === 'string') {
     setGuestSupportId(data.guestSessionId);
   }
-  if (!res.ok) {
+  if (!res.ok || jsonParseFailed) {
+    const fallbackMessage =
+      isRetryableStatus(res.status) || jsonParseFailed
+        ? SERVER_BUSY_BN
+        : data.error || SERVER_BUSY_BN;
     const err = new Error(
-      data.error || 'সার্ভারের সাথে সংযোগে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
-    ) as Error & { status?: number };
-    err.status = res.status;
+      typeof data.error === 'string' && data.error.trim() ? data.error : fallbackMessage
+    ) as Error & { status?: number; isBusy?: boolean };
+    err.status = res.status || 503;
+    err.isBusy = isRetryableStatus(res.status) || jsonParseFailed;
     throw err;
   }
   return data as T;

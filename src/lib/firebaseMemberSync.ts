@@ -381,6 +381,23 @@ export async function syncMemberSnapshotToFirestore(
     }
   }
 
+  // Ensure this member's unique referral code is indexed in member_referral_index so referral links always resolve
+  try {
+    const refIdxRef = doc(db, 'member_referral_index', payload.referral_code);
+    const refIdxSnap = await getDoc(refIdxRef);
+    if (!refIdxSnap.exists()) {
+      await setDoc(refIdxRef, {
+        uid,
+        phone: payload.phone,
+        name: payload.name,
+        member_code: payload.member_code,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err: any) {
+    console.warn(`Firestore referral index mirror skipped (${payload.referral_code}):`, err?.message || err);
+  }
+
   if (Array.isArray(orders) && orders.length > 0) {
     for (const ord of orders.slice(0, 20)) {
       const orderNum = String(ord.order_number || '')

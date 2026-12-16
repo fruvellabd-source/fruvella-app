@@ -52,6 +52,7 @@ export interface Product {
   custom_image_url?: string | null;
   is_active: number;
   sort_order: number;
+  updated_at?: string;
 }
 
 export interface OrderRecord {

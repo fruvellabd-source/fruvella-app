@@ -552,14 +552,18 @@ export async function generateSupportReplyStream(
       msg.includes('AbortError') ||
       msg.includes('aborted')
     ) {
-      rawText = (await runStream('gemini-4-hydrogen', ThinkingLevel.LOW)).trim();
+      try {
+        rawText = (await runStream('gemini-4-hydrogen', ThinkingLevel.LOW)).trim();
+      } catch {
+        throw new Error('সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।');
+      }
     } else {
-      throw primaryErr;
+      throw new Error('সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।');
     }
   }
 
   if (!rawText) {
-    throw new Error('AI থেকে উত্তর পাওয়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা এজেন্টের সাথে কথা বলুন।');
+    throw new Error('সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।');
   }
 
   const needsAgent = rawText.startsWith('[AGENT]');

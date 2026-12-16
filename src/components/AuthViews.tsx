@@ -29,6 +29,8 @@ import {
   subscribeMaintenanceState,
   type MaintenanceState,
 } from '../lib/firebaseMaintenance.ts';
+import { OfflineBanner } from './OfflineBanner.tsx';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
@@ -65,7 +67,6 @@ export function clearSavedMemberCreds() {
 interface AuthViewsProps {
   initialInviteCode?: string;
   onAuthenticated: (user: UserProfile, token: string) => void;
-  onOpenAdminPortal: () => void;
 }
 
 type AuthScreen = 'login' | 'register' | 'support_reset';
@@ -73,7 +74,6 @@ type AuthScreen = 'login' | 'register' | 'support_reset';
 export function AuthViews({
   initialInviteCode = '',
   onAuthenticated,
-  onOpenAdminPortal,
 }: AuthViewsProps) {
   // First screen matches Login layout (or Register directly if referral link is used)
   const [screen, setScreen] = useState<AuthScreen>(initialInviteCode ? 'register' : 'login');
@@ -114,6 +114,13 @@ export function AuthViews({
     hasRemoteDoc: false,
     loaded: false,
   });
+
+  useEffect(() => {
+    if (initialInviteCode) {
+      setRegInvite(initialInviteCode);
+      setScreen('register');
+    }
+  }, [initialInviteCode]);
 
   useEffect(() => {
     const clean = regInvite.trim();
@@ -297,11 +304,8 @@ export function AuthViews({
       if (!regPassword || regPassword.length < 6) {
         throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
       }
-      if (!cleanInvite) {
-        throw new Error('রেফার কোড ছাড়া নতুন অ্যাকাউন্ট খোলা যাবে না। অনুগ্রহ করে সঠিক রেফার কোড দিন।');
-      }
 
-      // Check duplicate mobile number & referral validity BEFORE provisioning Firebase Auth user
+      // Check duplicate mobile number BEFORE provisioning Firebase Auth user
       const phoneCheck = await apiFetch<{ valid: boolean; exists: boolean }>(
         `/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`,
         {},
@@ -311,15 +315,21 @@ export function AuthViews({
         throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
       }
 
-      const refCheck = await apiFetch<{ valid: boolean; reason?: string }>(
-        `/api/auth/referral-preview/${encodeURIComponent(cleanInvite)}`,
-        {},
-        null
-      );
-      if (!refCheck.valid) {
-        throw new Error(
-          refCheck.reason || 'ভুল, মেয়াদোত্তীর্ণ বা বাতিল রেফার কোড দিয়ে নিবন্ধন করা যাবে না।'
-        );
+      // Referral code is completely optional: resolve if provided, ignore if empty or unmatched
+      let effectiveInvite = '';
+      if (cleanInvite) {
+        try {
+          const refCheck = await apiFetch<{ valid: boolean }>(
+            `/api/auth/referral-preview/${encodeURIComponent(cleanInvite)}`,
+            {},
+            null
+          );
+          if (refCheck.valid) {
+            effectiveInvite = cleanInvite;
+          }
+        } catch {
+          // Proceed without blocking registration
+        }
       }
 
       // Create permanent Firebase Auth user (anchored by permanent UID when Email/Password provider is active)
@@ -350,7 +360,7 @@ export function AuthViews({
             name: cleanName,
             phone: cleanPhone,
             password: regPassword,
-            inviteCode: cleanInvite,
+            inviteCode: effectiveInvite,
             firebaseIdToken: fbToken || undefined,
           }),
         },
@@ -359,6 +369,11 @@ export function AuthViews({
 
       if (fbUid) {
         await syncMemberSnapshotToFirestore(fbUid, res.user);
+      }
+      try {
+        window.sessionStorage.removeItem('fruvella_pending_ref');
+      } catch {
+        // ignore storage errors
       }
 
       saveMemberCreds(res.user.phone || cleanPhone, regPassword);
@@ -425,6 +440,10 @@ export function AuthViews({
         />
         <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-black/45 to-black/75" />
 
+        <div className="relative z-20 w-full">
+          <OfflineBanner />
+        </div>
+
         {/* Top info & language pill */}
         <header className="relative z-10 w-full px-4 pt-4 flex items-center justify-between gap-3">
           <button
@@ -462,7 +481,7 @@ export function AuthViews({
               </div>
               <ul className="space-y-1 list-disc pl-4 leading-relaxed">
                 <li>একটি মোবাইল নম্বর দিয়ে কেবল একটিই FRUVELLA অ্যাকাউন্ট খোলা যায়।</li>
-                <li>নতুন অ্যাকাউন্ট খুলতে বৈধ রেফার কোড আবশ্যক। কোড না থাকলে লগইন পাতার গ্রাহক সেবায় যোগাযোগ করুন।</li>
+                <li>রেফার কোড থাকলে নিবন্ধনের সময় ব্যবহার করুন; কোড ছাড়াও সরাসরি নতুন অ্যাকাউন্ট খোলা যাবে।</li>
                 <li>প্রথমবার নিবন্ধনে ২০০ টাকা প্রোমোশনাল বোনাস পাওয়া যায়।</li>
                 <li>ভুল পাসওয়ার্ডে অ্যাকাউন্ট কখনো বাতিল বা লক হয় না; পাসওয়ার্ড ভুলে গেলে লগইন পাতার গ্রাহক সেবা থেকে সহায়তা নিন।</li>
               </ul>
@@ -633,8 +652,8 @@ export function AuthViews({
                 <span className="text-sm font-bold text-emerald-800">নতুন সদস্য নিবন্ধন</span>
               </div>
 
-              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-emerald-950 font-medium">
-                নতুন অ্যাকাউন্ট খুলতে বৈধ রেফার কোড প্রদান বাধ্যতামূলক।
+              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 font-medium">
+                রেফার কোড থাকলে লিখুন, অথবা কোড ছাড়াই সরাসরি নতুন অ্যাকাউন্ট খুলুন।
               </div>
 
               {(maintenanceModeOn || liveSettings.registration_enabled === 'false') && (
@@ -692,16 +711,15 @@ export function AuthViews({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  রেফার কোড <span className="text-[#C8102E]">(বাধ্যতামূলক)</span>
+                  রেফার কোড <span className="text-slate-500">(ঐচ্ছিক)</span>
                 </label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 focus-within:border-[#C8102E]">
                   <Gift className="w-4 h-4 text-[#C8102E] shrink-0" />
                   <input
                     type="text"
-                    required
                     value={regInvite}
                     onChange={(e) => setRegInvite(e.target.value)}
-                    placeholder="রেফার কোড লিখুন"
+                    placeholder="রেফার কোড থাকলে লিখুন (না থাকলে খালি রাখুন)"
                     className="w-full text-sm font-mono-num focus:outline-none"
                   />
                 </div>
@@ -710,12 +728,12 @@ export function AuthViews({
                     className={`mt-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg ${
                       referralPreview.valid
                         ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                        : 'bg-red-50 text-red-700 border border-red-200'
+                        : 'bg-amber-50 text-amber-800 border border-amber-200'
                     }`}
                   >
                     {referralPreview.valid
                       ? `যাচাইকৃত রেফারেল কোড (${referralPreview.referrerName || 'সক্রিয়'})`
-                      : 'এই রেফার কোডটি সঠিক নয় বা মেয়াদোত্তীর্ণ। সঠিক কোড ছাড়া নিবন্ধন করা যাবে না।'}
+                      : 'এই রেফার কোডটি পাওয়া যায়নি — চাইলে এটি মুছে কোড ছাড়াই নিবন্ধন করতে পারবেন।'}
                   </p>
                 )}
               </div>
@@ -724,7 +742,6 @@ export function AuthViews({
                 type="submit"
                 disabled={
                   loading ||
-                  !regInvite.trim() ||
                   maintenanceModeOn ||
                   liveSettings.registration_enabled === 'false'
                 }
@@ -735,9 +752,10 @@ export function AuthViews({
             </form>
           )}
 
-          {/* Customer Support button ONLY on pre-login login page */}
+          {/* Customer Support & PWA Install CTA on pre-login login page */}
           {screen === 'login' && (
             <div className="w-full mt-6 pt-5 border-t border-white/20 space-y-2.5">
+              <PWAInstallButton variant="light-pill" />
               <button
                 type="button"
                 onClick={() => {
@@ -753,16 +771,8 @@ export function AuthViews({
           )}
         </main>
 
-        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between gap-2 text-xs text-emerald-100/80">
+        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-center gap-2 text-xs text-emerald-100/80">
           <span>© ২০২৬ FRUVELLA (ফ্রুভেলা) · নিরাপদ প্ল্যাটফর্ম</span>
-          <button
-            type="button"
-            onClick={onOpenAdminPortal}
-            className="text-[11px] font-semibold text-amber-200/80 hover:text-amber-200 underline-offset-2 hover:underline px-1.5 py-0.5 rounded transition-colors shrink-0"
-            title="শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ"
-          >
-            Admin App
-          </button>
         </footer>
       </div>
     </div>

@@ -11,23 +11,42 @@ import {
 import { UserProfile } from './types.ts';
 import { AuthViews } from './components/AuthViews.tsx';
 import { CustomerApp } from './components/CustomerApp.tsx';
-import { AdminPortal } from './components/AdminPortal.tsx';
 import { AgentPortal } from './components/AgentPortal.tsx';
 import { FruvellaAppleLogo, setBrandLogoUrl } from './components/FruitVisual.tsx';
 
-type PortalMode = 'customer' | 'admin' | 'agent';
+type PortalMode = 'customer' | 'agent';
+
+function isLegacyAdminQuery(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('portal') === 'admin';
+}
 
 function getInitialPortalMode(): PortalMode {
   const params = new URLSearchParams(window.location.search);
   const p = params.get('portal');
-  if (p === 'admin') return 'admin';
   if (p === 'agent') return 'agent';
   return 'customer';
 }
 
+const PENDING_REF_STORAGE_KEY = 'fruvella_pending_ref';
+
 function getInitialInviteCode(): string {
+  if (typeof window === 'undefined') return '';
   const params = new URLSearchParams(window.location.search);
-  return (params.get('ref') || params.get('invite') || '').trim();
+  const fromUrl = (params.get('ref') || params.get('invite') || '').trim();
+  if (fromUrl) {
+    try {
+      window.sessionStorage.setItem(PENDING_REF_STORAGE_KEY, fromUrl);
+    } catch {
+      // ignore storage errors
+    }
+    return fromUrl;
+  }
+  try {
+    return (window.sessionStorage.getItem(PENDING_REF_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
 }
 
 export default function App() {
@@ -38,6 +57,12 @@ export default function App() {
   );
   const [splashDone, setSplashDone] = useState<boolean>(getInitialPortalMode() !== 'customer');
   const [inviteCode] = useState<string>(getInitialInviteCode);
+
+  useEffect(() => {
+    if (isLegacyAdminQuery()) {
+      window.location.replace('/admin');
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -152,16 +177,6 @@ export default function App() {
     };
   }, [portalMode]);
 
-  if (portalMode === 'admin') {
-    return (
-      <AdminPortal
-        onBackToCustomer={() => {
-          setPortalMode('customer');
-        }}
-      />
-    );
-  }
-
   if (portalMode === 'agent') {
     return <AgentPortal onBackToCustomer={() => setPortalMode('customer')} />;
   }
@@ -193,9 +208,6 @@ export default function App() {
           setCustomerToken(token);
           setCustomerUser(user);
         }}
-        onOpenAdminPortal={() => {
-          setPortalMode('admin');
-        }}
       />
     );
   }
@@ -203,9 +215,6 @@ export default function App() {
   return (
     <CustomerApp
       initialUser={customerUser}
-      onOpenAdminPortal={() => {
-        setPortalMode('admin');
-      }}
       onLogout={() => {
         signOutFirebaseMember().catch(() => {});
         apiFetch('/api/auth/logout', { method: 'POST' }, null).catch(() => {});
