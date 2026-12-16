@@ -91,7 +91,6 @@ import {
 import { syncMaintenanceModeToFirestore } from '../lib/firebaseMaintenance.ts';
 import { normalizeBdPhoneClient } from '../lib/firebaseMemberSync.ts';
 import { ChatMediaItem } from '../lib/firebaseMedia';
-import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 type AdminTab =
   | 'dashboard'
@@ -927,12 +926,6 @@ export function AdminPortal({
               <ArrowLeft className="w-4 h-4" />
               গ্রাহক অ্যাপে ফিরুন
             </button>
-            <PWAInstallButton
-              variant="admin-pill"
-              label="Admin App ইনস্টল"
-              appTitle="FRUVELLA Admin"
-              iconSrc="/admin-pwa-192x192.png"
-            />
           </div>
 
           <div className="text-center space-y-2">
@@ -1222,13 +1215,6 @@ export function AdminPortal({
           ))}
         </nav>
         <div className="p-3 border-t border-slate-800 flex lg:flex-col gap-2">
-          <PWAInstallButton
-            variant="admin-pill"
-            label="অ্যাডমিন অ্যাপ ইনস্টল"
-            appTitle="FRUVELLA Admin"
-            iconSrc="/admin-pwa-192x192.png"
-            className="w-full"
-          />
           <button
             type="button"
             onClick={() => {

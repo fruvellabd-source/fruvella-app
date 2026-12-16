@@ -34,8 +34,6 @@ import {
   WithdrawRequest,
 } from '../types.ts';
 import { FruitVisual, FruvellaLogo } from './FruitVisual.tsx';
-import { PWAInstallButton } from './PWAInstallButton.tsx';
-
 
 export function SubPageHeader({
   title,
@@ -73,7 +71,7 @@ export function SubPageHeader({
 }
 
 /* ============================================================================
- * 1. APP DOWNLOAD VIEW — REAL IN-APP PWA INSTALL FLOW
+ * 1. APP DOWNLOAD VIEW — NOTIFICATION OF APP SUSPENSION ("দুঃখিত" বার্তা)
  * ========================================================================== */
 export function AppDownloadView({ onBack }: { onBack: () => void }) {
   return (
@@ -90,33 +88,32 @@ export function AppDownloadView({ onBack }: { onBack: () => void }) {
       </div>
       <div className="flex-1 flex items-center justify-center p-6 sm:p-10">
         <div className="w-full max-w-sm rounded-3xl bg-[#F7FAF7] border border-slate-200 p-7 text-center space-y-5 shadow-sm">
-          <img
-            src="/pwa-192x192.png"
-            alt="FRUVELLA"
-            className="w-20 h-20 rounded-2xl mx-auto shadow-md"
-          />
-          <div className="space-y-1.5">
-            <h2 className="text-xl font-extrabold text-slate-900">FRUVELLA মোবাইল অ্যাপ</h2>
-            <p className="text-xs text-slate-700 leading-relaxed font-semibold">
-              Android Chrome ও iPhone Safari থেকে সরাসরি FRUVELLA অ্যাপ আপনার ফোনের হোম স্ক্রিনে ইনস্টল করুন। অ্যাপের নিজস্ব লোগো, Splash Screen, Standalone Mode ও অফলাইন সাপোর্ট পাবেন।
+          <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center shadow-sm">
+            <Smartphone className="w-8 h-8" />
+          </div>
+          <div className="space-y-2">
+            <h2 className="text-xl font-extrabold text-slate-900">দুঃখিত</h2>
+            <p className="text-sm font-bold text-amber-900">
+              মোবাইল অ্যাপ সেবাটি বর্তমানে স্থগিত রয়েছে
+            </p>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              আমাদের কোনো পৃথক ইনস্টলযোগ্য অ্যাপ (APK বা PWA) বর্তমানে চালু নেই। আপনি সরাসরি <span className="font-bold text-[#C8102E]">fruvella.xyz</span> ওয়েবসাইটের মাধ্যমেই একাউন্ট, পণ্য ক্রয়, ব্যালেন্স, রিচার্জ, উত্তোলন ও লাইভ গ্রাহক সেবাসহ সমস্ত কার্যক্রম নিরবচ্ছিন্নভাবে ব্যবহার করতে পারবেন।
             </p>
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-white border border-slate-200 text-left text-xs text-slate-700 space-y-1.5">
-            <p className="font-extrabold text-slate-900">ইনস্টলেশন সুবিধা:</p>
-            <ul className="list-disc pl-4 space-y-1">
-              <li>ব্রাউজার বার ছাড়া পূর্ণাঙ্গ Standalone অ্যাপ মোড</li>
-              <li>Firebase অ্যাকাউন্ট, ব্যালেন্স ও অর্ডার রিয়েল-টাইম সিঙ্ক</li>
-              <li>অফলাইন পেজ ও ইন্টারনেট ফিরলে স্বয়ংক্রিয় সিঙ্ক</li>
+          <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-left text-xs text-emerald-900 space-y-1">
+            <p className="font-extrabold">ওয়েবসাইটে উপলব্ধ সুবিধাসমূহ:</p>
+            <ul className="list-disc pl-4 space-y-0.5">
+              <li>নিরাপদ ওয়ালেট, রিচার্জ ও উত্তোলন</li>
+              <li>দৈনিক হিসাব ও রিয়েল-টাইম ব্যালেন্স আপডেট</li>
+              <li>২৪/৭ এআই ও অনুমোদিত লাইভ এজেন্ট সহায়তা</li>
             </ul>
           </div>
-
-          <PWAInstallButton variant="primary" />
 
           <button
             type="button"
             onClick={onBack}
-            className="w-full py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition-all"
+            className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-all shadow-sm"
           >
             ওয়েবসাইটে ফিরে যান
           </button>

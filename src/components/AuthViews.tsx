@@ -30,7 +30,6 @@ import {
   type MaintenanceState,
 } from '../lib/firebaseMaintenance.ts';
 import { OfflineBanner } from './OfflineBanner.tsx';
-import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
@@ -315,23 +314,6 @@ export function AuthViews({
         throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
       }
 
-      // Referral code is completely optional: resolve if provided, ignore if empty or unmatched
-      let effectiveInvite = '';
-      if (cleanInvite) {
-        try {
-          const refCheck = await apiFetch<{ valid: boolean }>(
-            `/api/auth/referral-preview/${encodeURIComponent(cleanInvite)}`,
-            {},
-            null
-          );
-          if (refCheck.valid) {
-            effectiveInvite = cleanInvite;
-          }
-        } catch {
-          // Proceed without blocking registration
-        }
-      }
-
       // Create permanent Firebase Auth user (anchored by permanent UID when Email/Password provider is active)
       let fbUid = '';
       let fbToken = '';
@@ -360,7 +342,7 @@ export function AuthViews({
             name: cleanName,
             phone: cleanPhone,
             password: regPassword,
-            inviteCode: effectiveInvite,
+            inviteCode: cleanInvite || undefined,
             firebaseIdToken: fbToken || undefined,
           }),
         },
@@ -752,10 +734,9 @@ export function AuthViews({
             </form>
           )}
 
-          {/* Customer Support & PWA Install CTA on pre-login login page */}
+          {/* Customer Support CTA on pre-login login page */}
           {screen === 'login' && (
             <div className="w-full mt-6 pt-5 border-t border-white/20 space-y-2.5">
-              <PWAInstallButton variant="light-pill" />
               <button
                 type="button"
                 onClick={() => {

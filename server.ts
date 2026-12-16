@@ -462,15 +462,20 @@ function resolveValidReferralCode(rawCode: string): {
   const refUser = db
     .prepare(
       `SELECT id, name, phone, member_code, status, referral_code, wallet_balance, referral_bonus_total
-       FROM users WHERE UPPER(referral_code) = UPPER(?) AND role = 'member'`
+       FROM users WHERE (UPPER(referral_code) = UPPER(?) OR UPPER(member_code) = UPPER(?))`
     )
-    .get(clean) as any;
+    .get(clean, clean) as any;
 
   if (refUser) {
-    if (refUser.status !== 'active') {
+    if (refUser.status && refUser.status !== 'active') {
       return { valid: false, reason: 'এই রেফার কোডটি বর্তমানে স্থগিত রয়েছে।' };
     }
-    return { valid: true, isAdminCode: false, code: refUser.referral_code, referrer: refUser };
+    return {
+      valid: true,
+      isAdminCode: false,
+      code: refUser.referral_code || refUser.member_code,
+      referrer: refUser,
+    };
   }
 
   return { valid: false, reason: 'প্রদত্ত রেফার কোডটি সঠিক নয়।' };
@@ -7348,16 +7353,6 @@ async function startServer() {
       }
     });
 
-    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
-      res
-        .status(200)
-        .set({
-          'Content-Type': 'application/javascript; charset=utf-8',
-          'Cache-Control': 'no-store',
-        })
-        .send('export default function registerDevSW() {}\n');
-    });
-
     app.get(['/admin', '/admin/*', '/admin.html'], async (req, res, next) => {
       try {
         const adminHtmlPath = path.resolve(process.cwd(), 'admin.html');
@@ -7386,13 +7381,8 @@ async function startServer() {
           const normalized = filePath.replace(/\\/g, '/');
           if (
             normalized.endsWith('/index.html') ||
-            normalized.endsWith('/offline.html') ||
             normalized.endsWith('/admin.html') ||
-            normalized.endsWith('/sw.js') ||
-            normalized.endsWith('/admin-sw.js') ||
-            normalized.endsWith('/version.json') ||
-            normalized.endsWith('/manifest.webmanifest') ||
-            normalized.endsWith('/admin-manifest.webmanifest')
+            normalized.endsWith('/version.json')
           ) {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
             res.setHeader('Pragma', 'no-cache');

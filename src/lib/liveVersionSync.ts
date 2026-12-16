@@ -15,6 +15,19 @@ async function clearBrowserCaches(): Promise<void> {
   }
 }
 
+async function unregisterAllServiceWorkers(): Promise<void> {
+  try {
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const reg of regs) {
+        await reg.unregister().catch(() => {});
+      }
+    }
+  } catch {
+    // ignore SW unregister errors
+  }
+}
+
 async function silentActivateAndReload(targetVersion: string): Promise<void> {
   if (reloading || typeof window === 'undefined') return;
   try {
@@ -29,19 +42,7 @@ async function silentActivateAndReload(targetVersion: string): Promise<void> {
   }
 
   await clearBrowserCaches();
-
-  try {
-    if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg?.waiting) {
-        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-      }
-      await reg?.update().catch(() => {});
-    }
-  } catch {
-    // ignore SW update errors
-  }
-
+  await unregisterAllServiceWorkers();
   window.location.reload();
 }
 
@@ -69,60 +70,15 @@ async function checkRemoteVersion(): Promise<void> {
   }
 }
 
-export function initLiveVersionSync(options?: { swPath?: string; swScope?: string }): void {
+export function initLiveVersionSync(_options?: { swPath?: string; swScope?: string }): void {
   if (started || typeof window === 'undefined') return;
   started = true;
 
-  const isAdminPath = window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin');
-  const swPath = options?.swPath || (isAdminPath ? '/admin-sw.js' : '/sw.js');
-  const swScope = options?.swScope || (isAdminPath ? '/admin' : '/');
-
-  if (!import.meta.env.PROD) {
-    // In Vite dev preview, register the dev-sw module worker for Member App
-    // and the static vanilla /admin-sw.js worker for standalone Admin App PWA installability.
-    if ('serviceWorker' in navigator) {
-      if (isAdminPath) {
-        navigator.serviceWorker
-          .register('/admin-sw.js', { scope: '/admin', updateViaCache: 'none' })
-          .catch(() => {});
-      } else {
-        navigator.serviceWorker
-          .register('/dev-sw.js?dev-sw', { scope: '/', type: 'module', updateViaCache: 'none' })
-          .catch(() => {});
-      }
-    }
-    return;
-  }
-
-  if ('serviceWorker' in navigator) {
-    let hadController = Boolean(navigator.serviceWorker.controller);
-
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController) {
-        hadController = true;
-        return;
-      }
-      if (!reloading) {
-        void checkRemoteVersion();
-      }
-    });
-
-    navigator.serviceWorker
-      .register(swPath, { scope: swScope, updateViaCache: 'none' })
-      .then((reg) => {
-        reg.update().catch(() => {});
-      })
-      .catch(() => {});
-  }
+  // Proactively clean up any stale service workers
+  void unregisterAllServiceWorkers();
 
   const runCheck = () => {
     void checkRemoteVersion();
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker
-        .getRegistration(swScope)
-        .then((reg) => reg?.update().catch(() => {}))
-        .catch(() => {});
-    }
   };
 
   setTimeout(runCheck, 1500);

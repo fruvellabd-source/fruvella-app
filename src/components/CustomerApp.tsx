@@ -68,7 +68,6 @@ import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, setBrandLogoUrl } from '.
 import { readSavedMemberCreds, saveMemberCreds } from './AuthViews.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
 import { OfflineBanner } from './OfflineBanner.tsx';
-import { PWAInstallButton } from './PWAInstallButton.tsx';
 import {
   AppDownloadView,
   ChangePasswordView,
@@ -1688,9 +1687,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     {isBn ? 'বাংলা ▾' : 'English ▾'}
                   </button>
                 </div>
-
-                {/* Offline/Standalone PWA Install Banner (auto-hidden once installed) */}
-                <PWAInstallButton variant="compact" />
 
                 {/* 3 Quick Action Bar: টপ আপ | প্রত্যাহার | তহবিলের বিবরণ */}
                 <div className="rounded-2xl bg-slate-200/75 py-4 px-2 grid grid-cols-3 gap-2">
