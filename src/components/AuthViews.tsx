@@ -752,8 +752,15 @@ export function AuthViews({
           )}
         </main>
 
-        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-center gap-2 text-xs text-emerald-100/80">
-          <span>© ২০২৬ FRUVELLA (ফ্রুভেলা) · নিরাপদ প্ল্যাটফর্ম</span>
+        <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between text-xs text-emerald-100/80">
+          <span>© ২০২৬ FRUVELLA</span>
+          <button
+            type="button"
+            onClick={() => window.location.assign('/admin')}
+            className="text-[10px] font-semibold text-white/70 hover:text-white underline underline-offset-2 transition-colors"
+          >
+            Admin
+          </button>
         </footer>
       </div>
     </div>
