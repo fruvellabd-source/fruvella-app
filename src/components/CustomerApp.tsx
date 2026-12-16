@@ -1623,14 +1623,7 @@ export function CustomerApp({ initialUser, onLogout, onOpenAdminPortal }: Custom
                     <Gift className="w-5 h-5 shrink-0" />
                     <span>বোনাস ও পুরস্কার</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setBonusModalOpen(true)}
-                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
-                  >
-                    <Ticket className="w-5 h-5 shrink-0" />
-                    <span>কুপন</span>
-                  </button>
+
                   <button
                     type="button"
                     onClick={() => setSubPage('link_payment')}
