@@ -676,9 +676,13 @@ export async function handleFirebaseApiRequest(
       userCred = await createUserWithEmailAndPassword(auth, email, password);
     } catch (err: any) {
       if (err.code === 'auth/email-already-in-use') {
-        userCred = await signInWithEmailAndPassword(auth, email, password);
+        try {
+          userCred = await signInWithEmailAndPassword(auth, email, password);
+        } catch (signInErr: any) {
+          throw Object.assign(new Error(`ধাপ ১ ব্যর্থ: auth signin - ${signInErr.message || signInErr}`), { status: 400 });
+        }
       } else {
-        throw Object.assign(new Error(err.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
+        throw Object.assign(new Error(`ধাপ ১ ব্যর্থ: auth create - ${err.message || err}`), { status: 400 });
       }
     }
 
@@ -715,45 +719,67 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
     };
 
-    // Atomic write conforming strictly to firestore.rules isValidMemberProfile (NO phone PII in public referral index!)
-    const regBatch = writeBatch(db);
-    regBatch.set(doc(db, 'phone_index', cleanPhone), {
-      uid,
-      phone: cleanPhone,
-      member_code: memberCode,
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    regBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
-    regBatch.set(doc(db, 'member_referral_index', refCode), {
-      uid,
-      name: userProfile.name,
-      member_code: memberCode,
-      createdAt: serverTimestamp(),
-    });
-    if (loginBonusAmt > 0) {
-      const lbnNum = `LBN-${Date.now()}`;
-      regBatch.set(doc(db, 'transactions', lbnNum), {
-        tx_number: lbnNum,
+    // Step-by-step atomic or individual writes with distinct error prefixes
+    try {
+      await setDoc(doc(db, 'phone_index', cleanPhone), {
         uid,
-        type: 'login_bonus',
-        amount: loginBonusAmt,
-        balance_after: loginBonusAmt,
-        status: 'completed',
-        reference_id: memberCode,
-        description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
-        created_at: new Date().toISOString(),
+        phone: cleanPhone,
+        member_code: memberCode,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err: any) {
+      throw Object.assign(new Error(`ধাপ ২ ব্যর্থ: phone_index - ${err.message || err}`), { status: 400 });
+    }
+
+    try {
+      await setDoc(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
+    } catch (err: any) {
+      throw Object.assign(new Error(`ধাপ ৩ ব্যর্থ: members - ${err.message || err}`), { status: 400 });
+    }
+
+    try {
+      await setDoc(doc(db, 'member_referral_index', refCode), {
+        uid,
+        name: userProfile.name,
+        member_code: memberCode,
         createdAt: serverTimestamp(),
       });
+    } catch (err: any) {
+      throw Object.assign(new Error(`ধাপ ৪ ব্যর্থ: member_referral_index - ${err.message || err}`), { status: 400 });
     }
-    await regBatch.commit();
+
+    if (loginBonusAmt > 0) {
+      try {
+        const lbnNum = `LBN-${Date.now()}`;
+        await setDoc(doc(db, 'transactions', lbnNum), {
+          tx_number: lbnNum,
+          uid,
+          type: 'login_bonus',
+          amount: loginBonusAmt,
+          balance_after: loginBonusAmt,
+          status: 'completed',
+          reference_id: memberCode,
+          description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      } catch (err: any) {
+        throw Object.assign(new Error(`ধাপ ৫ ব্যর্থ: transactions - ${err.message || err}`), { status: 400 });
+      }
+    }
 
     if (isAdminRef && resolvedRefCode) {
-      await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
-        used_count: increment(1),
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
+      try {
+        await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
+          used_count: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err: any) {
+        // non-fatal for registration success, but logged
+        console.warn(`ধাপ ৬ সতর্কবার্তা: admin_referral_codes - ${err.message || err}`);
+      }
     }
 
     return { ok: true, user: userProfile, token };
