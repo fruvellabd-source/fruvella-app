@@ -619,7 +619,8 @@ service cloud.firestore {
     match /phone_index/{phoneId} {
       allow get: if isValidPhone(phoneId) && (
         !isSignedIn() ||
-        existing().uid == request.auth.uid ||
+        resource == null ||
+        resource.data.uid == request.auth.uid ||
         isAdmin()
       );
       allow list: if isAdmin();
@@ -713,7 +714,7 @@ service cloud.firestore {
 
     // --- Collection: /members/{uid} ---
     match /members/{uid} {
-      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow get: if isValidId(uid) && (resource == null || isOwner(uid) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
 
       allow create: if isValidId(uid) &&
