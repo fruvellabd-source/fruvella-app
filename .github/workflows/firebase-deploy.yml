@@ -18,29 +18,24 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
+          cache: 'yarn'
 
       - name: Install dependencies
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps --no-audit --no-fund
-          else
-            npm install --legacy-peer-deps --no-audit --no-fund
-          fi
+          yarn install --frozen-lockfile
 
       - name: Lint Firestore security rules & check invariants
         run: |
-          npx eslint firestore.rules
-          npx tsx firestore.rules.test.ts
+          yarn eslint firestore.rules
+          yarn tsx firestore.rules.test.ts
 
       - name: Typecheck
-        run: npm run lint
+        run: yarn lint
 
       - name: Build production bundle
         env:
           VITE_APP_VERSION: ${{ github.sha }}
-        run: npm run build
+        run: yarn build
 
       - name: Deploy Hosting and Firestore Rules
         env:

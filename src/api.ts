@@ -51,9 +51,12 @@ function getConfiguredRemoteApiBase(): string | null {
       const winBase = sanitizeBaseUrl((window as any).__FRUVELLA_API_BASE__);
       if (winBase) return winBase;
 
-      // When running on production custom domain or Render, use relative path to prevent CORS/cross-domain mismatches
+      // fruvella.xyz -> Render backend, onrender.com -> relative path
       const host = window.location.hostname.toLowerCase();
-      if (host.includes('fruvella.xyz') || host.includes('onrender.com') || host.includes('localhost') || host.includes('127.0.0.1')) {
+      if (host === 'fruvella.xyz' || host === 'www.fruvella.xyz' || host.endsWith('.fruvella.xyz')) {
+        return 'https://fruvella-app.onrender.com';
+      }
+      if (host.includes('onrender.com') || host.includes('localhost') || host.includes('127.0.0.1')) {
         return null;
       }
 
