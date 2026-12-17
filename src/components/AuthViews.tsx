@@ -754,6 +754,7 @@ export function AuthViews({
 
         <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between text-xs text-emerald-100/80">
           <span>© ২০২৬ FRUVELLA</span>
+          <span className="text-[10px] text-emerald-200/60 font-mono">Version Test 14</span>
           <button
             type="button"
             onClick={() => window.location.assign('/admin')}
