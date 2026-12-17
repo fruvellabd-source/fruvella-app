@@ -388,7 +388,6 @@ export async function syncMemberSnapshotToFirestore(
     if (!refIdxSnap.exists()) {
       await setDoc(refIdxRef, {
         uid,
-        phone: payload.phone,
         name: payload.name,
         member_code: payload.member_code,
         createdAt: serverTimestamp(),

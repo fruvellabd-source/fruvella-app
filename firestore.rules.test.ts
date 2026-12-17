@@ -9,6 +9,7 @@ const requiredCollections = [
   '/members/{uid}',
   '/phone_index/{phoneId}',
   '/members/{uid}/orders/{orderNumber}',
+  '/orders/{orderNumber}',
   '/admins/{uid}',
   '/admin_registry/lock',
   '/admin_registry/primary',
@@ -18,6 +19,8 @@ const requiredCollections = [
   '/public_config/maintenance',
   '/public_config/app_settings',
   '/products/{productSlug}',
+  '/error_logs/{logId}',
+  '/config_snapshots/{versionId}',
 ];
 for (const col of requiredCollections) {
   assert.ok(blueprint.firestore[col], `Blueprint missing collection ${col}`);
@@ -38,6 +41,11 @@ assert.ok(rulesText.includes('isValidProductDoc(incoming(), productSlug)'), 'Pro
 assert.ok(rulesText.includes('isValidAppSettingsConfig(incoming())'), 'App settings must validate schema & bounds');
 assert.ok(rulesText.includes('data.bkash_entries.size() <= 25'), 'bKash entries array must be bounded');
 assert.ok(rulesText.includes('data.nagad_entries.size() <= 25'), 'Nagad entries array must be bounded');
+assert.ok(rulesText.includes("!('phone' in incoming())"), 'Public member_referral_index must never expose phone PII');
+assert.ok(rulesText.includes("match /messages/{msgId}"), 'Support messages rule block must exist');
+assert.ok(rulesText.includes("hasOnly(['is_archived', 'is_hidden', 'archived_at', 'archived_by'])"), 'Support messages must restrict admin updates to archive/hide flags');
+assert.ok(rulesText.includes('match /error_logs/{logId}'), 'Missing /error_logs/{logId} match block');
+assert.ok(rulesText.includes('match /config_snapshots/{versionId}'), 'Missing /config_snapshots/{versionId} match block');
 
 // Verify Dirty Dozen payload invariants match blueprint constraints
 const memberSchema = blueprint.entities.MemberProfile;

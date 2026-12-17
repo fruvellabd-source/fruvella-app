@@ -13,6 +13,9 @@
 10. **Withdraw Atomic Single-Processing & No-Refund on Approval:** `/withdraw_requests/{reqNum}` can only transition from `status == 'pending'` to `'approved'` or `'rejected'`. Once in `'approved'` or `'rejected'`, further updates are rejected (`existing().status == 'pending'`). Approval never adds money back to `wallet_balance`.
 11. **Single-Use 4–5 Minute OTPs:** `/otps/{otpId}` verifies hashed OTPs, enforces maximum attempts, requires `existing().used_at == null && existing().revoked_at == null`, and once marked used or expired cannot be consumed again.
 12. **Serverless Photo & Chunked Video Storage:** `/support_media/{mediaId}` and `/support_media/{mediaId}/chunks/{chunkIdx}` store compressed images and video chunks safely with size caps without incurring Google Cloud billing or requiring paid Firebase Storage.
+13. **Zero-Delete Support Retention & Archive/Hide Controls:** `/support_tickets` and `/support_tickets/{ticketId}/messages/{msgId}` forbid `delete` (`allow delete: if false;`), allowing Admin only to toggle `is_archived`/`is_hidden` flags.
+14. **Referral Index Zero-PII & Public Validation:** `/member_referral_index/{code}` allows unauthenticated single-doc `get` for `?ref=CODE` signup preview while strictly prohibiting `phone` PII and restricting `list` to Admin.
+15. **Immutable Version Snapshots & Error Telemetry:** `/config_snapshots/{versionId}` and `/error_logs/{logId}` prohibit updates and deletes (`allow update, delete: if false;`).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Yield `PERMISSION_DENIED`)
 1. **Unauthenticated Member Read:** Signed-out client reads `/members/uid_123` or `/public_config/payment_channels`.

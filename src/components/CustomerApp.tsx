@@ -278,12 +278,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
       if (!isFreshDefaultSqlite || !firestoreHasSettingsRef.current) {
         setSettings((prev) => ({ ...cfg.settings, ...(firestoreHasSettingsRef.current ? prev : {}) }));
-        if (cfg.settings?.custom_logo_url) {
-          setBrandLogoUrl(cfg.settings.custom_logo_url);
+        if (cfg.settings?.custom_logo_url !== undefined) {
+          setBrandLogoUrl(cfg.settings.custom_logo_url || '');
         }
       }
 
-      const sqlProducts = (cfg.products || []).filter((p) => p.is_active !== 0);
+      const sqlProducts = cfg.products || [];
       if (fsSlugs.length > 0 && isFreshDefaultSqlite) {
         // Fresh container restart default SQLite (version=1): keep Firestore authoritative catalog
         const fsActive = sortProductsByPrice(
@@ -291,20 +291,32 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         );
         if (fsActive.length > 0) setProducts(fsActive);
       } else {
-        const merged = sqlProducts.map((sp) => {
+        const seenSlugs = new Set<string>();
+        const merged: Product[] = sqlProducts.map((sp) => {
+          seenSlugs.add(sp.slug);
           const fp = fsMap[sp.slug];
           if (fp && getIsoTimeMs(fp.updated_at) > getIsoTimeMs(sp.updated_at)) {
             return fp;
           }
           return sp;
         });
+        for (const fp of Object.values(fsMap)) {
+          if (!seenSlugs.has(fp.slug)) {
+            merged.push(fp);
+          }
+        }
         setProducts(sortProductsByPrice(merged.filter((p) => p.is_active !== 0)));
       }
 
-      setConfigVersion((prev) => (prev !== cfg.configVersion ? cfg.configVersion : prev));
-      if (lastConfigVersionRef.current !== cfg.configVersion) {
-        lastConfigVersionRef.current = cfg.configVersion;
+      const nextVer = String(cfg.configVersion || '1');
+      setConfigVersion((prev) => (prev !== nextVer ? nextVer : prev));
+      if (lastConfigVersionRef.current !== nextVer) {
+        const hadPrev = lastConfigVersionRef.current !== '';
+        lastConfigVersionRef.current = nextVer;
         loadActiveTopupNumbers(false);
+        if (hadPrev) {
+          setOrders((cur) => cur);
+        }
       }
     } catch {
       // preserve session gracefully
@@ -748,13 +760,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const feePercent = Number(settings.withdraw_fee_percent || 9);
   const withdrawTimeLabel = settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা';
   const minWithdraw = Number(settings.min_withdraw || 200);
-  const isFruvellaProdHost =
-    typeof window !== 'undefined' && window.location.hostname.endsWith('fruvella.xyz');
-  const inviteBaseUrl = isFruvellaProdHost
-    ? 'https://fruvella.xyz'
-    : typeof window !== 'undefined'
-    ? window.location.origin
-    : 'https://fruvella.xyz';
+  const configuredBaseUrl = String(settings.site_base_url || '').trim().replace(/\/+$/, '');
+  const isCleanProdBase = /^https:\/\/([a-z0-9-]+\.)?fruvella\.xyz$/i.test(configuredBaseUrl);
+  const inviteBaseUrl = isCleanProdBase ? configuredBaseUrl : 'https://fruvella.xyz';
   const inviteLink = `${inviteBaseUrl}/?ref=${encodeURIComponent(user.referral_code)}`;
 
   const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);

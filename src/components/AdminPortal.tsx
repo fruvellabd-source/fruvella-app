@@ -137,6 +137,7 @@ export function AdminPortal({
   const [overview, setOverview] = useState<any>(null);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [selectedTicketId, setSelectedTicketId] = useState<number | null>(null);
+  const [showArchivedMessages, setShowArchivedMessages] = useState(false);
   const [adminChatReply, setAdminChatReply] = useState('');
   const [adminChatMedia, setAdminChatMedia] = useState<{
     mediaUrl: string;
@@ -665,21 +666,27 @@ export function AdminPortal({
         (url === '/api/admin/settings' ||
           url === '/api/admin/payment-channels' ||
           url === '/api/admin/security-settings' ||
-          url === '/api/admin/logo') &&
+          url === '/api/admin/logo' ||
+          url.startsWith('/api/admin/config-versions/')) &&
         res?.settings
       ) {
         setSettingsForm(res.settings);
         await Promise.all([
           syncAppSettingsToFirestore(res.settings).catch(() => {}),
-          url === '/api/admin/payment-channels' || url === '/api/admin/settings'
+          url === '/api/admin/payment-channels' ||
+          url === '/api/admin/settings' ||
+          url.startsWith('/api/admin/config-versions/')
             ? syncPaymentChannelsToFirestore(res.settings).catch(() => {})
             : Promise.resolve(),
-          url === '/api/admin/settings'
+          url === '/api/admin/settings' || url.startsWith('/api/admin/config-versions/')
             ? syncMaintenanceModeToFirestore(
                 res.settings.maintenance_mode === 'true',
                 res.settings.maintenance_message || '',
                 true
               ).catch(() => {})
+            : Promise.resolve(),
+          url.startsWith('/api/admin/config-versions/') && Array.isArray(res?.products) && res.products.length > 0
+            ? syncAllProductsToFirestore(res.products, true).catch(() => {})
             : Promise.resolve(),
         ]);
       }
@@ -3515,7 +3522,19 @@ export function AdminPortal({
                             </span>
                           ) : null}
                         </p>
-                        <div className="flex gap-2">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowArchivedMessages((prev) => !prev)}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 border ${
+                              showArchivedMessages
+                                ? 'bg-amber-100 border-amber-300 text-amber-900'
+                                : 'bg-slate-100 border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {showArchivedMessages ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                            {showArchivedMessages ? 'আর্কাইভ/লুকানোসহ সব' : 'আর্কাইভ/লুকানো দেখুন'}
+                          </button>
                           {selectedTicket.ai_paused === 0 && selectedTicket.status !== 'resolved' && (
                             <button
                               type="button"
@@ -3545,22 +3564,86 @@ export function AdminPortal({
                         </div>
                       </div>
                       <div className="flex-1 overflow-y-auto py-3 space-y-2 max-h-[300px]">
-                        {(selectedTicket.messages || []).map((m) => {
-                          const mediaSrc = m.media_url ? resolveApiUrl(m.media_url) : '';
-                          return (
-                            <div key={m.id} className="text-xs p-2.5 rounded-xl bg-slate-50 border border-slate-100 space-y-1.5">
-                              <div>
-                                <span className="font-bold text-emerald-800">{m.sender_name}: </span>
-                                {m.content && <span>{m.content}</span>}
+                        {(selectedTicket.messages || [])
+                          .filter((m) => showArchivedMessages || (Number(m.is_archived || 0) !== 1 && Number(m.is_hidden || 0) !== 1))
+                          .map((m) => {
+                            const isArchived = Number(m.is_archived || 0) === 1;
+                            const isHidden = Number(m.is_hidden || 0) === 1;
+                            return (
+                              <div
+                                key={m.id}
+                                className={`text-xs p-2.5 rounded-xl border space-y-1.5 ${
+                                  isHidden || isArchived
+                                    ? 'bg-amber-50/70 border-amber-200'
+                                    : 'bg-slate-50 border-slate-100'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <span className="font-bold text-emerald-800">{m.sender_name}: </span>
+                                    {m.content && <span>{m.content}</span>}
+                                    {isArchived && (
+                                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
+                                        আর্কাইভ
+                                      </span>
+                                    )}
+                                    {isHidden && (
+                                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-300 text-slate-800 text-[10px] font-bold">
+                                        সদস্য থেকে লুকানো
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        adminAction(
+                                          `/api/support-desk/messages/${m.id}/archive`,
+                                          'POST',
+                                          {
+                                            ticketId: selectedTicket.id,
+                                            docId: (m as any).doc_id,
+                                            isArchived: !isArchived,
+                                            isHidden,
+                                          },
+                                          !isArchived ? 'বার্তাটি আর্কাইভে সংরক্ষিত হয়েছে (ডিলিট হয়নি)।' : 'বার্তাটি আর্কাইভ থেকে ফেরত আনা হয়েছে।'
+                                        )
+                                      }
+                                      className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                                    >
+                                      {isArchived ? 'আন-আর্কাইভ' : 'আর্কাইভ'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        adminAction(
+                                          `/api/support-desk/messages/${m.id}/archive`,
+                                          'POST',
+                                          {
+                                            ticketId: selectedTicket.id,
+                                            docId: (m as any).doc_id,
+                                            isArchived,
+                                            isHidden: !isHidden,
+                                          },
+                                          !isHidden ? 'বার্তাটি প্রদর্শন থেকে লুকানো হয়েছে (সুরক্ষিত আছে)।' : 'বার্তাটি পুনরায় দেখানো হচ্ছে।'
+                                        )
+                                      }
+                                      className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                                    >
+                                      {isHidden ? 'দেখান' : 'লুকান'}
+                                    </button>
+                                  </div>
+                                </div>
+                                <ChatMediaItem
+                                  mediaUrl={m.media_url || undefined}
+                                  mediaType={m.media_type as any}
+                                  mediaName={m.media_name || undefined}
+                                />
                               </div>
-                              <ChatMediaItem
-                                mediaUrl={m.media_url || undefined}
-                                mediaType={m.media_type as any}
-                                mediaName={m.media_name || undefined}
-                              />
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
                       </div>
                       {adminChatMedia && (
                         <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-xs mb-2">
@@ -5241,6 +5324,55 @@ export function AdminPortal({
                   })()}
                 </div>
 
+                {/* Version Control & Rollback Manager */}
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-bold text-base text-slate-900">
+                        ভার্সন কন্ট্রোল ও রোলব্যাক (Version Control & Rollback)
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        বর্তমান সক্রিয় ভার্সন: <strong className="font-mono-num">{overview?.settings?.config_version || '1'}</strong> · যেকোনো পূর্বের সেটিংস ও পণ্য ভার্সনে এক ক্লিকে ফিরে যান।
+                      </p>
+                    </div>
+                  </div>
+                  {(overview?.configVersions || []).length === 0 ? (
+                    <p className="text-xs text-slate-500 py-2">
+                      সেটিংস বা পণ্য আপডেট করলে স্বয়ংক্রিয়ভাবে ভার্সন স্ন্যাপশট এখানে সংরক্ষিত হবে।
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs">
+                      {(overview?.configVersions || []).map((v: any) => (
+                        <div key={v.version_id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-slate-800">
+                              {v.summary_bn} <span className="font-mono-num text-[11px] text-emerald-700">({v.version_id})</span>
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              Config #{v.config_version} · {v.created_by} · {formatDateTimeBn(v.created_at)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              adminAction(
+                                `/api/admin/config-versions/${encodeURIComponent(v.version_id)}/rollback`,
+                                'POST',
+                                {},
+                                `ভার্সন ${v.version_id}-এ রোলব্যাক সম্পন্ন হয়েছে!`
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-bold"
+                          >
+                            রোলব্যাক করুন
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {/* Secret-Password Protected Admin Security & Credential Settings */}
                 <form
                   onSubmit={async (e) => {
@@ -5676,6 +5808,31 @@ export function AdminPortal({
                     </div>
                   ))}
                 </div>
+              </div>
+
+              <div className="bg-white rounded-2xl border border-red-200 p-5 space-y-3">
+                <h2 className="font-bold text-base text-red-900 flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-red-600" />
+                  সিস্টেম ত্রুটি ও সুরক্ষা লগ ({(overview?.errorLogs || []).length})
+                </h2>
+                {(overview?.errorLogs || []).length === 0 ? (
+                  <p className="text-xs text-slate-500">কোনো সিস্টেম ত্রুটি রেকর্ড নেই — সব কার্যক্রম স্বাভাবিক রয়েছে।</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 text-xs max-h-80 overflow-y-auto">
+                    {(overview?.errorLogs || []).map((errLog: any) => (
+                      <div key={errLog.id} className="py-2 flex flex-wrap justify-between gap-2">
+                        <div>
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-800 font-bold text-[10px] mr-1.5">
+                            {errLog.severity || 'error'}
+                          </span>
+                          <span className="font-bold text-slate-800">{errLog.source}:{errLog.action}</span> ·{' '}
+                          <span className="text-red-700">{errLog.message}</span>
+                        </div>
+                        <span className="text-slate-400 shrink-0">{formatDateTimeBn(errLog.created_at)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

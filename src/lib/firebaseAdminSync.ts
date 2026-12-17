@@ -9,16 +9,21 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
+  collection,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase.ts';
-import type { MerchantEntry, Product } from '../types.ts';
+import type { ConfigSnapshot, MerchantEntry, Product } from '../types.ts';
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
 
 export function toAdminAuthEmail(phone: string): string {
@@ -599,4 +604,113 @@ export async function syncMemberToFirestoreByAdmin(member: {
     console.warn(`Firestore admin member mirror skipped (members/${uid}):`, err?.message || err);
   }
 }
+
+export async function logErrorToFirestore(params: {
+  source: string;
+  action: string;
+  severity?: 'error' | 'warn' | 'critical';
+  message: string;
+  details?: Record<string, any>;
+}): Promise<void> {
+  try {
+    await authPersistenceReady;
+    const user = auth.currentUser;
+    if (!user) return;
+    const logId = `ERR_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    await setDoc(doc(db, 'error_logs', logId), {
+      log_id: logId,
+      uid: user.uid,
+      source: String(params.source || 'client').slice(0, 80),
+      action: String(params.action || 'unknown').slice(0, 100),
+      severity: params.severity || 'error',
+      message: String(params.message || 'Unknown error').slice(0, 500),
+      details_json: params.details ? JSON.stringify(params.details).slice(0, 2000) : '',
+      created_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking error telemetry
+  }
+}
+
+export async function saveConfigSnapshotToFirestore(params: {
+  settings: Record<string, string>;
+  products: Product[];
+  summaryBn: string;
+  createdBy?: string;
+}): Promise<void> {
+  try {
+    await authPersistenceReady;
+    const user = auth.currentUser;
+    if (!user || !isFirebaseAdminSessionEmail(user.email)) return;
+    const versionId = `CFG_${Date.now()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const configVersion = String(params.settings?.config_version || Date.now());
+    await setDoc(doc(db, 'config_snapshots', versionId), {
+      version_id: versionId,
+      config_version: configVersion,
+      created_by: String(params.createdBy || user.email || 'Admin').slice(0, 120),
+      summary_bn: String(params.summaryBn || 'অ্যাডমিন কনফিগারেশন আপডেট').slice(0, 300),
+      settings_json: JSON.stringify(params.settings || {}),
+      products_json: JSON.stringify(params.products || []),
+      created_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err: any) {
+    console.warn('Firestore config_snapshots write skipped:', err?.message || err);
+  }
+}
+
+export async function fetchConfigSnapshotsFromFirestore(): Promise<ConfigSnapshot[]> {
+  try {
+    await authPersistenceReady;
+    const user = auth.currentUser;
+    if (!user || !isFirebaseAdminSessionEmail(user.email)) return [];
+    const snap = await getDocs(
+      query(collection(db, 'config_snapshots'), orderBy('createdAt', 'desc'), limit(25))
+    );
+    return snap.docs.map((d, idx) => {
+      const data = d.data();
+      return {
+        id: idx + 1,
+        version_id: String(data.version_id || d.id),
+        config_version: String(data.config_version || '1'),
+        created_by: String(data.created_by || 'Admin'),
+        summary_bn: String(data.summary_bn || 'অ্যাডমিন আপডেট'),
+        created_at: String(data.created_at || new Date().toISOString()),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function rollbackConfigSnapshotInFirestore(versionId: string): Promise<{
+  settings: Record<string, string>;
+  products: Product[];
+} | null> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) return null;
+  const snap = await getDoc(doc(db, 'config_snapshots', versionId));
+  if (!snap.exists()) return null;
+  const data = snap.data();
+  const parsedSettings: Record<string, string> = JSON.parse(String(data.settings_json || '{}'));
+  const parsedProducts: Product[] = JSON.parse(String(data.products_json || '[]'));
+  const nextVersion = String(Date.now());
+  parsedSettings.config_version = nextVersion;
+
+  await syncAppSettingsToFirestore(parsedSettings);
+  await syncPaymentChannelsToFirestore(parsedSettings);
+  if (Array.isArray(parsedProducts) && parsedProducts.length > 0) {
+    await syncAllProductsToFirestore(parsedProducts, true);
+  }
+  await saveConfigSnapshotToFirestore({
+    settings: parsedSettings,
+    products: parsedProducts,
+    summaryBn: `রোলব্যাক সম্পন্ন (${versionId})`,
+    createdBy: user.email || 'Admin',
+  });
+  return { settings: parsedSettings, products: parsedProducts };
+}
+
 

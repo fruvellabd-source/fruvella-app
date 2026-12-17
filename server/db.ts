@@ -8,7 +8,9 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-export const DB_PATH = path.join(DATA_DIR, 'fruvella.db');
+export const DB_PATH = process.env.FRUVELLA_DB_PATH
+  ? path.resolve(process.env.FRUVELLA_DB_PATH)
+  : path.join(DATA_DIR, 'fruvella.db');
 export const db = new Database(DB_PATH);
 
 db.pragma('journal_mode = WAL');
@@ -386,6 +388,7 @@ export function initDatabase() {
       ticket_id INTEGER PRIMARY KEY,
       user_id INTEGER,
       stage TEXT NOT NULL DEFAULT 'idle',
+      state_json TEXT,
       account_phone TEXT,
       sender_number TEXT,
       trx_id TEXT,
@@ -428,6 +431,29 @@ export function initDatabase() {
       UNIQUE(code_id, user_id),
       FOREIGN KEY (code_id) REFERENCES timed_bonus_codes(id),
       FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS config_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      version_id TEXT UNIQUE NOT NULL,
+      config_version TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      summary_bn TEXT NOT NULL,
+      settings_json TEXT NOT NULL,
+      products_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS error_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source TEXT NOT NULL,
+      action TEXT NOT NULL,
+      user_id INTEGER,
+      uid TEXT,
+      severity TEXT NOT NULL DEFAULT 'error',
+      message TEXT NOT NULL,
+      details_json TEXT,
+      created_at TEXT NOT NULL
     );
   `);
 
@@ -484,6 +510,10 @@ function ensureMigrations() {
   ensureColumn('support_messages', 'media_url', 'TEXT');
   ensureColumn('support_messages', 'media_type', 'TEXT');
   ensureColumn('support_messages', 'media_name', 'TEXT');
+  ensureColumn('support_messages', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('support_messages', 'is_hidden', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('support_messages', 'archived_at', 'TEXT');
+  ensureColumn('support_messages', 'archived_by', 'TEXT');
 
   ensureColumn('products', 'total_return', 'REAL NOT NULL DEFAULT 0');
   ensureColumn('products', 'max_per_user', 'INTEGER NOT NULL DEFAULT 10');
@@ -491,9 +521,62 @@ function ensureMigrations() {
   ensureColumn('products', 'upload_bonus', 'REAL NOT NULL DEFAULT 0');
   ensureColumn('products', 'logo_badge', 'TEXT');
 
+  ensureColumn('support_recharge_sessions', 'state_json', 'TEXT');
+
   ensureColumn('orders', 'total_days', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('orders', 'days_claimed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('orders', 'invite_bonus_amount', 'REAL NOT NULL DEFAULT 0');
+}
+
+export function logSystemError(
+  source: string,
+  action: string,
+  details: {
+    userId?: number | null;
+    uid?: string | null;
+    severity?: 'error' | 'warn' | 'critical';
+    message: string;
+    extra?: Record<string, any>;
+  }
+) {
+  try {
+    db.prepare(
+      `INSERT INTO error_logs (source, action, user_id, uid, severity, message, details_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      String(source || 'server').slice(0, 80),
+      String(action || 'unknown').slice(0, 100),
+      details.userId ?? null,
+      details.uid ?? null,
+      details.severity || 'error',
+      String(details.message || 'Unknown error').slice(0, 500),
+      details.extra ? JSON.stringify(details.extra).slice(0, 4000) : null,
+      new Date().toISOString()
+    );
+  } catch (err) {
+    console.error('Failed to record system error log:', err);
+  }
+}
+
+export function saveConfigSnapshot(createdBy: string, summaryBn: string): { versionId: string; configVersion: string } {
+  const settings = getAllSettings();
+  const products = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
+  const configVersion = String(settings.config_version || Date.now());
+  const versionId = `CFG-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO config_snapshots (version_id, config_version, created_by, summary_bn, settings_json, products_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    versionId,
+    configVersion,
+    String(createdBy || 'Admin').slice(0, 120),
+    String(summaryBn || 'অ্যাডমিন কনফিগারেশন আপডেট').slice(0, 300),
+    JSON.stringify(settings),
+    JSON.stringify(products),
+    now
+  );
+  return { versionId, configVersion };
 }
 
 export function bumpConfigVersion() {
@@ -865,14 +948,15 @@ function seedInitialSettingsAndCatalog() {
     ['catalog_v2_seeded', 'true'],
     ['last_daily_backup_date', ''],
     ['last_backup_status', 'ok'],
-    ['config_version', String(Date.now())],
+    ['config_version', '1'],
   ];
 
+  const SEED_ISO = '2025-01-01T00:00:00.000Z';
   const insertSetting = db.prepare(
     `INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`
   );
   for (const [k, v] of defaults) {
-    insertSetting.run(k, v, now);
+    insertSetting.run(k, v, SEED_ISO);
   }
 
   // Ensure withdraw_fee_percent upgrades from legacy 5% to 9% once
@@ -893,6 +977,14 @@ function seedInitialSettingsAndCatalog() {
     setSetting('admin_registration_reset_v2_done', 'true');
   }
 
+  // Safe migration: decouple old primary Admin registration role from phone 01612886777 while keeping Member account, ৳200 balance & transactions intact!
+  if (!getSetting('old_admin_01612886777_decoupled_v1', '')) {
+    db.prepare(
+      `UPDATE users SET role = 'member' WHERE phone = '01612886777' AND role = 'admin' AND member_code NOT LIKE 'SADM-%'`
+    ).run();
+    setSetting('old_admin_01612886777_decoupled_v1', 'true');
+  }
+
   // Ensure verified 4-5 min single-use OTPs immediately save bKash/Nagad unless Admin turns extra approval queue ON
   if (!getSetting('otp_payment_direct_v3', '')) {
     setSetting('otp_require_admin_approval', 'false');
@@ -903,10 +995,10 @@ function seedInitialSettingsAndCatalog() {
   db.prepare(
     `UPDATE products SET price = 1080, daily_return = MAX(daily_return, 1160), total_return = MAX(total_return, 1160), updated_at = ?
      WHERE price < 1080`
-  ).run(now);
+  ).run(SEED_ISO);
   db.prepare(
     `UPDATE products SET price = 134000, updated_at = ? WHERE price > 134000`
-  ).run(now);
+  ).run(SEED_ISO);
 
   // Replace previous catalog cleanly with 10 new luxury foreign fruits (1,080 - 1,34,000 BDT); preserve older products ONLY if referenced by existing orders!
   const v3Flag = db
@@ -975,10 +1067,9 @@ function seedInitialSettingsAndCatalog() {
     }
 
     for (const f of TEN_EXOTIC_FRUITS) {
-      upsertFruit.run({ ...f, now });
+      upsertFruit.run({ ...f, now: SEED_ISO });
     }
     setSetting('catalog_v3_migrated', 'true');
-    bumpConfigVersion();
   }
 
   // Backfill total_return for any existing products that had 0
@@ -992,7 +1083,7 @@ function seedInitialSettingsAndCatalog() {
     ).run(
       'FRUVELLA-তে স্বাগতম',
       'নতুন ১০টি বিদেশি প্রিমিয়াম ফল এখন পণ্য পৃষ্ঠায় উপলব্ধ। পণ্য সংগ্রহের পর প্রথম ২৪ ঘণ্টা অপেক্ষমাণ এবং পরবর্তী ২৪ ঘণ্টায় দৈনিক অর্থ গ্রহণ করতে পারবেন।',
-      now
+      SEED_ISO
     );
   }
 }

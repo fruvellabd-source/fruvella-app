@@ -260,6 +260,34 @@ export interface SupportMessage {
   media_name?: string | null;
   is_unanswered_by_ai: number;
   action_type?: 'forgot_password' | 'escalate_agent' | null;
+  is_archived?: number;
+  is_hidden?: number;
+  archived_at?: string | null;
+  archived_by?: string | null;
+  doc_id?: string | null;
+  client_id?: string | null;
+  delivery_status?: 'sent' | 'queued' | 'failed';
+  created_at: string;
+}
+
+export interface ConfigSnapshot {
+  id: number;
+  version_id: string;
+  config_version: string;
+  created_by: string;
+  summary_bn: string;
+  created_at: string;
+}
+
+export interface SystemErrorLog {
+  id: number | string;
+  source: string;
+  action: string;
+  user_id?: number | null;
+  uid?: string | null;
+  severity: 'error' | 'warn' | 'critical';
+  message: string;
+  details_json?: string | null;
   created_at: string;
 }
 

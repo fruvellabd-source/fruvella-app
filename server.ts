@@ -18,6 +18,8 @@ import {
   createDatabaseBackup,
   ensureDailyBackup,
   restoreDatabaseBackup,
+  logSystemError,
+  saveConfigSnapshot,
 } from './server/db.ts';
 import {
   normalizeBdPhone,
@@ -2368,6 +2370,12 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
     if (err?.message === 'INSUFFICIENT_BALANCE') {
       return res.status(400).json({ error: 'আপনার ব্যালেন্স ওয়ালেটে পর্যাপ্ত অর্থ নেই।' });
     }
+    logSystemError('server', 'withdraw_create', {
+      userId: req.authUser?.id,
+      message: err?.message || 'Withdraw transaction error',
+      severity: 'critical',
+      extra: { amount: numericAmount },
+    });
     throw err;
   }
   bumpConfigVersion();
@@ -2638,7 +2646,18 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
     return ordInfo.lastInsertRowid;
   });
 
-  const orderId = trx();
+  let orderId: number | bigint;
+  try {
+    orderId = trx();
+  } catch (err: any) {
+    logSystemError('server', 'order_create', {
+      userId: req.authUser?.id,
+      message: err?.message || 'Order transaction failed',
+      severity: 'critical',
+      extra: { productId: product.id, qty, totalCost },
+    });
+    throw err;
+  }
   bumpConfigVersion();
   const payload = {
     ok: true,
@@ -2757,7 +2776,17 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     }
   });
 
-  trx();
+  try {
+    trx();
+  } catch (err: any) {
+    logSystemError('server', 'order_claim', {
+      userId: req.authUser?.id,
+      message: err?.message || 'Order claim failed',
+      severity: 'critical',
+      extra: { orderId: ord.id, orderNumber: ord.order_number },
+    });
+    throw err;
+  }
   bumpConfigVersion();
   const payload = {
     ok: true,
@@ -3290,7 +3319,7 @@ app.get('/api/support/ticket', requireAuth, (req: AuthenticatedRequest, res) => 
 
   const queueMeta = getSupportQueueMeta(ticket.id);
   const messages = db
-    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
     .all(ticket.id);
 
   res.json({
@@ -3367,7 +3396,7 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
   if (ticket.ai_paused === 1) {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
     return res.json({ ticket: updatedTicket, messages, showAgentRequestButton: false });
@@ -3376,7 +3405,7 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
   const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
   if (!aiEnabled) {
     const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
     return res.json({ ticket, messages, showAgentRequestButton: true });
   }
@@ -3479,7 +3508,7 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
     const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
 
     return res.json({
@@ -3565,7 +3594,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
 
   if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
-    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
     sendEvent('done', {
       ticket: updatedTicket,
@@ -3682,7 +3711,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
     ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
     sendEvent('done', {
       ticket: updatedTicket,
       messages,
@@ -3741,7 +3770,7 @@ app.post('/api/support/request-agent', requireAuth, (req: AuthenticatedRequest, 
   const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
   const queueMeta = getSupportQueueMeta(ticket.id);
   const messages = db
-    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
     .all(ticket.id);
   res.json({
     ok: true,
@@ -3780,7 +3809,7 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
     ok: true,
     ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
     messages: db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id),
   });
 });
@@ -3837,7 +3866,7 @@ app.get('/api/support/guest/ticket', (req, res) => {
 
   const queueMeta = getSupportQueueMeta(ticket.id);
   const messages = db
-    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
     .all(ticket.id);
 
   res.json({
@@ -3916,7 +3945,7 @@ app.post('/api/support/guest/message', async (req, res) => {
   if (ticket.ai_paused === 1) {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
     return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
@@ -3925,7 +3954,7 @@ app.post('/api/support/guest/message', async (req, res) => {
   const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
   if (!aiEnabled) {
     const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
     return res.json({ guestSessionId: sid, ticket, messages, showAgentRequestButton: true });
   }
@@ -4033,7 +4062,7 @@ app.post('/api/support/guest/message', async (req, res) => {
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
     const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
 
     return res.json({
@@ -4126,7 +4155,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
 
   if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
-    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
     sendEvent('done', {
       guestSessionId: sid,
@@ -4242,7 +4271,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`).all(ticket.id);
+    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
 
     sendEvent('done', {
       guestSessionId: sid,
@@ -4303,7 +4332,7 @@ app.post('/api/support/guest/request-agent', (req, res) => {
   const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
   const queueMeta = getSupportQueueMeta(ticket.id);
   const messages = db
-    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
     .all(ticket.id);
 
   res.json({
@@ -4345,7 +4374,7 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
     guestSessionId: sid,
     ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
     messages: db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id),
   });
 });
@@ -5120,6 +5149,40 @@ app.post(
   }
 );
 
+// Archive / Hide support messages safely (NEVER permanently deletes any message!)
+app.post(
+  '/api/support-desk/messages/:id/archive',
+  requireAuth,
+  requireAgentOrAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const msgId = Number(req.params.id);
+    const { isArchived, isHidden } = req.body || {};
+    const existing = db.prepare(`SELECT * FROM support_messages WHERE id = ?`).get(msgId) as any;
+    if (!existing) {
+      return res.status(404).json({ error: 'বার্তাটি খুঁজে পাওয়া যায়নি।' });
+    }
+    const nextArchived = isArchived !== undefined ? (isArchived ? 1 : 0) : existing.is_archived ? 0 : 1;
+    const nextHidden = isHidden !== undefined ? (isHidden ? 1 : 0) : existing.is_hidden ?? 0;
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE support_messages
+       SET is_archived = ?, is_hidden = ?, archived_at = ?, archived_by = ?
+       WHERE id = ?`
+    ).run(
+      nextArchived,
+      nextHidden,
+      nextArchived || nextHidden ? now : null,
+      nextArchived || nextHidden ? req.authUser!.name : null,
+      msgId
+    );
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'SUPPORT_MESSAGE_ARCHIVE', 'support_message', String(msgId), {
+      is_archived: nextArchived,
+      is_hidden: nextHidden,
+    });
+    res.json({ ok: true, id: msgId, is_archived: nextArchived, is_hidden: nextHidden });
+  }
+);
+
 // ============================================================================
 // ADMIN FULL CONTROL ROUTES
 // ============================================================================
@@ -5264,6 +5327,17 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     )
     .all();
 
+  const configVersions = db
+    .prepare(
+      `SELECT id, version_id, config_version, created_by, summary_bn, created_at
+       FROM config_snapshots ORDER BY id DESC LIMIT 30`
+    )
+    .all();
+
+  const errorLogs = db
+    .prepare(`SELECT * FROM error_logs ORDER BY id DESC LIMIT 60`)
+    .all();
+
   res.json({
     stats,
     settings: allSettings,
@@ -5285,6 +5359,8 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     adminReferralCodes,
     referralHistory,
     multiTierPayouts,
+    configVersions,
+    errorLogs,
   });
 });
 
@@ -5833,6 +5909,7 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
   const createdProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(info.lastInsertRowid);
   const allProducts = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   bumpConfigVersion();
+  saveConfigSnapshot(req.authUser!.name, `নতুন পণ্য যোগ: ${String(name_bn).trim()}`);
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_CREATE', 'product', String(info.lastInsertRowid), {
     name_bn,
     price: numericPrice,
@@ -5914,6 +5991,7 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
   const updatedProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
   const allProducts = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   bumpConfigVersion();
+  saveConfigSnapshot(req.authUser!.name, `পণ্য আপডেট: ${(updatedProduct as any)?.name_bn || id}`);
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_UPDATE', 'product', String(id), b);
   res.json({ ok: true, product: updatedProduct, products: allProducts });
 });
@@ -5940,6 +6018,7 @@ app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPer
   recomputeProductSortOrders();
   const allProducts = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
   bumpConfigVersion();
+  saveConfigSnapshot(req.authUser!.name, `পণ্য বন্ধ/অপসারণ: ${prod.name_bn}`);
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PRODUCT_REMOVE', 'product', String(id), {
     preservedHistoricalOrders: orderCount > 0,
   });
@@ -6011,7 +6090,17 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
     }
   });
 
-  trx();
+  try {
+    trx();
+  } catch (err: any) {
+    logSystemError('server', 'admin_topup_verify', {
+      userId: req.authUser?.id,
+      message: err?.message || 'Topup verification failed',
+      severity: 'critical',
+      extra: { topupId: id, decision },
+    });
+    throw err;
+  }
   if (alreadyProcessed) {
     return res.status(400).json({ error: 'টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।' });
   }
@@ -6096,7 +6185,17 @@ app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, require
     );
   });
 
-  trx();
+  try {
+    trx();
+  } catch (err: any) {
+    logSystemError('server', 'admin_withdraw_verify', {
+      userId: req.authUser?.id,
+      message: err?.message || 'Withdraw verification failed',
+      severity: 'critical',
+      extra: { withdrawId: id, decision },
+    });
+    throw err;
+  }
 
   if (alreadyProcessed) {
     return res.status(409).json({
@@ -6247,6 +6346,7 @@ app.post(
       const nextVal = enabled ? 'true' : 'false';
       setSetting(`${ch}_enabled`, nextVal);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} চ্যানেল ${enabled ? 'চালু' : 'বন্ধ'}`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANNEL_TOGGLE', 'payment_channel', ch, {
         enabled: Boolean(enabled),
       });
@@ -6261,6 +6361,7 @@ app.post(
       const nextMode = mode === 'primary' ? 'primary' : 'rotate';
       setSetting(`${ch}_selection_mode`, nextMode);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} নম্বর নির্বাচন পদ্ধতি (${nextMode})`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANNEL_MODE', 'payment_channel', ch, {
         mode: nextMode,
       });
@@ -6291,6 +6392,7 @@ app.post(
         : [...current, nextEntry];
       saveChannelMerchantConfig(ch, updated);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} নম্বর যোগ (${cleanNum})`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_ADD', 'payment_channel', ch, {
         number: cleanNum,
         label: nextEntry.label,
@@ -6330,6 +6432,7 @@ app.post(
       });
       saveChannelMerchantConfig(ch, updated);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} নম্বর পরিবর্তন (${nextNum})`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_EDIT', 'payment_channel', ch, {
         id,
         from: current[idx].number,
@@ -6351,6 +6454,7 @@ app.post(
       const updated = current.map((e, i) => (i === idx ? { ...e, enabled: nextEnabled } : e));
       saveChannelMerchantConfig(ch, updated);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} নম্বর টগল (${current[idx].number})`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_TOGGLE', 'payment_channel', ch, {
         number: current[idx].number,
         enabled: nextEnabled,
@@ -6374,6 +6478,7 @@ app.post(
       }));
       saveChannelMerchantConfig(ch, updated);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} প্রাইমারি নির্ধারণ (${target.number})`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_SET_PRIMARY', 'payment_channel', ch, {
         number: target.number,
       });
@@ -6392,6 +6497,7 @@ app.post(
       const updated = current.filter((e) => e.id !== target.id);
       saveChannelMerchantConfig(ch, updated);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} নম্বর অপসারণ (${target.number})`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_DELETE', 'payment_channel', ch, {
         deletedNumber: target.number,
       });
@@ -6419,6 +6525,7 @@ app.post(
       }
       saveChannelMerchantConfig(ch, normalized);
       bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} বাল্ক পেমেন্ট নম্বর আপডেট`);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANNEL_BULK_SAVE', 'payment_channel', ch, {
         count: normalized.length,
         activeCount: normalized.filter((e) => e.enabled).length,
@@ -6635,9 +6742,132 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     }
   }
   bumpConfigVersion();
+  saveConfigSnapshot(req.authUser!.name, `অ্যাডমিন সেটিংস আপডেট (${Object.keys(updates).slice(0, 4).join(', ')})`);
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'SETTINGS_UPDATE', 'app_settings', 'global', updates);
   res.json({ ok: true, settings: sanitizeAdminSettings(getAllSettings()) });
 });
+
+app.get('/api/admin/config-versions', requireAuth, requireAdmin, (_req, res) => {
+  const versions = db
+    .prepare(
+      `SELECT id, version_id, config_version, created_by, summary_bn, created_at
+       FROM config_snapshots ORDER BY id DESC LIMIT 30`
+    )
+    .all();
+  res.json({ versions });
+});
+
+app.post(
+  '/api/admin/config-versions/:version/rollback',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('settings'),
+  (req: AuthenticatedRequest, res) => {
+    const versionId = String(req.params.version || '').trim();
+    const snap = db
+      .prepare(`SELECT * FROM config_snapshots WHERE version_id = ?`)
+      .get(versionId) as any;
+    if (!snap) {
+      return res.status(404).json({ error: 'নির্বাচিত ভার্সন স্ন্যাপশট পাওয়া যায়নি।' });
+    }
+
+    const parsedSettings = JSON.parse(String(snap.settings_json || '{}')) as Record<string, string>;
+    const parsedProducts = JSON.parse(String(snap.products_json || '[]')) as Array<any>;
+    const nowIso = new Date().toISOString();
+
+    db.transaction(() => {
+      const protectedKeys = new Set([
+        'admin_claimed',
+        'admin_phone',
+        'admin_password_hash',
+        'admin_recovery_code_hash',
+        'admin_firebase_uid',
+        'persisted_session_secret',
+        'config_version',
+      ]);
+      for (const [k, v] of Object.entries(parsedSettings)) {
+        if (protectedKeys.has(k) || v === undefined || v === null) continue;
+        setSetting(k, String(v));
+      }
+
+      if (Array.isArray(parsedProducts) && parsedProducts.length > 0) {
+        const upsertRollbackProd = db.prepare(`
+          INSERT INTO products (
+            slug, name_bn, name_en, origin_country, category, description_bn,
+            weight_label, price, daily_return, total_return, cycle_days, max_per_user,
+            invite_bonus, upload_bonus, logo_badge, stock_qty,
+            availability_status, image_key, custom_image_url, is_active, sort_order,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(slug) DO UPDATE SET
+            name_bn = excluded.name_bn,
+            name_en = excluded.name_en,
+            origin_country = excluded.origin_country,
+            category = excluded.category,
+            description_bn = excluded.description_bn,
+            weight_label = excluded.weight_label,
+            price = excluded.price,
+            daily_return = excluded.daily_return,
+            total_return = excluded.total_return,
+            cycle_days = excluded.cycle_days,
+            max_per_user = excluded.max_per_user,
+            invite_bonus = excluded.invite_bonus,
+            upload_bonus = excluded.upload_bonus,
+            logo_badge = excluded.logo_badge,
+            stock_qty = excluded.stock_qty,
+            availability_status = excluded.availability_status,
+            image_key = excluded.image_key,
+            custom_image_url = excluded.custom_image_url,
+            is_active = excluded.is_active,
+            sort_order = excluded.sort_order,
+            updated_at = excluded.updated_at
+        `);
+        for (const p of parsedProducts) {
+          if (!p?.slug) continue;
+          upsertRollbackProd.run(
+            String(p.slug),
+            String(p.name_bn || ''),
+            String(p.name_en || p.slug),
+            String(p.origin_country || ''),
+            String(p.category || 'বিদেশি ফল'),
+            String(p.description_bn || ''),
+            String(p.weight_label || '১ প্যাক'),
+            Number(p.price || 1080),
+            Number(p.daily_return || p.price || 1080),
+            Number(p.total_return || p.daily_return || p.price || 1080),
+            Math.max(1, Number(p.cycle_days || 1)),
+            Math.max(1, Number(p.max_per_user || 5)),
+            Math.max(0, Number(p.invite_bonus || 0)),
+            Math.max(0, Number(p.upload_bonus || 0)),
+            p.logo_badge ? String(p.logo_badge) : null,
+            Math.max(0, Number(p.stock_qty ?? 10)),
+            String(p.availability_status || 'available'),
+            String(p.image_key || 'custom_fruit'),
+            p.custom_image_url ? String(p.custom_image_url) : null,
+            p.is_active === 0 ? 0 : 1,
+            Number(p.sort_order ?? 99),
+            String(p.created_at || nowIso),
+            nowIso
+          );
+        }
+        recomputeProductSortOrders();
+      }
+      bumpConfigVersion();
+    })();
+
+    saveConfigSnapshot(req.authUser!.name, `রোলব্যাক (${versionId})`);
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'CONFIG_ROLLBACK', 'config_snapshot', versionId, {
+      targetVersion: snap.config_version,
+    });
+    const products = db.prepare(`SELECT * FROM products ORDER BY price ASC, sort_order ASC, id ASC`).all();
+    res.json({
+      ok: true,
+      settings: sanitizeAdminSettings(getAllSettings()),
+      products,
+      message: `ভার্সন ${versionId}-এ সফলভাবে রোলব্যাক সম্পন্ন হয়েছে!`,
+    });
+  }
+);
 
 app.post('/api/admin/logo', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
   const raw = req.body?.custom_logo_url !== undefined ? req.body.custom_logo_url : req.body?.logoUrl;
@@ -6652,6 +6882,7 @@ app.post('/api/admin/logo', requireAuth, requireAdmin, requireAdminPermission('s
   }
   setSetting('custom_logo_url', logoUrl);
   bumpConfigVersion();
+  saveConfigSnapshot(req.authUser!.name, logoUrl ? 'লোগো আপডেট' : 'লোগো রিসেট');
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'BRAND_LOGO_UPDATE', 'app_settings', 'custom_logo_url', {
     cleared: !logoUrl,
   });
@@ -7100,7 +7331,7 @@ app.post('/api/admin/backups/daily-run', requireAuth, requireAdmin, requireAdmin
 });
 
 async function startServer() {
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT || 3000);
   // Ensure daily SQLite + JSON backup on boot and every 6 hours
   await ensureDailyBackup(false);
   setInterval(() => {
@@ -7279,7 +7510,7 @@ async function startServer() {
   });
 
   // Never serve HTML for API body/server errors
-  app.use('/api', (err: any, _req: any, res: any, _next: any) => {
+  app.use('/api', (err: any, req: any, res: any, _next: any) => {
     if (res.headersSent) return;
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ error: 'ফাইলের আকার অনেক বড়। অনুগ্রহ করে ছোট ছবি বা ভিডিও দিন।' });
@@ -7287,6 +7518,10 @@ async function startServer() {
     if (err instanceof SyntaxError || err?.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।' });
     }
+    logSystemError('express', String(req?.originalUrl || '/api'), {
+      severity: 'critical',
+      message: err?.message || 'Unhandled Express API error',
+    });
     return res.status(err?.status || 503).json({
       error: 'সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।',
     });

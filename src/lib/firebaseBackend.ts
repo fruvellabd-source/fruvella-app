@@ -10,6 +10,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   orderBy,
   query,
@@ -48,7 +49,11 @@ import {
 } from './firebaseMemberSync.ts';
 import {
   deleteProductFromFirestore,
+  fetchConfigSnapshotsFromFirestore,
   isFirebaseAdminSessionEmail,
+  logErrorToFirestore,
+  rollbackConfigSnapshotInFirestore,
+  saveConfigSnapshotToFirestore,
   syncAllProductsToFirestore,
   syncAppSettingsToFirestore,
   syncPaymentChannelsToFirestore,
@@ -645,6 +650,7 @@ export async function handleFirebaseApiRequest(
     const rawInvite = String(inviteCode || '').trim().toUpperCase().slice(0, 32);
     let resolvedRefCode = '';
     let isAdminRef = false;
+    let referrerUid = '';
     if (rawInvite) {
       try {
         const [admSnap, memRefSnap] = await Promise.all([
@@ -654,9 +660,10 @@ export async function handleFirebaseApiRequest(
         if (admSnap.exists() && admSnap.data().is_active) {
           resolvedRefCode = rawInvite;
           isAdminRef = true;
-        } else if (memRefSnap.exists() && memRefSnap.data().phone !== cleanPhone) {
+        } else if (memRefSnap.exists()) {
           resolvedRefCode = rawInvite;
           isAdminRef = false;
+          referrerUid = String(memRefSnap.data().uid || '');
         }
       } catch {
         // allow standalone registration if lookup fails
@@ -676,6 +683,9 @@ export async function handleFirebaseApiRequest(
     }
 
     const uid = userCred.user.uid;
+    if (referrerUid && referrerUid === uid) {
+      resolvedRefCode = '';
+    }
     const memberCode = `FRV-${Math.floor(200000 + Math.random() * 800000)}`;
     const refCode = await allocateUniqueReferralCode();
     const token = await userCred.user.getIdToken();
@@ -705,7 +715,7 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
     };
 
-    // Atomic write conforming strictly to firestore.rules isValidMemberProfile
+    // Atomic write conforming strictly to firestore.rules isValidMemberProfile (NO phone PII in public referral index!)
     const regBatch = writeBatch(db);
     regBatch.set(doc(db, 'phone_index', cleanPhone), {
       uid,
@@ -718,12 +728,33 @@ export async function handleFirebaseApiRequest(
     regBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
     regBatch.set(doc(db, 'member_referral_index', refCode), {
       uid,
-      phone: cleanPhone,
       name: userProfile.name,
       member_code: memberCode,
       createdAt: serverTimestamp(),
     });
+    if (loginBonusAmt > 0) {
+      const lbnNum = `LBN-${Date.now()}`;
+      regBatch.set(doc(db, 'transactions', lbnNum), {
+        tx_number: lbnNum,
+        uid,
+        type: 'login_bonus',
+        amount: loginBonusAmt,
+        balance_after: loginBonusAmt,
+        status: 'completed',
+        reference_id: memberCode,
+        description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+    }
     await regBatch.commit();
+
+    if (isAdminRef && resolvedRefCode) {
+      await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
+        used_count: increment(1),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
 
     return { ok: true, user: userProfile, token };
   }
@@ -805,7 +836,6 @@ export async function handleFirebaseApiRequest(
           legBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, userProfile.referred_by_admin === 1));
           legBatch.set(doc(db, 'member_referral_index', legRefCode), {
             uid,
-            phone: cleanPhone,
             name: userProfile.name,
             member_code: userProfile.member_code,
             createdAt: serverTimestamp(),
@@ -864,7 +894,6 @@ export async function handleFirebaseApiRequest(
       });
       recBatch.set(doc(db, 'member_referral_index', uniqueCode), {
         uid,
-        phone: cleanPhone,
         name: userProfile.name,
         member_code: userProfile.member_code,
         createdAt: serverTimestamp(),
@@ -1035,45 +1064,64 @@ export async function handleFirebaseApiRequest(
     }
 
     const memSnap = await getDoc(doc(db, 'members', cur.uid));
-    const user: UserProfile = memSnap.exists()
-      ? firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>)
-      : {
-          id: 1,
-          firebase_uid: cur.uid,
-          member_code: 'FRV-200201',
-          name: 'সদস্য',
-          phone: cur.email ? cur.email.replace('member.', '').replace('@auth.fruvella.app', '') : '',
-          role: 'member',
-          status: 'active',
-          referral_code: '293479',
-          wallet_balance: 200,
-          topup_wallet_balance: 0,
-          pending_amount: 0,
-          received_amount: 0,
-          referral_bonus_total: 0,
-          product_bonus_total: 0,
-          is_migrated: 0,
-          migration_verified: 0,
-          login_bonus_awarded: 1,
-          created_at: new Date().toISOString(),
-        };
+    let user: UserProfile;
+    if (memSnap.exists()) {
+      user = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
+    } else {
+      const derivedPhone = cur.email ? cur.email.replace('member.', '').replace('@auth.fruvella.app', '') : '';
+      const generatedCode = await allocateUniqueReferralCode();
+      user = {
+        id: 1,
+        firebase_uid: cur.uid,
+        member_code: 'FRV-200201',
+        name: 'সদস্য',
+        phone: derivedPhone,
+        role: 'member',
+        status: 'active',
+        referral_code: generatedCode,
+        wallet_balance: 200,
+        topup_wallet_balance: 0,
+        pending_amount: 0,
+        received_amount: 0,
+        referral_bonus_total: 0,
+        product_bonus_total: 0,
+        is_migrated: 0,
+        migration_verified: 0,
+        login_bonus_awarded: 1,
+        created_at: new Date().toISOString(),
+      };
+    }
 
     // Orders
     let orders: OrderRecord[] = [];
     try {
       const ordSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
-      orders = ordSnap.docs.map((d, i) => ({
-        id: i + 1,
-        user_id: user.id,
-        product_name_en: d.data().product_name_bn || '',
-        product_bonus_amount: 0,
-        bonus_eligible: 1,
-        first_24h_ends_at: new Date(new Date(d.data().ordered_at || Date.now()).getTime() + 24 * 3600 * 1000).toISOString(),
-        second_24h_ends_at: new Date(new Date(d.data().ordered_at || Date.now()).getTime() + 48 * 3600 * 1000).toISOString(),
-        ...(d.data() as any),
-      }));
+      orders = ordSnap.docs.map((d, i) => {
+        const od = d.data();
+        const orderedAtMs = new Date(od.ordered_at || Date.now()).getTime();
+        return {
+          id: i + 1,
+          user_id: user.id,
+          product_name_en: od.product_name_bn || '',
+          product_bonus_amount: Number(od.product_bonus_amount || 0),
+          bonus_eligible: 1,
+          first_24h_ends_at: od.first_24h_ends_at || new Date(orderedAtMs + 24 * 3600 * 1000).toISOString(),
+          second_24h_ends_at: od.second_24h_ends_at || new Date(orderedAtMs + 48 * 3600 * 1000).toISOString(),
+          ...(od as any),
+          order_number: String(od.order_number || d.id),
+        };
+      });
     } catch {
       // ignore
+    }
+
+    // Product purchase counts for max_per_user UI & validation
+    const productPurchaseCounts: Record<number, number> = {};
+    for (const o of orders) {
+      if (!['cancelled', 'refunded'].includes(String(o.status))) {
+        const pid = Number(o.product_id || 0);
+        productPurchaseCounts[pid] = (productPurchaseCounts[pid] || 0) + Number(o.quantity || 1);
+      }
     }
 
     // Payment Accounts
@@ -1087,13 +1135,63 @@ export async function handleFirebaseApiRequest(
       // ignore
     }
 
+    // Payment Change Requests
+    let paymentChangeRequests: any[] = [];
+    try {
+      const pcrSnap = await getDocs(
+        query(collection(db, 'payment_change_requests'), where('uid', '==', cur.uid), limit(20))
+      );
+      paymentChangeRequests = pcrSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+    } catch {
+      // ignore
+    }
+
+    // Transactions
+    let transactions: any[] = [];
+    let todayReceived = 0;
+    let yesterdayReceived = 0;
+    try {
+      const txSnap = await getDocs(
+        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(50))
+      );
+      const nowDay = new Date().toISOString().slice(0, 10);
+      const yestDay = new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
+      transactions = txSnap.docs
+        .map((d, i) => {
+          const td = d.data();
+          const createdAtStr =
+            typeof td.createdAt?.toDate === 'function'
+              ? td.createdAt.toDate().toISOString()
+              : String(td.created_at || new Date().toISOString());
+          if (td.type === 'daily_payout' && td.status === 'completed') {
+            if (createdAtStr.startsWith(nowDay)) todayReceived += Number(td.amount || 0);
+            else if (createdAtStr.startsWith(yestDay)) yesterdayReceived += Number(td.amount || 0);
+          }
+          return {
+            id: i + 1,
+            tx_number: String(td.tx_number || d.id),
+            user_id: user.id,
+            type: String(td.type || ''),
+            amount: Number(td.amount || 0),
+            balance_after: Number(td.balance_after || 0),
+            status: String(td.status || 'completed'),
+            reference_id: td.reference_id || null,
+            description_bn: String(td.description_bn || ''),
+            created_at: createdAtStr,
+          };
+        })
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    } catch {
+      // ignore
+    }
+
     // Topups
     let topups: TopupRequest[] = [];
     try {
       const topSnap = await getDocs(
         query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(20))
       );
-      topups = topSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() } as TopupRequest));
+      topups = topSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() } as TopupRequest));
     } catch {
       // ignore
     }
@@ -1104,16 +1202,41 @@ export async function handleFirebaseApiRequest(
       const wSnap = await getDocs(
         query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(20))
       );
-      withdrawals = wSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() } as WithdrawRequest));
+      withdrawals = wSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() } as WithdrawRequest));
     } catch {
       // ignore
     }
 
-    // Notifications
+    // Notifications (Split query: global uid == null + personal uid == cur.uid to satisfy hardened rules!)
     let notifications: any[] = [];
     try {
-      const nSnap = await getDocs(query(collection(db, 'notifications'), limit(20)));
-      notifications = nSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+      const [globalNotifs, myNotifs] = await Promise.all([
+        getDocs(query(collection(db, 'notifications'), where('uid', '==', null), limit(15))).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), where('uid', '==', cur.uid), limit(20))).catch(() => null),
+      ]);
+      const seenIds = new Set<string>();
+      const merged: any[] = [];
+      for (const snap of [myNotifs, globalNotifs]) {
+        if (!snap) continue;
+        for (const d of snap.docs) {
+          if (seenIds.has(d.id)) continue;
+          seenIds.add(d.id);
+          const nd = d.data();
+          merged.push({
+            id: merged.length + 1,
+            doc_id: d.id,
+            title_bn: nd.title_bn || '',
+            body_bn: nd.body_bn || '',
+            category: nd.category || 'notice',
+            is_read: nd.is_read ? 1 : 0,
+            created_at:
+              typeof nd.createdAt?.toDate === 'function'
+                ? nd.createdAt.toDate().toISOString()
+                : String(nd.created_at || new Date().toISOString()),
+          });
+        }
+      }
+      notifications = merged.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
     } catch {
       // ignore
     }
@@ -1124,7 +1247,7 @@ export async function handleFirebaseApiRequest(
       const wcSnap = await getDocs(
         query(collection(db, 'weekly_salary_claims'), where('uid', '==', cur.uid), limit(20))
       );
-      claimedTiers = wcSnap.docs.map((d) => Number(d.data().tierCount || 0)).filter((n) => n > 0);
+      claimedTiers = wcSnap.docs.map((d) => Number(d.data().tierCount || d.data().tier_count || 0)).filter((n) => n > 0);
     } catch {
       // ignore
     }
@@ -1135,9 +1258,9 @@ export async function handleFirebaseApiRequest(
       user,
       orders,
       paymentAccounts,
-      paymentChangeRequests: [],
+      paymentChangeRequests,
       dailyLedgers: [],
-      transactions: [],
+      transactions,
       topups,
       withdrawals,
       referrals: [],
@@ -1152,14 +1275,14 @@ export async function handleFirebaseApiRequest(
         },
       },
       notifications,
-      todayReceived: 0,
-      yesterdayReceived: 0,
+      todayReceived,
+      yesterdayReceived,
       weeklySalary: {
         weekKey: new Date().toISOString().slice(0, 10),
         weeklyInviteCount: 0,
         claimedTiers,
       },
-      productPurchaseCounts: {},
+      productPurchaseCounts,
       supportUnreadCount: 0,
       serverNow: new Date().toISOString(),
     };
@@ -1230,7 +1353,20 @@ export async function handleFirebaseApiRequest(
     if (cleanTrx.length < 4) {
       throw Object.assign(new Error('সঠিক ট্রানজ্যাকশন আইডি দিন।'), { status: 400 });
     }
-    return { ok: true, message: 'TrxID আপডেট হয়েছে।' };
+    const idOrNum = cleanPath.split('/')[3];
+    const myTops = await getDocs(query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(30)));
+    const idxNum = Number(idOrNum);
+    const targetDoc =
+      myTops.docs.find((d) => d.id === idOrNum || d.data().request_number === idOrNum) ||
+      (Number.isInteger(idxNum) && idxNum >= 1 ? myTops.docs[idxNum - 1] : undefined);
+    if (!targetDoc) {
+      throw Object.assign(new Error('টপ-আপ অনুরোধ পাওয়া যায়নি।'), { status: 404 });
+    }
+    if (targetDoc.data().status !== 'pending') {
+      throw Object.assign(new Error('শুধুমাত্র যাচাইয়ের অপেক্ষায় থাকা অনুরোধের TrxID সংশোধন করা যায়।'), { status: 400 });
+    }
+    await updateDoc(targetDoc.ref, { trx_id: cleanTrx, updatedAt: serverTimestamp() });
+    return { ok: true, message: 'TrxID আপডেট হয়েছে।', topup: { id: 1, ...targetDoc.data(), trx_id: cleanTrx } };
   }
 
   // 16. Withdraw Submit (Atomic balance deduction + real payment account + clientRequestId idempotency)
@@ -1346,81 +1482,281 @@ export async function handleFirebaseApiRequest(
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
     const { productId, quantity, clientRequestId } = body;
     const qty = Math.max(1, Math.min(50, Math.floor(Number(quantity || 1))));
-    const catalog = await loadSortedProducts();
+    const [liveSettings, catalog] = await Promise.all([loadMergedAppSettings(), loadSortedProducts()]);
+    if (liveSettings.maintenance_mode === 'true') {
+      throw Object.assign(
+        new Error(liveSettings.maintenance_message || 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
+        { status: 503 }
+      );
+    }
+    if (liveSettings.orders_enabled === 'false') {
+      throw Object.assign(new Error('বর্তমানে নতুন পণ্য সংগ্রহ সাময়িকভাবে বন্ধ রয়েছে।'), { status: 403 });
+    }
     const prod = catalog.find((p) => p.id === Number(productId) || p.slug === String(productId));
-    if (!prod) {
+    if (!prod || prod.is_active === 0) {
       throw Object.assign(new Error('নির্বাচিত পণ্যটি পাওয়া যায়নি বা বর্তমানে বন্ধ রয়েছে।'), { status: 404 });
     }
-    const totalAmount = Math.round(prod.price * qty * 100) / 100;
+    if (prod.availability_status === 'out_of_stock' || Number(prod.stock_qty ?? 0) < qty) {
+      throw Object.assign(new Error('দুঃখিত, এই পণ্যটি বর্তমানে Sold Out / স্টক শেষ।'), { status: 400 });
+    }
 
+    const maxPerUser = Math.max(1, Number(prod.max_per_user || 10));
+    const existingOrdersSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
+    const alreadyBoughtQty = existingOrdersSnap.docs
+      .filter((d) => Number(d.data().product_id) === Number(prod.id) && !['cancelled', 'refunded'].includes(String(d.data().status)))
+      .reduce((acc, d) => acc + Number(d.data().quantity || 1), 0);
+    if (alreadyBoughtQty + qty > maxPerUser) {
+      throw Object.assign(
+        new Error(`এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি করে কেনা যাবে।`),
+        { status: 400 }
+      );
+    }
+
+    const totalAmount = Math.round(prod.price * qty * 100) / 100;
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
     const orderNum = cleanClientReqId ? `FRV_${cleanClientReqId}` : generateUniqueId('FRV');
-    const orderedAtIso = new Date().toISOString();
+    const now = new Date();
+    const orderedAtIso = now.toISOString();
+    const firstHours = Number(liveSettings.first_window_hours || '24') || 24;
+    const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
+    const firstEndsIso = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
+    const secondEndsIso = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
+    const uploadBonusAmt = Math.round(Number(prod.upload_bonus || 0) * qty * 100) / 100;
 
-    await runTransaction(db, async (tx) => {
-      const ordRef = doc(db, 'members', cur.uid, 'orders', orderNum);
-      const memRef = doc(db, 'members', cur.uid);
-      const [existingOrd, mSnap] = await Promise.all([tx.get(ordRef), tx.get(memRef)]);
-      if (existingOrd.exists()) {
-        return; // Idempotent replay on reconnect retry
-      }
-      if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
-      const mData = mSnap.data();
-      let curTopup = Number(mData.topup_wallet_balance || 0);
-      let curWallet = Number(mData.wallet_balance || 0);
-      if (curTopup + curWallet < totalAmount) {
-        throw new Error('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই। অনুগ্রহ করে প্রথমে টপ-আপ করুন।');
-      }
+    try {
+      await runTransaction(db, async (tx) => {
+        const ordRef = doc(db, 'members', cur.uid, 'orders', orderNum);
+        const globalOrdRef = doc(db, 'orders', orderNum);
+        const memRef = doc(db, 'members', cur.uid);
+        const [existingOrd, mSnap] = await Promise.all([tx.get(ordRef), tx.get(memRef)]);
+        if (existingOrd.exists()) {
+          return; // Idempotent replay on reconnect retry
+        }
+        if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
+        const mData = mSnap.data();
+        let curTopup = Number(mData.topup_wallet_balance || 0);
+        let curWallet = Number(mData.wallet_balance || 0);
+        if (curTopup + curWallet < totalAmount) {
+          throw new Error('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই। অনুগ্রহ করে প্রথমে টপ-আপ করুন।');
+        }
 
-      let remaining = totalAmount;
-      if (curTopup >= remaining) {
-        curTopup = Math.round((curTopup - remaining) * 100) / 100;
-        remaining = 0;
-      } else {
-        remaining = Math.round((remaining - curTopup) * 100) / 100;
-        curTopup = 0;
-        curWallet = Math.round((curWallet - remaining) * 100) / 100;
-      }
+        let remaining = totalAmount;
+        if (curTopup >= remaining) {
+          curTopup = Math.round((curTopup - remaining) * 100) / 100;
+          remaining = 0;
+        } else {
+          remaining = Math.round((remaining - curTopup) * 100) / 100;
+          curTopup = 0;
+          curWallet = Math.round((curWallet - remaining) * 100) / 100;
+        }
 
-      const dailyPayout = Math.round(Number(prod.daily_return || 0) * qty * 100) / 100;
-      const totalDays = Math.max(1, Math.floor(Number(prod.cycle_days || 1)));
-      const totalReturnExpected =
-        Number(prod.total_return || 0) > 0
-          ? Math.round(Number(prod.total_return) * qty * 100) / 100
-          : Math.round(dailyPayout * totalDays * 100) / 100;
+        const finalWallet = Math.round((curWallet + uploadBonusAmt) * 100) / 100;
+        const nextProdBonusTotal = Math.round((Number(mData.product_bonus_total || 0) + uploadBonusAmt) * 100) / 100;
+        const dailyPayout = Math.round(Number(prod.daily_return || prod.price) * qty * 100) / 100;
+        const totalDays = Math.max(1, Math.floor(Number(prod.cycle_days || 1)));
+        const totalReturnExpected =
+          Number(prod.total_return || 0) > 0
+            ? Math.round(Number(prod.total_return) * qty * 100) / 100
+            : Math.round(dailyPayout * totalDays * 100) / 100;
 
-      tx.update(memRef, {
-        topup_wallet_balance: curTopup,
-        wallet_balance: curWallet,
-        pending_amount: Math.round((Number(mData.pending_amount || 0) + totalReturnExpected) * 100) / 100,
-        updatedAt: serverTimestamp(),
+        tx.update(memRef, {
+          topup_wallet_balance: curTopup,
+          wallet_balance: finalWallet,
+          product_bonus_total: nextProdBonusTotal,
+          pending_amount: Math.round((Number(mData.pending_amount || 0) + totalReturnExpected) * 100) / 100,
+          updatedAt: serverTimestamp(),
+        });
+
+        const orderPayload = {
+          uid: cur.uid,
+          order_number: orderNum,
+          product_id: Number(prod.id || 1),
+          product_slug: String(prod.slug || ''),
+          product_name_bn: String(prod.name_bn || 'FRUVELLA Product').slice(0, 160),
+          product_name_en: String(prod.name_en || prod.name_bn || 'Product').slice(0, 160),
+          product_price: Number(prod.price || 0),
+          quantity: qty,
+          total_amount: totalAmount,
+          daily_payout_amount: dailyPayout,
+          total_days: totalDays,
+          days_claimed: 0,
+          product_bonus_amount: uploadBonusAmt,
+          bonus_eligible: uploadBonusAmt > 0 ? 1 : 0,
+          status: 'waiting_24h',
+          ordered_at: orderedAtIso,
+          first_24h_ends_at: firstEndsIso,
+          second_24h_ends_at: secondEndsIso,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
+        tx.set(ordRef, orderPayload);
+        tx.set(globalOrdRef, orderPayload);
+
+        const txPurchaseNum = `TXP_${orderNum}`;
+        tx.set(doc(db, 'transactions', txPurchaseNum), {
+          tx_number: txPurchaseNum,
+          uid: cur.uid,
+          type: 'order_purchase',
+          amount: -totalAmount,
+          balance_after: curWallet,
+          status: 'completed',
+          reference_id: orderNum,
+          description_bn: `${prod.name_bn} (${qty}টি) পণ্য সংগ্রহ`,
+          created_at: orderedAtIso,
+          createdAt: serverTimestamp(),
+        });
+
+        if (uploadBonusAmt > 0) {
+          const txBonusNum = `PBN_${orderNum}`;
+          tx.set(doc(db, 'transactions', txBonusNum), {
+            tx_number: txBonusNum,
+            uid: cur.uid,
+            type: 'product_bonus',
+            amount: uploadBonusAmt,
+            balance_after: finalWallet,
+            status: 'completed',
+            reference_id: orderNum,
+            description_bn: `${prod.name_bn} পণ্য বোনাস যুক্ত (#${orderNum})`,
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+        }
       });
-
-      // Strictly match isValidMemberOrderSnapshot in firestore.rules
-      tx.set(ordRef, {
-        uid: cur.uid,
-        order_number: orderNum,
-        product_id: Number(prod.id || 1),
-        product_name_bn: String(prod.name_bn || 'FRUVELLA Product').slice(0, 160),
-        product_price: Number(prod.price || 0),
-        quantity: qty,
-        total_amount: totalAmount,
-        daily_payout_amount: dailyPayout,
-        total_days: totalDays,
-        days_claimed: 0,
-        status: 'waiting_24h',
-        ordered_at: orderedAtIso,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+    } catch (err: any) {
+      await logErrorToFirestore({
+        source: 'firebaseBackend',
+        action: 'order_create',
+        severity: 'critical',
+        message: err?.message || 'Order create failed',
+        details: { productId, qty, totalAmount },
       });
-    });
+      throw err;
+    }
 
-    return { ok: true, message: `${prod.name_bn} সফলভাবে সংগ্রহ করা হয়েছে। ২৪ ঘণ্টা পর প্রথম লভ্যাংশ পাবেন।` };
+    return {
+      ok: true,
+      message:
+        uploadBonusAmt > 0
+          ? `${prod.name_bn} সংগ্রহ সম্পন্ন এবং ৳${uploadBonusAmt} বোনাস যুক্ত হয়েছে!`
+          : `${prod.name_bn} সফলভাবে সংগ্রহ করা হয়েছে। ২৪ ঘণ্টা পর প্রথম লভ্যাংশ পাবেন।`,
+    };
   }
 
-  // 19. Orders Claim
+  // 19. Orders Claim (Atomic 24h window verification + daily payout + idempotency)
   if (cleanPath.startsWith('/api/orders/') && cleanPath.endsWith('/claim') && method === 'POST') {
-    return { ok: true, message: '২৪ ঘণ্টার লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যুক্ত হয়েছে।' };
+    const cur = auth.currentUser;
+    if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
+    const idOrNum = cleanPath.split('/')[3];
+    const ordListSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
+    const idxNum = Number(idOrNum);
+    const matchedDoc =
+      ordListSnap.docs.find((d) => d.id === idOrNum || d.data().order_number === idOrNum) ||
+      (Number.isInteger(idxNum) && idxNum >= 1 ? ordListSnap.docs[idxNum - 1] : undefined);
+    if (!matchedDoc) {
+      throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
+    }
+
+    const orderNum = String(matchedDoc.data().order_number || matchedDoc.id);
+    const liveSettings = await loadMergedAppSettings();
+    const firstHours = Number(liveSettings.first_window_hours || '24') || 24;
+    const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
+    let outcomeMsg = '২৪ ঘণ্টার লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যুক্ত হয়েছে।';
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const memRef = doc(db, 'members', cur.uid);
+        const ordRef = matchedDoc.ref;
+        const globalOrdRef = doc(db, 'orders', orderNum);
+        const [mSnap, oSnap, gSnap] = await Promise.all([tx.get(memRef), tx.get(ordRef), tx.get(globalOrdRef)]);
+        if (!oSnap.exists() || !mSnap.exists()) {
+          throw new Error('অর্ডার বা সদস্য পাওয়া যায়নি।');
+        }
+        const oData = oSnap.data();
+        const mData = mSnap.data();
+        const orderedAtMs = new Date(oData.ordered_at || Date.now()).getTime();
+        const firstEndsIso = oData.first_24h_ends_at || new Date(orderedAtMs + firstHours * 3600 * 1000).toISOString();
+        const now = new Date();
+        const nowIso = now.toISOString();
+
+        if (nowIso < firstEndsIso) {
+          throw new Error('২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না।');
+        }
+        if (['completed', 'cancelled', 'refunded', 'missed_window'].includes(String(oData.status))) {
+          throw new Error('এই পণ্যটি ইতিমধ্যে সম্পন্ন বা বন্ধ রয়েছে।');
+        }
+
+        const totalDays = Math.max(1, Number(oData.total_days || 1));
+        const curDays = Number(oData.days_claimed || 0);
+        if (curDays >= totalDays) {
+          throw new Error('এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
+        }
+        const nextDaysClaimed = Math.min(totalDays, curDays + 1);
+        const isFinalDay = nextDaysClaimed >= totalDays;
+        const payoutAmt = Number(oData.daily_payout_amount || 0);
+        const newWallet = Math.round((Number(mData.wallet_balance || 0) + payoutAmt) * 100) / 100;
+        const newPending = Math.max(0, Math.round((Number(mData.pending_amount || 0) - payoutAmt) * 100) / 100);
+        const newReceived = Math.round((Number(mData.received_amount || 0) + payoutAmt) * 100) / 100;
+
+        tx.update(memRef, {
+          wallet_balance: newWallet,
+          pending_amount: newPending,
+          received_amount: newReceived,
+          updatedAt: serverTimestamp(),
+        });
+
+        const nextOrderPatch: Record<string, any> = isFinalDay
+          ? {
+              status: 'completed',
+              days_claimed: nextDaysClaimed,
+              claimed_at: nowIso,
+              payout_verified_at: nowIso,
+              updatedAt: serverTimestamp(),
+            }
+          : {
+              status: 'waiting_24h',
+              days_claimed: nextDaysClaimed,
+              claimed_at: nowIso,
+              first_24h_ends_at: new Date(now.getTime() + firstHours * 3600 * 1000).toISOString(),
+              second_24h_ends_at: new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString(),
+              updatedAt: serverTimestamp(),
+            };
+
+        tx.update(ordRef, nextOrderPatch);
+        if (gSnap.exists()) {
+          tx.update(globalOrdRef, nextOrderPatch);
+        }
+
+        const payoutTx = `PAY_${orderNum}_D${nextDaysClaimed}`;
+        tx.set(doc(db, 'transactions', payoutTx), {
+          tx_number: payoutTx,
+          uid: cur.uid,
+          type: 'daily_payout',
+          amount: payoutAmt,
+          balance_after: newWallet,
+          status: 'completed',
+          reference_id: orderNum,
+          description_bn: `পণ্য সংগ্রহ #${orderNum} — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
+          created_at: nowIso,
+          createdAt: serverTimestamp(),
+        });
+
+        outcomeMsg = isFinalDay
+          ? `৳${payoutAmt} সফলভাবে ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
+          : `৳${payoutAmt} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর পাবেন।`;
+      });
+    } catch (err: any) {
+      await logErrorToFirestore({
+        source: 'firebaseBackend',
+        action: 'order_claim',
+        severity: 'error',
+        message: err?.message || 'Order claim failed',
+        details: { orderNum },
+      });
+      throw Object.assign(new Error(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।'), { status: 400 });
+    }
+
+    return { ok: true, message: outcomeMsg };
   }
 
   // Weekly Salary Claim (Wednesday rule & fixed tiers: 5=400, 10=900, 20=1900, 45=5500, 100=15000)
@@ -1501,11 +1837,97 @@ export async function handleFirebaseApiRequest(
     return { mediaUrl: body?.mediaUrl || '', mediaType: body?.mediaType || 'image', mediaName: body?.mediaName || 'Media' };
   }
 
+  // Helper: Resolve persistent Guest Support Session ID & load chronologically sorted support messages
+  const resolveGuestSupportSessionId = (): string => {
+    let headerVal = '';
+    const hdrs = options?.headers;
+    if (hdrs) {
+      if (typeof (hdrs as Headers).get === 'function') {
+        headerVal = String((hdrs as Headers).get('X-Guest-Support-Id') || (hdrs as Headers).get('x-guest-support-id') || '').trim();
+      } else if (typeof hdrs === 'object') {
+        for (const [k, v] of Object.entries(hdrs as Record<string, any>)) {
+          if (k.toLowerCase() === 'x-guest-support-id' && v) {
+            headerVal = String(v).trim();
+            break;
+          }
+        }
+      }
+    }
+    if (headerVal && /^[a-zA-Z0-9_-]{8,64}$/.test(headerVal)) {
+      try {
+        window.localStorage.setItem('fruvella_guest_support_id', headerVal);
+      } catch {
+        // ignore
+      }
+      return headerVal;
+    }
+    try {
+      const stored = String(window.localStorage.getItem('fruvella_guest_support_id') || '').trim();
+      if (stored && /^[a-zA-Z0-9_-]{8,64}$/.test(stored)) {
+        return stored;
+      }
+    } catch {
+      // ignore
+    }
+    const fresh = `gst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      window.localStorage.setItem('fruvella_guest_support_id', fresh);
+    } catch {
+      // ignore
+    }
+    return fresh;
+  };
+
+  const loadSortedSupportMessages = async (
+    tktId: string,
+    includeHidden = false
+  ): Promise<SupportMessage[]> => {
+    const mSnap = await getDocs(query(collection(db, 'support_tickets', tktId, 'messages'), limit(300)));
+    const rows = mSnap.docs.map((d, idx) => {
+      const raw = d.data() as Record<string, any>;
+      const iso =
+        typeof raw.created_at === 'string' && raw.created_at
+          ? raw.created_at
+          : raw.createdAt && typeof raw.createdAt.toDate === 'function'
+          ? raw.createdAt.toDate().toISOString()
+          : new Date().toISOString();
+      return {
+        ...raw,
+        id: Number(raw.id || idx + 1),
+        doc_id: raw.doc_id || d.id,
+        created_at: iso,
+      } as unknown as SupportMessage;
+    });
+    rows.sort((a, b) => {
+      const ta = Date.parse(String(a.created_at || '')) || 0;
+      const tb = Date.parse(String(b.created_at || '')) || 0;
+      if (ta !== tb) return ta - tb;
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+    return includeHidden
+      ? rows
+      : rows.filter((m: any) => m.is_hidden !== 1 && m.is_hidden !== true);
+  };
+
+  if (cleanPath === '/api/support/read' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur) return { ok: true };
+    const ticketId = `tkt_mem_${cur.uid}`;
+    await updateDoc(doc(db, 'support_tickets', ticketId), {
+      unread_for_member: 0,
+    }).catch(() => {});
+    return { ok: true };
+  }
+
   // 21. Support Tickets & Messages
   if (cleanPath === '/api/support/ticket' || cleanPath === '/api/support/guest/ticket') {
     const isGuest = cleanPath.includes('/guest');
-    const guestId = options.headers ? (options.headers as any)['X-Guest-Support-Id'] : null;
-    const ticketId = isGuest ? `tkt_guest_${guestId || 'anon'}` : `tkt_mem_${auth.currentUser?.uid || 'guest'}`;
+    const cur = auth.currentUser;
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('সদস্য সহায়তা দেখতে লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
 
     let ticket: SupportTicket = {
       id: 1,
@@ -1516,47 +1938,52 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    let messages: SupportMessage[] = [];
-
-    try {
-      const snap = await getDoc(doc(db, 'support_tickets', ticketId));
-      if (snap.exists()) {
-        ticket = snap.data() as SupportTicket;
-      }
-      const mSnap = await getDocs(
-        query(collection(db, 'support_tickets', ticketId, 'messages'), orderBy('createdAt', 'asc'))
-      );
-      messages = mSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() } as SupportMessage));
-    } catch {
-      // fallback
+    const snap = await getDoc(doc(db, 'support_tickets', ticketId));
+    if (snap.exists()) {
+      ticket = { ...ticket, ...(snap.data() as Record<string, any>) } as SupportTicket;
+    }
+    if (!isGuest && Number(ticket.unread_for_member || 0) > 0 && snap.exists()) {
+      updateDoc(doc(db, 'support_tickets', ticketId), { unread_for_member: 0 }).catch(() => {});
+      ticket.unread_for_member = 0;
     }
 
+    let messages = await loadSortedSupportMessages(ticketId, false);
     if (messages.length === 0) {
       messages = [
         {
           id: 1,
           ticket_id: 1,
           sender_type: 'ai',
-          sender_name: 'FRUVELLA AI',
-          content: 'FRUVELLA গ্রাহক সেবায় স্বাগতম! আমি কীভাবে আপনাকে সাহায্য করতে পারি?',
+          sender_name: 'FRUVELLA AI সহায়ক',
+          content: isGuest
+            ? 'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন।'
+            : 'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।',
           is_unanswered_by_ai: 0,
           created_at: new Date().toISOString(),
         },
       ];
     }
 
-    return { ticket, messages, guestSessionId: guestId || `gst_${Date.now()}` };
+    return { ticket, messages, ...(isGuest && guestId ? { guestSessionId: guestId } : {}) };
   }
 
-  // Support Message
+  // Support Message (Persists reliably to Firestore & returns full chronological thread)
   if (cleanPath === '/api/support/message' || cleanPath === '/api/support/guest/message') {
     const isGuest = cleanPath.includes('/guest');
-    const guestId = options.headers ? (options.headers as any)['X-Guest-Support-Id'] : null;
-    const ticketId = isGuest ? `tkt_guest_${guestId || 'anon'}` : `tkt_mem_${auth.currentUser?.uid || 'guest'}`;
-    const { content, mediaUrl, mediaType, mediaName } = body || {};
-
     const cur = auth.currentUser;
-    const senderName = isGuest ? 'অতিথি' : 'সদস্য';
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('সদস্য সহায়তা ব্যবহার করতে লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
+    const { content, mediaUrl, mediaType, mediaName, clientId, guestPhone } = body || {};
+
+    const cleanGuestPhone = guestPhone ? normalizeBdPhoneClient(String(guestPhone)) : null;
+    const senderName = isGuest
+      ? cleanGuestPhone
+        ? `অতিথি (${cleanGuestPhone})`
+        : 'লগইন-পূর্ব গ্রাহক'
+      : 'সদস্য';
 
     let memberProfile: UserProfile | null = null;
     if (cur && !isGuest) {
@@ -1566,38 +1993,119 @@ export async function handleFirebaseApiRequest(
           memberProfile = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
         }
       } catch {
-        // fallback
+        // continue with default member label
       }
     }
 
+    const ticketRef = doc(db, 'support_tickets', ticketId);
+    const tSnap = await getDoc(ticketRef);
+    const nowIso = new Date().toISOString();
     let ticketDocData: Record<string, any> = {};
-    try {
-      const tSnap = await getDoc(doc(db, 'support_tickets', ticketId));
-      if (tSnap.exists()) {
-        ticketDocData = tSnap.data();
-      }
-    } catch {
-      // fallback
+
+    if (tSnap.exists()) {
+      ticketDocData = tSnap.data() || {};
+      const nextStatus = ticketDocData.status === 'resolved' ? 'ai_active' : (ticketDocData.status || 'ai_active');
+      const nextAiPaused = ticketDocData.status === 'resolved' ? 0 : Number(ticketDocData.ai_paused || 0);
+      ticketDocData = {
+        ...ticketDocData,
+        status: nextStatus,
+        ai_paused: nextAiPaused,
+        unread_for_member: 0,
+        updated_at: nowIso,
+      };
+      await setDoc(
+        ticketRef,
+        {
+          status: nextStatus,
+          ai_paused: nextAiPaused,
+          ...(cleanGuestPhone && !ticketDocData.guest_phone ? { guest_phone: cleanGuestPhone } : {}),
+          unread_for_member: 0,
+          unread_for_agent: increment(1),
+          updated_at: nowIso,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } else {
+      const initialTicket = {
+        ticket_number: `SUP-${ticketId.slice(-8).toUpperCase()}`,
+        uid: isGuest ? null : cur!.uid,
+        guest_session_id: isGuest ? String(guestId) : null,
+        ...(cleanGuestPhone ? { guest_phone: cleanGuestPhone } : {}),
+        member_name: memberProfile?.name || senderName,
+        member_code: memberProfile?.member_code || (isGuest ? 'GUEST' : 'FRV-200001'),
+        problem_summary: sanitizeSecretContent(String(content || 'সাধারণ সহায়তা')).slice(0, 80),
+        status: 'ai_active',
+        ai_paused: 0,
+        unanswered_repeat_count: 0,
+        unread_for_agent: 1,
+        unread_for_member: 0,
+        created_at: nowIso,
+        updated_at: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(ticketRef, initialTicket);
+      ticketDocData = initialTicket;
+
+      // Persist welcome message in thread so history stays complete
+      const welcomeId = `msg_${Date.now() - 1}_welcome`;
+      await setDoc(doc(db, 'support_tickets', ticketId, 'messages', welcomeId), {
+        id: Date.now() - 1,
+        doc_id: welcomeId,
+        ticket_id: 1,
+        sender_type: 'ai',
+        sender_name: 'FRUVELLA AI সহায়ক',
+        content: isGuest
+          ? 'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন।'
+          : 'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।',
+        is_unanswered_by_ai: 0,
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: new Date(Date.now() - 500).toISOString(),
+        createdAt: serverTimestamp(),
+      });
     }
 
-    const userMsg: any = {
-      id: Date.now(),
+    const msgTs = Date.now();
+    const userMsgId = clientId ? `msg_${String(clientId).replace(/[^a-zA-Z0-9_-]/g, '')}` : `msg_${msgTs}_u`;
+    const userMsg: SupportMessage = {
+      id: msgTs,
+      doc_id: userMsgId,
+      ...(clientId ? { client_id: String(clientId) } : {}),
       ticket_id: 1,
       sender_type: 'member',
       sender_name: memberProfile?.name || senderName,
       content: sanitizeSecretContent(content || ''),
+      media_url: mediaUrl || null,
+      media_type: mediaType || null,
+      media_name: mediaName || null,
       is_unanswered_by_ai: 0,
-      created_at: new Date().toISOString(),
+      is_archived: 0,
+      is_hidden: 0,
+      delivery_status: 'sent',
+      created_at: nowIso,
     };
-    if (mediaUrl) userMsg.media_url = mediaUrl;
-    if (mediaType) userMsg.media_type = mediaType;
-    if (mediaName) userMsg.media_name = mediaName;
 
-    const msgId = `msg_${Date.now()}_u`;
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', msgId), {
+    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', userMsgId), {
       ...userMsg,
       createdAt: serverTimestamp(),
-    }).catch(() => {});
+    });
+
+    // When live agent has paused AI for this ticket, preserve message cleanly without AI auto-reply
+    if (Number(ticketDocData.ai_paused || 0) === 1) {
+      const fullMessages = await loadSortedSupportMessages(ticketId, false).catch(() => [userMsg]);
+      if (!fullMessages.some((m) => m.doc_id === userMsgId || (clientId && m.client_id === clientId))) {
+        fullMessages.push(userMsg);
+      }
+      return {
+        ok: true,
+        ticket: ticketDocData,
+        messages: fullMessages,
+        userMessage: userMsg,
+        ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+      };
+    }
 
     let imageHash = '';
     if (mediaUrl) {
@@ -1622,7 +2130,7 @@ export async function handleFirebaseApiRequest(
     if (rechargeFlowOut.handled) {
       if (!rechargeFlowOut.readyToVerify) {
         await setDoc(
-          doc(db, 'support_tickets', ticketId),
+          ticketRef,
           {
             recharge_flow: rechargeFlowOut.nextState,
             updatedAt: serverTimestamp(),
@@ -1715,15 +2223,15 @@ export async function handleFirebaseApiRequest(
                 createdAt: serverTimestamp(),
               });
 
-              const nowIso = new Date().toISOString();
+              const verifyIso = new Date().toISOString();
               tx.update(matchingTopupDoc.ref, {
                 status: 'approved',
                 sender_number: senderNum,
                 trx_id: trxId,
                 verified_by: 'AI',
                 admin_note: 'Success',
-                verified_at: nowIso,
-                processed_at: nowIso,
+                verified_at: verifyIso,
+                processed_at: verifyIso,
                 tx_screenshot_hash: txHash,
                 home_screenshot_hash: homeHash,
                 record_screenshot_hash: recHash,
@@ -1787,7 +2295,7 @@ export async function handleFirebaseApiRequest(
         }
 
         await setDoc(
-          doc(db, 'support_tickets', ticketId),
+          ticketRef,
           {
             recharge_flow: { stage: 'idle', updated_at: new Date().toISOString() },
             updatedAt: serverTimestamp(),
@@ -1804,13 +2312,14 @@ export async function handleFirebaseApiRequest(
         }
       }
     } else {
+      const priorMsgs = await loadSortedSupportMessages(ticketId, false).catch(() => []);
       const aiRes = await generateClientSupportReply({
         isGuest,
         verifiedMemberId: cur ? 1 : null,
-        verifiedMemberPhone: memberProfile?.phone || null,
+        verifiedMemberPhone: memberProfile?.phone || cleanGuestPhone || null,
         memberName: memberProfile?.name || senderName,
-        memberCode: memberProfile?.member_code || 'FRV-200201',
-        walletBalance: memberProfile?.wallet_balance ?? 200,
+        memberCode: memberProfile?.member_code || (isGuest ? 'GUEST' : 'FRV-200201'),
+        walletBalance: memberProfile?.wallet_balance ?? 0,
         pendingAmount: memberProfile?.pending_amount ?? 0,
         receivedAmount: memberProfile?.received_amount ?? 0,
         activeOrdersCount: 0,
@@ -1818,8 +2327,12 @@ export async function handleFirebaseApiRequest(
         productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
         referralBonusAmount: '120',
         productBonusAmount: '80',
-        unansweredRepeatCount: 0,
-        conversationHistory: [],
+        unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
+        conversationHistory: priorMsgs.slice(-10).map((m) => ({
+          sender_type: m.sender_type,
+          sender_name: m.sender_name,
+          content: m.content,
+        })),
         userMessage: content || '',
         aiReferralShareEnabled: true,
         activeAdminReferralCode: 'ADM-620935',
@@ -1844,27 +2357,145 @@ export async function handleFirebaseApiRequest(
       aiTopicKey = aiRes.topicKey;
     }
 
+    const aiTs = Math.max(Date.now(), msgTs + 2);
+    const aiMsgId = `msg_${aiTs}_ai`;
+    const aiIso = new Date(aiTs).toISOString();
     const aiMsg: SupportMessage = {
-      id: Date.now() + 1,
+      id: aiTs,
+      doc_id: aiMsgId,
       ticket_id: 1,
       sender_type: 'ai',
-      sender_name: 'FRUVELLA AI',
+      sender_name: 'FRUVELLA AI সহায়ক',
       content: aiReplyText,
       is_unanswered_by_ai: 0,
-      created_at: new Date().toISOString(),
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: aiIso,
     };
 
-    const aiMsgId = `msg_${Date.now()}_ai`;
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
       ...aiMsg,
       createdAt: serverTimestamp(),
-    }).catch(() => {});
+    });
+
+    const fullMessages = await loadSortedSupportMessages(ticketId, false).catch(() => [userMsg, aiMsg]);
+    if (!fullMessages.some((m) => m.doc_id === userMsgId)) fullMessages.push(userMsg);
+    if (!fullMessages.some((m) => m.doc_id === aiMsgId)) fullMessages.push(aiMsg);
 
     return {
       ok: true,
+      ticket: ticketDocData,
+      messages: fullMessages,
       userMessage: userMsg,
       replyMessage: aiMsg,
       aiResult: { replyBn: aiReplyText, canAnswer: true, needsAgent: false, topicKey: aiTopicKey },
+      ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+    };
+  }
+
+  // Request Live Agent (Member or Guest)
+  if ((cleanPath === '/api/support/request-agent' || cleanPath === '/api/support/guest/request-agent') && method === 'POST') {
+    const isGuest = cleanPath.includes('/guest');
+    const cur = auth.currentUser;
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
+    const ticketRef = doc(db, 'support_tickets', ticketId);
+    const nowIso = new Date().toISOString();
+    const customSummary = body?.problemSummary ? String(body.problemSummary).trim().slice(0, 80) : null;
+    const cleanGuestPhone = body?.guestPhone ? normalizeBdPhoneClient(String(body.guestPhone)) : null;
+
+    await setDoc(
+      ticketRef,
+      {
+        ticket_number: `SUP-${ticketId.slice(-8).toUpperCase()}`,
+        uid: isGuest ? null : cur!.uid,
+        guest_session_id: isGuest ? String(guestId) : null,
+        ...(cleanGuestPhone ? { guest_phone: cleanGuestPhone } : {}),
+        ...(customSummary ? { problem_summary: customSummary } : {}),
+        status: 'agent_requested',
+        ai_paused: 0,
+        unread_for_agent: increment(1),
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    const sysId = `msg_${Date.now()}_sys`;
+    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', sysId), {
+      id: Date.now(),
+      doc_id: sysId,
+      ticket_id: 1,
+      sender_type: 'system',
+      sender_name: 'সিস্টেম',
+      content: 'আপনার কথোপকথন লাইভ এজেন্টের কাছে পাঠানো হয়েছে। এজেন্ট যুক্ত হওয়ার আগ পর্যন্ত AI সহায়ক আপনাকে সহায়তা করবে।',
+      is_unanswered_by_ai: 0,
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: nowIso,
+      createdAt: serverTimestamp(),
+    });
+
+    const tSnap = await getDoc(ticketRef);
+    const messages = await loadSortedSupportMessages(ticketId, false);
+    return {
+      ok: true,
+      ticket: tSnap.data(),
+      messages,
+      ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+    };
+  }
+
+  // Confirm Resolution (Member or Guest)
+  if ((cleanPath === '/api/support/confirm-resolution' || cleanPath === '/api/support/guest/confirm-resolution') && method === 'POST') {
+    const isGuest = cleanPath.includes('/guest');
+    const cur = auth.currentUser;
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
+    const ticketRef = doc(db, 'support_tickets', ticketId);
+    const nowIso = new Date().toISOString();
+
+    await setDoc(
+      ticketRef,
+      {
+        status: 'resolved',
+        ai_paused: 0,
+        unanswered_repeat_count: 0,
+        resolution_confirmed_at: nowIso,
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    const sysId = `msg_${Date.now()}_sys`;
+    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', sysId), {
+      id: Date.now(),
+      doc_id: sysId,
+      ticket_id: 1,
+      sender_type: 'system',
+      sender_name: 'সিস্টেম',
+      content: 'সমস্যা সমাধান নিশ্চিত করা হয়েছে। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।',
+      is_unanswered_by_ai: 0,
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: nowIso,
+      createdAt: serverTimestamp(),
+    });
+
+    const tSnap = await getDoc(ticketRef);
+    const messages = await loadSortedSupportMessages(ticketId, false);
+    return {
+      ok: true,
+      ticket: tSnap.data(),
+      messages,
+      ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
   }
 
@@ -1981,47 +2612,115 @@ export async function handleFirebaseApiRequest(
     let members: any[] = [];
     let topups: any[] = [];
     let withdrawals: any[] = [];
-    const orders: any[] = [];
+    let orders: any[] = [];
+    let notifications: any[] = [];
+    let adminReferralCodes: any[] = [];
+    let supportTickets: any[] = [];
+    let errorLogs: any[] = [];
+    let configVersions: any[] = [];
 
-    const [liveSettings, products] = await Promise.all([
+    const [liveSettings, products, snapshots] = await Promise.all([
       loadMergedAppSettings(),
       loadSortedProducts(),
+      fetchConfigSnapshotsFromFirestore().catch(() => []),
     ]);
+    configVersions = snapshots;
 
     try {
-      const mSnap = await getDocs(query(collection(db, 'members'), limit(100)));
+      const mSnap = await getDocs(query(collection(db, 'members'), limit(150)));
       members = mSnap.docs.map((d, i) => firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1));
       const memberMap = new Map<string, any>(
         members.map((m) => [m.firebase_uid || String(m.id), m])
       );
 
-      const topSnap = await getDocs(query(collection(db, 'topup_requests'), limit(100)));
-      topups = topSnap.docs.map((d, i) => {
-        const data = d.data();
-        const mem = memberMap.get(data.uid) || {};
-        return {
-          id: i + 1,
-          request_number: d.id,
-          member_name: mem.name || 'সদস্য',
-          member_code: mem.member_code || 'FRV-200001',
-          ...data,
-        };
-      });
+      const [topSnap, wSnap, ordSnap, notifSnap, admCodeSnap, tktSnap, errSnap] = await Promise.all([
+        getDocs(query(collection(db, 'topup_requests'), limit(100))).catch(() => null),
+        getDocs(query(collection(db, 'withdraw_requests'), limit(100))).catch(() => null),
+        getDocs(query(collection(db, 'orders'), limit(150))).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'admin_referral_codes'), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'support_tickets'), limit(80))).catch(() => null),
+        getDocs(query(collection(db, 'error_logs'), orderBy('createdAt', 'desc'), limit(60))).catch(() => null),
+      ]);
 
-      const wSnap = await getDocs(query(collection(db, 'withdraw_requests'), limit(100)));
-      withdrawals = wSnap.docs.map((d, i) => {
-        const data = d.data();
-        const mem = memberMap.get(data.uid) || {};
-        return {
+      if (topSnap) {
+        topups = topSnap.docs.map((d, i) => {
+          const data = d.data();
+          const mem = memberMap.get(data.uid) || {};
+          return {
+            id: i + 1,
+            request_number: d.id,
+            member_name: mem.name || 'সদস্য',
+            member_phone: mem.phone || '',
+            member_code: mem.member_code || 'FRV-200001',
+            ...data,
+          };
+        });
+      }
+
+      if (wSnap) {
+        withdrawals = wSnap.docs.map((d, i) => {
+          const data = d.data();
+          const mem = memberMap.get(data.uid) || {};
+          return {
+            id: i + 1,
+            request_number: d.id,
+            member_name: mem.name || 'সদস্য',
+            member_phone: mem.phone || '',
+            member_code: mem.member_code || 'FRV-200001',
+            ...data,
+          };
+        });
+      }
+
+      if (ordSnap) {
+        orders = ordSnap.docs.map((d, i) => {
+          const data = d.data();
+          const mem = memberMap.get(data.uid) || {};
+          return {
+            id: i + 1,
+            order_number: d.id,
+            member_name: mem.name || 'সদস্য',
+            member_phone: mem.phone || '',
+            member_code: mem.member_code || 'FRV-200001',
+            ...data,
+          };
+        });
+      }
+
+      if (notifSnap) {
+        notifications = notifSnap.docs.map((d, i) => ({
           id: i + 1,
-          request_number: d.id,
-          member_name: mem.name || 'সদস্য',
-          member_code: mem.member_code || 'FRV-200001',
-          ...data,
-        };
-      });
+          ...d.data(),
+        }));
+      }
+
+      if (admCodeSnap) {
+        adminReferralCodes = admCodeSnap.docs.map((d, i) => ({
+          id: i + 1,
+          code: d.id,
+          ...d.data(),
+        }));
+      }
+
+      if (tktSnap) {
+        supportTickets = tktSnap.docs.map((d) => d.data());
+      }
+
+      if (errSnap) {
+        errorLogs = errSnap.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+      }
     } catch {
       // fallback
+    }
+
+    if (adminReferralCodes.length === 0) {
+      adminReferralCodes = [
+        { id: 1, code: 'ADM-620935', label: 'প্রধান অফিসিয়াল কোড', is_active: 1, allow_ai_share: 1, used_count: 0 },
+      ];
     }
 
     const sessionPhone = cur.email?.replace(/^admin\./, '').replace(/@auth\.fruvella\.app$/, '') || '';
@@ -2040,20 +2739,20 @@ export async function handleFirebaseApiRequest(
       activeMembers: members.filter((m) => m.status === 'active').length,
       suspendedMembers: members.filter((m) => m.status === 'suspended').length,
       totalOrders: orders.length,
-      pendingOrders: 0,
-      completedOrders: 0,
+      pendingOrders: orders.filter((o) => o.status === 'waiting_24h' || o.status === 'claim_window_open').length,
+      completedOrders: orders.filter((o) => o.status === 'completed').length,
       totalPayments: topups.length + withdrawals.length,
       pendingPayments: topups.filter((t) => t.status === 'pending').length + withdrawals.filter((w) => w.status === 'pending').length,
       verifiedPayments: topups.filter((t) => t.status === 'approved').length + withdrawals.filter((w) => w.status === 'approved').length,
       totalTopupApproved: topups.filter((t) => t.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
       totalWithdrawApproved: withdrawals.filter((w) => w.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
-      totalLoginBonus: members.length * 200,
-      totalDailyClaims: 0,
-      totalReferralBonus: 0,
-      totalProductBonus: 0,
-      newSupportRequests: 0,
-      pendingAgentChats: 0,
-      unreadSupportCount: 0,
+      totalLoginBonus: members.length * Number(liveSettings.login_bonus_amount || 200),
+      totalDailyClaims: orders.reduce((a, o) => a + Number(o.days_claimed || 0) * Number(o.daily_payout_amount || 0), 0),
+      totalReferralBonus: members.reduce((a, m) => a + Number(m.referral_bonus_total || 0), 0),
+      totalProductBonus: members.reduce((a, m) => a + Number(m.product_bonus_total || 0), 0),
+      newSupportRequests: supportTickets.filter((s) => s.status === 'agent_requested').length,
+      pendingAgentChats: supportTickets.filter((s) => s.status === 'agent_active' || s.status === 'agent_requested').length,
+      unreadSupportCount: supportTickets.reduce((a, s) => a + Number(s.unread_for_agent || 0), 0),
       lastDailyBackupDate: new Date().toISOString().slice(0, 10),
       lastBackupStatus: 'ok',
     };
@@ -2071,18 +2770,123 @@ export async function handleFirebaseApiRequest(
       otps: [],
       paymentChangeRequests: [],
       passwordResetRequests: [],
-      notifications: [],
+      notifications,
       auditLogs: [],
       statusHistory: [],
       legacyMigrations: [],
       backups: [],
-      adminReferralCodes: [
-        { id: 1, code: 'ADM-620935', label: 'প্রধান অফিসিয়াল কোড', is_active: 1, allow_ai_share: 1, used_count: 4 },
-      ],
+      adminReferralCodes,
       referralHistory: [],
       multiTierPayouts: [],
+      configVersions,
+      errorLogs,
       adminPrimary,
     };
+  }
+
+  // Admin Support Desk Routes (Never permanently deletes any message; supports Archive / Hide)
+  if (cleanPath === '/api/support-desk/tickets') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const tSnap = await getDocs(query(collection(db, 'support_tickets'), limit(80)));
+    const tickets = await Promise.all(
+      tSnap.docs.map(async (d, idx) => {
+        const td = d.data();
+        const messages = await loadSortedSupportMessages(d.id, true).catch(() => []);
+        return {
+          id: d.id,
+          ticket_number: String(td.ticket_number || d.id),
+          member_name: String(td.member_name || 'সদস্য'),
+          member_code: String(td.member_code || 'FRV'),
+          guest_phone: td.guest_phone || null,
+          problem_summary: td.problem_summary || null,
+          status: td.status || 'ai_active',
+          ai_paused: Number(td.ai_paused || 0),
+          unread_for_agent: Number(td.unread_for_agent || 0),
+          agent_replied: Number(td.agent_replied || 0),
+          created_at: String(td.created_at || new Date().toISOString()),
+          updated_at: String(td.updated_at || new Date().toISOString()),
+          sortIndex: idx,
+          messages,
+        };
+      })
+    );
+    return { tickets, agentReferralShareEnabled: true, agentReferralCodes: [] };
+  }
+
+  if (cleanPath.startsWith('/api/support-desk/tickets/') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const parts = cleanPath.split('/');
+    const ticketDocId = parts[4];
+    const subAction = parts[5];
+    const tRef = doc(db, 'support_tickets', ticketDocId);
+
+    if (subAction === 'read') {
+      await updateDoc(tRef, { unread_for_agent: 0, updatedAt: serverTimestamp() }).catch(() => {});
+      return { ok: true };
+    }
+    if (subAction === 'accept') {
+      await updateDoc(tRef, { status: 'agent_active', ai_paused: 1, updated_at: new Date().toISOString(), updatedAt: serverTimestamp() });
+      return { ok: true };
+    }
+    if (subAction === 'propose-resolution') {
+      await updateDoc(tRef, { status: 'resolution_proposed', updated_at: new Date().toISOString(), updatedAt: serverTimestamp() });
+      return { ok: true };
+    }
+    if (subAction === 'reply') {
+      const msgTs = Date.now();
+      const msgId = `msg_${msgTs}_ag`;
+      const nowIso = new Date().toISOString();
+      await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', msgId), {
+        doc_id: msgId,
+        id: msgTs,
+        ticket_id: 1,
+        sender_type: 'agent',
+        sender_name: 'FRUVELLA অ্যাডমিন',
+        content: sanitizeSecretContent(String(body?.content || '')),
+        media_url: body?.mediaUrl || null,
+        media_type: body?.mediaType || null,
+        media_name: body?.mediaName || null,
+        is_unanswered_by_ai: 0,
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+      await updateDoc(tRef, {
+        status: 'agent_active',
+        ai_paused: 1,
+        agent_replied: 1,
+        unread_for_agent: 0,
+        unread_for_member: increment(1),
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      const messages = await loadSortedSupportMessages(ticketDocId, true).catch(() => []);
+      return { ok: true, messages };
+    }
+  }
+
+  if (cleanPath.startsWith('/api/support-desk/messages/') && cleanPath.endsWith('/archive') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const { ticketId, docId, isArchived, isHidden } = body || {};
+    if (ticketId && docId) {
+      await updateDoc(doc(db, 'support_tickets', String(ticketId), 'messages', String(docId)), {
+        is_archived: isArchived ? 1 : 0,
+        is_hidden: isHidden ? 1 : 0,
+        archived_at: isArchived || isHidden ? new Date().toISOString() : null,
+        archived_by: isArchived || isHidden ? cur.email || 'Admin' : null,
+      });
+    }
+    return { ok: true };
   }
 
   // Admin Withdraw Verify (Transactional tx.get lock: single-winner, refunds once on reject)
@@ -2107,34 +2911,73 @@ export async function handleFirebaseApiRequest(
       targetDocRef = matched.ref;
     }
 
-    await runTransaction(db, async (tx) => {
-      const wSnap = await tx.get(targetDocRef);
-      if (!wSnap.exists()) {
-        throw new Error('প্রত্যাহার অনুরোধ পাওয়া যায়নি।');
-      }
-      const wData = wSnap.data();
-      if (wData.status !== 'pending') {
-        throw new Error('এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রসেস করা হয়েছে।');
-      }
+    try {
+      await runTransaction(db, async (tx) => {
+        const wSnap = await tx.get(targetDocRef);
+        if (!wSnap.exists()) {
+          throw new Error('প্রত্যাহার অনুরোধ পাওয়া যায়নি।');
+        }
+        const wData = wSnap.data();
+        if (wData.status !== 'pending') {
+          throw new Error('এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রসেস করা হয়েছে।');
+        }
 
-      const memRef = doc(db, 'members', wData.uid);
-      const mSnap = decision === 'rejected' ? await tx.get(memRef) : null;
+        const memRef = doc(db, 'members', wData.uid);
+        const mSnap = decision === 'rejected' ? await tx.get(memRef) : null;
 
-      tx.update(targetDocRef, {
-        status: decision,
-        admin_note: adminNote || '',
-        processed_at: serverTimestamp(),
-      });
-
-      // ONLY on rejection: refund deducted amount to wallet once
-      if (decision === 'rejected' && mSnap && mSnap.exists()) {
-        const curBal = Number(mSnap.data().wallet_balance || 0);
-        tx.update(memRef, {
-          wallet_balance: Math.round((curBal + Number(wData.amount)) * 100) / 100,
-          updatedAt: serverTimestamp(),
+        tx.update(targetDocRef, {
+          status: decision,
+          admin_note: adminNote || '',
+          processed_at: serverTimestamp(),
         });
-      }
-    });
+
+        // ONLY on rejection: refund deducted amount to wallet once
+        if (decision === 'rejected' && mSnap && mSnap.exists()) {
+          const curBal = Number(mSnap.data().wallet_balance || 0);
+          const nextBal = Math.round((curBal + Number(wData.amount)) * 100) / 100;
+          tx.update(memRef, {
+            wallet_balance: nextBal,
+            updatedAt: serverTimestamp(),
+          });
+          const rfdTxNum = `RFD_${reqNum}`;
+          tx.set(doc(db, 'transactions', rfdTxNum), {
+            tx_number: rfdTxNum,
+            uid: wData.uid,
+            type: 'withdraw_refund',
+            amount: Number(wData.amount),
+            balance_after: nextBal,
+            status: 'completed',
+            reference_id: reqNum,
+            description_bn: `প্রত্যাহার ফেরত (${reqNum})`,
+            created_at: new Date().toISOString(),
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        const notifId = `notif_w_${reqNum}`;
+        tx.set(doc(db, 'notifications', notifId), {
+          notif_id: notifId,
+          uid: wData.uid,
+          title_bn: decision === 'approved' ? 'প্রত্যাহার অনুমোদিত' : 'প্রত্যাহার ফেরত হয়েছে',
+          body_bn:
+            decision === 'approved'
+              ? `আপনার ৳${wData.net_amount} প্রত্যাহার অনুরোধটি অনুমোদিত ও প্রেরিত হয়েছে।`
+              : `আপনার ৳${wData.amount} প্রত্যাহার অনুরোধ বাতিল হওয়ায় অর্থ ওয়ালেটে ফেরত এসেছে।`,
+          category: 'payment',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      });
+    } catch (err: any) {
+      await logErrorToFirestore({
+        source: 'firebaseBackend',
+        action: 'admin_withdraw_verify',
+        severity: 'critical',
+        message: err?.message || 'Withdraw verification failed',
+        details: { reqNum, decision },
+      });
+      throw err;
+    }
 
     return { ok: true, message: `প্রত্যাহার সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।` };
   }
@@ -2161,37 +3004,75 @@ export async function handleFirebaseApiRequest(
       targetDocRef = matched.ref;
     }
 
-    await runTransaction(db, async (tx) => {
-      const topSnap = await tx.get(targetDocRef);
-      if (!topSnap.exists()) {
-        throw new Error('টপ-আপ অনুরোধ পাওয়া যায়নি।');
-      }
-      const topData = topSnap.data();
-      if (topData.status !== 'pending') {
-        throw new Error('টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।');
-      }
+    try {
+      await runTransaction(db, async (tx) => {
+        const topSnap = await tx.get(targetDocRef);
+        if (!topSnap.exists()) {
+          throw new Error('টপ-আপ অনুরোধ পাওয়া যায়নি।');
+        }
+        const topData = topSnap.data();
+        if (topData.status !== 'pending') {
+          throw new Error('টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।');
+        }
 
-      const memRef = doc(db, 'members', topData.uid);
-      const mSnap = decision === 'approved' ? await tx.get(memRef) : null;
-      const note = decision === 'approved' ? 'Success' : (adminNote || '');
+        const memRef = doc(db, 'members', topData.uid);
+        const mSnap = decision === 'approved' ? await tx.get(memRef) : null;
+        const note = decision === 'approved' ? 'Success' : (adminNote || '');
 
-      tx.update(targetDocRef, {
-        status: decision,
-        verified_by: 'ADMIN',
-        admin_note: note,
-        processed_at: serverTimestamp(),
-        verified_at: new Date().toISOString(),
-      });
-
-      if (decision === 'approved' && mSnap && mSnap.exists()) {
-        const curTopupBal = Number(mSnap.data().topup_wallet_balance || 0);
-        const newTopupBal = Math.round((curTopupBal + Number(topData.amount)) * 100) / 100;
-        tx.update(memRef, {
-          topup_wallet_balance: newTopupBal,
-          updatedAt: serverTimestamp(),
+        tx.update(targetDocRef, {
+          status: decision,
+          verified_by: 'ADMIN',
+          admin_note: note,
+          processed_at: serverTimestamp(),
+          verified_at: new Date().toISOString(),
         });
-      }
-    });
+
+        if (decision === 'approved' && mSnap && mSnap.exists()) {
+          const curTopupBal = Number(mSnap.data().topup_wallet_balance || 0);
+          const newTopupBal = Math.round((curTopupBal + Number(topData.amount)) * 100) / 100;
+          tx.update(memRef, {
+            topup_wallet_balance: newTopupBal,
+            updatedAt: serverTimestamp(),
+          });
+          const topTxNum = `TOP_${reqNum}`;
+          tx.set(doc(db, 'transactions', topTxNum), {
+            tx_number: topTxNum,
+            uid: topData.uid,
+            type: 'topup',
+            amount: Number(topData.amount),
+            balance_after: newTopupBal,
+            status: 'approved',
+            reference_id: reqNum,
+            description_bn: `অ্যাডমিন অনুমোদিত টপ-আপ (TrxID: ${topData.trx_id || ''})`,
+            created_at: new Date().toISOString(),
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        const notifId = `notif_t_${reqNum}`;
+        tx.set(doc(db, 'notifications', notifId), {
+          notif_id: notifId,
+          uid: topData.uid,
+          title_bn: decision === 'approved' ? 'টপ-আপ অনুমোদিত হয়েছে' : 'টপ-আপ বাতিল হয়েছে',
+          body_bn:
+            decision === 'approved'
+              ? `আপনার ৳${topData.amount} টপ-আপ সফলভাবে অনুমোদিত ও ব্যালেন্সে যুক্ত হয়েছে।`
+              : `আপনার ৳${topData.amount} টপ-আপ অনুরোধটি বাতিল হয়েছে। কারণ: ${note || 'তথ্য অসামঞ্জস্যপূর্ণ'}`,
+          category: 'payment',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      });
+    } catch (err: any) {
+      await logErrorToFirestore({
+        source: 'firebaseBackend',
+        action: 'admin_topup_verify',
+        severity: 'critical',
+        message: err?.message || 'Topup verification failed',
+        details: { reqNum, decision },
+      });
+      throw err;
+    }
 
     return { ok: true, message: `টপ-আপ সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।` };
   }
@@ -2208,7 +3089,14 @@ export async function handleFirebaseApiRequest(
       mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
     }
     mergedSettings.config_version = String(Date.now());
+    const products = await loadSortedProducts();
     await syncAppSettingsToFirestore(mergedSettings);
+    await saveConfigSnapshotToFirestore({
+      settings: mergedSettings,
+      products,
+      summaryBn: 'অ্যাডমিন সেটিংস আপডেট',
+      createdBy: cur.email || 'Admin',
+    });
     if ('maintenance_mode' in (body || {}) || 'maintenance_message' in (body || {})) {
       await syncMaintenanceModeToFirestore(
         mergedSettings.maintenance_mode === 'true',
@@ -2217,6 +3105,34 @@ export async function handleFirebaseApiRequest(
       );
     }
     return { ok: true, settings: mergedSettings };
+  }
+
+  // Admin Config Versions & Rollback
+  if (cleanPath === '/api/admin/config-versions' && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const versions = await fetchConfigSnapshotsFromFirestore();
+    return { versions };
+  }
+
+  if (cleanPath.startsWith('/api/admin/config-versions/') && cleanPath.endsWith('/rollback') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const versionId = decodeURIComponent(cleanPath.split('/')[4] || '').trim();
+    const resRollback = await rollbackConfigSnapshotInFirestore(versionId);
+    if (!resRollback) {
+      throw Object.assign(new Error('নির্বাচিত ভার্সন স্ন্যাপশট পাওয়া যায়নি।'), { status: 404 });
+    }
+    return {
+      ok: true,
+      settings: resRollback.settings,
+      products: resRollback.products,
+      message: `ভার্সন ${versionId}-এ সফলভাবে রোলব্যাক সম্পন্ন হয়েছে!`,
+    };
   }
 
   // Admin Payment Channels
@@ -2231,7 +3147,14 @@ export async function handleFirebaseApiRequest(
       mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
     }
     mergedSettings.config_version = String(Date.now());
+    const products = await loadSortedProducts();
     await syncPaymentChannelsToFirestore(mergedSettings);
+    await saveConfigSnapshotToFirestore({
+      settings: mergedSettings,
+      products,
+      summaryBn: 'পেমেন্ট চ্যানেল আপডেট',
+      createdBy: cur.email || 'Admin',
+    });
     return { ok: true, settings: mergedSettings };
   }
 
@@ -2261,7 +3184,16 @@ export async function handleFirebaseApiRequest(
     };
     const resorted = sortAndIndexProducts([...existingList, newProd]);
     const finalProd = resorted.find((p) => p.slug === slug) || newProd;
+    const settings = await loadMergedAppSettings();
+    settings.config_version = String(Date.now());
     await syncAllProductsToFirestore(resorted, true);
+    await syncAppSettingsToFirestore(settings);
+    await saveConfigSnapshotToFirestore({
+      settings,
+      products: resorted,
+      summaryBn: `নতুন পণ্য যোগ: ${finalProd.name_bn}`,
+      createdBy: cur.email || 'Admin',
+    });
     return { ok: true, product: finalProd, products: resorted };
   }
 
@@ -2298,8 +3230,17 @@ export async function handleFirebaseApiRequest(
     const replaced = products.map((p) => (p.slug === existing.slug ? updated : p));
     const resorted = sortAndIndexProducts(replaced);
     const finalProd = resorted.find((p) => p.slug === existing.slug) || updated;
+    const settings = await loadMergedAppSettings();
+    settings.config_version = String(Date.now());
     await syncAllProductsToFirestore(resorted, true);
     await syncProductToFirestore(finalProd);
+    await syncAppSettingsToFirestore(settings);
+    await saveConfigSnapshotToFirestore({
+      settings,
+      products: resorted,
+      summaryBn: `পণ্য আপডেট: ${finalProd.name_bn}`,
+      createdBy: cur.email || 'Admin',
+    });
     return { ok: true, product: finalProd, products: resorted };
   }
 
@@ -2311,15 +3252,25 @@ export async function handleFirebaseApiRequest(
     const targetIdOrSlug = cleanPath.replace('/api/admin/products/', '').trim();
     const products = await loadSortedProducts();
     const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
+    const settings = await loadMergedAppSettings();
+    settings.config_version = String(Date.now());
     if (existing) {
       await deleteProductFromFirestore(existing.slug);
       const remaining = sortAndIndexProducts(products.filter((p) => p.slug !== existing.slug));
       if (remaining.length > 0) {
         await syncAllProductsToFirestore(remaining, true);
       }
+      await syncAppSettingsToFirestore(settings);
+      await saveConfigSnapshotToFirestore({
+        settings,
+        products: remaining,
+        summaryBn: `পণ্য অপসারণ: ${existing.name_bn}`,
+        createdBy: cur.email || 'Admin',
+      });
       return { ok: true, deleted: true, productSlug: existing.slug, products: remaining };
     } else {
       await deleteDoc(doc(db, 'products', targetIdOrSlug)).catch(() => {});
+      await syncAppSettingsToFirestore(settings);
       return { ok: true, deleted: true, productSlug: targetIdOrSlug };
     }
   }

@@ -91,9 +91,58 @@ export function SupportCenter({
       : 'chat'
   );
 
+  const threadKey = isGuest
+    ? `guest_${getGuestSupportId() || 'default'}`
+    : `member_${defaultPhone || 'active'}`;
+  const cacheStorageKey = `fruvella_support_cache_${threadKey}`;
+  const outboxStorageKey = `fruvella_support_outbox_${threadKey}`;
+
+  function readLocalMessages(key: string): SupportMessage[] {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeLocalMessages(key: string, list: SupportMessage[]) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(list.slice(-150)));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function mergeWithQueued(remoteList: SupportMessage[], currentQueued?: SupportMessage[]): SupportMessage[] {
+    const queued = (currentQueued ?? readLocalMessages(outboxStorageKey)).filter(
+      (q) =>
+        !remoteList.some(
+          (r) =>
+            (q.client_id && r.client_id === q.client_id) ||
+            (r.sender_type === 'member' &&
+              r.content === q.content &&
+              Math.abs(Date.parse(r.created_at) - Date.parse(q.created_at)) < 120000)
+        )
+    );
+    writeLocalMessages(outboxStorageKey, queued);
+    const merged = [...remoteList.map((m) => ({ ...m, delivery_status: 'sent' as const })), ...queued];
+    merged.sort((a, b) => {
+      const ta = Date.parse(a.created_at) || 0;
+      const tb = Date.parse(b.created_at) || 0;
+      if (ta !== tb) return ta - tb;
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+    return merged;
+  }
+
   // Unified Live Chat state (Single private thread per member/guest across AI & Agent)
   const [ticket, setTicket] = useState<SupportTicket | null>(null);
-  const [messages, setMessages] = useState<SupportMessage[]>([]);
+  const [messages, setMessages] = useState<SupportMessage[]>(() =>
+    mergeWithQueued(readLocalMessages(cacheStorageKey))
+  );
   const [liveQuickTopics, setLiveQuickTopics] = useState<string[]>(DEFAULT_QUICK_TOPICS);
   const [liveSupportEnabled, setLiveSupportEnabled] = useState(true);
   const [guestPhoneInput, setGuestPhoneInput] = useState(defaultPhone);
@@ -110,6 +159,7 @@ export function SupportCenter({
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const streamingRef = useRef(false);
+  const flushingOutboxRef = useRef(false);
 
   // 8-Step Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP)
   const [resetStep, setResetStep] = useState<number>(2);
@@ -130,22 +180,39 @@ export function SupportCenter({
   const [resetDoneMsg, setResetDoneMsg] = useState('');
 
   async function loadTicket() {
-    if (streamingRef.current) return;
+    if (streamingRef.current || flushingOutboxRef.current) return;
     try {
       const endpoint = isGuest ? '/api/support/guest/ticket' : '/api/support/ticket';
       const data = await apiFetch<{
         ticket: SupportTicket;
         messages: SupportMessage[];
       }>(endpoint, {}, isGuest ? null : undefined);
-      if (streamingRef.current) return;
-      setTicket(data.ticket);
-      setMessages(data.messages);
+      if (streamingRef.current || flushingOutboxRef.current) return;
+      if (data.ticket) setTicket(data.ticket);
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        const merged = mergeWithQueued(data.messages);
+        writeLocalMessages(cacheStorageKey, data.messages);
+        setMessages((prev) => {
+          const prevNonTemp = prev.filter((p) => p.id !== -999999);
+          // Never clobber an already confirmed conversation with a lone welcome greeting on sync race
+          if (merged.length <= 1 && prevNonTemp.length > 1) {
+            return mergeWithQueued(prevNonTemp.filter((p) => p.delivery_status !== 'queued'));
+          }
+          return merged;
+        });
+      }
 
       if (!isGuest && (data.ticket?.unread_for_member || 0) > 0 && viewMode !== 'password') {
         apiFetch('/api/support/read', { method: 'POST' }, undefined).catch(() => {});
       }
     } catch (err: any) {
-      setError(err.message);
+      // Preserve existing/cached messages silently when offline or transient failure; only show non-network errors
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        const msg = String(err?.message || '');
+        if (msg && !/ব্যস্ত|সংযোগ|network|fetch/i.test(msg)) {
+          setError(msg);
+        }
+      }
     }
   }
 
@@ -165,14 +232,72 @@ export function SupportCenter({
     }
   }
 
+  async function flushQueuedMessages() {
+    if (flushingOutboxRef.current || streamingRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const queued = readLocalMessages(outboxStorageKey);
+    if (queued.length === 0) return;
+
+    flushingOutboxRef.current = true;
+    try {
+      const fallbackEndpoint = isGuest ? '/api/support/guest/message' : '/api/support/message';
+      for (const item of queued) {
+        try {
+          const payload: Record<string, any> = {
+            content: item.content,
+            clientId: item.client_id || String(Math.abs(item.id)),
+            ...(item.media_url
+              ? {
+                  mediaUrl: item.media_url,
+                  mediaType: item.media_type,
+                  mediaName: item.media_name,
+                }
+              : {}),
+            ...(isGuest
+              ? { guestPhone: guestPhoneInput.trim() || resetPhone.trim() || undefined }
+              : {}),
+          };
+          const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
+            fallbackEndpoint,
+            { method: 'POST', body: JSON.stringify(payload) },
+            isGuest ? null : undefined
+          );
+          const remaining = readLocalMessages(outboxStorageKey).filter(
+            (q) => q.client_id !== item.client_id && q.id !== item.id
+          );
+          writeLocalMessages(outboxStorageKey, remaining);
+          if (data.ticket) setTicket(data.ticket);
+          if (Array.isArray(data.messages) && data.messages.length > 0) {
+            writeLocalMessages(cacheStorageKey, data.messages);
+            setMessages(mergeWithQueued(data.messages, remaining));
+          }
+        } catch {
+          break;
+        }
+      }
+    } finally {
+      flushingOutboxRef.current = false;
+    }
+  }
+
   useEffect(() => {
     loadTicket();
     loadQuickTopics();
+    flushQueuedMessages();
     const timer = setInterval(() => {
       loadTicket();
       loadQuickTopics();
+      flushQueuedMessages();
     }, 2500);
-    return () => clearInterval(timer);
+    const onOnline = () => {
+      setError('');
+      flushQueuedMessages().then(() => loadTicket());
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+    };
   }, [isGuest]);
 
   useEffect(() => {
@@ -298,8 +423,10 @@ export function SupportCenter({
     const activeMedia = mediaOverride !== undefined ? mediaOverride : pendingMedia;
     if ((!clean && !activeMedia) || sending) return;
     setError('');
+    const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const optimisticMsg: SupportMessage = {
       id: -Date.now(),
+      client_id: clientMsgId,
       ticket_id: ticket?.id || 0,
       sender_type: 'member',
       sender_name: isGuest ? 'Member (অতিথি)' : 'Member (সদস্য)',
@@ -308,6 +435,7 @@ export function SupportCenter({
       media_type: activeMedia?.mediaType || null,
       media_name: activeMedia?.mediaName || null,
       is_unanswered_by_ai: 0,
+      delivery_status: 'sent',
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimisticMsg]);
@@ -321,6 +449,7 @@ export function SupportCenter({
       const fallbackEndpoint = isGuest ? '/api/support/guest/message' : '/api/support/message';
       const basePayload: Record<string, any> = {
         content: clean,
+        clientId: clientMsgId,
         ...(activeMedia
           ? {
               mediaUrl: activeMedia.mediaUrl,
@@ -427,7 +556,21 @@ export function SupportCenter({
                   setGuestSupportId(parsed.guestSessionId);
                 }
                 if (parsed.ticket) setTicket(parsed.ticket);
-                if (Array.isArray(parsed.messages)) setMessages(parsed.messages);
+                if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+                  writeLocalMessages(cacheStorageKey, parsed.messages);
+                  setMessages(mergeWithQueued(parsed.messages));
+                } else {
+                  setMessages((prev) => {
+                    const base = prev
+                      .filter((m) => m.id !== -999999 && m.id !== optimisticMsg.id)
+                      .concat(
+                        parsed.userMessage ? [parsed.userMessage] : [{ ...optimisticMsg, delivery_status: 'sent' as const }],
+                        parsed.replyMessage ? [parsed.replyMessage] : []
+                      );
+                    writeLocalMessages(cacheStorageKey, base);
+                    return mergeWithQueued(base);
+                  });
+                }
               } else if (eventName === 'error') {
                 throw new Error(parsed.error || SERVER_BUSY_BN);
               }
@@ -452,20 +595,37 @@ export function SupportCenter({
           },
           isGuest ? null : undefined
         );
-        setTicket(data.ticket);
-        setMessages(data.messages);
+        if (data.ticket) setTicket(data.ticket);
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          writeLocalMessages(cacheStorageKey, data.messages);
+          setMessages(mergeWithQueued(data.messages));
+        }
       }
     } catch (err: any) {
-      setMessages((prev) => prev.filter((m) => m.id !== -999999 && m.id !== optimisticMsg.id));
-      if (activeMedia && !mediaOverride) {
-        setPendingMedia(activeMedia);
-      }
+      // NEVER delete the member's sent message — save it into persistent offline outbox & mark as queued!
+      const queuedMsg: SupportMessage = {
+        ...optimisticMsg,
+        delivery_status: 'queued',
+      };
+      const existingOutbox = readLocalMessages(outboxStorageKey).filter(
+        (m) => m.client_id !== clientMsgId
+      );
+      writeLocalMessages(outboxStorageKey, [...existingOutbox, queuedMsg]);
+      setMessages((prev) =>
+        prev
+          .filter((m) => m.id !== -999999)
+          .map((m) => (m.id === optimisticMsg.id ? queuedMsg : m))
+      );
       const rawMsg = String(err?.message || '');
       const looksTechnical =
         /json|unexpected token|syntaxerror|failed to fetch|network|timeout|503|502|429/i.test(
           rawMsg
         );
-      setError(looksTechnical || !rawMsg ? SERVER_BUSY_BN : rawMsg);
+      setError(
+        looksTechnical || !rawMsg
+          ? 'বার্তাটি আপনার ডিভাইসে সংরক্ষিত আছে — সংযোগ পাওয়া মাত্র স্বয়ংক্রিয়ভাবে পাঠানো হবে।'
+          : rawMsg
+      );
     } finally {
       streamingRef.current = false;
       setSending(false);
@@ -493,7 +653,7 @@ export function SupportCenter({
             problemSummary: customNote,
           }
         : { problemSummary: customNote };
-      const data = await apiFetch<{ ticket: SupportTicket; messages: SupportMessage[] }>(
+      const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
         endpoint,
         {
           method: 'POST',
@@ -501,8 +661,13 @@ export function SupportCenter({
         },
         isGuest ? null : undefined
       );
-      setTicket(data.ticket);
-      setMessages(data.messages);
+      if (data.ticket) setTicket(data.ticket);
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        writeLocalMessages(cacheStorageKey, data.messages);
+        setMessages(mergeWithQueued(data.messages));
+      } else {
+        await loadTicket();
+      }
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -517,13 +682,18 @@ export function SupportCenter({
       const endpoint = isGuest
         ? '/api/support/guest/confirm-resolution'
         : '/api/support/confirm-resolution';
-      const data = await apiFetch<{ ticket: SupportTicket; messages: SupportMessage[] }>(
+      const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
         endpoint,
         { method: 'POST' },
         isGuest ? null : undefined
       );
-      setTicket(data.ticket);
-      setMessages(data.messages);
+      if (data.ticket) setTicket(data.ticket);
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        writeLocalMessages(cacheStorageKey, data.messages);
+        setMessages(mergeWithQueued(data.messages));
+      } else {
+        await loadTicket();
+      }
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -836,6 +1006,19 @@ export function SupportCenter({
                       onImageClick={(url) => setLightboxImageUrl(url)}
                     />
                     {m.content && <p>{m.content}</p>}
+
+                    {isMember && (m.delivery_status === 'queued' || m.delivery_status === 'failed') && (
+                      <div className="pt-1.5 mt-1 border-t border-white/25 flex items-center justify-between gap-2 text-[10px] text-amber-100">
+                        <span>অফলাইনে সংরক্ষিত · সংযোগ হলে পাঠানো হবে</span>
+                        <button
+                          type="button"
+                          onClick={() => flushQueuedMessages()}
+                          className="underline font-bold text-white hover:text-amber-200 shrink-0"
+                        >
+                          এখনই পাঠান
+                        </button>
+                      </div>
+                    )}
 
                     {!isMember && actionType && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-2">

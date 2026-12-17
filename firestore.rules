@@ -34,7 +34,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        (request.auth.token.email == 'fruvella.bd@gmail.com') ||
+        (request.auth.token.email == 'fruvella.bd@gmail.com' && request.auth.token.email_verified == true) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -158,15 +158,23 @@ service cloud.firestore {
           'uid',
           'order_number',
           'product_id',
+          'product_slug',
           'product_name_bn',
+          'product_name_en',
           'product_price',
           'quantity',
           'total_amount',
           'daily_payout_amount',
           'total_days',
           'days_claimed',
+          'product_bonus_amount',
+          'bonus_eligible',
           'status',
           'ordered_at',
+          'first_24h_ends_at',
+          'second_24h_ends_at',
+          'claimed_at',
+          'payout_verified_at',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -178,15 +186,19 @@ service cloud.firestore {
         data.order_number.matches('^[A-Z0-9_\\-]+$') &&
         data.order_number == orderNumber &&
         data.product_id is number &&
+        (!('product_slug' in data) || (data.product_slug is string && data.product_slug.size() <= 128)) &&
         data.product_name_bn is string &&
         data.product_name_bn.size() >= 1 &&
         data.product_name_bn.size() <= 160 &&
+        (!('product_name_en' in data) || (data.product_name_en is string && data.product_name_en.size() <= 160)) &&
         data.product_price is number && data.product_price >= 0 &&
         data.quantity is number && data.quantity >= 1 && data.quantity <= 1000 &&
         data.total_amount is number && data.total_amount >= 0 &&
         data.daily_payout_amount is number && data.daily_payout_amount >= 0 &&
         data.total_days is number && data.total_days >= 1 && data.total_days <= 3650 &&
         data.days_claimed is number && data.days_claimed >= 0 && data.days_claimed <= 3650 &&
+        (!('product_bonus_amount' in data) || (data.product_bonus_amount is number && data.product_bonus_amount >= 0)) &&
+        (!('bonus_eligible' in data) || data.bonus_eligible is number) &&
         data.status in [
           'waiting_24h',
           'claim_window_open',
@@ -200,6 +212,10 @@ service cloud.firestore {
         data.ordered_at is string &&
         data.ordered_at.size() >= 4 &&
         data.ordered_at.size() <= 64 &&
+        (!('first_24h_ends_at' in data) || (data.first_24h_ends_at is string && data.first_24h_ends_at.size() <= 64)) &&
+        (!('second_24h_ends_at' in data) || (data.second_24h_ends_at is string && data.second_24h_ends_at.size() <= 64)) &&
+        (!('claimed_at' in data) || data.claimed_at == null || (data.claimed_at is string && data.claimed_at.size() <= 64)) &&
+        (!('payout_verified_at' in data) || data.payout_verified_at == null || (data.payout_verified_at is string && data.payout_verified_at.size() <= 64)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -655,30 +671,42 @@ service cloud.firestore {
 
     // --- Collection: /admin_referral_codes/{code} ---
     match /admin_referral_codes/{code} {
-      allow get, list: if true;
-      allow create: if isValidId(code) && (
-        isAdmin() ||
-        !exists(/databases/$(database)/documents/admin_referral_codes/$(code))
-      );
+      allow get: if isValidId(code);
+      allow list: if isAdmin();
+      allow create: if isValidId(code) && isAdmin();
       allow update: if isAdmin() || (
         isSignedIn() &&
         existing().is_active == true &&
+        incoming().used_count == existing().used_count + 1 &&
         incoming().diff(existing()).affectedKeys().hasOnly(['used_count', 'updatedAt'])
       );
       allow delete: if isAdmin();
     }
 
-    // --- Collection: /member_referral_index/{code} ---
+    // --- Collection: /member_referral_index/{code} (Public resolver with zero phone PII) ---
     match /member_referral_index/{code} {
-      allow get: if true;
+      allow get: if isValidId(code);
       allow list: if isAdmin();
-      allow create: if isSignedIn() && (
-        request.auth.uid == incoming().uid ||
-        isAdmin()
+      allow create: if isValidId(code) && isSignedIn() && (
+        isAdmin() ||
+        (
+          request.auth.uid == incoming().uid &&
+          incoming().keys().hasAll(['uid', 'name', 'member_code', 'createdAt']) &&
+          incoming().keys().hasOnly(['uid', 'name', 'member_code', 'createdAt']) &&
+          !('phone' in incoming()) &&
+          isValidId(incoming().uid) &&
+          incoming().name is string && incoming().name.size() <= 120 &&
+          incoming().createdAt == request.time
+        )
       );
-      allow update: if isSignedIn() && (
-        request.auth.uid == existing().uid ||
-        isAdmin()
+      allow update: if isValidId(code) && isSignedIn() && (
+        isAdmin() ||
+        (
+          request.auth.uid == existing().uid &&
+          incoming().uid == existing().uid &&
+          !('phone' in incoming()) &&
+          incoming().keys().hasOnly(['uid', 'name', 'member_code', 'createdAt', 'updatedAt'])
+        )
       );
       allow delete: if isAdmin();
     }
@@ -763,12 +791,16 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'days_claimed',
                 'status',
+                'claimed_at',
+                'payout_verified_at',
+                'first_24h_ends_at',
+                'second_24h_ends_at',
                 'updatedAt'
               ])
             )
           );
 
-        allow delete: if isValidId(uid) && isValidId(orderNumber) && isAdmin();
+        allow delete: if false;
       }
     }
 
@@ -778,7 +810,10 @@ service cloud.firestore {
         (isSignedIn() && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow list: if isSignedIn();
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
       allow create: if isValidId(reqNum) &&
         isSignedIn() &&
         incoming().uid == request.auth.uid &&
@@ -805,7 +840,10 @@ service cloud.firestore {
         (isSignedIn() && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow list: if isSignedIn();
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
       allow create: if isValidId(reqNum) &&
         isSignedIn() &&
         incoming().uid == request.auth.uid &&
@@ -945,23 +983,38 @@ service cloud.firestore {
 
     // --- Collection: /orders/{orderNumber} (Global sync collection) ---
     match /orders/{orderNumber} {
-      allow get, list: if isSignedIn() && (
+      allow get: if isValidId(orderNumber) && isSignedIn() && (
         resource.data.uid == request.auth.uid ||
         isAdmin()
       );
-      allow create: if isSignedIn() && (
-        (incoming().uid == request.auth.uid && isValidId(orderNumber)) ||
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
         isAdmin()
       );
-      allow update: if isSignedIn() && (
+      allow create: if isValidId(orderNumber) && isSignedIn() && (
+        (incoming().uid == request.auth.uid && isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber)) ||
+        isAdmin()
+      );
+      allow update: if isValidId(orderNumber) && isSignedIn() && (
         isAdmin() ||
         (
           existing().uid == request.auth.uid &&
           incoming().uid == existing().uid &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['days_claimed', 'status', 'updatedAt'])
+          existing().status != 'completed' &&
+          existing().status != 'cancelled' &&
+          existing().status != 'refunded' &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'days_claimed',
+            'status',
+            'claimed_at',
+            'payout_verified_at',
+            'first_24h_ends_at',
+            'second_24h_ends_at',
+            'updatedAt'
+          ])
         )
       );
-      allow delete: if isAdmin();
+      allow delete: if false;
     }
 
     // --- Collection: /transactions/{txNumber} ---
@@ -975,7 +1028,7 @@ service cloud.firestore {
         isAdmin()
       );
       allow update: if isAdmin();
-      allow delete: if isAdmin();
+      allow delete: if false;
     }
 
     // --- Collection: /weekly_salary_claims/{claimId} ---
@@ -988,7 +1041,9 @@ service cloud.firestore {
 
     // --- Collection: /notifications/{notifId} ---
     match /notifications/{notifId} {
-      allow get, list: if true;
+      allow get, list: if resource.data.uid == null || (
+        isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin())
+      );
       allow create: if isAdmin() || (
         isSignedIn() &&
         incoming().uid == request.auth.uid
@@ -999,19 +1054,49 @@ service cloud.firestore {
       );
     }
 
-    // --- Collection: /support_tickets/{ticketId} ---
+    // --- Collection: /support_tickets/{ticketId} (Zero permanent delete; Archive/Hide only) ---
     match /support_tickets/{ticketId} {
-      allow get: if isValidId(ticketId);
-      allow list: if true;
-      allow create: if isValidId(ticketId);
-      allow update: if isValidId(ticketId);
-      allow delete: if isAdmin();
+      allow get: if isValidId(ticketId) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null ? ticketId == ('tkt_mem_' + request.auth.uid) : resource.data.uid == request.auth.uid)) ||
+        ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && resource.data.uid == request.auth.uid
+      );
+      allow create: if isValidId(ticketId) && (
+        isAdmin() ||
+        (isSignedIn() && incoming().uid == request.auth.uid && ticketId == ('tkt_mem_' + request.auth.uid)) ||
+        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && incoming().uid == null && incoming().guest_session_id is string)
+      );
+      allow update: if isValidId(ticketId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().uid == request.auth.uid) ||
+        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && existing().uid == null)
+      );
+      allow delete: if false;
 
       // Subcollection: /support_tickets/{ticketId}/messages/{msgId}
       match /messages/{msgId} {
-        allow get, list: if isValidId(ticketId) && isValidId(msgId);
-        allow create: if isValidId(ticketId) && isValidId(msgId);
-        allow update, delete: if isAdmin();
+        allow get: if isValidId(ticketId) && isValidId(msgId) && (
+          isAdmin() ||
+          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+        );
+        allow list: if isValidId(ticketId) && (
+          isAdmin() ||
+          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+        );
+        allow create: if isValidId(ticketId) && isValidId(msgId) && (
+          isAdmin() ||
+          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+        );
+        allow update: if isValidId(ticketId) && isValidId(msgId) &&
+          isAdmin() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['is_archived', 'is_hidden', 'archived_at', 'archived_by']);
+        allow delete: if false;
       }
     }
 
@@ -1029,7 +1114,7 @@ service cloud.firestore {
       }
     }
 
-    // --- Sub-Admins, Agents, Audit Logs, Legacy Migrations, Counters ---
+    // --- Sub-Admins, Agents, Audit Logs, Error Logs, Config Snapshots, Legacy Migrations, Counters ---
     match /agents/{uid} {
       allow get, list: if isSignedIn();
       allow write: if isAdmin();
@@ -1043,6 +1128,30 @@ service cloud.firestore {
     match /audit_logs/{logId} {
       allow get, list: if isAdmin();
       allow create: if isSignedIn();
+      allow update, delete: if false;
+    }
+
+    match /error_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        incoming().uid == request.auth.uid &&
+        incoming().keys().hasAll(['log_id', 'uid', 'source', 'action', 'severity', 'message', 'createdAt']) &&
+        incoming().keys().hasOnly(['log_id', 'uid', 'source', 'action', 'severity', 'message', 'details_json', 'created_at', 'createdAt']) &&
+        incoming().severity in ['error', 'warn', 'critical'] &&
+        incoming().message is string &&
+        incoming().message.size() <= 500 &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /config_snapshots/{versionId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(versionId) &&
+        isAdmin() &&
+        incoming().keys().hasAll(['version_id', 'config_version', 'created_by', 'summary_bn', 'settings_json', 'products_json', 'createdAt']) &&
+        incoming().keys().hasOnly(['version_id', 'config_version', 'created_by', 'summary_bn', 'settings_json', 'products_json', 'created_at', 'createdAt']) &&
+        incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 

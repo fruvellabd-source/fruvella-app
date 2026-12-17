@@ -76,6 +76,10 @@
         "daily_payout_amount": { "type": "number" },
         "total_days": { "type": "number" },
         "days_claimed": { "type": "number" },
+        "product_slug": { "type": "string", "maxLength": 128 },
+        "product_name_en": { "type": "string", "maxLength": 160 },
+        "product_bonus_amount": { "type": "number" },
+        "bonus_eligible": { "type": "number" },
         "status": {
           "type": "string",
           "enum": [
@@ -90,6 +94,10 @@
           ]
         },
         "ordered_at": { "type": "string", "maxLength": 64 },
+        "first_24h_ends_at": { "type": "string", "maxLength": 64 },
+        "second_24h_ends_at": { "type": "string", "maxLength": 64 },
+        "claimed_at": { "type": "string", "maxLength": 64 },
+        "payout_verified_at": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -429,6 +437,56 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["mediaType", "mimeType", "fileName", "chunkCount", "createdAt"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Immutable support chat message supporting soft Archive and Hide flags without permanent deletion.",
+      "type": "object",
+      "properties": {
+        "doc_id": { "type": "string" },
+        "sender_type": { "type": "string", "enum": ["member", "ai", "agent", "system"] },
+        "sender_name": { "type": "string" },
+        "content": { "type": "string" },
+        "is_archived": { "type": "number" },
+        "is_hidden": { "type": "number" },
+        "archived_at": { "type": "string" },
+        "archived_by": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sender_type", "sender_name", "content", "createdAt"]
+    },
+    "ConfigSnapshot": {
+      "title": "ConfigSnapshot",
+      "description": "Immutable admin settings and product catalog version snapshot supporting rollback.",
+      "type": "object",
+      "properties": {
+        "version_id": { "type": "string" },
+        "config_version": { "type": "string" },
+        "created_by": { "type": "string" },
+        "summary_bn": { "type": "string" },
+        "settings_json": { "type": "string" },
+        "products_json": { "type": "string" },
+        "created_at": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version_id", "config_version", "created_by", "summary_bn", "settings_json", "products_json", "createdAt"]
+    },
+    "ErrorLog": {
+      "title": "ErrorLog",
+      "description": "Protected operational error log written on critical transaction or sync failure.",
+      "type": "object",
+      "properties": {
+        "log_id": { "type": "string" },
+        "uid": { "type": "string" },
+        "source": { "type": "string" },
+        "action": { "type": "string" },
+        "severity": { "type": "string", "enum": ["error", "warn", "critical"] },
+        "message": { "type": "string", "maxLength": 500 },
+        "details_json": { "type": "string" },
+        "created_at": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["log_id", "uid", "source", "action", "severity", "message", "createdAt"]
     }
   },
   "firestore": {
@@ -532,7 +590,8 @@
       "description": "Live support tickets for guests and members."
     },
     "/support_tickets/{ticketId}/messages/{msgId}": {
-      "description": "Support messages with text, photos, and videos."
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Support messages with text, photos, and videos (permanently retained; archive/hide only)."
     },
     "/support_media/{mediaId}": {
       "schema": { "$ref": "#/entities/SupportMedia" },
@@ -549,6 +608,14 @@
     },
     "/audit_logs/{logId}": {
       "description": "Audit trails for admin and agent actions."
+    },
+    "/error_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ErrorLog" },
+      "description": "Write-once operational and transaction error logs."
+    },
+    "/config_snapshots/{versionId}": {
+      "schema": { "$ref": "#/entities/ConfigSnapshot" },
+      "description": "Immutable admin settings & catalog version snapshots for rollback."
     },
     "/legacy_migrations/{migId}": {
       "description": "Admin migration staging records."

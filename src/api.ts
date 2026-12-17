@@ -276,6 +276,7 @@ export async function apiStreamFetch(
   options: RequestInit = {},
   tokenOverride?: string | null
 ): Promise<Response> {
+  const builtHeaders = buildApiHeaders(options, tokenOverride);
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     const offlineErr = new Error(
       'ইন্টারনেট সংযোগ বিচ্ছিন্ন রয়েছে। অনুগ্রহ করে সংযোগ চালু করে আবার চেষ্টা করুন।'
@@ -285,16 +286,15 @@ export async function apiStreamFetch(
   }
 
   if (shouldUseFirebaseDirectNow()) {
-    return handleClientStreamingResponse(path, options, tokenOverride);
+    return handleClientStreamingResponse(path, { ...options, headers: builtHeaders }, tokenOverride);
   }
 
-  const headers = buildApiHeaders(options, tokenOverride);
   try {
     return await fetchWithBaseResolution(
       path,
       {
         ...options,
-        headers,
+        headers: builtHeaders,
       },
       true,
       2
@@ -303,7 +303,7 @@ export async function apiStreamFetch(
     if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
       cachedFirebaseDirectMode = true;
       lastDirectFallbackAt = Date.now();
-      return handleClientStreamingResponse(path, options, tokenOverride);
+      return handleClientStreamingResponse(path, { ...options, headers: builtHeaders }, tokenOverride);
     }
     throw err;
   }
@@ -316,6 +316,9 @@ async function handleClientStreamingResponse(
 ): Promise<Response> {
   const fallbackEndpoint = path.replace('/stream', '');
   const result = await handleFirebaseApiRequest(fallbackEndpoint, options);
+  if (result && typeof result.guestSessionId === 'string') {
+    setGuestSupportId(result.guestSessionId);
+  }
 
   const enc = new TextEncoder();
   const stream = new ReadableStream({
@@ -334,13 +337,12 @@ async function handleClientStreamingResponse(
         const messages =
           Array.isArray(result.messages) && result.messages.length > 0
             ? result.messages
-            : [
-                ...(result.userMessage ? [result.userMessage] : []),
-                ...(result.replyMessage ? [result.replyMessage] : []),
-              ];
+            : undefined;
         const donePayload = JSON.stringify({
           ticket: result.ticket || { id: 1, status: 'ai_active' },
-          messages,
+          ...(messages ? { messages } : {}),
+          userMessage: result.userMessage,
+          replyMessage: result.replyMessage,
           guestSessionId: result.guestSessionId,
         });
         controller.enqueue(enc.encode(`event: done\ndata: ${donePayload}\n\n`));
@@ -363,6 +365,8 @@ export async function apiFetch<T = any>(
   options: RequestInit = {},
   tokenOverride?: string | null
 ): Promise<T> {
+  const headers = buildApiHeaders(options, tokenOverride);
+  const directOptions = { ...options, headers };
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     const offlineErr = new Error(
       'ইন্টারনেট সংযোগ বিচ্ছিন্ন রয়েছে। অনুগ্রহ করে সংযোগ চালু করে আবার চেষ্টা করুন।'
@@ -371,19 +375,23 @@ export async function apiFetch<T = any>(
     throw offlineErr;
   }
 
+  const runDirect = async () => {
+    const directRes = await handleFirebaseApiRequest(url, directOptions);
+    if (directRes && typeof directRes.guestSessionId === 'string') {
+      setGuestSupportId(directRes.guestSessionId);
+    }
+    return directRes as T;
+  };
+
   if (shouldUseFirebaseDirectNow()) {
-    return handleFirebaseApiRequest(url, options) as Promise<T>;
+    return runDirect();
   }
 
-  const headers = buildApiHeaders(options, tokenOverride);
   let res: Response;
   try {
     res = await fetchWithBaseResolution(
       url,
-      {
-        ...options,
-        headers,
-      },
+      directOptions,
       false,
       2
     );
@@ -392,7 +400,7 @@ export async function apiFetch<T = any>(
     if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
       cachedFirebaseDirectMode = true;
       lastDirectFallbackAt = Date.now();
-      return handleFirebaseApiRequest(url, options) as Promise<T>;
+      return runDirect();
     }
     throw err;
   }
@@ -410,7 +418,7 @@ export async function apiFetch<T = any>(
         permanentStaticDirectMode = true;
         cachedFirebaseDirectMode = true;
         lastDirectFallbackAt = Date.now();
-        return handleFirebaseApiRequest(url, options) as Promise<T>;
+        return runDirect();
       }
       data = {};
     }
