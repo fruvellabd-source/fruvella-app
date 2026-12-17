@@ -166,10 +166,12 @@ export function isTrustedOriginUrl(origin: string): boolean {
   try {
     const u = new URL(origin);
     const host = u.hostname.toLowerCase();
-    if (host === 'fruvella.xyz' || host === 'www.fruvella.xyz' || host.endsWith('.fruvella.xyz')) {
-      return u.protocol === 'https:';
-    }
     if (
+      host === 'fruvella.xyz' ||
+      host === 'www.fruvella.xyz' ||
+      host.endsWith('.fruvella.xyz') ||
+      host === 'onrender.com' ||
+      host.endsWith('.onrender.com') ||
       host.endsWith('.run.app') ||
       host.endsWith('.web.app') ||
       host.endsWith('.firebaseapp.com') ||
