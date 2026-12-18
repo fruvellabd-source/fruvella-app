@@ -64,11 +64,17 @@ import {
   FruvellaLogo,
   setBrandLogoUrl,
 } from './FruitVisual.tsx';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from '../firebase.ts';
+import { handleFirebaseApiRequest } from '../lib/firebaseBackend.ts';
 import {
   checkAdminLockInFirestore,
+  deleteMemberFromFirestoreByAdmin,
   deleteProductFromFirestore,
   fetchAdminPrimaryFromFirestore,
+  fetchAllMembersFromFirestoreByAdmin,
   fetchPaymentChannelsFromFirestore,
+  isFirebaseAdminSessionEmail,
   lockPrimaryAdminInFirestore,
   registerFirebaseAdmin,
   rollbackFirebaseAdminRegistration,
@@ -81,12 +87,15 @@ import {
   syncMemberToFirestoreByAdmin,
   syncPaymentChannelsToFirestore,
   syncProductToFirestore,
+  type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
 import {
   fetchAppSettingsFromFirestore,
+  fetchAppSettingsWithMetaFromFirestore,
   fetchProductsFromFirestore,
   fetchProductsWithMetaFromFirestore,
   getIsoTimeMs,
+  subscribeAppSettingsFromFirestore,
 } from '../lib/firebaseCatalogSync.ts';
 import { syncMaintenanceModeToFirestore } from '../lib/firebaseMaintenance.ts';
 import { normalizeBdPhoneClient } from '../lib/firebaseMemberSync.ts';
@@ -173,6 +182,10 @@ export function AdminPortal({
   const [suspendingMember, setSuspendingMember] = useState<UserProfile | null>(null);
   const [suspendReason, setSuspendReason] = useState('');
   const [memberDetails, setMemberDetails] = useState<any>(null);
+  const [deleteMemberPhoneInput, setDeleteMemberPhoneInput] = useState('');
+  const [confirmDeleteMemberStep, setConfirmDeleteMemberStep] = useState(false);
+  const [fbAdminConnected, setFbAdminConnected] = useState(false);
+  const [firestoreSyncError, setFirestoreSyncError] = useState('');
   const [creditForm, setCreditForm] = useState({
     walletType: 'wallet_balance' as 'wallet_balance' | 'topup_wallet_balance',
     amount: '',
@@ -323,18 +336,32 @@ export function AdminPortal({
     });
   }, []);
 
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      const ok = Boolean(fbUser && isFirebaseAdminSessionEmail(fbUser.email));
+      setFbAdminConnected(ok);
+      if (ok) {
+        setFirestoreSyncError('');
+      }
+    });
+    return () => unsubAuth();
+  }, []);
+
   const reconcileFirestoreOnce = useCallback(async (ov: any, token: string | null) => {
     if (firestoreReconciledRef.current || !ov) return;
     firestoreReconciledRef.current = true;
     try {
-      const [{ products: fsProducts, maxUpdatedAtMs: fsMaxMs }, fsSettings, fsChannels] = await Promise.all([
+      const [{ products: fsProducts, maxUpdatedAtMs: fsMaxMs }, fsSettingsMeta, fsChannels] = await Promise.all([
         fetchProductsWithMetaFromFirestore().catch(() => ({ products: [], maxUpdatedAtMs: 0 })),
-        fetchAppSettingsFromFirestore().catch(() => null),
+        fetchAppSettingsWithMetaFromFirestore().catch(() => null),
         fetchPaymentChannelsFromFirestore().catch(() => null),
       ]);
 
+      const fsSettings = fsSettingsMeta?.settings || null;
       const sqlProducts: Product[] = Array.isArray(ov.products) ? ov.products : [];
       const sqlConfigVer = String(ov.settings?.config_version || '1');
+      const sqlAppVerNum = Number(sqlConfigVer || 0);
+      const fsAppVerNum = Number(fsSettings?.config_version || 0);
       const hasProductAuditMutation = Array.isArray(ov.auditLogs)
         ? ov.auditLogs.some((l: any) =>
             String(l?.action || '').startsWith('PRODUCT_') || l?.action === 'SETTINGS_UPDATE'
@@ -352,11 +379,13 @@ export function AdminPortal({
         return;
       }
 
-      // If SQLite booted fresh with seed defaults (config_version === '1' & no mutations in audit logs)
-      // OR Firestore has strictly newer updatedAt timestamps, hydrate SQLite from Firestore!
+      // If SQLite booted fresh with seed defaults OR Firestore has strictly newer settings/products, hydrate SQLite from Firestore!
+      const hasNewerFirestoreSettings =
+        Boolean(fsSettings) && (fsAppVerNum > sqlAppVerNum || (sqlConfigVer === '1' && fsAppVerNum > 1));
       const shouldHydrateSqliteFromFirestore =
-        fsProducts.length > 0 &&
-        ((sqlConfigVer === '1' && !hasProductAuditMutation) || fsMaxMs > sqlMaxMs + 1000);
+        hasNewerFirestoreSettings ||
+        (fsProducts.length > 0 &&
+          ((sqlConfigVer === '1' && !hasProductAuditMutation) || fsMaxMs > sqlMaxMs + 1000));
 
       if (shouldHydrateSqliteFromFirestore) {
         const hydrated = await apiFetch<{ ok: boolean; products?: Product[] }>(
@@ -394,6 +423,29 @@ export function AdminPortal({
         apiFetch<any>('/api/admin/overview', {}, token || undefined),
         apiFetch<{ tickets: SupportTicket[] }>('/api/support-desk/tickets', {}, token || undefined),
       ]);
+
+      // In Express mode, also merge any Firestore-only members when Firebase Admin session is active
+      if (
+        !isFirebaseDirectMode() &&
+        auth.currentUser &&
+        isFirebaseAdminSessionEmail(auth.currentUser.email)
+      ) {
+        const fsMembers = await fetchAllMembersFromFirestoreByAdmin().catch(() => []);
+        if (fsMembers.length > 0) {
+          const existingList: UserProfile[] = Array.isArray(ov.members) ? ov.members : [];
+          const seenUids = new Set(existingList.map((m) => String(m.firebase_uid || '')).filter(Boolean));
+          const seenPhones = new Set(existingList.map((m) => String(m.phone || '')).filter(Boolean));
+          const extra = fsMembers.filter(
+            (fm) =>
+              (!fm.firebase_uid || !seenUids.has(fm.firebase_uid)) &&
+              (!fm.phone || !seenPhones.has(fm.phone))
+          );
+          if (extra.length > 0) {
+            ov.members = [...existingList, ...extra];
+          }
+        }
+      }
+
       setOverview(ov);
       if (!firestoreReconciledRef.current) {
         void reconcileFirestoreOnce(ov, token);
@@ -424,9 +476,25 @@ export function AdminPortal({
     const timer = setInterval(loadData, pollIntervalMs);
     const onFocus = () => loadData();
     window.addEventListener('focus', onFocus);
+
+    const unsubSettings = subscribeAppSettingsFromFirestore((fsSettings) => {
+      setOverview((prev: any) => {
+        if (!prev) return prev;
+        const prevVer = Number(prev.settings?.config_version || 0);
+        const nextVer = Number(fsSettings?.config_version || 0);
+        if (nextVer < prevVer) return prev;
+        const merged = { ...(prev.settings || {}), ...fsSettings };
+        if (tabRef.current !== 'settings_notices' && tabRef.current !== 'referrals') {
+          setSettingsForm(merged);
+        }
+        return { ...prev, settings: merged };
+      });
+    });
+
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', onFocus);
+      unsubSettings();
     };
   }, [authed, loadData]);
 
@@ -657,11 +725,32 @@ export function AdminPortal({
     const token = getAdminToken();
     setBusy(true);
     try {
-      const res = await apiFetch<any>(
-        url,
-        { method, body: body ? JSON.stringify(body) : undefined },
-        token || undefined
-      );
+      let res: any;
+      try {
+        res = await apiFetch<any>(
+          url,
+          { method, body: body ? JSON.stringify(body) : undefined },
+          token || undefined
+        );
+      } catch (primaryErr: any) {
+        if (
+          !isFirebaseDirectMode() &&
+          primaryErr?.status === 404 &&
+          url.startsWith('/api/admin/members/') &&
+          auth.currentUser &&
+          isFirebaseAdminSessionEmail(auth.currentUser.email)
+        ) {
+          res = await handleFirebaseApiRequest(url, {
+            method,
+            body: body ? JSON.stringify(body) : undefined,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      const syncErrors: string[] = [];
+
       if (
         (url === '/api/admin/settings' ||
           url === '/api/admin/payment-channels' ||
@@ -671,13 +760,13 @@ export function AdminPortal({
         res?.settings
       ) {
         setSettingsForm(res.settings);
-        await Promise.all([
-          syncAppSettingsToFirestore(res.settings).catch(() => {}),
+        const [appSyncRes, paySyncRes, , prodSyncRes] = await Promise.all([
+          syncAppSettingsToFirestore(res.settings),
           url === '/api/admin/payment-channels' ||
           url === '/api/admin/settings' ||
           url.startsWith('/api/admin/config-versions/')
-            ? syncPaymentChannelsToFirestore(res.settings).catch(() => {})
-            : Promise.resolve(),
+            ? syncPaymentChannelsToFirestore(res.settings)
+            : Promise.resolve<FirestoreSyncResult>({ ok: true }),
           url === '/api/admin/settings' || url.startsWith('/api/admin/config-versions/')
             ? syncMaintenanceModeToFirestore(
                 res.settings.maintenance_mode === 'true',
@@ -686,42 +775,63 @@ export function AdminPortal({
               ).catch(() => {})
             : Promise.resolve(),
           url.startsWith('/api/admin/config-versions/') && Array.isArray(res?.products) && res.products.length > 0
-            ? syncAllProductsToFirestore(res.products, true).catch(() => {})
-            : Promise.resolve(),
+            ? syncAllProductsToFirestore(res.products, true)
+            : Promise.resolve<FirestoreSyncResult>({ ok: true }),
         ]);
+        if (!appSyncRes.ok && appSyncRes.error) syncErrors.push(appSyncRes.error);
+        if (!paySyncRes.ok && paySyncRes.error) syncErrors.push(paySyncRes.error);
+        if (!prodSyncRes.ok && prodSyncRes.error) syncErrors.push(prodSyncRes.error);
       }
+
       if (url.startsWith('/api/admin/products')) {
         if (Array.isArray(res?.products) && res.products.length > 0) {
-          await syncAllProductsToFirestore(res.products, true).catch(() => {});
+          const pr = await syncAllProductsToFirestore(res.products, true);
+          if (!pr.ok && pr.error) syncErrors.push(pr.error);
         } else if (res?.product) {
-          await syncProductToFirestore(res.product).catch(() => {});
+          const pr = await syncProductToFirestore(res.product);
+          if (!pr.ok && pr.error) syncErrors.push(pr.error);
         }
         if (res?.deleted && res?.productSlug) {
           await deleteProductFromFirestore(res.productSlug).catch(() => {});
         }
       }
-      notify(successMsg);
+
+      if (syncErrors.length > 0) {
+        const msg = syncErrors[0];
+        setFirestoreSyncError(msg);
+        notify(`সতর্কতা: ${msg}`);
+      } else {
+        setFirestoreSyncError('');
+        notify(successMsg);
+      }
+
       const freshOv = await loadData();
       if (
         freshOv?.members &&
+        !url.endsWith('/delete') &&
         (url.startsWith('/api/admin/members/') ||
           url.startsWith('/api/admin/topups/') ||
           url.startsWith('/api/admin/withdrawals/'))
       ) {
-        const memMatch = url.match(/\/api\/admin\/members\/(\d+)/);
+        const memMatch = url.match(/\/api\/admin\/members\/([^/]+)/);
         const topupMatch = url.match(/\/api\/admin\/topups\/(\d+)/);
         const withdrawMatch = url.match(/\/api\/admin\/withdrawals\/(\d+)/);
-        let targetMemberId = memMatch ? Number(memMatch[1]) : 0;
-        if (!targetMemberId && topupMatch) {
+        let targetMemberKey = memMatch ? decodeURIComponent(memMatch[1]) : '';
+        if (!targetMemberKey && topupMatch) {
           const tRow = (freshOv.topups || []).find((x: any) => Number(x.id) === Number(topupMatch[1]));
-          if (tRow) targetMemberId = Number(tRow.user_id);
+          if (tRow) targetMemberKey = String(tRow.user_id);
         }
-        if (!targetMemberId && withdrawMatch) {
+        if (!targetMemberKey && withdrawMatch) {
           const wRow = (freshOv.withdrawals || []).find((x: any) => Number(x.id) === Number(withdrawMatch[1]));
-          if (wRow) targetMemberId = Number(wRow.user_id);
+          if (wRow) targetMemberKey = String(wRow.user_id);
         }
-        if (targetMemberId > 0) {
-          const targetMember = (freshOv.members || []).find((m: any) => Number(m.id) === targetMemberId);
+        if (targetMemberKey) {
+          const targetMember = (freshOv.members || []).find(
+            (m: any) =>
+              String(m.id) === targetMemberKey ||
+              String(m.firebase_uid || '') === targetMemberKey ||
+              String(m.phone || '') === targetMemberKey
+          );
           if (targetMember?.firebase_uid) {
             syncMemberToFirestoreByAdmin(targetMember).catch(() => {});
           }
@@ -737,15 +847,32 @@ export function AdminPortal({
     }
   }
 
-  async function openMemberDetails(userId: number) {
+  async function openMemberDetails(userIdOrUid: number | string) {
     const token = getAdminToken();
+    const encodedId = encodeURIComponent(String(userIdOrUid));
+    setDeleteMemberPhoneInput('');
+    setConfirmDeleteMemberStep(false);
     setBusy(true);
     try {
-      const res = await apiFetch<any>(
-        `/api/admin/members/${userId}/details`,
-        {},
-        token || undefined
-      );
+      let res: any;
+      try {
+        res = await apiFetch<any>(
+          `/api/admin/members/${encodedId}/details`,
+          {},
+          token || undefined
+        );
+      } catch (primaryErr: any) {
+        if (
+          !isFirebaseDirectMode() &&
+          primaryErr?.status === 404 &&
+          auth.currentUser &&
+          isFirebaseAdminSessionEmail(auth.currentUser.email)
+        ) {
+          res = await handleFirebaseApiRequest(`/api/admin/members/${encodedId}/details`);
+        } else {
+          throw primaryErr;
+        }
+      }
       setMemberDetails(res);
       setCreditForm({ walletType: 'wallet_balance', amount: '', note: '' });
     } catch (err: any) {
@@ -1263,11 +1390,38 @@ export function AdminPortal({
                 Standalone Admin
               </span>
             )}
-            <span className="text-xs text-emerald-700 font-semibold">
-              স্বয়ংক্রিয় সিঙ্ক সক্রিয় (Config v{overview?.settings?.config_version?.slice(-5) || '1'})
+            <span
+              className={`text-xs font-semibold ${
+                fbAdminConnected ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {fbAdminConnected
+                ? `Firebase সিঙ্ক সক্রিয় (Config v${overview?.settings?.config_version?.slice(-5) || '1'})`
+                : `স্থানীয় সিঙ্ক (Config v${overview?.settings?.config_version?.slice(-5) || '1'})`}
             </span>
           </div>
         </header>
+
+        {authed && (!fbAdminConnected || firestoreSyncError) && (
+          <div className="mx-6 mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {firestoreSyncError ||
+                'Firebase Firestore-এ স্থায়ী সিঙ্ক চালু রাখতে অ্যাডমিন পাসওয়ার্ড দিয়ে পুনরায় লগইন করুন।'}
+            </span>
+            {!fbAdminConnected && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminToken(null);
+                  setAuthed(false);
+                }}
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs"
+              >
+                পুনরায় লগইন
+              </button>
+            )}
+          </div>
+        )}
 
         {toast && (
           <div className="mx-6 mt-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm font-semibold text-emerald-900">
@@ -1550,7 +1704,7 @@ export function AdminPortal({
                         </tr>
                       ) : (
                         filteredMembers.map((m) => (
-                          <tr key={m.id}>
+                          <tr key={m.firebase_uid || `${m.phone}-${m.id}`}>
                             <td className="py-2.5 pr-3 font-mono-num font-bold text-emerald-800">
                               {m.member_code}
                             </td>
@@ -1591,7 +1745,7 @@ export function AdminPortal({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => openMemberDetails(m.id)}
+                                onClick={() => openMemberDetails(m.firebase_uid || m.id)}
                                 className="px-2.5 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold"
                               >
                                 বিস্তারিত ও টাকা দিন
@@ -1635,6 +1789,20 @@ export function AdminPortal({
                               >
                                 <LockOpen className="w-3 h-3" />
                                 আনলক
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  openMemberDetails(m.firebase_uid || m.id).then(() => {
+                                    setConfirmDeleteMemberStep(true);
+                                    setDeleteMemberPhoneInput('');
+                                  });
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-red-100 hover:bg-red-200 text-red-700 text-xs font-bold inline-flex items-center gap-1"
+                                title="স্থায়ীভাবে ডিলিট করুন"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                ডিলিট
                               </button>
                             </td>
                           </tr>
@@ -2003,9 +2171,10 @@ export function AdminPortal({
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
+                        const targetMemberKey = memberDetails.member.firebase_uid || memberDetails.member.id;
                         const clientRequestId = `adm_cr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
                         const res = await adminAction(
-                          `/api/admin/members/${memberDetails.member.id}/credit`,
+                          `/api/admin/members/${encodeURIComponent(String(targetMemberKey))}/credit`,
                           'POST',
                           {
                             walletType: creditForm.walletType,
@@ -2017,7 +2186,7 @@ export function AdminPortal({
                         );
                         if (res) {
                           setCreditForm((prev) => ({ ...prev, amount: '', note: '' }));
-                          await openMemberDetails(memberDetails.member.id);
+                          await openMemberDetails(targetMemberKey);
                         }
                       }}
                       className="p-4 rounded-2xl bg-emerald-950 text-white space-y-3"
@@ -2118,6 +2287,188 @@ export function AdminPortal({
                           </div>
                         ))}
                       </div>
+                    </div>
+
+                    {/* Permanent Member Deletion Section (Only for Admin, Click -> Inline Phone Confirmation) */}
+                    <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 text-red-700">
+                            <Trash2 className="w-4 h-4 shrink-0" />
+                            <h4 className="font-bold text-xs sm:text-sm">
+                              বিপজ্জনক এলাকা — অ্যাকাউন্ট স্থায়ীভাবে ডিলিট
+                            </h4>
+                          </div>
+                          <p className="text-[11px] text-red-700/90 leading-relaxed">
+                            ডিলিট করলে এই সদস্যের লগইন, ব্যালেন্স ও রেফারেল সম্পর্ক নিষ্পত্তি হবে (আর্থিক লেনদেনের অডিট রেকর্ড সংরক্ষিত থাকবে)। পরবর্তীতে এই নম্বর দিয়ে নতুন অ্যাকাউন্ট খোলা যাবে।
+                          </p>
+                        </div>
+                      </div>
+
+                      {!confirmDeleteMemberStep ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setDeleteMemberPhoneInput('');
+                            setConfirmDeleteMemberStep(true);
+                          }}
+                          className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors shadow-sm"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          সদস্যের অ্যাকাউন্ট স্থায়ীভাবে ডিলিট করুন
+                        </button>
+                      ) : (
+                        <div className="p-3.5 rounded-xl bg-white border border-red-300 space-y-2.5">
+                          <p className="text-xs font-bold text-red-800">
+                            ইনলাইন নিশ্চিতকরণ: ডিলিট সম্পন্ন করতে নিচে সদস্যের মোবাইল নম্বর ({memberDetails.member.phone}) লিখুন
+                          </p>
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                            <input
+                              type="tel"
+                              autoFocus
+                              placeholder={`মোবাইল নম্বর লিখুন: ${memberDetails.member.phone}`}
+                              value={deleteMemberPhoneInput}
+                              onChange={(e) => setDeleteMemberPhoneInput(e.target.value)}
+                              className="flex-1 px-3 py-2 rounded-xl text-xs border border-red-300 font-mono-num bg-white focus:outline-none focus:border-red-600"
+                            />
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={
+                                  busy ||
+                                  (deleteMemberPhoneInput.trim() !== memberDetails.member.phone &&
+                                    normalizeBdPhoneClient(deleteMemberPhoneInput) !== memberDetails.member.phone)
+                                }
+                                onClick={async () => {
+                                  const rawTyped = deleteMemberPhoneInput.trim();
+                                  const normalizedTyped = normalizeBdPhoneClient(rawTyped) || rawTyped;
+                                  if (normalizedTyped !== memberDetails.member.phone) return;
+
+                                  const deletedTargetId = memberDetails.member.id;
+                                  const deletedTargetUid = memberDetails.member.firebase_uid || null;
+                                  const deletedPhone = memberDetails.member.phone;
+                                  const targetKey = deletedTargetUid || deletedTargetId;
+                                  const deleteUrl = `/api/admin/members/${encodeURIComponent(
+                                    String(targetKey)
+                                  )}/delete`;
+
+                                  const removeDeletedFromLocalList = () => {
+                                    setOverview((prev: any) => {
+                                      if (!prev || !Array.isArray(prev.members)) return prev;
+                                      const nextMembers = prev.members.filter(
+                                        (m: UserProfile) =>
+                                          m.phone !== deletedPhone &&
+                                          String(m.id) !== String(deletedTargetId) &&
+                                          (!deletedTargetUid || m.firebase_uid !== deletedTargetUid)
+                                      );
+                                      return {
+                                        ...prev,
+                                        members: nextMembers,
+                                        stats: {
+                                          ...(prev.stats || {}),
+                                          totalMembers: nextMembers.length,
+                                          activeMembers: nextMembers.filter((m: UserProfile) => m.status === 'active').length,
+                                          suspendedMembers: nextMembers.filter((m: UserProfile) => m.status === 'suspended').length,
+                                        },
+                                      };
+                                    });
+                                  };
+
+                                  if (isFirebaseDirectMode()) {
+                                    const res = await adminAction(
+                                      deleteUrl,
+                                      'POST',
+                                      { confirmPhone: normalizedTyped },
+                                      'সদস্যের অ্যাকাউন্ট স্থায়ীভাবে ডিলিট করা হয়েছে।'
+                                    );
+                                    if (res) {
+                                      removeDeletedFromLocalList();
+                                      setDeleteMemberPhoneInput('');
+                                      setConfirmDeleteMemberStep(false);
+                                      setMemberDetails(null);
+                                      await loadData();
+                                    }
+                                    return;
+                                  }
+
+                                  if (!auth.currentUser || !isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+                                    const errMsg =
+                                      'সার্ভার ও Firebase Firestore উভয় জায়গায় স্থায়ীভাবে ডিলিট করতে অনুগ্রহ করে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।';
+                                    setFirestoreSyncError(errMsg);
+                                    notify(errMsg);
+                                    return;
+                                  }
+
+                                  setBusy(true);
+                                  try {
+                                    const fsDel = await deleteMemberFromFirestoreByAdmin({
+                                      firebaseUid: deletedTargetUid,
+                                      phone: deletedPhone,
+                                      referralCode: memberDetails.member.referral_code,
+                                    });
+                                    if (!fsDel.ok) {
+                                      const fsErr =
+                                        fsDel.error || 'Firebase Firestore থেকে সদস্য ডিলিট করা যায়নি।';
+                                      setFirestoreSyncError(fsErr);
+                                      notify(fsErr);
+                                      return;
+                                    }
+
+                                    let sqlOk = false;
+                                    try {
+                                      await apiFetch(
+                                        deleteUrl,
+                                        {
+                                          method: 'POST',
+                                          body: JSON.stringify({ confirmPhone: normalizedTyped }),
+                                        },
+                                        getAdminToken() || undefined
+                                      );
+                                      sqlOk = true;
+                                    } catch (srvErr: any) {
+                                      if (srvErr?.status === 404) {
+                                        // Firestore-only member already purged cleanly from Firestore
+                                        sqlOk = true;
+                                      } else {
+                                        throw srvErr;
+                                      }
+                                    }
+
+                                    if (sqlOk && fsDel.ok) {
+                                      setFirestoreSyncError('');
+                                      removeDeletedFromLocalList();
+                                      setDeleteMemberPhoneInput('');
+                                      setConfirmDeleteMemberStep(false);
+                                      setMemberDetails(null);
+                                      notify('সদস্যের অ্যাকাউন্ট সার্ভার ও Firebase থেকে স্থায়ীভাবে ডিলিট করা হয়েছে।');
+                                      await loadData();
+                                    }
+                                  } catch (err: any) {
+                                    notify(err.message || 'সদস্য ডিলিট করা যায়নি।');
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="px-3.5 py-2 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-xs font-bold"
+                              >
+                                স্থায়ীভাবে ডিলিট নিশ্চিত করুন
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setConfirmDeleteMemberStep(false);
+                                  setDeleteMemberPhoneInput('');
+                                }}
+                                className="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold"
+                              >
+                                বাতিল
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -4638,6 +4989,9 @@ export function AdminPortal({
                       'withdraw_time_label',
                       'min_withdraw',
                       'min_topup',
+                      'target_days',
+                      'target_recharge_amount',
+                      'target_bonus_amount',
                       'app_announcement',
                       'ai_enabled',
                       'password_reset_require_admin',
@@ -4647,8 +5001,9 @@ export function AdminPortal({
                     ];
                     const payload: Record<string, string> = {};
                     for (const k of scopedKeys) {
-                      if (settingsForm[k] !== undefined) {
-                        payload[k] = settingsForm[k];
+                      const val = settingsForm[k] ?? overview?.settings?.[k];
+                      if (val !== undefined) {
+                        payload[k] = val;
                       }
                     }
                     adminAction(
@@ -4658,9 +5013,73 @@ export function AdminPortal({
                       'সেটিংস ও বোনাস নিয়ম সংরক্ষিত হয়েছে — গ্রাহক অ্যাপে স্বয়ংক্রিয়ভাবে কার্যকর হবে!'
                     );
                   }}
-                  className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3"
+                  className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4"
                 >
                   <h2 className="font-bold text-base">বোনাস, পেমেন্ট, এআই ও নিরাপত্তা সেটিংস</h2>
+
+                  {/* Target Settings Section */}
+                  <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-3">
+                    <div>
+                      <h3 className="font-bold text-sm text-emerald-950">টার্গেট বোনাস সেটিংস</h3>
+                      <p className="text-[11px] text-emerald-800 mt-0.5">
+                        এখানকার পরিবর্তন Firebase Firestore-এ স্থায়ীভাবে সংরক্ষিত হয়ে সদস্যদের টার্গেট পেজে সাথে সাথে কার্যকর হবে।
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          টার্গেট সময়সীমা (দিন)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          required
+                          value={settingsForm.target_days ?? overview?.settings?.target_days ?? '10'}
+                          onChange={(e) => setSettingsForm({ ...settingsForm, target_days: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-sm font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          টার্গেট মোট রিচার্জ শর্ত (৳)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          required
+                          value={
+                            settingsForm.target_recharge_amount ??
+                            overview?.settings?.target_recharge_amount ??
+                            '70000'
+                          }
+                          onChange={(e) =>
+                            setSettingsForm({ ...settingsForm, target_recharge_amount: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-sm font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          টার্গেট পূরণ বোনাস (৳)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          required
+                          value={
+                            settingsForm.target_bonus_amount ??
+                            overview?.settings?.target_bonus_amount ??
+                            '8000'
+                          }
+                          onChange={(e) =>
+                            setSettingsForm({ ...settingsForm, target_bonus_amount: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-sm font-mono-num"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
                   {[
                     ['site_base_url', 'মূল ওয়েবসাইট লিংক (যেমন: https://fruvella.xyz)'],
                     ['support_agent_wait_seconds', 'এজেন্ট অপেক্ষা বার্তার সময় (সেকেন্ড — ডিফল্ট ৩০)'],
@@ -4677,7 +5096,7 @@ export function AdminPortal({
                     <div key={key}>
                       <label className="block text-xs font-semibold text-slate-600 mb-1">{label}</label>
                       <input
-                        value={settingsForm[key] || ''}
+                        value={settingsForm[key] ?? overview?.settings?.[key] ?? ''}
                         onChange={(e) => setSettingsForm({ ...settingsForm, [key]: e.target.value })}
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                       />

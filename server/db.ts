@@ -356,6 +356,16 @@ export function initDatabase() {
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
 
+    CREATE TABLE IF NOT EXISTS target_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      cycle_index INTEGER NOT NULL,
+      reward_amount REAL NOT NULL,
+      claimed_at TEXT NOT NULL,
+      UNIQUE(user_id, cycle_index),
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+
     CREATE TABLE IF NOT EXISTS admin_referral_codes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       code TEXT UNIQUE NOT NULL,
@@ -949,6 +959,9 @@ function seedInitialSettingsAndCatalog() {
     ['last_daily_backup_date', ''],
     ['last_backup_status', 'ok'],
     ['config_version', '1'],
+    ['target_days', '10'],
+    ['target_recharge_amount', '70000'],
+    ['target_bonus_amount', '8000'],
   ];
 
   const SEED_ISO = '2025-01-01T00:00:00.000Z';

@@ -1704,6 +1704,206 @@ app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: Aut
   res.json(respPayload);
 });
 
+// ============================================================================
+// Target Bonus Feature (১০ দিনে ৭০,০০০ টাকা রিচার্জে ৮,০০০ টাকা বোনাস)
+// ============================================================================
+app.get('/api/target/status', requireAuth, (req: AuthenticatedRequest, res) => {
+  const user = req.authUser!;
+  const targetDays = Number(getSetting('target_days', '10')) || 10;
+  const targetRecharge = Number(getSetting('target_recharge_amount', '70000')) || 70000;
+  const targetBonus = Number(getSetting('target_bonus_amount', '8000')) || 8000;
+
+  const createdAtMs = new Date(user.created_at || Date.now()).getTime();
+  const nowMs = Date.now();
+  const cycleMs = targetDays * 86400000;
+  const elapsedMs = Math.max(0, nowMs - createdAtMs);
+  const cycleIndex = Math.floor(elapsedMs / cycleMs);
+  const cycleStartMs = createdAtMs + cycleIndex * cycleMs;
+  const cycleEndMs = cycleStartMs + cycleMs;
+  const daysRemaining = Math.max(0, Math.ceil((cycleEndMs - nowMs) / 86400000));
+
+  const myId = user.id;
+  const myRefCode = user.referral_code || '';
+
+  const tierB = db.prepare(
+    `SELECT id, referral_code FROM users WHERE referred_by_id = ? OR (referred_by_code = ? AND referred_by_code != '')`
+  ).all(myId, myRefCode) as { id: number; referral_code: string }[];
+  const tierBIds = tierB.map((u) => u.id);
+  const tierBCodes = tierB.map((u) => u.referral_code).filter(Boolean);
+
+  let tierC: { id: number; referral_code: string }[] = [];
+  if (tierBIds.length > 0) {
+    const phId = tierBIds.map(() => '?').join(',');
+    const phCode = tierBCodes.length > 0 ? tierBCodes.map(() => '?').join(',') : "''";
+    tierC = db.prepare(
+      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
+    ).all(...tierBIds, ...tierBCodes) as { id: number; referral_code: string }[];
+  }
+  const tierCIds = tierC.map((u) => u.id);
+  const tierCCodes = tierC.map((u) => u.referral_code).filter(Boolean);
+
+  let tierD: { id: number; referral_code: string }[] = [];
+  if (tierCIds.length > 0) {
+    const phId = tierCIds.map(() => '?').join(',');
+    const phCode = tierCCodes.length > 0 ? tierCCodes.map(() => '?').join(',') : "''";
+    tierD = db.prepare(
+      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
+    ).all(...tierCIds, ...tierCCodes) as { id: number; referral_code: string }[];
+  }
+  const tierDIds = tierD.map((u) => u.id);
+
+  const allTeamIds = Array.from(new Set([myId, ...tierBIds, ...tierCIds, ...tierDIds]));
+  const teamPlaceholders = allTeamIds.map(() => '?').join(',');
+
+  const cycleStartIso = new Date(cycleStartMs).toISOString();
+  const cycleEndIso = new Date(cycleEndMs).toISOString();
+
+  const topupRow = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) as total FROM topup_requests
+     WHERE user_id IN (${teamPlaceholders}) AND status = 'approved' AND (
+       (reviewed_at IS NOT NULL AND reviewed_at >= ? AND reviewed_at < ?)
+       OR (reviewed_at IS NULL AND created_at >= ? AND created_at < ?)
+     )`
+  ).get(...allTeamIds, cycleStartIso, cycleEndIso, cycleStartIso, cycleEndIso) as { total: number };
+
+  const totalRecharge = Math.round(Number(topupRow?.total || 0));
+
+  const claimRow = db.prepare(
+    `SELECT id FROM target_claims WHERE user_id = ? AND cycle_index = ?`
+  ).get(myId, cycleIndex);
+
+  res.json({
+    ok: true,
+    targetDays,
+    targetRecharge,
+    targetBonus,
+    cycleIndex: cycleIndex + 1,
+    cycleStart: cycleStartIso,
+    cycleEnd: cycleEndIso,
+    daysRemaining,
+    totalRecharge,
+    completed: totalRecharge >= targetRecharge,
+    claimed: Boolean(claimRow),
+  });
+});
+
+app.post('/api/target/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const user = req.authUser!;
+  const targetDays = Number(getSetting('target_days', '10')) || 10;
+  const targetRecharge = Number(getSetting('target_recharge_amount', '70000')) || 70000;
+  const targetBonus = Number(getSetting('target_bonus_amount', '8000')) || 8000;
+
+  const createdAtMs = new Date(user.created_at || Date.now()).getTime();
+  const nowMs = Date.now();
+  const cycleMs = targetDays * 86400000;
+  const elapsedMs = Math.max(0, nowMs - createdAtMs);
+  const cycleIndex = Math.floor(elapsedMs / cycleMs);
+  const cycleStartMs = createdAtMs + cycleIndex * cycleMs;
+  const cycleEndMs = cycleStartMs + cycleMs;
+
+  const existingClaim = db.prepare(
+    `SELECT id FROM target_claims WHERE user_id = ? AND cycle_index = ?`
+  ).get(user.id, cycleIndex);
+  if (existingClaim) {
+    return res.status(400).json({ error: 'এই সাইকেলের টার্গেট বোনাস ইতিমধ্যে গ্রহণ করা হয়েছে।' });
+  }
+
+  const myId = user.id;
+  const myRefCode = user.referral_code || '';
+
+  const tierB = db.prepare(
+    `SELECT id, referral_code FROM users WHERE referred_by_id = ? OR (referred_by_code = ? AND referred_by_code != '')`
+  ).all(myId, myRefCode) as { id: number; referral_code: string }[];
+  const tierBIds = tierB.map((u) => u.id);
+  const tierBCodes = tierB.map((u) => u.referral_code).filter(Boolean);
+
+  let tierC: { id: number; referral_code: string }[] = [];
+  if (tierBIds.length > 0) {
+    const phId = tierBIds.map(() => '?').join(',');
+    const phCode = tierBCodes.length > 0 ? tierBCodes.map(() => '?').join(',') : "''";
+    tierC = db.prepare(
+      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
+    ).all(...tierBIds, ...tierBCodes) as { id: number; referral_code: string }[];
+  }
+  const tierCIds = tierC.map((u) => u.id);
+  const tierCCodes = tierC.map((u) => u.referral_code).filter(Boolean);
+
+  let tierD: { id: number; referral_code: string }[] = [];
+  if (tierCIds.length > 0) {
+    const phId = tierCIds.map(() => '?').join(',');
+    const phCode = tierCCodes.length > 0 ? tierCCodes.map(() => '?').join(',') : "''";
+    tierD = db.prepare(
+      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
+    ).all(...tierCIds, ...tierCCodes) as { id: number; referral_code: string }[];
+  }
+  const tierDIds = tierD.map((u) => u.id);
+
+  const allTeamIds = Array.from(new Set([myId, ...tierBIds, ...tierCIds, ...tierDIds]));
+  const teamPlaceholders = allTeamIds.map(() => '?').join(',');
+
+  const cycleStartIso = new Date(cycleStartMs).toISOString();
+  const cycleEndIso = new Date(cycleEndMs).toISOString();
+
+  const topupRow = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) as total FROM topup_requests
+     WHERE user_id IN (${teamPlaceholders}) AND status = 'approved' AND (
+       (reviewed_at IS NOT NULL AND reviewed_at >= ? AND reviewed_at < ?)
+       OR (reviewed_at IS NULL AND created_at >= ? AND created_at < ?)
+     )`
+  ).get(...allTeamIds, cycleStartIso, cycleEndIso, cycleStartIso, cycleEndIso) as { total: number };
+
+  const totalRecharge = Math.round(Number(topupRow?.total || 0));
+  if (totalRecharge < targetRecharge) {
+    return res.status(400).json({
+      error: `টার্গেট এখনও অপূর্ণ। লক্ষ্য: ৳${targetRecharge.toLocaleString()}, বর্তমান রিচার্জ: ৳${totalRecharge.toLocaleString()}।`,
+    });
+  }
+
+  const now = new Date().toISOString();
+  const txNumber = `TRG-${cycleIndex + 1}-${Date.now()}`;
+
+  const claimTrx = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO target_claims (user_id, cycle_index, reward_amount, claimed_at) VALUES (?, ?, ?, ?)`
+    ).run(user.id, cycleIndex, targetBonus, now);
+
+    const freshUser = db.prepare(`SELECT wallet_balance FROM users WHERE id = ?`).get(user.id) as {
+      wallet_balance: number;
+    };
+    const newBal = Math.round(((freshUser?.wallet_balance || 0) + targetBonus) * 100) / 100;
+
+    db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(newBal, user.id);
+
+    db.prepare(
+      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+       VALUES (?, ?, 'target_bonus', ?, ?, 'completed', ?, ?, ?)`
+    ).run(
+      txNumber,
+      user.id,
+      targetBonus,
+      newBal,
+      `target_cycle_${cycleIndex}`,
+      `টার্গেট বোনাস (${cycleIndex + 1}ম সাইকেল - ${targetDays} দিনে ৳${targetRecharge.toLocaleString()} রিচার্জ)`,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, message_bn, type, created_at) VALUES (?, ?, ?, 'bonus', ?)`
+    ).run(
+      user.id,
+      'অভিনন্দন! টার্গেট বোনাস সফল',
+      `আপনার ${cycleIndex + 1}ম সাইকেলের টার্গেট সফলভাবে সম্পন্ন হওয়ায় ৳${targetBonus.toLocaleString()} বোনাস আপনার ব্যালেন্সে যুক্ত হয়েছে।`,
+      now
+    );
+  });
+  claimTrx();
+
+  return res.json({
+    ok: true,
+    message: `অভিনন্দন! ৳${targetBonus.toLocaleString()} টার্গেট বোনাস সফলভাবে গ্রহণ করা হয়েছে।`,
+  });
+});
+
 const TIMED_BONUS_HOURS = [10, 17, 21] as const;
 
 function getDhakaParts(date = new Date()): { dateStr: string; hour: number; minute: number } {
@@ -4587,6 +4787,9 @@ app.post('/api/admin/login', async (req, res) => {
             'referral_referrer_min_product_price',
             'referral_bonus_basis',
             'support_agent_wait_seconds',
+            'target_days',
+            'target_recharge_amount',
+            'target_bonus_amount',
           ];
           for (const rk of rehydrateKeys) {
             if (firestoreAppSettings[rk] !== undefined && firestoreAppSettings[rk] !== null) {
@@ -5608,10 +5811,19 @@ app.patch('/api/admin/members/:id', requireAuth, requireAdmin, requireAdminPermi
 });
 
 app.get('/api/admin/members/:id/details', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
-  const userId = Number(req.params.id);
-  const member = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(userId) as any;
+  const rawParam = decodeURIComponent(String(req.params.id || '')).trim();
+  let member: any = null;
+  if (/^\d+$/.test(rawParam)) {
+    member = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(Number(rawParam));
+  }
+  if (!member) {
+    member = db
+      .prepare(`SELECT * FROM users WHERE (firebase_uid = ? OR phone = ?) AND role = 'member'`)
+      .get(rawParam, rawParam);
+  }
   if (!member) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
 
+  const userId = Number(member.id);
   const paymentAccounts = db.prepare(`SELECT * FROM payment_accounts WHERE user_id = ? ORDER BY id DESC`).all(userId);
   const orders = db.prepare(`SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 100`).all(userId);
   const topups = db.prepare(`SELECT * FROM topup_requests WHERE user_id = ? ORDER BY id DESC LIMIT 100`).all(userId);
@@ -5637,7 +5849,7 @@ app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdmi
   const replay = getIdempotentReplay(`admin_credit_${req.params.id}`, req.authUser!.id, idemKey);
   if (replay) return res.status(replay.statusCode).json(replay.payload);
 
-  const userId = Number(req.params.id);
+  const rawParam = decodeURIComponent(String(req.params.id || '')).trim();
   const { amount, walletType = 'wallet_balance', note } = req.body || {};
   const creditAmt = Number(amount);
   if (!Number.isFinite(creditAmt) || creditAmt === 0) {
@@ -5647,8 +5859,17 @@ app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdmi
     return res.status(400).json({ error: 'সঠিক ওয়ালেট নির্বাচন করুন।' });
   }
 
-  const user = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(userId) as any;
+  let user: any = null;
+  if (/^\d+$/.test(rawParam)) {
+    user = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(Number(rawParam));
+  }
+  if (!user) {
+    user = db
+      .prepare(`SELECT * FROM users WHERE (firebase_uid = ? OR phone = ?) AND role = 'member'`)
+      .get(rawParam, rawParam);
+  }
   if (!user) return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+  const userId = Number(user.id);
 
   const currentVal = Number(user[walletType] || 0);
   const nextVal = Math.max(0, Math.round((currentVal + creditAmt) * 100) / 100);
@@ -5739,6 +5960,139 @@ app.post('/api/admin/members/:id/unlock-login', requireAuth, requireAdmin, requi
   bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'UNLOCK_RECOVER_ACCOUNT', 'user', user.member_code, {});
   res.json({ ok: true });
+});
+
+// Admin Permanent Member Deletion with Phone Confirmation (Preserves Financial & Audit Records)
+app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const memberId = decodeURIComponent(String(req.params.id || '')).trim();
+  const { confirmPhone } = req.body || {};
+  let targetUser: any = null;
+  if (/^\d+$/.test(memberId)) {
+    targetUser = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(Number(memberId));
+  }
+  if (!targetUser) {
+    targetUser = db
+      .prepare(`SELECT * FROM users WHERE (firebase_uid = ? OR phone = ?) AND role = 'member'`)
+      .get(memberId, memberId);
+  }
+  if (!targetUser) {
+    return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+  }
+
+  const mPhone = String(targetUser.phone || '').trim();
+  const cleanConfirm = normalizeBdPhone(confirmPhone) || String(confirmPhone || '').trim();
+  if (!cleanConfirm || cleanConfirm !== mPhone) {
+    return res.status(400).json({ error: 'সদস্যের সঠিক মোবাইল নম্বর লিখে নিশ্চিত করতে হবে।' });
+  }
+
+  const now = new Date().toISOString();
+  const uid = Number(targetUser.id);
+  const oldRefCode = String(targetUser.referral_code || '').trim();
+  const deletedPhoneMarker = `DEL_${uid}_${Date.now()}_${mPhone}`;
+  const deletedRefMarker = `DEL_${uid}_${oldRefCode || Date.now()}`;
+  const deletedMemberCode = `DEL-${uid}-${targetUser.member_code}`;
+  const settledSnapshot = {
+    id: uid,
+    member_code: targetUser.member_code,
+    phone: mPhone,
+    referral_code: oldRefCode,
+    settled_wallet_balance: Number(targetUser.wallet_balance || 0),
+    settled_topup_wallet_balance: Number(targetUser.topup_wallet_balance || 0),
+    settled_pending_amount: Number(targetUser.pending_amount || 0),
+    settled_referral_bonus_total: Number(targetUser.referral_bonus_total || 0),
+    settled_product_bonus_total: Number(targetUser.product_bonus_total || 0),
+  };
+
+  const deleteTrx = db.transaction(() => {
+    // 1. Settle downline referral relationships pointing to this member
+    try {
+      db.prepare(
+        `UPDATE users SET referred_by_user_id = NULL, referred_by_code = NULL
+         WHERE referred_by_user_id = ? OR (referred_by_code IS NOT NULL AND UPPER(referred_by_code) = UPPER(?))`
+      ).run(uid, oldRefCode);
+    } catch {}
+    try {
+      db.prepare(`UPDATE legacy_migrations SET migrated_user_id = NULL WHERE migrated_user_id = ?`).run(uid);
+    } catch {}
+
+    // 2. Remove active login sessions, personal payout channels, OTPs, notifications & claim locks
+    try { db.prepare(`DELETE FROM user_sessions WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM payment_accounts WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM payment_change_requests WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM otps WHERE user_id = ? OR phone = ?`).run(uid, mPhone); } catch {}
+    try { db.prepare(`DELETE FROM password_reset_requests WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM weekly_salary_claims WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM target_claims WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM timed_bonus_claims WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM support_recharge_sessions WHERE user_id = ?`).run(uid); } catch {}
+
+    // 3. Record permanent deletion in account_status_history (audit intact)
+    try {
+      db.prepare(
+        `INSERT INTO account_status_history (user_id, previous_status, new_status, reason, changed_by_user_id, created_at)
+         VALUES (?, ?, 'deleted', ?, ?, ?)`
+      ).run(uid, targetUser.status || 'active', 'অ্যাডমিন কর্তৃক অ্যাকাউন্ট স্থায়ীভাবে ডিলিট', req.authUser!.id, now);
+    } catch {}
+
+    // 4. Preserve orders, daily_ledgers, transactions, topup_requests, withdraw_requests intact for audit
+    //    while permanently deactivating the member record and freeing phone/firebase_uid for fresh re-registration.
+    const randomPass = hashPassword(crypto.randomBytes(32).toString('hex'));
+    db.prepare(
+      `UPDATE users
+       SET firebase_uid = NULL,
+           member_code = ?,
+           name = ?,
+           phone = ?,
+           password_hash = ?,
+           temp_password_hash = NULL,
+           role = 'deleted',
+           status = 'deleted',
+           suspension_reason = 'অ্যাডমিন কর্তৃক স্থায়ীভাবে ডিলিট',
+           referral_code = ?,
+           referred_by_user_id = NULL,
+           referred_by_admin = 0,
+           referred_by_code = NULL,
+           referral_bonus_awarded = 0,
+           wallet_balance = 0,
+           topup_wallet_balance = 0,
+           pending_amount = 0,
+           received_amount = 0,
+           referral_bonus_total = 0,
+           product_bonus_total = 0,
+           login_bonus_awarded = 0
+       WHERE id = ?`
+    ).run(
+      deletedMemberCode,
+      `ডিলিটকৃত সদস্য (${targetUser.member_code})`,
+      deletedPhoneMarker,
+      randomPass,
+      deletedRefMarker,
+      uid
+    );
+  });
+  deleteTrx();
+
+  logAdminAudit(
+    req.authUser!.id,
+    req.authUser!.name,
+    'DELETE_MEMBER_ACCOUNT',
+    'user',
+    targetUser.member_code,
+    settledSnapshot
+  );
+
+  bumpConfigVersion();
+  return res.json({
+    ok: true,
+    deletedMember: {
+      id: targetUser.id,
+      firebase_uid: targetUser.firebase_uid || null,
+      phone: mPhone,
+      referral_code: oldRefCode || null,
+    },
+    message: `সদস্য ${mPhone} এর অ্যাকাউন্ট স্থায়ীভাবে ডিলিট করা হয়েছে।`,
+  });
 });
 
 // Legacy temporary-password reset requests disabled; Admin issues one-time OTPs directly instead.
@@ -6592,7 +6946,32 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'referral_referrer_min_product_price',
     'referral_bonus_basis',
     'support_agent_wait_seconds',
+    'target_days',
+    'target_recharge_amount',
+    'target_bonus_amount',
   ];
+
+  if (req.body.target_days !== undefined) {
+    const td = Math.round(Number(req.body.target_days));
+    if (!Number.isFinite(td) || td < 1 || td > 3650) {
+      return res.status(400).json({ error: 'টার্গেট সময়সীমা অবশ্যই ১ থেকে ৩৬৫০ দিনের মধ্যে হতে হবে।' });
+    }
+    req.body.target_days = String(td);
+  }
+  if (req.body.target_recharge_amount !== undefined) {
+    const tra = Number(req.body.target_recharge_amount);
+    if (!Number.isFinite(tra) || tra < 0 || tra > 100000000) {
+      return res.status(400).json({ error: 'টার্গেট মোট রিচার্জ শর্ত সঠিক সংখ্যা দিন (০ বা তার বেশি)।' });
+    }
+    req.body.target_recharge_amount = String(tra);
+  }
+  if (req.body.target_bonus_amount !== undefined) {
+    const tba = Number(req.body.target_bonus_amount);
+    if (!Number.isFinite(tba) || tba < 0 || tba > 10000000) {
+      return res.status(400).json({ error: 'টার্গেট পূরণ বোনাস সঠিক সংখ্যা দিন (০ বা তার বেশি)।' });
+    }
+    req.body.target_bonus_amount = String(tba);
+  }
 
   if (req.body.custom_logo_url !== undefined) {
     if (!isSafeLogoUrl(String(req.body.custom_logo_url))) {
@@ -7423,6 +7802,9 @@ async function startServer() {
           'referral_referrer_min_product_price',
           'referral_bonus_basis',
           'support_agent_wait_seconds',
+          'target_days',
+          'target_recharge_amount',
+          'target_bonus_amount',
         ];
         for (const rk of rehydrateKeys) {
           if (firestoreAppSettings[rk] !== undefined && firestoreAppSettings[rk] !== null) {

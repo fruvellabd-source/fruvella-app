@@ -4,6 +4,9 @@ import { apiFetch, getCustomerToken, setCustomerToken } from './api.ts';
 import { auth, authPersistenceReady } from './firebase.ts';
 import {
   fetchMemberFromFirestore,
+  fetchMemberPaymentAccountsFromFirestore,
+  fetchMemberTopupsFromFirestore,
+  fetchMemberTransactionsFromFirestore,
   fetchOrdersFromFirestore,
   signOutFirebaseMember,
   syncMemberSnapshotToFirestore,
@@ -99,10 +102,24 @@ export default function App() {
           try {
             const res = await apiFetch<{ user?: UserProfile; orders?: any[] }>('/api/me', {}, token);
             if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
-              setCustomerUser(res.user);
+              let effectiveUser = res.user;
               if (fbUser) {
-                syncMemberSnapshotToFirestore(fbUser.uid, res.user, res.orders).catch(() => {});
+                const fsProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
+                if (fsProfile) {
+                  // Never let a stale container reset drop verified Firestore balances
+                  effectiveUser = {
+                    ...res.user,
+                    status: fsProfile.status,
+                    wallet_balance: Math.max(Number(res.user.wallet_balance || 0), Number(fsProfile.wallet_balance || 0)),
+                    topup_wallet_balance: Math.max(
+                      Number(res.user.topup_wallet_balance || 0),
+                      Number(fsProfile.topup_wallet_balance || 0)
+                    ),
+                  };
+                }
+                syncMemberSnapshotToFirestore(fbUser.uid, effectiveUser, res.orders).catch(() => {});
               }
+              setCustomerUser(effectiveUser);
               return;
             }
           } catch (err: any) {
@@ -115,10 +132,20 @@ export default function App() {
 
         // If Firebase Auth holds a persisted member session, restore or rehydrate SQLite seamlessly
         if (fbUser) {
-          const [firebaseIdToken, firestoreProfile, firestoreOrders] = await Promise.all([
+          const [
+            firebaseIdToken,
+            firestoreProfile,
+            firestoreOrders,
+            firestorePaymentAccounts,
+            firestoreTopups,
+            firestoreTransactions,
+          ] = await Promise.all([
             fbUser.getIdToken(),
             fetchMemberFromFirestore(fbUser.uid).catch(() => null),
             fetchOrdersFromFirestore(fbUser.uid).catch(() => []),
+            fetchMemberPaymentAccountsFromFirestore(fbUser.uid).catch(() => []),
+            fetchMemberTopupsFromFirestore(fbUser.uid).catch(() => []),
+            fetchMemberTransactionsFromFirestore(fbUser.uid).catch(() => []),
           ]);
           const restored = await apiFetch<{ ok: boolean; token: string; user: UserProfile }>(
             '/api/auth/firebase-session',
@@ -128,6 +155,9 @@ export default function App() {
                 firebaseIdToken,
                 firestoreProfile,
                 firestoreOrders,
+                firestorePaymentAccounts,
+                firestoreTopups,
+                firestoreTransactions,
               }),
             },
             null

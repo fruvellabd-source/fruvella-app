@@ -270,6 +270,9 @@
         "withdraw_time_label": { "type": "string", "maxLength": 80 },
         "min_withdraw": { "type": "number" },
         "min_topup": { "type": "number" },
+        "target_days": { "type": "number" },
+        "target_recharge_amount": { "type": "number" },
+        "target_bonus_amount": { "type": "number" },
         "topup_enabled": { "type": "boolean" },
         "withdraw_enabled": { "type": "boolean" },
         "orders_enabled": { "type": "boolean" },
@@ -487,6 +490,17 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["log_id", "uid", "source", "action", "severity", "message", "createdAt"]
+    },
+    "TargetClaim": {
+      "title": "TargetClaim",
+      "description": "Write-once claim record for completed target bonus cycles.",
+      "type": "object",
+      "properties": {
+        "cycleIndex": { "type": "number" },
+        "reward": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["cycleIndex", "reward", "createdAt"]
     }
   },
   "firestore": {
@@ -501,6 +515,10 @@
     "/members/{uid}/orders/{orderNumber}": {
       "schema": { "$ref": "#/entities/MemberOrderSnapshot" },
       "description": "Permanent per-member order snapshots synced from FRUVELLA."
+    },
+    "/members/{uid}/target_claims/{cycleId}": {
+      "schema": { "$ref": "#/entities/TargetClaim" },
+      "description": "Write-once target bonus cycle claim locks per member."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminDoc" },

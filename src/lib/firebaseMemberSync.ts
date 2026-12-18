@@ -16,10 +16,17 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db } from '../firebase.ts';
-import type { OrderRecord, UserProfile } from '../types.ts';
+import type {
+  OrderRecord,
+  PaymentAccount,
+  TopupRequest,
+  TransactionRecord,
+  UserProfile,
+} from '../types.ts';
 
 export function normalizeBdPhoneClient(raw: string): string | null {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -300,16 +307,6 @@ export async function syncMemberSnapshotToFirestore(
     payload.member_code,
     payload.name,
     payload.status,
-    payload.suspension_reason || '',
-    payload.wallet_balance,
-    payload.topup_wallet_balance,
-    payload.pending_amount,
-    payload.received_amount,
-    payload.referral_bonus_total,
-    payload.product_bonus_total,
-    payload.login_bonus_awarded,
-    payload.is_migrated,
-    payload.migration_verified,
   ]);
 
   if (lastMemberFingerprintMap.get(uid) !== fingerprint) {
@@ -346,38 +343,20 @@ export async function syncMemberSnapshotToFirestore(
         console.warn(`Firestore member create mirror skipped (members/${uid}):`, err?.message || err);
       }
     } else {
+      // CRITICAL: Never overwrite financial balances (wallet_balance, topup_wallet_balance, etc.)
+      // from client polling! Financial updates must come ONLY from atomic transactions / admin actions.
       const existingData = existingSnap.data();
-      // Do not allow client write if Firestore doc is suspended and incoming tries active
-      if (existingData?.status === 'suspended' && payload.status === 'active') {
-        lastMemberFingerprintMap.set(uid, fingerprint);
-      } else {
-        const updateFields: Record<string, any> = {
+      if (
+        payload.name &&
+        String(existingData?.name || '') !== payload.name &&
+        existingData?.status !== 'suspended'
+      ) {
+        await updateDoc(memberRef, {
           name: payload.name,
-          status: payload.status,
-          wallet_balance: payload.wallet_balance,
-          topup_wallet_balance: payload.topup_wallet_balance,
-          pending_amount: payload.pending_amount,
-          received_amount: payload.received_amount,
-          referral_bonus_total: payload.referral_bonus_total,
-          product_bonus_total: payload.product_bonus_total,
-          login_bonus_awarded: payload.login_bonus_awarded,
-          is_migrated: payload.is_migrated,
-          migration_verified: payload.migration_verified,
           updatedAt: serverTimestamp(),
-        };
-        if (payload.suspension_reason !== undefined) {
-          updateFields.suspension_reason = payload.suspension_reason;
-        }
-        if (payload.legacy_member_id !== undefined) {
-          updateFields.legacy_member_id = payload.legacy_member_id;
-        }
-        try {
-          await updateDoc(memberRef, updateFields);
-          lastMemberFingerprintMap.set(uid, fingerprint);
-        } catch (err: any) {
-          console.warn(`Firestore member update mirror skipped (members/${uid}):`, err?.message || err);
-        }
+        }).catch(() => {});
       }
+      lastMemberFingerprintMap.set(uid, fingerprint);
     }
   }
 
@@ -445,5 +424,212 @@ export async function syncMemberSnapshotToFirestore(
         console.warn(`Firestore order mirror skipped (members/${uid}/orders/${orderNum}):`, err?.message || err);
       }
     }
+  }
+}
+
+export async function syncMemberPaymentAccountToFirestore(
+  uid: string,
+  account: {
+    method: 'bkash' | 'nagad' | string;
+    account_number: string;
+    account_holder: string;
+    is_primary?: number | boolean;
+    updated_at?: string;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) {
+    return { ok: false, error: 'Firebase সদস্য সেশন সক্রিয় নয়।' };
+  }
+  const cleanNum = normalizeBdPhoneClient(account.account_number);
+  const method = account.method === 'nagad' ? 'nagad' : 'bkash';
+  const cleanHolder = String(account.account_holder || '').trim().slice(0, 120);
+  if (!cleanNum || !cleanHolder) {
+    return { ok: false, error: 'অ্যাকাউন্টধারীর নাম ও সঠিক ১১ সংখ্যার নম্বর দিন।' };
+  }
+
+  const docId = `pa_${uid}_${cleanNum}`;
+  const nowIso = String(account.updated_at || new Date().toISOString());
+
+  try {
+    const existingSnap = await getDocs(
+      query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(30))
+    );
+    const batch = writeBatch(db);
+    for (const d of existingSnap.docs) {
+      if (d.id === docId) continue;
+      const dData = d.data() as Record<string, any>;
+      if (dData.method === method) {
+        // Mirror SQLite behavior where saving a method replaces that method's saved number cleanly
+        batch.delete(d.ref);
+      } else if (dData.is_primary) {
+        batch.update(d.ref, {
+          is_primary: false,
+          updated_at: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    const targetRef = doc(db, 'payment_accounts', docId);
+    batch.set(targetRef, {
+      docId,
+      uid,
+      method,
+      account_number: cleanNum,
+      account_holder: cleanHolder,
+      approval_status: 'approved',
+      is_primary: account.is_primary === undefined ? true : Boolean(account.is_primary),
+      updated_at: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    // Read-back confirmation
+    const confirmSnap = await getDoc(targetRef);
+    if (!confirmSnap.exists() || String(confirmSnap.data()?.account_number || '') !== cleanNum) {
+      return { ok: false, error: 'পেমেন্ট নম্বর সংরক্ষণ যাচাই ব্যর্থ হয়েছে।' };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    console.warn('Firestore payment_account mirror failed:', err?.message || err);
+    return { ok: false, error: err?.message || 'Firebase-এ পেমেন্ট নম্বর সংরক্ষণ করা যায়নি।' };
+  }
+}
+
+export async function fetchMemberPaymentAccountsFromFirestore(uid: string): Promise<PaymentAccount[]> {
+  if (!uid || !auth.currentUser) return [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(30))
+    );
+    return snap.docs
+      .map((d, i) => {
+        const data = d.data() as Record<string, any>;
+        return {
+          id: i + 1,
+          user_id: 1,
+          method: (data.method === 'nagad' ? 'nagad' : 'bkash') as 'bkash' | 'nagad',
+          account_holder: String(data.account_holder || ''),
+          account_number: String(data.account_number || ''),
+          approval_status: String(data.approval_status || 'approved'),
+          is_primary: data.is_primary ? 1 : 0,
+          updated_at:
+            typeof data.updatedAt?.toDate === 'function'
+              ? data.updatedAt.toDate().toISOString()
+              : String(data.updated_at || new Date().toISOString()),
+        } as PaymentAccount;
+      })
+      .sort((a, b) => {
+        if (b.is_primary !== a.is_primary) return b.is_primary - a.is_primary;
+        return a.updated_at < b.updated_at ? 1 : -1;
+      });
+  } catch {
+    return [];
+  }
+}
+
+export async function syncMemberTopupToFirestore(
+  uid: string,
+  topup: TopupRequest
+): Promise<void> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const reqNum = String(topup?.request_number || '').trim();
+  if (!reqNum || !VALID_ID_RE.test(reqNum)) return;
+  try {
+    const ref = doc(db, 'topup_requests', reqNum);
+    const snap = await getDoc(ref);
+    if (snap.exists()) return;
+    const payChannel = topup.channel === 'nagad' || topup.method === 'nagad' ? 'nagad' : 'bkash';
+    const targetNum = String(topup.wallet_number || topup.target_number || '').trim();
+    const payload: Record<string, any> = {
+      request_number: reqNum,
+      uid,
+      amount: Math.max(200, Number(topup.amount || 0)),
+      method: payChannel,
+      channel: payChannel,
+      trx_id: String(topup.trx_id || '').trim().slice(0, 80),
+      status: 'pending',
+      created_at: String(topup.created_at || new Date().toISOString()).slice(0, 64),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (targetNum.length >= 11 && targetNum.length <= 20) {
+      payload.target_number = targetNum;
+      payload.wallet_number = targetNum;
+    }
+    if (topup.sender_number && String(topup.sender_number).trim()) {
+      payload.sender_number = String(topup.sender_number).trim().slice(0, 20);
+    }
+    await setDoc(ref, payload);
+  } catch (err: any) {
+    console.warn(`Firestore topup create mirror skipped (${reqNum}):`, err?.message || err);
+  }
+}
+
+export async function fetchMemberTopupsFromFirestore(uid: string): Promise<TopupRequest[]> {
+  if (!uid || !auth.currentUser) return [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(200))
+    );
+    return snap.docs
+      .map((d, i) => {
+        const td = d.data() as Record<string, any>;
+        const createdIso =
+          typeof td.createdAt?.toDate === 'function'
+            ? td.createdAt.toDate().toISOString()
+            : String(td.created_at || new Date().toISOString());
+        return {
+          id: i + 1,
+          request_number: String(td.request_number || d.id),
+          user_id: 1,
+          uid,
+          channel: td.channel === 'nagad' || td.method === 'nagad' ? 'nagad' : 'bkash',
+          method: td.channel === 'nagad' || td.method === 'nagad' ? 'nagad' : 'bkash',
+          wallet_number: String(td.wallet_number || td.target_number || ''),
+          trx_id: String(td.trx_id || ''),
+          amount: Number(td.amount || 0),
+          status: (td.status as TopupRequest['status']) || 'pending',
+          verified_by: td.verified_by ? String(td.verified_by) : undefined,
+          admin_note: td.admin_note ? String(td.admin_note) : null,
+          verified_at: td.verified_at ? String(td.verified_at) : null,
+          created_at: createdIso,
+        } as TopupRequest;
+      })
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchMemberTransactionsFromFirestore(uid: string): Promise<TransactionRecord[]> {
+  if (!uid || !auth.currentUser) return [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'transactions'), where('uid', '==', uid), limit(250))
+    );
+    return snap.docs
+      .map((d, i) => {
+        const td = d.data() as Record<string, any>;
+        const createdIso =
+          typeof td.createdAt?.toDate === 'function'
+            ? td.createdAt.toDate().toISOString()
+            : String(td.created_at || new Date().toISOString());
+        return {
+          id: i + 1,
+          tx_number: String(td.tx_number || d.id),
+          user_id: 1,
+          type: String(td.type || ''),
+          amount: Number(td.amount || 0),
+          balance_after: Number(td.balance_after || 0),
+          status: String(td.status || 'completed'),
+          reference_id: td.reference_id || null,
+          description_bn: String(td.description_bn || ''),
+          created_at: createdIso,
+        } as TransactionRecord;
+      })
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  } catch {
+    return [];
   }
 }

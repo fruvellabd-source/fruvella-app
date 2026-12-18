@@ -21,7 +21,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db } from '../firebase.ts';
+import { auth, authPersistenceReady, db } from '../firebase.ts';
 import type { MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
   generateClientCaptcha,
@@ -48,6 +48,7 @@ import {
   toMemberAuthEmail,
 } from './firebaseMemberSync.ts';
 import {
+  deleteMemberFromFirestoreByAdmin,
   deleteProductFromFirestore,
   fetchConfigSnapshotsFromFirestore,
   isFirebaseAdminSessionEmail,
@@ -345,7 +346,7 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   ai_enabled: 'true',
   ai_referral_code_share_enabled: 'true',
   agent_referral_code_share_enabled: 'true',
-  otp_require_admin_approval: 'true',
+  otp_require_admin_approval: 'false',
   password_reset_require_admin: 'true',
   support_agent_wait_seconds: '30',
   first_window_hours: '24',
@@ -357,6 +358,9 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   config_version: '1',
   maintenance_mode: 'false',
   maintenance_message: 'সিস্টেম আপডেট ও রক্ষণাবেক্ষণ কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর পুনরায় চেষ্টা করুন।',
+  target_days: '10',
+  target_recharge_amount: '70000',
+  target_bonus_amount: '8000',
   bkash_merchant: '01750060973',
   nagad_merchant: '01750060973',
   bkash_enabled: 'true',
@@ -365,7 +369,6 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   nagad_selection_mode: 'rotate',
   bkash_merchants_config: JSON.stringify([
     { id: 'bk1', number: '01750060973', label: 'মূল বিকাশ', enabled: true, isPrimary: true },
-    { id: 'bk2', number: '01788888888', label: 'দ্বিতীয় বিকাশ', enabled: true, isPrimary: false },
   ]),
   nagad_merchants_config: JSON.stringify([
     { id: 'ng1', number: '01750060973', label: 'মূল নগদ', enabled: true, isPrimary: true },
@@ -471,13 +474,20 @@ async function loadMergedAppSettings(): Promise<Record<string, string>> {
       settings.nagad_selection_mode = pd.nagad_selection_mode === 'primary' ? 'primary' : 'rotate';
       if (Array.isArray(pd.bkash_entries)) {
         settings.bkash_merchants_config = JSON.stringify(pd.bkash_entries);
+        settings.bkash_merchants_list = JSON.stringify(pd.bkash_entries.map((e: any) => e.number));
         const primaryBk = pd.bkash_entries.find((e: any) => e.enabled && e.isPrimary) || pd.bkash_entries.find((e: any) => e.enabled) || pd.bkash_entries[0];
         if (primaryBk?.number) settings.bkash_merchant = primaryBk.number;
       }
       if (Array.isArray(pd.nagad_entries)) {
         settings.nagad_merchants_config = JSON.stringify(pd.nagad_entries);
+        settings.nagad_merchants_list = JSON.stringify(pd.nagad_entries.map((e: any) => e.number));
         const primaryNg = pd.nagad_entries.find((e: any) => e.enabled && e.isPrimary) || pd.nagad_entries.find((e: any) => e.enabled) || pd.nagad_entries[0];
         if (primaryNg?.number) settings.nagad_merchant = primaryNg.number;
+      }
+      if (pd.config_version) {
+        const payVer = Number(pd.config_version || 0);
+        const appVer = Number(settings.config_version || 0);
+        if (payVer > appVer) settings.config_version = String(pd.config_version);
       }
     }
     if (maintSnap?.exists()) {
@@ -535,6 +545,10 @@ export async function handleFirebaseApiRequest(
   const method = (options.method || 'GET').toUpperCase();
   const cleanPath = path.split('?')[0].replace(/\/+$/, '');
   const body = parseRequestBody(options);
+
+  if (cleanPath.startsWith('/api/admin') || cleanPath.startsWith('/api/support-desk')) {
+    await authPersistenceReady;
+  }
 
   // 1. Health
   if (cleanPath === '/api/health') {
@@ -648,26 +662,30 @@ export async function handleFirebaseApiRequest(
     }
 
     const rawInvite = String(inviteCode || '').trim().toUpperCase().slice(0, 32);
+    if (!rawInvite) {
+      throw Object.assign(new Error('রেফার কোড দিতে হবে।'), { status: 400 });
+    }
     let resolvedRefCode = '';
     let isAdminRef = false;
     let referrerUid = '';
-    if (rawInvite) {
-      try {
-        const [admSnap, memRefSnap] = await Promise.all([
-          getDoc(doc(db, 'admin_referral_codes', rawInvite)),
-          getDoc(doc(db, 'member_referral_index', rawInvite)),
-        ]);
-        if (admSnap.exists() && admSnap.data().is_active) {
-          resolvedRefCode = rawInvite;
-          isAdminRef = true;
-        } else if (memRefSnap.exists()) {
-          resolvedRefCode = rawInvite;
-          isAdminRef = false;
-          referrerUid = String(memRefSnap.data().uid || '');
-        }
-      } catch {
-        // allow standalone registration if lookup fails
+    try {
+      const [admSnap, memRefSnap] = await Promise.all([
+        getDoc(doc(db, 'admin_referral_codes', rawInvite)),
+        getDoc(doc(db, 'member_referral_index', rawInvite)),
+      ]);
+      if (admSnap.exists() && admSnap.data().is_active) {
+        resolvedRefCode = rawInvite;
+        isAdminRef = true;
+      } else if (memRefSnap.exists()) {
+        resolvedRefCode = rawInvite;
+        isAdminRef = false;
+        referrerUid = String(memRefSnap.data().uid || '');
+      } else {
+        throw Object.assign(new Error('অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'), { status: 400 });
       }
+    } catch (err: any) {
+      if (err.status === 400) throw err;
+      throw Object.assign(new Error('অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'), { status: 400 });
     }
 
     const email = toMemberAuthEmail(cleanPhone);
@@ -676,13 +694,9 @@ export async function handleFirebaseApiRequest(
       userCred = await createUserWithEmailAndPassword(auth, email, password);
     } catch (err: any) {
       if (err.code === 'auth/email-already-in-use') {
-        try {
-          userCred = await signInWithEmailAndPassword(auth, email, password);
-        } catch (signInErr: any) {
-          throw Object.assign(new Error(`ধাপ ১ ব্যর্থ: auth signin - ${signInErr.message || signInErr}`), { status: 400 });
-        }
+        userCred = await signInWithEmailAndPassword(auth, email, password);
       } else {
-        throw Object.assign(new Error(`ধাপ ১ ব্যর্থ: auth create - ${err.message || err}`), { status: 400 });
+        throw Object.assign(new Error(err.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
       }
     }
 
@@ -719,67 +733,45 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
     };
 
-    // Step-by-step atomic or individual writes with distinct error prefixes
-    try {
-      await setDoc(doc(db, 'phone_index', cleanPhone), {
-        uid,
-        phone: cleanPhone,
-        member_code: memberCode,
-        status: 'active',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err: any) {
-      throw Object.assign(new Error(`ধাপ ২ ব্যর্থ: phone_index - ${err.message || err}`), { status: 400 });
-    }
-
-    try {
-      await setDoc(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
-    } catch (err: any) {
-      throw Object.assign(new Error(`ধাপ ৩ ব্যর্থ: members - ${err.message || err}`), { status: 400 });
-    }
-
-    try {
-      await setDoc(doc(db, 'member_referral_index', refCode), {
-        uid,
-        name: userProfile.name,
-        member_code: memberCode,
-        createdAt: serverTimestamp(),
-      });
-    } catch (err: any) {
-      throw Object.assign(new Error(`ধাপ ৪ ব্যর্থ: member_referral_index - ${err.message || err}`), { status: 400 });
-    }
-
+    // Atomic write conforming strictly to firestore.rules isValidMemberProfile (NO phone PII in public referral index!)
+    const regBatch = writeBatch(db);
+    regBatch.set(doc(db, 'phone_index', cleanPhone), {
+      uid,
+      phone: cleanPhone,
+      member_code: memberCode,
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    regBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
+    regBatch.set(doc(db, 'member_referral_index', refCode), {
+      uid,
+      name: userProfile.name,
+      member_code: memberCode,
+      createdAt: serverTimestamp(),
+    });
     if (loginBonusAmt > 0) {
-      try {
-        const lbnNum = `LBN-${Date.now()}`;
-        await setDoc(doc(db, 'transactions', lbnNum), {
-          tx_number: lbnNum,
-          uid,
-          type: 'login_bonus',
-          amount: loginBonusAmt,
-          balance_after: loginBonusAmt,
-          status: 'completed',
-          reference_id: memberCode,
-          description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
-          created_at: new Date().toISOString(),
-          createdAt: serverTimestamp(),
-        });
-      } catch (err: any) {
-        throw Object.assign(new Error(`ধাপ ৫ ব্যর্থ: transactions - ${err.message || err}`), { status: 400 });
-      }
+      const lbnNum = `LBN-${Date.now()}`;
+      regBatch.set(doc(db, 'transactions', lbnNum), {
+        tx_number: lbnNum,
+        uid,
+        type: 'login_bonus',
+        amount: loginBonusAmt,
+        balance_after: loginBonusAmt,
+        status: 'completed',
+        reference_id: memberCode,
+        description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
     }
+    await regBatch.commit();
 
     if (isAdminRef && resolvedRefCode) {
-      try {
-        await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
-          used_count: increment(1),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err: any) {
-        // non-fatal for registration success, but logged
-        console.warn(`ধাপ ৬ সতর্কবার্তা: admin_referral_codes - ${err.message || err}`);
-      }
+      await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
+        used_count: increment(1),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
 
     return { ok: true, user: userProfile, token };
@@ -1150,13 +1142,37 @@ export async function handleFirebaseApiRequest(
       }
     }
 
-    // Payment Accounts
+    // Payment Accounts (sorted primary first, newest updated first)
     let paymentAccounts: any[] = [];
     try {
       const paSnap = await getDocs(
-        query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid))
+        query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
       );
-      paymentAccounts = paSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+      paymentAccounts = paSnap.docs
+        .map((d, i) => {
+          const pd = d.data() as Record<string, any>;
+          const updatedIso =
+            typeof pd.updatedAt?.toDate === 'function'
+              ? pd.updatedAt.toDate().toISOString()
+              : typeof pd.createdAt?.toDate === 'function'
+                ? pd.createdAt.toDate().toISOString()
+                : String(pd.updated_at || pd.created_at || new Date().toISOString());
+          return {
+            id: i + 1,
+            docId: d.id,
+            user_id: user.id,
+            method: pd.method === 'nagad' ? 'nagad' : 'bkash',
+            account_holder: String(pd.account_holder || ''),
+            account_number: String(pd.account_number || ''),
+            approval_status: String(pd.approval_status || 'approved'),
+            is_primary: pd.is_primary ? 1 : 0,
+            updated_at: updatedIso,
+          };
+        })
+        .sort((a, b) => {
+          if (b.is_primary !== a.is_primary) return b.is_primary - a.is_primary;
+          return a.updated_at < b.updated_at ? 1 : -1;
+        });
     } catch {
       // ignore
     }
@@ -1165,9 +1181,11 @@ export async function handleFirebaseApiRequest(
     let paymentChangeRequests: any[] = [];
     try {
       const pcrSnap = await getDocs(
-        query(collection(db, 'payment_change_requests'), where('uid', '==', cur.uid), limit(20))
+        query(collection(db, 'payment_change_requests'), where('uid', '==', cur.uid), limit(30))
       );
-      paymentChangeRequests = pcrSnap.docs.map((d, i) => ({ id: i + 1, ...d.data() }));
+      paymentChangeRequests = pcrSnap.docs
+        .map((d, i) => ({ id: i + 1, ...d.data() }))
+        .sort((a: any, b: any) => (String(a.created_at || '') < String(b.created_at || '') ? 1 : -1));
     } catch {
       // ignore
     }
@@ -1178,7 +1196,7 @@ export async function handleFirebaseApiRequest(
     let yesterdayReceived = 0;
     try {
       const txSnap = await getDocs(
-        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(50))
+        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(250))
       );
       const nowDay = new Date().toISOString().slice(0, 10);
       const yestDay = new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
@@ -1215,9 +1233,29 @@ export async function handleFirebaseApiRequest(
     let topups: TopupRequest[] = [];
     try {
       const topSnap = await getDocs(
-        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(20))
+        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(150))
       );
-      topups = topSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() } as TopupRequest));
+      topups = topSnap.docs
+        .map((d, i) => {
+          const td = d.data() as Record<string, any>;
+          const createdIso =
+            typeof td.createdAt?.toDate === 'function'
+              ? td.createdAt.toDate().toISOString()
+              : String(td.created_at || new Date().toISOString());
+          return {
+            id: i + 1,
+            request_number: String(td.request_number || d.id),
+            user_id: user.id,
+            channel: td.channel === 'nagad' || td.method === 'nagad' ? 'nagad' : 'bkash',
+            wallet_number: String(td.wallet_number || td.target_number || ''),
+            trx_id: String(td.trx_id || ''),
+            amount: Number(td.amount || 0),
+            status: (td.status as TopupRequest['status']) || 'pending',
+            admin_note: td.admin_note ? String(td.admin_note) : null,
+            created_at: createdIso,
+          } as TopupRequest;
+        })
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
     } catch {
       // ignore
     }
@@ -1226,9 +1264,18 @@ export async function handleFirebaseApiRequest(
     let withdrawals: WithdrawRequest[] = [];
     try {
       const wSnap = await getDocs(
-        query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(20))
+        query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(150))
       );
-      withdrawals = wSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() } as WithdrawRequest));
+      withdrawals = wSnap.docs
+        .map((d, i) => {
+          const wd = d.data() as Record<string, any>;
+          const createdIso =
+            typeof wd.createdAt?.toDate === 'function'
+              ? wd.createdAt.toDate().toISOString()
+              : String(wd.created_at || new Date().toISOString());
+          return { id: i + 1, request_number: d.id, ...wd, created_at: createdIso } as WithdrawRequest;
+        })
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
     } catch {
       // ignore
     }
@@ -1314,23 +1361,36 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // 13. Topup Active Numbers
+  // 13. Topup Active Numbers (Strictly Admin configured numbers only)
   if (cleanPath === '/api/topups/active-numbers') {
-    let bkash = '01750060973';
-    let nagad = '01750060973';
+    let bkash = '';
+    let nagad = '';
+    let bkashEnabled = true;
+    let nagadEnabled = true;
     try {
       const snap = await getDoc(doc(db, 'public_config', 'payment_channels'));
       if (snap.exists()) {
         const d = snap.data();
-        const bk = d.bkash_entries?.find((e: any) => e.enabled && e.isPrimary) || d.bkash_entries?.[0];
-        const ng = d.nagad_entries?.find((e: any) => e.enabled && e.isPrimary) || d.nagad_entries?.[0];
-        if (bk) bkash = bk.number;
-        if (ng) nagad = ng.number;
+        bkashEnabled = d.bkash_enabled !== false;
+        nagadEnabled = d.nagad_enabled !== false;
+        const bkActive = (d.bkash_entries || []).filter((e: any) => e && e.enabled !== false);
+        const ngActive = (d.nagad_entries || []).filter((e: any) => e && e.enabled !== false);
+        const bk = bkActive.find((e: any) => e.isPrimary) || bkActive[0];
+        const ng = ngActive.find((e: any) => e.isPrimary) || ngActive[0];
+        if (bk) bkash = String(bk.number || '').trim();
+        if (ng) nagad = String(ng.number || '').trim();
       }
     } catch {
       // fallback
     }
-    return { bkash, nagad };
+    if (!bkash || !nagad) {
+      const s = await loadMergedAppSettings();
+      if (!bkash && s.bkash_merchant) bkash = s.bkash_merchant;
+      if (!nagad && s.nagad_merchant) nagad = s.nagad_merchant;
+      if (s.bkash_enabled !== undefined) bkashEnabled = s.bkash_enabled !== 'false';
+      if (s.nagad_enabled !== undefined) nagadEnabled = s.nagad_enabled !== 'false';
+    }
+    return { bkash, nagad, bkashEnabled, nagadEnabled, activeNumbers: { bkash, nagad } };
   }
 
   // 14. Topup Submit (Idempotent on clientRequestId)
@@ -1342,33 +1402,106 @@ export async function handleFirebaseApiRequest(
     if (!numAmt || numAmt < 200) {
       throw Object.assign(new Error('সর্বনিম্ন টপ-আপ পরিমাণ ৳২০০।'), { status: 400 });
     }
+    const cleanTrx = String(trxId || '').trim();
+    if (cleanTrx.length < 4 || cleanTrx.length > 80) {
+      throw Object.assign(new Error('সঠিক ট্রানজ্যাকশন আইডি (TrxID) লিখুন।'), { status: 400 });
+    }
+
+    const payChannel: 'bkash' | 'nagad' = (channel || payMethod) === 'nagad' ? 'nagad' : 'bkash';
+    let resolvedTargetNumber = String(submittedWalletNumber || targetNumber || '').trim();
+    if (!resolvedTargetNumber) {
+      try {
+        const chSnap = await getDoc(doc(db, 'public_config', 'payment_channels'));
+        if (chSnap.exists()) {
+          const chData = chSnap.data();
+          const enabledFlag = payChannel === 'bkash' ? chData.bkash_enabled !== false : chData.nagad_enabled !== false;
+          if (!enabledFlag) {
+            throw Object.assign(new Error(`এই ${payChannel.toUpperCase()} পেমেন্ট চ্যানেলটি বর্তমানে বন্ধ রয়েছে।`), { status: 400 });
+          }
+          const entries = (payChannel === 'bkash' ? chData.bkash_entries : chData.nagad_entries) || [];
+          const active = entries.filter((e: any) => e && e.enabled !== false && e.number);
+          const picked = active.find((e: any) => e.isPrimary) || active[0];
+          if (picked?.number) {
+            resolvedTargetNumber = String(picked.number).trim();
+          }
+        }
+      } catch (err: any) {
+        if (err?.status === 400) throw err;
+      }
+    }
+    if (!resolvedTargetNumber) {
+      const liveSettings = await loadMergedAppSettings();
+      const sNum = payChannel === 'bkash' ? liveSettings.bkash_merchant : liveSettings.nagad_merchant;
+      if (sNum) resolvedTargetNumber = String(sNum).trim();
+    }
+    if (!resolvedTargetNumber) {
+      throw Object.assign(new Error('বর্তমানে এই চ্যানেলের কোনো সক্রিয় পেমেন্ট নম্বর পাওয়া যায়নি।'), { status: 400 });
+    }
 
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
     const reqNum = cleanClientReqId ? `TOP_${cleanClientReqId}` : generateUniqueId('TOP');
     const topupRef = doc(db, 'topup_requests', reqNum);
 
     if (cleanClientReqId) {
-      const existingSnap = await getDoc(topupRef);
-      if (existingSnap.exists()) {
-        return { ok: true, topup: { id: 1, ...existingSnap.data() } };
+      try {
+        const existingSnap = await getDoc(topupRef);
+        if (existingSnap.exists()) {
+          const ex = existingSnap.data();
+          return {
+            ok: true,
+            topup: {
+              id: 1,
+              request_number: String(ex.request_number || existingSnap.id),
+              channel: ex.channel || ex.method || payChannel,
+              wallet_number: String(ex.wallet_number || ex.target_number || resolvedTargetNumber),
+              trx_id: String(ex.trx_id || cleanTrx),
+              amount: Number(ex.amount || numAmt),
+              status: ex.status || 'pending',
+              created_at: String(ex.created_at || new Date().toISOString()),
+            },
+          };
+        }
+      } catch (err: any) {
+        if (err?.code && err.code !== 'permission-denied') {
+          throw err;
+        }
       }
     }
 
+    const createdIso = new Date().toISOString();
+    const cleanSender = String(senderNumber || '').trim().slice(0, 20);
     const newTopup: Record<string, any> = {
       request_number: reqNum,
       uid: cur.uid,
       amount: numAmt,
-      method: channel || payMethod || 'bkash',
-      target_number: submittedWalletNumber || targetNumber || '01750060973',
-      sender_number: senderNumber || '',
-      trx_id: trxId || '',
+      method: payChannel,
+      channel: payChannel,
+      target_number: resolvedTargetNumber,
+      wallet_number: resolvedTargetNumber,
+      sender_number: cleanSender,
+      trx_id: cleanTrx,
       status: 'pending',
+      created_at: createdIso,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
 
     await setDoc(topupRef, newTopup);
-    return { ok: true, topup: { id: 1, ...newTopup } };
+    return {
+      ok: true,
+      topup: {
+        id: 1,
+        request_number: reqNum,
+        user_id: 1,
+        channel: payChannel,
+        wallet_number: resolvedTargetNumber,
+        trx_id: cleanTrx,
+        amount: numAmt,
+        status: 'pending',
+        admin_note: null,
+        created_at: createdIso,
+      },
+    };
   }
 
   // 15. Topup Trx Update
@@ -1483,23 +1616,94 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
     const { method: payMethod, accountNumber, accountHolder } = body;
+    const cleanMethod: 'bkash' | 'nagad' = payMethod === 'nagad' ? 'nagad' : 'bkash';
     const cleanNum = normalizeBdPhoneClient(accountNumber);
-    if (!cleanNum || !accountHolder) {
+    const cleanHolder = String(accountHolder || '').trim().slice(0, 120);
+    if (!cleanNum || !cleanHolder) {
       throw Object.assign(new Error('অ্যাকাউন্টধারীর নাম ও সঠিক ১১ সংখ্যার নম্বর দিন।'), { status: 400 });
     }
 
+    const liveSettings = await loadMergedAppSettings();
+    const nowIso = new Date().toISOString();
+
+    if (liveSettings.otp_require_admin_approval === 'true') {
+      const reqNum = generateUniqueId('PCR');
+      const reqRef = doc(db, 'payment_change_requests', reqNum);
+      await setDoc(reqRef, {
+        request_number: reqNum,
+        uid: cur.uid,
+        method: cleanMethod,
+        account_holder: cleanHolder,
+        account_number: cleanNum,
+        status: 'pending_admin',
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+      const verifyReq = await getDoc(reqRef);
+      if (!verifyReq.exists()) {
+        throw Object.assign(new Error('আবেদন সংরক্ষণ যাচাই ব্যর্থ হয়েছে।'), { status: 500 });
+      }
+      return {
+        ok: true,
+        pendingAdmin: true,
+        message: 'আপনার বিকাশ/নগদ অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন অনুমোদনের জন্য জমা হয়েছে।',
+      };
+    }
+
     const docId = `pa_${cur.uid}_${cleanNum}`;
-    await setDoc(doc(db, 'payment_accounts', docId), {
+    const existingSnap = await getDocs(
+      query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
+    );
+    const batch = writeBatch(db);
+    for (const d of existingSnap.docs) {
+      if (d.id === docId) continue;
+      const dData = d.data() as Record<string, any>;
+      if (dData.method === cleanMethod) {
+        batch.delete(d.ref);
+      } else if (dData.is_primary) {
+        batch.update(d.ref, {
+          is_primary: false,
+          updated_at: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    const targetRef = doc(db, 'payment_accounts', docId);
+    batch.set(targetRef, {
       docId,
       uid: cur.uid,
-      method: payMethod || 'bkash',
+      method: cleanMethod,
       account_number: cleanNum,
-      account_holder: String(accountHolder).trim(),
+      account_holder: cleanHolder,
+      approval_status: 'approved',
       is_primary: true,
+      created_at: nowIso,
+      updated_at: nowIso,
       createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
+    await batch.commit();
 
-    return { ok: true, message: 'পেমেন্ট অ্যাকাউন্ট সফলভাবে যুক্ত হয়েছে।' };
+    const confirmSnap = await getDoc(targetRef);
+    if (!confirmSnap.exists() || String(confirmSnap.data()?.account_number || '') !== cleanNum) {
+      throw Object.assign(new Error('পেমেন্ট অ্যাকাউন্ট সংরক্ষণ যাচাই করা যায়নি। আবার চেষ্টা করুন।'), { status: 500 });
+    }
+
+    return {
+      ok: true,
+      pendingAdmin: false,
+      paymentAccount: {
+        id: 1,
+        user_id: 1,
+        method: cleanMethod,
+        account_holder: cleanHolder,
+        account_number: cleanNum,
+        approval_status: 'approved',
+        is_primary: 1,
+        updated_at: nowIso,
+      },
+      message: 'বিকাশ/নগদ অ্যাকাউন্ট স্থায়ীভাবে সংরক্ষিত হয়েছে।',
+    };
   }
 
   // 18. Orders Create (Spend topup_wallet_balance first, then wallet_balance; idempotent on clientRequestId)
@@ -2743,12 +2947,6 @@ export async function handleFirebaseApiRequest(
       // fallback
     }
 
-    if (adminReferralCodes.length === 0) {
-      adminReferralCodes = [
-        { id: 1, code: 'ADM-620935', label: 'প্রধান অফিসিয়াল কোড', is_active: 1, allow_ai_share: 1, used_count: 0 },
-      ];
-    }
-
     const sessionPhone = cur.email?.replace(/^admin\./, '').replace(/@auth\.fruvella\.app$/, '') || '';
     let adminPrimary: any = { phone: sessionPhone, email: cur.email || '' };
     try {
@@ -2925,11 +3123,11 @@ export async function handleFirebaseApiRequest(
     if (!['approved', 'rejected'].includes(decision)) {
       throw Object.assign(new Error('সঠিক সিদ্ধান্ত দিন।'), { status: 400 });
     }
-    const reqNum = cleanPath.split('/')[4];
+    const reqNum = decodeURIComponent(cleanPath.split('/')[4] || '').trim();
     let targetDocRef = doc(db, 'withdraw_requests', reqNum);
     const directCheck = await getDoc(targetDocRef);
     if (!directCheck.exists()) {
-      const wQuery = await getDocs(query(collection(db, 'withdraw_requests'), where('status', '==', 'pending'), limit(50)));
+      const wQuery = await getDocs(query(collection(db, 'withdraw_requests'), where('status', '==', 'pending'), limit(200)));
       const matched = wQuery.docs.find((d) => d.data().request_number === reqNum || d.id === reqNum);
       if (!matched) {
         throw Object.assign(new Error('প্রত্যাহার অনুরোধ পাওয়া যায়নি অথবা ইতিমধ্যে প্রক্রিয়াকরণ করা হয়েছে।'), { status: 404 });
@@ -2947,9 +3145,19 @@ export async function handleFirebaseApiRequest(
         if (wData.status !== 'pending') {
           throw new Error('এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রসেস করা হয়েছে।');
         }
+        const realReqNum = String(wData.request_number || targetDocRef.id);
 
         const memRef = doc(db, 'members', wData.uid);
         const mSnap = decision === 'rejected' ? await tx.get(memRef) : null;
+        if (decision === 'rejected' && (!mSnap || !mSnap.exists())) {
+          throw new Error('সদস্যের মূল অ্যাকাউন্ট না পাওয়ায় অর্থ ফেরত প্রক্রিয়া সম্পন্ন করা যায়নি।');
+        }
+        const rfdTxNum = `RFD_${realReqNum}`;
+        const rfdTxRef = doc(db, 'transactions', rfdTxNum);
+        const rfdTxSnap = decision === 'rejected' ? await tx.get(rfdTxRef) : null;
+        if (decision === 'rejected' && rfdTxSnap?.exists()) {
+          throw new Error('এই প্রত্যাহার ফেরতের লেনদেন ইতিমধ্যে সম্পন্ন হয়েছে।');
+        }
 
         tx.update(targetDocRef, {
           status: decision,
@@ -2965,22 +3173,21 @@ export async function handleFirebaseApiRequest(
             wallet_balance: nextBal,
             updatedAt: serverTimestamp(),
           });
-          const rfdTxNum = `RFD_${reqNum}`;
-          tx.set(doc(db, 'transactions', rfdTxNum), {
+          tx.set(rfdTxRef, {
             tx_number: rfdTxNum,
             uid: wData.uid,
             type: 'withdraw_refund',
             amount: Number(wData.amount),
             balance_after: nextBal,
             status: 'completed',
-            reference_id: reqNum,
-            description_bn: `প্রত্যাহার ফেরত (${reqNum})`,
+            reference_id: realReqNum,
+            description_bn: `প্রত্যাহার ফেরত (${realReqNum})`,
             created_at: new Date().toISOString(),
             createdAt: serverTimestamp(),
           });
         }
 
-        const notifId = `notif_w_${reqNum}`;
+        const notifId = `notif_w_${realReqNum}`;
         tx.set(doc(db, 'notifications', notifId), {
           notif_id: notifId,
           uid: wData.uid,
@@ -3008,7 +3215,7 @@ export async function handleFirebaseApiRequest(
     return { ok: true, message: `প্রত্যাহার সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।` };
   }
 
-  // Admin Topup Verify (Transactional tx.get lock: single-winner, credits once on approve)
+  // Admin Topup Verify (Transactional tx.get lock: single-winner, credits once on approve + read-back verified)
   if (cleanPath.startsWith('/api/admin/topups/') && cleanPath.endsWith('/verify') && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
@@ -3018,17 +3225,21 @@ export async function handleFirebaseApiRequest(
     if (!['approved', 'rejected'].includes(decision)) {
       throw Object.assign(new Error('সঠিক সিদ্ধান্ত দিন।'), { status: 400 });
     }
-    const reqNum = cleanPath.split('/')[4];
+    const reqNum = decodeURIComponent(cleanPath.split('/')[4] || '').trim();
     let targetDocRef = doc(db, 'topup_requests', reqNum);
     const directCheck = await getDoc(targetDocRef);
     if (!directCheck.exists()) {
-      const topQuery = await getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'pending'), limit(50)));
+      const topQuery = await getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'pending'), limit(200)));
       const matched = topQuery.docs.find((d) => d.data().request_number === reqNum || d.id === reqNum);
       if (!matched) {
         throw Object.assign(new Error('টপ-আপ অনুরোধ পাওয়া যায়নি অথবা ইতিমধ্যে নিষ্পন্ন হয়েছে।'), { status: 404 });
       }
       targetDocRef = matched.ref;
     }
+
+    let verifiedTopupOut: Record<string, any> | null = null;
+    let verifiedMemberOut: Record<string, any> | null = null;
+    let verifiedTxOut: Record<string, any> | null = null;
 
     try {
       await runTransaction(db, async (tx) => {
@@ -3040,42 +3251,55 @@ export async function handleFirebaseApiRequest(
         if (topData.status !== 'pending') {
           throw new Error('টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।');
         }
-
+        const realReqNum = String(topData.request_number || targetDocRef.id);
         const memRef = doc(db, 'members', topData.uid);
-        const mSnap = decision === 'approved' ? await tx.get(memRef) : null;
+        const mSnap = await tx.get(memRef);
+        if (decision === 'approved' && !mSnap.exists()) {
+          throw new Error('সদস্যের মূল অ্যাকাউন্ট খুঁজে পাওয়া যায়নি—ব্যালেন্স যোগ বাতিল করা হয়েছে।');
+        }
+        const topTxNum = `TOP_${realReqNum}`;
+        const topTxRef = doc(db, 'transactions', topTxNum);
+        const existingTxSnap = decision === 'approved' ? await tx.get(topTxRef) : null;
+        if (decision === 'approved' && existingTxSnap?.exists()) {
+          throw new Error('এই রিচার্জের টাকা ইতিমধ্যে লেনদেনে যুক্ত হয়েছে। দ্বিতীয়বার যোগ করা যাবে না।');
+        }
+
         const note = decision === 'approved' ? 'Success' : (adminNote || '');
+        const nowIso = new Date().toISOString();
 
         tx.update(targetDocRef, {
           status: decision,
           verified_by: 'ADMIN',
           admin_note: note,
           processed_at: serverTimestamp(),
-          verified_at: new Date().toISOString(),
+          verified_at: nowIso,
         });
 
-        if (decision === 'approved' && mSnap && mSnap.exists()) {
+        let newTopupBal = Number(mSnap.data()?.topup_wallet_balance || 0);
+        if (decision === 'approved' && mSnap.exists()) {
           const curTopupBal = Number(mSnap.data().topup_wallet_balance || 0);
-          const newTopupBal = Math.round((curTopupBal + Number(topData.amount)) * 100) / 100;
+          newTopupBal = Math.round((curTopupBal + Number(topData.amount)) * 100) / 100;
           tx.update(memRef, {
             topup_wallet_balance: newTopupBal,
             updatedAt: serverTimestamp(),
           });
-          const topTxNum = `TOP_${reqNum}`;
-          tx.set(doc(db, 'transactions', topTxNum), {
+          const txPayload = {
             tx_number: topTxNum,
             uid: topData.uid,
             type: 'topup',
             amount: Number(topData.amount),
             balance_after: newTopupBal,
             status: 'approved',
-            reference_id: reqNum,
-            description_bn: `অ্যাডমিন অনুমোদিত টপ-আপ (TrxID: ${topData.trx_id || ''})`,
-            created_at: new Date().toISOString(),
+            reference_id: realReqNum,
+            description_bn: `অ্যাডমিন অনুমোদিত টপ-আপ (${String(topData.channel || topData.method || 'bkash').toUpperCase()} TrxID: ${topData.trx_id || ''})`,
+            created_at: nowIso,
             createdAt: serverTimestamp(),
-          });
+          };
+          tx.set(topTxRef, txPayload);
+          verifiedTxOut = { ...txPayload };
         }
 
-        const notifId = `notif_t_${reqNum}`;
+        const notifId = `notif_t_${realReqNum}`;
         tx.set(doc(db, 'notifications', notifId), {
           notif_id: notifId,
           uid: topData.uid,
@@ -3085,10 +3309,46 @@ export async function handleFirebaseApiRequest(
               ? `আপনার ৳${topData.amount} টপ-আপ সফলভাবে অনুমোদিত ও ব্যালেন্সে যুক্ত হয়েছে।`
               : `আপনার ৳${topData.amount} টপ-আপ অনুরোধটি বাতিল হয়েছে। কারণ: ${note || 'তথ্য অসামঞ্জস্যপূর্ণ'}`,
           category: 'payment',
-          created_at: new Date().toISOString(),
+          created_at: nowIso,
           createdAt: serverTimestamp(),
         });
+
+        verifiedTopupOut = {
+          request_number: realReqNum,
+          uid: topData.uid,
+          amount: Number(topData.amount),
+          channel: topData.channel || topData.method || 'bkash',
+          trx_id: topData.trx_id || '',
+          status: decision,
+          verified_by: 'ADMIN',
+          admin_note: note,
+          verified_at: nowIso,
+        };
+        if (mSnap.exists()) {
+          verifiedMemberOut = {
+            firebase_uid: topData.uid,
+            phone: mSnap.data()?.phone || '',
+            topup_wallet_balance: newTopupBal,
+            wallet_balance: Number(mSnap.data()?.wallet_balance || 0),
+          };
+        }
       });
+
+      // Read-back confirmation
+      const uidForCheck = (verifiedMemberOut as any)?.firebase_uid;
+      const [checkTopSnap, checkMemSnap] = await Promise.all([
+        getDoc(targetDocRef),
+        uidForCheck ? getDoc(doc(db, 'members', uidForCheck)) : Promise.resolve(null),
+      ]);
+      if (!checkTopSnap.exists() || checkTopSnap.data()?.status !== decision) {
+        throw new Error('টপ-আপ স্ট্যাটাস Firestore-এ সংরক্ষণ যাচাই ব্যর্থ হয়েছে।');
+      }
+      if (decision === 'approved' && checkMemSnap && checkMemSnap.exists() && verifiedMemberOut) {
+        verifiedMemberOut = {
+          ...(verifiedMemberOut as any),
+          topup_wallet_balance: Number(checkMemSnap.data()?.topup_wallet_balance || 0),
+        };
+      }
     } catch (err: any) {
       await logErrorToFirestore({
         source: 'firebaseBackend',
@@ -3100,7 +3360,13 @@ export async function handleFirebaseApiRequest(
       throw err;
     }
 
-    return { ok: true, message: `টপ-আপ সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।` };
+    return {
+      ok: true,
+      topup: verifiedTopupOut,
+      transaction: verifiedTxOut,
+      member: verifiedMemberOut,
+      message: `টপ-আপ সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।`,
+    };
   }
 
   // Admin Settings
@@ -3116,7 +3382,13 @@ export async function handleFirebaseApiRequest(
     }
     mergedSettings.config_version = String(Date.now());
     const products = await loadSortedProducts();
-    await syncAppSettingsToFirestore(mergedSettings);
+    const syncRes = await syncAppSettingsToFirestore(mergedSettings);
+    if (!syncRes.ok) {
+      throw Object.assign(
+        new Error(syncRes.error || 'Firebase Firestore-এ সেটিংস সংরক্ষণ ব্যর্থ হয়েছে।'),
+        { status: 403 }
+      );
+    }
     await saveConfigSnapshotToFirestore({
       settings: mergedSettings,
       products,
@@ -3161,27 +3433,193 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // Admin Payment Channels
+  // Admin Payment Channels (Full action Parity with Express: add/edit/toggle/primary/delete/bulk_save/set_mode/toggle_channel)
   if (cleanPath === '/api/admin/payment-channels' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
+
+    const { channel, action, id, number, label, enabled, isPrimary, mode, entries } = body || {};
     const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings()) };
-    for (const [k, v] of Object.entries(body || {})) {
-      if (v === undefined || v === null) continue;
-      mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
+
+    const normalizeMerchantNum = (raw: unknown): string | null => {
+      const cleaned = String(raw || '').trim();
+      if (!cleaned) return null;
+      const bd = normalizeBdPhoneClient(cleaned);
+      if (bd) return bd;
+      const digits = cleaned.replace(/[\s-]/g, '');
+      return /^\d{5,16}$/.test(digits) ? digits : null;
+    };
+
+    const parseChannelEntries = (ch: 'bkash' | 'nagad'): MerchantEntry[] => {
+      try {
+        const parsed = JSON.parse(mergedSettings[`${ch}_merchants_config`] || '[]');
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((e: any, idx: number) => ({
+              id: String(e?.id || `${ch}-${idx + 1}`),
+              number: String(e?.number || '').trim(),
+              label: e?.label ? String(e.label).trim() : '',
+              enabled: e?.enabled !== false,
+              isPrimary: Boolean(e?.isPrimary),
+            }))
+            .filter((e) => e.number.length > 0);
+        }
+      } catch {
+        // ignore
+      }
+      return [];
+    };
+
+    const writeChannelEntries = (ch: 'bkash' | 'nagad', list: MerchantEntry[]) => {
+      const active = list.filter((e) => e.enabled);
+      let normalized = list;
+      if (active.length > 0 && !active.some((e) => e.isPrimary)) {
+        const firstActiveId = active[0].id;
+        normalized = list.map((e) => ({ ...e, isPrimary: e.id === firstActiveId }));
+      }
+      mergedSettings[`${ch}_merchants_config`] = JSON.stringify(normalized);
+      mergedSettings[`${ch}_merchants_list`] = JSON.stringify(normalized.map((e) => e.number));
+      const primary = normalized.find((e) => e.enabled && e.isPrimary) || normalized.find((e) => e.enabled) || normalized[0];
+      mergedSettings[`${ch}_merchant`] = primary?.number || '';
+      return normalized;
+    };
+
+    let resultEntries: MerchantEntry[] = [];
+    let summaryLabel = 'পেমেন্ট চ্যানেল আপডেট';
+
+    if (action && ['bkash', 'nagad'].includes(channel)) {
+      const ch = channel as 'bkash' | 'nagad';
+      const current = parseChannelEntries(ch);
+
+      if (action === 'toggle_channel') {
+        mergedSettings[`${ch}_enabled`] = enabled ? 'true' : 'false';
+        resultEntries = current;
+        summaryLabel = `${ch.toUpperCase()} চ্যানেল ${enabled ? 'চালু' : 'বন্ধ'}`;
+      } else if (action === 'set_mode') {
+        const nextMode = mode === 'primary' ? 'primary' : 'rotate';
+        mergedSettings[`${ch}_selection_mode`] = nextMode;
+        resultEntries = current;
+        summaryLabel = `${ch.toUpperCase()} নম্বর নির্বাচন পদ্ধতি (${nextMode})`;
+      } else if (action === 'add_number') {
+        const cleanNum = normalizeMerchantNum(number);
+        if (!cleanNum) {
+          throw Object.assign(new Error('সঠিক ১১ সংখ্যার মোবাইল বা বৈধ মার্চেন্ট নম্বর দিন।'), { status: 400 });
+        }
+        if (current.some((e) => e.number === cleanNum)) {
+          throw Object.assign(new Error('এই নম্বরটি ইতিমধ্যে তালিকায় রয়েছে।'), { status: 409 });
+        }
+        const nextEntry: MerchantEntry = {
+          id: `${ch}-${Date.now().toString(36)}`,
+          number: cleanNum,
+          label: String(label || '').trim(),
+          enabled: enabled !== false,
+          isPrimary: Boolean(isPrimary) || current.length === 0,
+        };
+        const updated = nextEntry.isPrimary
+          ? [...current.map((e) => ({ ...e, isPrimary: false })), nextEntry]
+          : [...current, nextEntry];
+        resultEntries = writeChannelEntries(ch, updated);
+        summaryLabel = `${ch.toUpperCase()} নম্বর যোগ (${cleanNum})`;
+      } else if (action === 'edit_number') {
+        const idx = current.findIndex((e) => e.id === String(id || ''));
+        if (idx === -1) throw Object.assign(new Error('নম্বরটি খুঁজে পাওয়া যায়নি।'), { status: 404 });
+        const nextNum = number !== undefined ? normalizeMerchantNum(number) : current[idx].number;
+        if (!nextNum) {
+          throw Object.assign(new Error('সঠিক ১১ সংখ্যার মোবাইল বা বৈধ মার্চেন্ট নম্বর দিন।'), { status: 400 });
+        }
+        if (current.some((e, i) => i !== idx && e.number === nextNum)) {
+          throw Object.assign(new Error('এই নম্বরটি ইতিমধ্যে অন্য এন্ট্রিতে রয়েছে।'), { status: 409 });
+        }
+        const makePrimary = isPrimary !== undefined ? Boolean(isPrimary) : Boolean(current[idx].isPrimary);
+        const updated = current.map((e, i) => {
+          if (i === idx) {
+            return {
+              ...e,
+              number: nextNum,
+              label: label !== undefined ? String(label).trim() : e.label,
+              enabled: enabled !== undefined ? Boolean(enabled) : e.enabled,
+              isPrimary: makePrimary,
+            };
+          }
+          return makePrimary ? { ...e, isPrimary: false } : e;
+        });
+        resultEntries = writeChannelEntries(ch, updated);
+        summaryLabel = `${ch.toUpperCase()} নম্বর পরিবর্তন (${nextNum})`;
+      } else if (action === 'toggle_number') {
+        const idx = current.findIndex((e) => e.id === String(id || ''));
+        if (idx === -1) throw Object.assign(new Error('নম্বরটি খুঁজে পাওয়া যায়নি।'), { status: 404 });
+        const updated = current.map((e, i) => (i === idx ? { ...e, enabled: Boolean(enabled) } : e));
+        resultEntries = writeChannelEntries(ch, updated);
+        summaryLabel = `${ch.toUpperCase()} নম্বর টগল (${current[idx].number})`;
+      } else if (action === 'set_primary') {
+        const target = current.find((e) => e.id === String(id || ''));
+        if (!target) throw Object.assign(new Error('নম্বরটি খুঁজে পাওয়া যায়নি।'), { status: 404 });
+        const updated = current.map((e) => ({
+          ...e,
+          enabled: e.id === target.id ? true : e.enabled,
+          isPrimary: e.id === target.id,
+        }));
+        resultEntries = writeChannelEntries(ch, updated);
+        summaryLabel = `${ch.toUpperCase()} প্রাইমারি নির্ধারণ (${target.number})`;
+      } else if (action === 'delete_number') {
+        const target = current.find((e) => e.id === String(id || ''));
+        if (!target) throw Object.assign(new Error('নম্বরটি খুঁজে পাওয়া যায়নি।'), { status: 404 });
+        resultEntries = writeChannelEntries(ch, current.filter((e) => e.id !== target.id));
+        summaryLabel = `${ch.toUpperCase()} নম্বর অপসারণ (${target.number})`;
+      } else if (action === 'bulk_save' && Array.isArray(entries)) {
+        if (enabled !== undefined) mergedSettings[`${ch}_enabled`] = enabled ? 'true' : 'false';
+        if (mode !== undefined) mergedSettings[`${ch}_selection_mode`] = mode === 'primary' ? 'primary' : 'rotate';
+        const normalizedList: MerchantEntry[] = [];
+        for (const item of entries) {
+          const num = normalizeMerchantNum(item?.number);
+          if (!num) continue;
+          normalizedList.push({
+            id: String(item?.id || `${ch}-${normalizedList.length + 1}`),
+            number: num,
+            label: String(item?.label || '').trim(),
+            enabled: item?.enabled !== false,
+            isPrimary: Boolean(item?.isPrimary),
+          });
+        }
+        resultEntries = writeChannelEntries(ch, normalizedList);
+        summaryLabel = `${ch.toUpperCase()} বাল্ক পেমেন্ট নম্বর আপডেট`;
+      } else {
+        throw Object.assign(new Error('অবৈধ পেমেন্ট চ্যানেল অ্যাকশন।'), { status: 400 });
+      }
+    } else {
+      for (const [k, v] of Object.entries(body || {})) {
+        if (v === undefined || v === null) continue;
+        mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
+      }
     }
+
     mergedSettings.config_version = String(Date.now());
     const products = await loadSortedProducts();
-    await syncPaymentChannelsToFirestore(mergedSettings);
+    const [paySyncRes, appSyncRes] = await Promise.all([
+      syncPaymentChannelsToFirestore(mergedSettings),
+      syncAppSettingsToFirestore(mergedSettings),
+    ]);
+    if (!paySyncRes.ok) {
+      throw Object.assign(
+        new Error(paySyncRes.error || 'Firebase Firestore-এ পেমেন্ট চ্যানেল সংরক্ষণ ব্যর্থ হয়েছে।'),
+        { status: 403 }
+      );
+    }
+    if (!appSyncRes.ok) {
+      throw Object.assign(
+        new Error(appSyncRes.error || 'Firebase Firestore-এ সেটিংস ভার্সন সংরক্ষণ ব্যর্থ হয়েছে।'),
+        { status: 403 }
+      );
+    }
     await saveConfigSnapshotToFirestore({
       settings: mergedSettings,
       products,
-      summaryBn: 'পেমেন্ট চ্যানেল আপডেট',
+      summaryBn: summaryLabel,
       createdBy: cur.email || 'Admin',
     });
-    return { ok: true, settings: mergedSettings };
+    return { ok: true, entries: resultEntries, settings: mergedSettings };
   }
 
   // Admin Products (POST create, PATCH update, DELETE delete)
@@ -3299,6 +3737,280 @@ export async function handleFirebaseApiRequest(
       await syncAppSettingsToFirestore(settings);
       return { ok: true, deleted: true, productSlug: targetIdOrSlug };
     }
+  }
+
+  // Helper: Resolve Admin target member doc by Firebase UID, numeric legacy id, or phone
+  const resolveAdminMemberDoc = async (rawMemberId: string) => {
+    const directSnap = await getDoc(doc(db, 'members', rawMemberId));
+    if (directSnap.exists()) return directSnap;
+    const phoneSnap = await getDoc(doc(db, 'phone_index', rawMemberId)).catch(() => null);
+    if (phoneSnap?.exists()) {
+      const uid = String(phoneSnap.data().uid || '');
+      if (uid) {
+        const byPhoneSnap = await getDoc(doc(db, 'members', uid));
+        if (byPhoneSnap.exists()) return byPhoneSnap;
+      }
+    }
+    const allSnap = await getDocs(query(collection(db, 'members'), limit(200)));
+    const idxNum = Number(rawMemberId);
+    const matched =
+      allSnap.docs.find((d) => String(d.data().id || '') === rawMemberId || String(d.data().phone || '') === rawMemberId) ||
+      (Number.isInteger(idxNum) && idxNum >= 1 ? allSnap.docs[idxNum - 1] : undefined);
+    return matched || null;
+  };
+
+  // Admin Member Details
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/details') && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/details', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const uid = mSnap.id;
+    const member = firestoreMemberToUserProfile(uid, mSnap.data() as Record<string, any>, 1);
+
+    const [paySnap, ordSnap, topSnap, wdrSnap, txSnap] = await Promise.all([
+      getDocs(query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(20))).catch(() => null),
+      getDocs(query(collection(db, 'members', uid, 'orders'), limit(50))).catch(() => null),
+      getDocs(query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(50))).catch(() => null),
+      getDocs(query(collection(db, 'withdraw_requests'), where('uid', '==', uid), limit(50))).catch(() => null),
+      getDocs(query(collection(db, 'transactions'), where('uid', '==', uid), limit(50))).catch(() => null),
+    ]);
+
+    return {
+      member,
+      paymentAccounts: paySnap ? paySnap.docs.map((d, i) => ({ id: i + 1, ...d.data() })) : [],
+      orders: ordSnap ? ordSnap.docs.map((d, i) => ({ id: i + 1, order_number: d.id, ...d.data() })) : [],
+      topups: topSnap ? topSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() })) : [],
+      withdrawals: wdrSnap ? wdrSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() })) : [],
+      transactions: txSnap ? txSnap.docs.map((d, i) => ({ id: i + 1, tx_number: d.id, ...d.data() })) : [],
+      referrals: [],
+    };
+  }
+
+  // Admin Member Credit / Adjust Balance
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/credit') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/credit', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const { amount, walletType = 'wallet_balance', note } = body || {};
+    const creditAmt = Number(amount);
+    if (!Number.isFinite(creditAmt) || creditAmt === 0) {
+      throw Object.assign(new Error('সঠিক টাকার পরিমাণ লিখুন।'), { status: 400 });
+    }
+    if (!['wallet_balance', 'topup_wallet_balance'].includes(walletType)) {
+      throw Object.assign(new Error('সঠিক ওয়ালেট নির্বাচন করুন।'), { status: 400 });
+    }
+    const curVal = Number(mSnap.data()[walletType] || 0);
+    const nextVal = Math.max(0, Math.round((curVal + creditAmt) * 100) / 100);
+    await updateDoc(mSnap.ref, { [walletType]: nextVal, updatedAt: serverTimestamp() });
+    const txNum = `ADM_${Date.now()}`;
+    await setDoc(doc(db, 'transactions', txNum), {
+      tx_number: txNum,
+      uid: mSnap.id,
+      type: creditAmt > 0 ? 'admin_credit' : 'admin_debit',
+      amount: Math.abs(creditAmt),
+      balance_after: nextVal,
+      status: 'completed',
+      reference_id: txNum,
+      description_bn: String(note || `অ্যাডমিন সমন্বয় (${walletType})`).slice(0, 200),
+      created_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    });
+    return { ok: true, balance: nextVal };
+  }
+
+  // Admin Member Status Update
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/status') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/status', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const nextStatus = body?.status === 'suspended' ? 'suspended' : 'active';
+    const updates: Record<string, any> = { status: nextStatus, updatedAt: serverTimestamp() };
+    if (body?.reason) updates.suspension_reason = String(body.reason).slice(0, 300);
+    await updateDoc(mSnap.ref, updates);
+    return { ok: true };
+  }
+
+  // Admin Member Account Complete Delete (Requires member phone confirmation)
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/delete') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const memberId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/delete', '').trim());
+    const { confirmPhone } = body || {};
+    const mSnap = await resolveAdminMemberDoc(memberId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const mData = mSnap.data();
+    const mPhone = String(mData.phone || '').trim();
+    const mRefCode = String(mData.referral_code || '').trim();
+    const actualUid = mSnap.id;
+
+    const cleanConfirm = normalizeBdPhoneClient(confirmPhone) || String(confirmPhone || '').trim();
+    if (!cleanConfirm || cleanConfirm !== mPhone) {
+      throw Object.assign(new Error('সদস্যের সঠিক মোবাইল নম্বর লিখে নিশ্চিত করতে হবে।'), { status: 400 });
+    }
+
+    const delRes = await deleteMemberFromFirestoreByAdmin({
+      firebaseUid: actualUid,
+      phone: mPhone,
+      referralCode: mRefCode,
+    });
+    if (!delRes.ok) {
+      throw Object.assign(
+        new Error(delRes.error || 'Firebase Firestore থেকে সদস্য ডিলিট করা যায়নি।'),
+        { status: 403 }
+      );
+    }
+
+    return {
+      ok: true,
+      deletedMember: {
+        id: actualUid,
+        firebase_uid: actualUid,
+        phone: mPhone,
+        referral_code: mRefCode,
+      },
+      message: `সদস্য ${mPhone} এর অ্যাকাউন্ট সম্পূর্ণ মুছে ফেলা হয়েছে।`,
+    };
+  }
+
+  // Target Status (Configurable days cycle; scoped to own records under least-privilege rules)
+  if (cleanPath === '/api/target/status' && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    const liveSettings = await loadMergedAppSettings();
+    const targetDays = Math.max(1, Number(liveSettings.target_days || 10));
+    const targetRecharge = Math.max(0, Number(liveSettings.target_recharge_amount || 70000));
+    const targetBonus = Math.max(0, Number(liveSettings.target_bonus_amount || 8000));
+
+    const mSnap = await getDoc(doc(db, 'members', cur.uid));
+    if (!mSnap.exists()) throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    const mData = mSnap.data();
+    const createdAtMs = mData.createdAt?.toMillis
+      ? mData.createdAt.toMillis()
+      : mData.created_at
+      ? new Date(mData.created_at).getTime()
+      : Date.now();
+    const nowMs = Date.now();
+    const cycleMs = targetDays * 86400000;
+    const elapsedMs = Math.max(0, nowMs - createdAtMs);
+    const cycleIndex = Math.floor(elapsedMs / cycleMs);
+    const cycleStartMs = createdAtMs + cycleIndex * cycleMs;
+    const cycleEndMs = cycleStartMs + cycleMs;
+
+    let totalRecharge = 0;
+    try {
+      const topupsSnap = await getDocs(
+        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(100))
+      );
+      for (const td of topupsSnap.docs) {
+        const tData = td.data();
+        if (tData.status !== 'approved') continue;
+        const tTime = tData.verified_at
+          ? new Date(tData.verified_at).getTime()
+          : tData.createdAt?.toMillis
+          ? tData.createdAt.toMillis()
+          : 0;
+        if (tTime >= cycleStartMs && tTime < cycleEndMs) {
+          totalRecharge += Number(tData.amount || 0);
+        }
+      }
+    } catch {
+      // ignore if empty or transient
+    }
+
+    let claimed = false;
+    try {
+      const claimDoc = await getDoc(doc(db, 'members', cur.uid, 'target_claims', String(cycleIndex)));
+      claimed = claimDoc.exists();
+    } catch {
+      claimed = false;
+    }
+
+    return {
+      ok: true,
+      targetDays,
+      targetRecharge,
+      targetBonus,
+      cycleIndex: cycleIndex + 1,
+      cycleStart: new Date(cycleStartMs).toISOString(),
+      cycleEnd: new Date(cycleEndMs).toISOString(),
+      daysRemaining: Math.max(0, Math.ceil((cycleEndMs - nowMs) / 86400000)),
+      totalRecharge,
+      completed: totalRecharge >= targetRecharge,
+      claimed,
+    };
+  }
+
+  // Target Claim
+  if (cleanPath === '/api/target/claim' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    const { cycleIndex } = body || {};
+    if (cycleIndex === undefined) throw Object.assign(new Error('সাইকেল সূচক অনুপস্থিত।'), { status: 400 });
+
+    const liveSettings = await loadMergedAppSettings();
+    const targetBonus = Number(liveSettings.target_bonus_amount || 8000);
+    const targetRecharge = Number(liveSettings.target_recharge_amount || 70000);
+    const targetDays = Number(liveSettings.target_days || 10);
+
+    const mRef = doc(db, 'members', cur.uid);
+    const claimRef = doc(db, 'members', cur.uid, 'target_claims', String(cycleIndex - 1));
+
+    await runTransaction(db, async (tx) => {
+      const [mSnap, cSnap] = await Promise.all([tx.get(mRef), tx.get(claimRef)]);
+      if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
+      if (cSnap.exists()) throw new Error('এই সাইকেলের টার্গেট বোনাস ইতিমধ্যে গ্রহণ করা হয়েছে।');
+
+      const mData = mSnap.data();
+      const curBal = Number(mData.wallet_balance || 0);
+      const newBal = Math.round((curBal + targetBonus) * 100) / 100;
+      const txNum = `TRG-${Date.now()}`;
+
+      tx.set(claimRef, {
+        cycleIndex,
+        reward: targetBonus,
+        createdAt: serverTimestamp(),
+      });
+      tx.update(mRef, {
+        wallet_balance: newBal,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(doc(db, 'transactions', txNum), {
+        uid: cur.uid,
+        tx_number: txNum,
+        type: 'product_bonus',
+        amount: targetBonus,
+        balance_after: newBal,
+        status: 'completed',
+        reference_id: `CYCLE_${cycleIndex}`,
+        description_bn: `টার্গেট বোনাস (সাইকেল ${cycleIndex})`,
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    return { ok: true, message: `অভিনন্দন! টার্গেট বোনাস ৳${targetBonus} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
   }
 
   // Admin Logout

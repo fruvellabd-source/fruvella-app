@@ -11,20 +11,28 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase.ts';
-import type { ConfigSnapshot, MerchantEntry, Product } from '../types.ts';
+import type { ConfigSnapshot, MerchantEntry, Product, UserProfile } from '../types.ts';
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
+
+export interface FirestoreSyncResult {
+  ok: boolean;
+  error?: string;
+}
 
 export function toAdminAuthEmail(phone: string): string {
   const norm = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
@@ -263,12 +271,17 @@ export interface FirestorePaymentChannelsPayload {
   config_version: string;
 }
 
-let lastSyncedChannelsFingerprint = '';
-
-export async function syncPaymentChannelsToFirestore(settings: Record<string, string>): Promise<void> {
+export async function syncPaymentChannelsToFirestore(
+  settings: Record<string, string>
+): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const user = auth.currentUser;
-  if (!user || !isFirebaseAdminSessionEmail(user.email)) return;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—পেমেন্ট চ্যানেল Firestore-এ সেভ করতে পুনরায় লগইন করুন।',
+    };
+  }
 
   const bkashEntries = parseEntriesForFirestore(settings.bkash_merchants_config, 'bkash');
   const nagadEntries = parseEntriesForFirestore(settings.nagad_merchants_config, 'nagad');
@@ -279,26 +292,23 @@ export async function syncPaymentChannelsToFirestore(settings: Record<string, st
     nagad_selection_mode: settings.nagad_selection_mode === 'primary' ? 'primary' : 'rotate',
     bkash_entries: bkashEntries,
     nagad_entries: nagadEntries,
-    config_version: String(settings.config_version || '1').slice(0, 48),
+    config_version: String(settings.config_version || Date.now()).slice(0, 48),
     updatedByUid: user.uid,
     updatedAt: serverTimestamp(),
   };
 
-  const fingerprint = JSON.stringify([
-    payload.bkash_enabled,
-    payload.nagad_enabled,
-    payload.bkash_selection_mode,
-    payload.nagad_selection_mode,
-    bkashEntries,
-    nagadEntries,
-  ]);
-  if (lastSyncedChannelsFingerprint === fingerprint) return;
-
   try {
-    await setDoc(doc(db, 'public_config', 'payment_channels'), payload);
-    lastSyncedChannelsFingerprint = fingerprint;
+    const channelRef = doc(db, 'public_config', 'payment_channels');
+    await setDoc(channelRef, payload);
+    // Read-back confirmation
+    const snap = await getDoc(channelRef);
+    if (!snap.exists()) {
+      return { ok: false, error: 'Firestore-এ পেমেন্ট চ্যানেল যাচাই করা যায়নি।' };
+    }
+    return { ok: true };
   } catch (err: any) {
     console.warn('Firestore payment_channels sync skipped:', err?.message || err);
+    return { ok: false, error: err?.message || 'Firebase পেমেন্ট চ্যানেল সংরক্ষণ ব্যর্থ হয়েছে।' };
   }
 }
 
@@ -377,16 +387,25 @@ function sanitizeProductDocPayload(product: Product, uid: string): Record<string
   return docData;
 }
 
-export async function syncProductToFirestore(product: Product): Promise<void> {
+export async function syncProductToFirestore(product: Product): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const user = auth.currentUser;
-  if (!user || !isFirebaseAdminSessionEmail(user.email)) return;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—পণ্য Firestore-এ সেভ করতে পুনরায় লগইন করুন।',
+    };
+  }
   const payload = sanitizeProductDocPayload(product, user.uid);
-  if (!payload) return;
+  if (!payload) {
+    return { ok: false, error: 'পণ্যের তথ্য সঠিক নয়।' };
+  }
   try {
     await setDoc(doc(db, 'products', payload.slug), payload);
+    return { ok: true };
   } catch (err: any) {
     console.warn(`Firestore product sync skipped (${payload.slug}):`, err?.message || err);
+    return { ok: false, error: err?.message || 'Firebase পণ্য সংরক্ষণ ব্যর্থ হয়েছে।' };
   }
 }
 
@@ -408,11 +427,17 @@ let lastSyncedProductsFingerprint = '';
 export async function syncAllProductsToFirestore(
   products: Product[],
   force = false
-): Promise<void> {
+): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const user = auth.currentUser;
-  if (!user || !isFirebaseAdminSessionEmail(user.email) || !Array.isArray(products) || products.length === 0) {
-    return;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—পণ্য Firestore-এ সেভ করতে পুনরায় লগইন করুন।',
+    };
+  }
+  if (!Array.isArray(products) || products.length === 0) {
+    return { ok: true };
   }
 
   const activeSorted = [...products]
@@ -450,7 +475,7 @@ export async function syncAllProductsToFirestore(
       p.logo_badge || '',
     ])
   );
-  if (!force && lastSyncedProductsFingerprint === fp) return;
+  if (!force && lastSyncedProductsFingerprint === fp) return { ok: true };
 
   try {
     const batch = writeBatch(db);
@@ -465,17 +490,27 @@ export async function syncAllProductsToFirestore(
       await batch.commit();
       lastSyncedProductsFingerprint = fp;
     }
+    return { ok: true };
   } catch (err: any) {
     console.warn('Firestore products batch sync skipped:', err?.message || err);
+    return { ok: false, error: err?.message || 'Firebase পণ্য সংরক্ষণ ব্যর্থ হয়েছে।' };
   }
 }
 
-let lastSyncedAppSettingsFingerprint = '';
-
-export async function syncAppSettingsToFirestore(settings: Record<string, string>): Promise<void> {
+export async function syncAppSettingsToFirestore(
+  settings: Record<string, string>
+): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const user = auth.currentUser;
-  if (!user || !isFirebaseAdminSessionEmail(user.email) || !settings) return;
+  if (!user || !isFirebaseAdminSessionEmail(user.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—স্থায়ীভাবে Firestore-এ সেভ করতে অনুগ্রহ করে পুনরায় অ্যাডমিন লগইন করুন।',
+    };
+  }
+  if (!settings) {
+    return { ok: false, error: 'সেটিংস তথ্য পাওয়া যায়নি।' };
+  }
 
   const toNum = (val: string | undefined, fallback: number, min: number, max: number) => {
     const n = Number(val);
@@ -523,6 +558,9 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     withdraw_time_label: String(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা').slice(0, 80),
     min_withdraw: toNum(settings.min_withdraw, 200, 0, 1000000),
     min_topup: toNum(settings.min_topup, 200, 0, 1000000),
+    target_days: toNum(settings.target_days, 10, 1, 3650),
+    target_recharge_amount: toNum(settings.target_recharge_amount, 70000, 0, 100000000),
+    target_bonus_amount: toNum(settings.target_bonus_amount, 8000, 0, 10000000),
     topup_enabled: settings.topup_enabled !== 'false',
     withdraw_enabled: settings.withdraw_enabled !== 'false',
     orders_enabled: settings.orders_enabled !== 'false',
@@ -552,14 +590,17 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     payload.custom_logo_url = customLogo;
   }
 
-  const fp = JSON.stringify({ ...payload, updatedAt: undefined });
-  if (lastSyncedAppSettingsFingerprint === fp) return;
-
   try {
-    await setDoc(doc(db, 'public_config', 'app_settings'), payload);
-    lastSyncedAppSettingsFingerprint = fp;
+    const appSettingsRef = doc(db, 'public_config', 'app_settings');
+    await setDoc(appSettingsRef, payload);
+    const snap = await getDoc(appSettingsRef);
+    if (!snap.exists()) {
+      return { ok: false, error: 'Firebase Firestore-এ সেটিংস যাচাই ব্যর্থ হয়েছে।' };
+    }
+    return { ok: true };
   } catch (err: any) {
     console.warn('Firestore app_settings sync skipped:', err?.message || err);
+    return { ok: false, error: err?.message || 'Firebase Firestore-এ সেটিংস সেভ করা যায়নি।' };
   }
 }
 
@@ -574,15 +615,17 @@ export async function syncMemberToFirestoreByAdmin(member: {
   received_amount?: number;
   referral_bonus_total?: number;
   product_bonus_total?: number;
-}): Promise<void> {
+}): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const adminUser = auth.currentUser;
   const uid = String(member?.firebase_uid || '').trim();
-  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid) return;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid) {
+    return { ok: false, error: 'Firebase অ্যাডমিন সেশন বা সদস্য UID পাওয়া যায়নি।' };
+  }
   try {
     const ref = doc(db, 'members', uid);
     const snap = await getDoc(ref);
-    if (!snap.exists()) return;
+    if (!snap.exists()) return { ok: true };
     const updates: Record<string, any> = {
       status: member.status === 'suspended' ? 'suspended' : 'active',
       wallet_balance: Math.max(0, Number(member.wallet_balance || 0)),
@@ -600,8 +643,138 @@ export async function syncMemberToFirestoreByAdmin(member: {
       updates.suspension_reason = String(member.suspension_reason).trim().slice(0, 300);
     }
     await updateDoc(ref, updates);
+    return { ok: true };
   } catch (err: any) {
     console.warn(`Firestore admin member mirror skipped (members/${uid}):`, err?.message || err);
+    return { ok: false, error: err?.message || 'Firebase সদস্য তথ্য আপডেট ব্যর্থ হয়েছে।' };
+  }
+}
+
+export async function syncTopupVerificationToFirestoreByAdmin(params: {
+  member: {
+    firebase_uid?: string | null;
+    wallet_balance?: number;
+    topup_wallet_balance?: number;
+  };
+  topup: {
+    request_number: string;
+    amount: number;
+    trx_id?: string;
+    channel?: string;
+    status: 'approved' | 'rejected';
+    admin_note?: string | null;
+    verified_at?: string | null;
+  };
+  transaction?: {
+    tx_number: string;
+    amount: number;
+    balance_after: number;
+    reference_id?: string | null;
+    description_bn: string;
+    created_at?: string;
+  } | null;
+  notification?: {
+    title_bn: string;
+    body_bn: string;
+  } | null;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(params.member?.firebase_uid || '').trim();
+  const reqNum = String(params.topup?.request_number || '').trim();
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—টপ-আপ অনুমোদন Firestore-এ স্থায়ী করতে পুনরায় লগইন করুন।',
+    };
+  }
+  if (!uid || !reqNum) {
+    return { ok: true };
+  }
+
+  try {
+    const memRef = doc(db, 'members', uid);
+    const topRef = doc(db, 'topup_requests', reqNum);
+    const txNum = params.transaction?.tx_number ? String(params.transaction.tx_number).trim() : '';
+    const txRef = txNum ? doc(db, 'transactions', txNum) : null;
+    const notifId = `notif_t_${reqNum}`;
+    const notifRef = doc(db, 'notifications', notifId);
+
+    await runTransaction(db, async (tx) => {
+      const mSnap = await tx.get(memRef);
+      const topSnap = await tx.get(topRef);
+      const txSnap = txRef ? await tx.get(txRef) : null;
+
+      if (params.topup.status === 'approved' && mSnap.exists()) {
+        const authoritativeTopupBal = Math.max(0, Number(params.member.topup_wallet_balance || 0));
+        tx.update(memRef, {
+          topup_wallet_balance: authoritativeTopupBal,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (topSnap.exists() && topSnap.data()?.status === 'pending') {
+        tx.update(topRef, {
+          status: params.topup.status,
+          verified_by: 'ADMIN',
+          admin_note: params.topup.admin_note || (params.topup.status === 'approved' ? 'Success' : ''),
+          verified_at: params.topup.verified_at || new Date().toISOString(),
+          processed_at: serverTimestamp(),
+        });
+      }
+
+      if (
+        params.topup.status === 'approved' &&
+        params.transaction &&
+        txRef &&
+        txSnap &&
+        !txSnap.exists()
+      ) {
+        tx.set(txRef, {
+          tx_number: params.transaction.tx_number,
+          uid,
+          type: 'topup',
+          amount: Number(params.transaction.amount),
+          balance_after: Number(params.transaction.balance_after),
+          status: 'approved',
+          reference_id: params.transaction.reference_id || reqNum,
+          description_bn: params.transaction.description_bn,
+          created_at: params.transaction.created_at || new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (params.notification) {
+        tx.set(notifRef, {
+          notif_id: notifId,
+          uid,
+          title_bn: params.notification.title_bn,
+          body_bn: params.notification.body_bn,
+          category: 'payment',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+
+    // Read-back confirmation
+    if (params.topup.status === 'approved') {
+      const verifySnap = await getDoc(memRef);
+      if (
+        verifySnap.exists() &&
+        Number(verifySnap.data()?.topup_wallet_balance || 0) < Number(params.member.topup_wallet_balance || 0)
+      ) {
+        return { ok: false, error: 'Firestore-এ ব্যালেন্স আপডেট যাচাই ব্যর্থ হয়েছে।' };
+      }
+    }
+
+    return { ok: true };
+  } catch (err: any) {
+    console.warn(`Firestore admin topup sync failed (${reqNum}):`, err?.message || err);
+    return {
+      ok: false,
+      error: err?.message || 'Firebase Firestore-এ টপ-আপ অনুমোদন সংরক্ষণ করা যায়নি।',
+    };
   }
 }
 
@@ -711,6 +884,197 @@ export async function rollbackConfigSnapshotInFirestore(versionId: string): Prom
     createdBy: user.email || 'Admin',
   });
   return { settings: parsedSettings, products: parsedProducts };
+}
+
+export async function fetchAllMembersFromFirestoreByAdmin(): Promise<UserProfile[]> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) return [];
+  try {
+    const snap = await getDocs(query(collection(db, 'members'), limit(300)));
+    return snap.docs.map((d, i) => {
+      const data = d.data() as Record<string, any>;
+      return {
+        id: Number(data.id || i + 1),
+        firebase_uid: d.id,
+        member_code: String(data.member_code || 'FRV-200001'),
+        name: String(data.name || 'সদস্য'),
+        phone: String(data.phone || ''),
+        role: 'member',
+        status: data.status === 'suspended' ? 'suspended' : 'active',
+        suspension_reason: data.suspension_reason ? String(data.suspension_reason) : null,
+        referral_code: String(data.referral_code || ''),
+        referred_by_admin: data.referred_by_admin ? 1 : 0,
+        referred_by_code: data.referred_by_code ? String(data.referred_by_code) : null,
+        wallet_balance: Number(data.wallet_balance || 0),
+        topup_wallet_balance: Number(data.topup_wallet_balance || 0),
+        pending_amount: Number(data.pending_amount || 0),
+        received_amount: Number(data.received_amount || 0),
+        referral_bonus_total: Number(data.referral_bonus_total || 0),
+        product_bonus_total: Number(data.product_bonus_total || 0),
+        is_migrated: data.is_migrated ? 1 : 0,
+        legacy_member_id: data.legacy_member_id ? String(data.legacy_member_id) : null,
+        migration_verified: data.migration_verified ? 1 : 0,
+        login_bonus_awarded: data.login_bonus_awarded ? 1 : 0,
+        created_at:
+          typeof data.createdAt?.toDate === 'function'
+            ? data.createdAt.toDate().toISOString()
+            : String(data.created_at || new Date().toISOString()),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteMemberFromFirestoreByAdmin(params: {
+  firebaseUid?: string | null;
+  phone?: string | null;
+  referralCode?: string | null;
+}): Promise<FirestoreSyncResult & { deletedUid?: string }> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—Firebase থেকে সদস্য ডিলিট করতে পুনরায় অ্যাডমিন লগইন করুন।',
+    };
+  }
+
+  try {
+    const cleanPhone = params.phone ? normalizeBdPhoneClient(params.phone) || String(params.phone).trim() : '';
+    let targetUid = String(params.firebaseUid || '').trim();
+    let targetPhone = cleanPhone;
+    let targetRefCode = String(params.referralCode || '').trim();
+    let targetMemberCode = '';
+    let settledSnapshot: Record<string, any> = {};
+
+    if (!targetUid && cleanPhone) {
+      const pSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+      if (pSnap?.exists()) {
+        targetUid = String(pSnap.data().uid || '').trim();
+      }
+    }
+
+    if (!targetUid && cleanPhone) {
+      const mQuery = await getDocs(
+        query(collection(db, 'members'), where('phone', '==', cleanPhone), limit(1))
+      ).catch(() => null);
+      if (mQuery && !mQuery.empty) {
+        targetUid = mQuery.docs[0].id;
+      }
+    }
+
+    if (targetUid) {
+      const mSnap = await getDoc(doc(db, 'members', targetUid)).catch(() => null);
+      if (mSnap?.exists()) {
+        const md = mSnap.data() as Record<string, any>;
+        if (!targetPhone && md.phone) targetPhone = String(md.phone).trim();
+        if (!targetRefCode && md.referral_code) targetRefCode = String(md.referral_code).trim();
+        if (md.member_code) targetMemberCode = String(md.member_code).trim();
+        settledSnapshot = {
+          member_code: targetMemberCode || null,
+          settled_wallet_balance: Number(md.wallet_balance || 0),
+          settled_topup_wallet_balance: Number(md.topup_wallet_balance || 0),
+          settled_pending_amount: Number(md.pending_amount || 0),
+          settled_referral_bonus_total: Number(md.referral_bonus_total || 0),
+          settled_product_bonus_total: Number(md.product_bonus_total || 0),
+        };
+      }
+    }
+
+    if (!targetUid && !targetPhone) {
+      return { ok: false, error: 'সদস্যের তথ্য পাওয়া যায়নি।' };
+    }
+
+    // 1. Delete account/identity/payout-channel/notification documents while PRESERVING
+    //    financial & audit records (transactions, topup_requests, withdraw_requests, orders, target_claims).
+    const refsToDelete: Array<ReturnType<typeof doc>> = [];
+    if (targetUid) {
+      refsToDelete.push(doc(db, 'members', targetUid));
+      const [paySnap, payReqSnap, salarySnap, notifSnap] = await Promise.all([
+        getDocs(query(collection(db, 'payment_accounts'), where('uid', '==', targetUid), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'payment_change_requests'), where('uid', '==', targetUid), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'weekly_salary_claims'), where('uid', '==', targetUid), limit(100))).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), where('uid', '==', targetUid), limit(100))).catch(() => null),
+      ]);
+      for (const snap of [paySnap, payReqSnap, salarySnap, notifSnap]) {
+        if (snap) {
+          for (const d of snap.docs) {
+            refsToDelete.push(d.ref);
+          }
+        }
+      }
+    }
+    if (targetPhone) {
+      refsToDelete.push(doc(db, 'phone_index', targetPhone));
+      refsToDelete.push(doc(db, 'legacy_accounts', targetPhone));
+      const otpSnap = await getDocs(
+        query(collection(db, 'otps'), where('phone', '==', targetPhone), limit(50))
+      ).catch(() => null);
+      if (otpSnap) {
+        for (const d of otpSnap.docs) {
+          refsToDelete.push(d.ref);
+        }
+      }
+    }
+    if (targetRefCode) {
+      refsToDelete.push(doc(db, 'member_referral_index', targetRefCode));
+    }
+
+    for (let i = 0; i < refsToDelete.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const r of refsToDelete.slice(i, i + 400)) {
+        batch.delete(r);
+      }
+      await batch.commit();
+    }
+
+    // 2. Safely settle downline referral links pointing to this deleted member's referral code
+    if (targetRefCode) {
+      const downlineSnap = await getDocs(
+        query(collection(db, 'members'), where('referred_by_code', '==', targetRefCode), limit(300))
+      ).catch(() => null);
+      if (downlineSnap && !downlineSnap.empty) {
+        const downlineDocs = downlineSnap.docs.filter((d) => d.id !== targetUid);
+        for (let i = 0; i < downlineDocs.length; i += 400) {
+          const updBatch = writeBatch(db);
+          for (const d of downlineDocs.slice(i, i + 400)) {
+            updBatch.update(d.ref, {
+              referred_by_code: deleteField(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await updBatch.commit();
+        }
+      }
+    }
+
+    // 3. Record immutable deletion audit log in Firestore
+    await setDoc(doc(db, 'audit_logs', `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`), {
+      action: 'DELETE_MEMBER_ACCOUNT',
+      actor_uid: adminUser.uid,
+      actor_name: adminUser.email || 'FRUVELLA Admin',
+      target_type: 'user',
+      target_id: targetMemberCode || targetUid || targetPhone,
+      details_json: JSON.stringify({
+        uid: targetUid || null,
+        phone: targetPhone || null,
+        referral_code: targetRefCode || null,
+        ...settledSnapshot,
+      }),
+      created_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+
+    return { ok: true, deletedUid: targetUid || undefined };
+  } catch (err: any) {
+    console.warn('Firestore member delete error:', err?.message || err);
+    return {
+      ok: false,
+      error: err?.message || 'Firebase Firestore থেকে সদস্য ডিলিট করা যায়নি।',
+    };
+  }
 }
 
 

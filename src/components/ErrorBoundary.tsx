@@ -25,12 +25,29 @@ export class ErrorBoundary extends React.Component<
     console.error('FRUVELLA ErrorBoundary caught:', error, errorInfo);
   }
 
-  handleClearCacheAndRestart = () => {
+  handleClearCacheAndRestart = async () => {
     try {
-      window.localStorage.removeItem('fruvella_customer_token');
-      window.localStorage.removeItem('fruvella_admin_token');
-      window.localStorage.removeItem('fruvella_agent_token');
-      window.localStorage.removeItem('fruvella_guest_support_id');
+      const keysToRemove = [
+        'fruvella_customer_token',
+        'fruvella_admin_token',
+        'fruvella_agent_token',
+        'fruvella_guest_support_id',
+        'fruvella_api_base_url',
+      ];
+      for (const k of keysToRemove) {
+        window.localStorage.removeItem(k);
+      }
+      for (let i = window.localStorage.length - 1; i >= 0; i--) {
+        const key = window.localStorage.key(i);
+        if (key && key.startsWith('fruvella_support_cache_')) {
+          window.localStorage.removeItem(key);
+        }
+      }
+      window.sessionStorage.clear();
+      if ('caches' in window) {
+        const names = await window.caches.keys();
+        await Promise.all(names.map((n) => window.caches.delete(n)));
+      }
     } catch {
       // ignore
     }

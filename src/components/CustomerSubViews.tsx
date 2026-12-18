@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   ChevronLeft,
@@ -19,6 +19,7 @@ import {
   Award,
   Sparkles,
   Users,
+  Loader2,
 } from 'lucide-react';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
@@ -679,6 +680,38 @@ export function TopupFlowView({
   onBackToHome: () => void;
 }) {
   const [selectedTopupDetail, setSelectedTopupDetail] = useState<TopupRequest | null>(null);
+  const [revealingNumber, setRevealingNumber] = useState(false);
+  const revealTimerRef = useRef<number | null>(null);
+
+  const triggerNumberRevealDelay = () => {
+    if (revealTimerRef.current) {
+      window.clearTimeout(revealTimerRef.current);
+    }
+    setRevealingNumber(true);
+    revealTimerRef.current = window.setTimeout(() => {
+      setRevealingNumber(false);
+      revealTimerRef.current = null;
+    }, 1500);
+  };
+
+  useEffect(() => {
+    if (subView === 'cashier') {
+      triggerNumberRevealDelay();
+    } else {
+      if (revealTimerRef.current) {
+        window.clearTimeout(revealTimerRef.current);
+        revealTimerRef.current = null;
+      }
+      setRevealingNumber(false);
+    }
+    return () => {
+      if (revealTimerRef.current) {
+        window.clearTimeout(revealTimerRef.current);
+        revealTimerRef.current = null;
+      }
+    };
+  }, [subView]);
+
   const topupEnabled = settings.topup_enabled !== 'false';
   const bkashEnabled =
     settings.bkash_enabled !== 'false' && Boolean(activeDepositNumbers.bkash);
@@ -895,7 +928,10 @@ export function TopupFlowView({
           <div className="flex justify-between items-center">
             <button
               type="button"
-              onClick={onRotateNumbers}
+              onClick={() => {
+                triggerNumberRevealDelay();
+                onRotateNumbers();
+              }}
               className="px-4 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700"
             >
               স্ট্যাটাস রিফ্রেশ করুন
@@ -935,7 +971,12 @@ export function TopupFlowView({
               এই {topupChannel.toUpperCase()} নাম্বারে শুধুমাত্র{' '}
               <span className="text-[#C8102E] font-bold">সেন্ড মানি</span> গ্রহণ করা হয়
             </p>
-            {currentMerchant ? (
+            {revealingNumber ? (
+              <div className="rounded-xl bg-[#F4F5F7] px-4 py-3.5 flex items-center justify-center gap-2.5 border border-slate-200 text-xs font-bold text-slate-700">
+                <Loader2 className="w-4 h-4 animate-spin text-[#C8102E]" />
+                <span>পেমেন্ট নম্বর লোড হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন...</span>
+              </div>
+            ) : currentMerchant ? (
               <div className="rounded-xl bg-[#F4F5F7] px-4 py-3 flex items-center justify-between border border-slate-200">
                 <span className="font-mono-num font-bold text-base text-slate-900">
                   {currentMerchant}
@@ -963,7 +1004,7 @@ export function TopupFlowView({
             <input
               type="text"
               required
-              disabled={!topupEnabled || !currentMerchant}
+              disabled={!topupEnabled || !currentMerchant || revealingNumber}
               value={topupTrxId}
               onChange={(e) => setTopupTrxId(e.target.value)}
               placeholder="TrxID অবশ্যই পূরণ করতে হবে!"
@@ -971,7 +1012,7 @@ export function TopupFlowView({
             />
             <button
               type="submit"
-              disabled={busy || !topupTrxId.trim() || !topupEnabled || !currentMerchant}
+              disabled={busy || revealingNumber || !topupTrxId.trim() || !topupEnabled || !currentMerchant}
               className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
             >
               {busy ? 'জমা হচ্ছে...' : 'নিশ্চিত'}
@@ -2100,6 +2141,108 @@ export function WeeklyBonusView({
                 {copiedText === inviteLink ? 'কপি হয়েছে' : 'কপি করুন'}
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * TARGET BONUS VIEW (টার্গেট বোনাস - ১০ দিনে ৭০,০০০ রিচার্জে ৮,০০০ টাকা)
+ * ========================================================================== */
+export function TargetBonusView({
+  targetStatus,
+  settings,
+  onClaim,
+  busy,
+  onBack,
+}: {
+  targetStatus: {
+    targetDays: number;
+    targetRecharge: number;
+    targetBonus: number;
+    cycleIndex: number;
+    cycleStart: string;
+    cycleEnd: string;
+    daysRemaining: number;
+    totalRecharge: number;
+    completed: boolean;
+    claimed: boolean;
+  } | null;
+  settings?: Record<string, string>;
+  onClaim: (cycleIndex: number) => Promise<void>;
+  busy: boolean;
+  onBack: () => void;
+}) {
+  const targetDays = Number(targetStatus?.targetDays || settings?.target_days || 10);
+  const currentRecharge = targetStatus?.totalRecharge || 0;
+  const targetAmount = Number(targetStatus?.targetRecharge || settings?.target_recharge_amount || 70000);
+  const targetBonus = Number(targetStatus?.targetBonus || settings?.target_bonus_amount || 8000);
+  const pct = targetAmount > 0 ? Math.min(100, Math.round((currentRecharge / targetAmount) * 100)) : 0;
+
+  return (
+    <div className="min-h-[85vh] bg-[#F4F5F7] pb-24">
+      <SubPageHeader title="টার্গেট বোনাস" onBack={onBack} crimson />
+
+      <div className="max-w-lg mx-auto p-4 space-y-4">
+        {/* Banner Card */}
+        <div className="rounded-3xl bg-gradient-to-br from-[#800A1D] via-[#C8102E] to-[#600615] text-white p-5 shadow-lg relative overflow-hidden">
+          <div className="absolute top-0 right-0 -mr-6 -mt-6 w-32 h-32 rounded-full bg-white/10 blur-xl pointer-events-none" />
+
+          <div className="flex items-center justify-between gap-3 relative z-10">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/30 backdrop-blur border border-white/20 text-xs font-bold text-amber-300">
+              <Gift className="w-3.5 h-3.5 text-amber-300" />
+              <span>চলমান {targetDays} দিনের টার্গেট</span>
+            </div>
+            <span className="text-xs font-mono-num font-semibold text-white/80">
+              সাইকেল #{targetStatus?.cycleIndex || 1}
+            </span>
+          </div>
+
+          <div className="mt-4 relative z-10 space-y-2">
+            <h3 className="text-sm sm:text-base font-extrabold leading-relaxed">
+              {targetDays} দিনের মধ্যে সদস্যের নিজের এবং তার B, C, D স্তরের সদস্যদের রিচার্জ মিলে {formatBdt(targetAmount)} টাকা হইলে সদস্য {formatBdt(targetBonus)} টাকা বোনাস পাবে।
+            </h3>
+            <p className="text-xs text-rose-100/90">
+              অবশিষ্ট সময়: {targetStatus?.daysRemaining ?? targetDays} দিন বাকি রয়েছে। (সময় শেষ হলে নতুন {targetDays} দিনের সাইকেল স্বয়ংক্রিয়ভাবে শুরু হবে)।
+            </p>
+          </div>
+        </div>
+
+        {/* Progress & Claim Box */}
+        <div className="bg-white rounded-3xl p-5 shadow-sm border border-slate-100 space-y-4">
+          <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+            <span>আপনার দলের রিচার্জ প্রগ্রেস</span>
+            <span className="font-mono-num text-[#C8102E]">{formatBdt(currentRecharge)} / {formatBdt(targetAmount)}</span>
+          </div>
+
+          <div className="h-4 rounded-full bg-slate-100 overflow-hidden p-0.5">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-amber-400 to-[#C8102E] transition-all duration-300"
+              style={{ width: `${Math.max(4, pct)}%` }}
+            />
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-emerald-900">টার্গেট বোনাস পুরস্কার</p>
+              <p className="text-sm font-extrabold font-mono-num text-emerald-700">{formatBdt(targetBonus)}</p>
+            </div>
+            <button
+              type="button"
+              disabled={busy || targetStatus?.claimed || !targetStatus?.completed}
+              onClick={() => targetStatus && onClaim(targetStatus.cycleIndex)}
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-colors shadow-sm ${
+                targetStatus?.claimed
+                  ? 'bg-emerald-700 text-white cursor-default'
+                  : targetStatus?.completed
+                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold'
+                  : 'bg-slate-200 text-slate-500 cursor-not-allowed'
+              }`}
+            >
+              {targetStatus?.claimed ? 'গৃহীত হয়েছে' : targetStatus?.completed ? 'গ্রহণ করুন' : 'চলমান (অসম্পূর্ণ)'}
+            </button>
           </div>
         </div>
       </div>

@@ -57,4 +57,9 @@ assert.equal(blueprint.entities.AdminPrimaryDoc.properties.role.enum[0], 'admin'
 assert.equal(blueprint.entities.AdminPrimaryDoc.properties.phone.pattern, '^01[0-9]{9}$');
 assert.equal(blueprint.entities.MaintenanceConfig.properties.maintenance_message.maxLength, 500);
 
+assert.ok(blueprint.firestore['/members/{uid}/target_claims/{cycleId}'], 'Blueprint missing /members/{uid}/target_claims/{cycleId}');
+assert.ok(rulesText.includes('match /target_claims/{cycleId}'), 'Missing /members/{uid}/target_claims/{cycleId} match block');
+assert.ok(rulesText.includes("'target_days'") && rulesText.includes("'target_recharge_amount'") && rulesText.includes("'target_bonus_amount'"), 'isValidAppSettingsConfig must allow Target settings fields');
+assert.ok(rulesText.includes('(resource == null || resource.data.uid == request.auth.uid)'), 'Idempotent get rules must allow resource == null safely');
+
 console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');

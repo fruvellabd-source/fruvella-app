@@ -27,6 +27,7 @@ import {
   Users,
   MessageSquare,
   ChevronRight,
+  Target,
 } from 'lucide-react';
 import { apiFetch, formatBdt, isFirebaseDirectMode, setCustomerToken } from '../api.ts';
 import { auth } from '../firebase.ts';
@@ -76,6 +77,7 @@ import {
   MyProductsView,
   NewsFeedView,
   SubPageHeader,
+  TargetBonusView,
   TeamAndInviteView,
   TopupFlowView,
   WeeklyBonusView,
@@ -90,6 +92,7 @@ type SubPage =
   | 'invite'
   | 'my_products'
   | 'weekly_salary'
+  | 'target'
   | 'topup'
   | 'topup_cashier'
   | 'topup_pending'
@@ -499,6 +502,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     }
   }, []);
 
+  const [targetStatus, setTargetStatus] = useState<any>(null);
+
+  const loadTargetStatus = useCallback(async () => {
+    try {
+      const res = await apiFetch<any>('/api/target/status');
+      if (res && res.ok) {
+        setTargetStatus(res);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (bonusModalOpen) {
       loadTimedBonusStatus();
@@ -509,7 +525,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     if (subPage === 'topup' || subPage === 'topup_cashier') {
       loadActiveTopupNumbers(false);
     }
-  }, [subPage, loadActiveTopupNumbers]);
+    if (subPage === 'target') {
+      loadTargetStatus();
+    }
+  }, [subPage, loadActiveTopupNumbers, loadTargetStatus]);
 
   useEffect(() => {
     const tick = setInterval(() => setNowMs(Date.now()), 1000);
@@ -578,6 +597,26 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         body: JSON.stringify({ tierCount, clientRequestId }),
       });
       showToast('ok', res.message);
+      await loadMe();
+    } catch (err: any) {
+      showToast('err', err.message);
+    } finally {
+      inFlightActionRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function handleClaimTarget(cycleIndex: number) {
+    if (busy || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/target/claim', {
+        method: 'POST',
+        body: JSON.stringify({ cycleIndex }),
+      });
+      showToast('ok', res.message);
+      await loadTargetStatus();
       await loadMe();
     } catch (err: any) {
       showToast('err', err.message);
@@ -763,7 +802,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const configuredBaseUrl = String(settings.site_base_url || '').trim().replace(/\/+$/, '');
   const isCleanProdBase = /^https:\/\/([a-z0-9-]+\.)?fruvella\.xyz$/i.test(configuredBaseUrl);
   const inviteBaseUrl = isCleanProdBase ? configuredBaseUrl : 'https://fruvella.xyz';
-  const inviteLink = `${inviteBaseUrl}/?ref=${encodeURIComponent(user.referral_code)}`;
+  const inviteLink = `${inviteBaseUrl}/?ref=${encodeURIComponent(user?.referral_code || '')}`;
 
   const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);
   const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 7);
@@ -999,6 +1038,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           />
         )}
 
+        {subPage === 'target' && (
+          <TargetBonusView
+            targetStatus={targetStatus}
+            settings={settings}
+            onClaim={handleClaimTarget}
+            busy={busy}
+            onBack={() => setSubPage(null)}
+          />
+        )}
+
         {subPage === 'my_products' && (
           <MyProductsView
             orders={orders}
@@ -1185,7 +1234,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             }}
                             className="px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-300 to-amber-500 text-slate-950 font-extrabold text-[10px] sm:text-xs shadow"
                           >
-                            {fp.logo_badge || fp.name_bn.split(' ')[0]}-{fp.price}
+                            {fp.logo_badge || (fp.name_bn || '').split(' ')[0]}-{fp.price}
                           </button>
                         ))}
                       </div>
@@ -1292,92 +1341,47 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   </div>
                 </div>
 
-                {/* Weekly Salary & Rules Card (Exact layout matching 09-04-41) */}
-                <div className="rounded-2xl overflow-hidden shadow-sm">
-                  {/* Split Header Tabs */}
-                  <div className="flex items-stretch">
-                    <button
-                      type="button"
-                      onClick={() => setSubPage('weekly_salary')}
-                      className="w-[42%] bg-[#C8102E] text-white py-2.5 px-4 font-bold text-sm sm:text-base underline underline-offset-4 text-center cursor-pointer"
+                {/* Target Bonus Card */}
+                {(() => {
+                  const targetDaysVal = Number(targetStatus?.targetDays || settings.target_days || 10);
+                  const targetRechargeVal = Number(
+                    targetStatus?.targetRecharge || settings.target_recharge_amount || 70000
+                  );
+                  const targetBonusVal = Number(
+                    targetStatus?.targetBonus || settings.target_bonus_amount || 8000
+                  );
+                  return (
+                    <div
+                      onClick={() => {
+                        loadTargetStatus();
+                        setSubPage('target');
+                      }}
+                      className="cursor-pointer rounded-2xl bg-gradient-to-r from-emerald-800 via-teal-700 to-emerald-950 text-white p-4 shadow-md hover:shadow-lg transition-all border border-emerald-600/40 relative overflow-hidden group"
                     >
-                      সাপ্তাহিক বোনাস
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRulesModalOpen(true)}
-                      className="w-[34%] bg-[#0A0A0C] hover:bg-slate-800 text-white py-2.5 px-4 font-bold text-sm sm:text-base text-center transition-colors rounded-tr-2xl"
-                    >
-                      নিয়ম
-                    </button>
-                    <div className="flex-1 bg-[#F4F5F7]" />
-                  </div>
-
-                  {/* Crimson Weekly Salary Body */}
-                  <div className="bg-[#C8102E] text-white px-3 sm:px-5 py-4 space-y-4">
-                    <div className="flex justify-center">
-                      <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#0A0A0C] text-white text-xs sm:text-sm font-bold shadow">
-                        <span className="px-2 py-0.5 rounded-full bg-[#C8102E] text-[10px] font-extrabold">
-                          FRUVELLA
-                        </span>
-                        <span>এই সপ্তাহের আমন্ত্রণ {weekCount} মানুষ</span>
-                      </div>
-                    </div>
-
-                    {/* 5 Milestones Row */}
-                    <div className="space-y-2.5">
-                      <div className="grid grid-cols-5 gap-1 text-center text-[11px] sm:text-xs font-bold">
-                        {WEEKLY_MILESTONES.map((m) => (
-                          <div key={m.count}>{m.count} মানুষ</div>
-                        ))}
-                      </div>
-
-                      {/* Progress Bar */}
-                      <div className="h-3.5 rounded-full bg-white/95 overflow-hidden p-0.5">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-500 transition-all duration-300"
-                          style={{ width: `${Math.max(4, salaryProgressPct)}%` }}
-                        />
-                      </div>
-
-                      {/* Gold Reward Badges & Claim Buttons */}
-                      {!weeklySalaryEnabled && (
-                        <div className="text-center text-xs font-bold bg-black/30 text-amber-200 rounded-xl py-1.5 px-3">
-                          সাপ্তাহিক বেতন দাবি অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।
+                      <div className="absolute right-0 top-0 translate-x-4 -translate-y-4 w-28 h-28 bg-white/10 rounded-full blur-2xl group-hover:bg-white/20 transition-all pointer-events-none" />
+                      <div className="flex items-center justify-between gap-3 relative z-10">
+                        <div className="space-y-1">
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/40 text-[11px] font-bold text-amber-300">
+                            <Target className="w-3.5 h-3.5 text-amber-300" />
+                            <span>টার্গেট বোনাস ({targetDaysVal} দিনের সাইকেল)</span>
+                          </div>
+                          <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
+                            টার্গেট অর্জন করুন — {formatBdt(targetBonusVal)} বোনাস গ্রহণ করুন
+                          </h3>
+                          <p className="text-[11px] text-emerald-100/90 flex items-center gap-1">
+                            <span>
+                              {targetDaysVal} দিনে নিজের ও দলের (B, C, D) {formatBdt(targetRechargeVal)} রিচার্জ লক্ষ্য
+                            </span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </p>
                         </div>
-                      )}
-                      <div className="grid grid-cols-5 gap-1.5 text-center pt-1">
-                        {WEEKLY_MILESTONES.map((m) => {
-                          const unlocked = weekCount >= m.count;
-                          const claimed = weeklySalary.claimedTiers.includes(m.count);
-                          return (
-                            <div key={m.count} className="flex flex-col items-center gap-1.5">
-                              <div className="w-full py-1 px-1 rounded-full bg-gradient-to-r from-amber-300 via-yellow-400 to-amber-500 text-slate-950 font-extrabold text-[11px] sm:text-xs font-mono-num shadow-sm border border-amber-100">
-                                ৳{m.reward}
-                              </div>
-                              <button
-                                type="button"
-                                disabled={busy || claimed || !unlocked || !weeklySalaryEnabled}
-                                onClick={() => handleClaimWeeklySalary(m.count)}
-                                className={`w-full py-1.5 rounded-lg text-[10px] sm:text-[11px] font-bold transition-colors ${
-                                  claimed
-                                    ? 'bg-emerald-700 text-white'
-                                    : unlocked && weeklySalaryEnabled
-                                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-                                    : 'bg-[#991B1B] text-white/80 opacity-90'
-                                }`}
-                              >
-                                {claimed ? 'গৃহীত' : !weeklySalaryEnabled ? 'বন্ধ' : 'গ্রহণ করুন'}
-                              </button>
-                            </div>
-                          );
-                        })}
+                        <div className="shrink-0 w-10 h-10 rounded-2xl bg-white/20 backdrop-blur flex items-center justify-center text-amber-300 group-hover:bg-white/30 transition-colors">
+                          <ChevronRight className="w-5 h-5" />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </div>
-
-                {/* FRUVELLA Fresh Video & Garden Showcase Section */}
+                  );
+                })()}
                 <div className="rounded-3xl overflow-hidden bg-gradient-to-br from-slate-900 via-zinc-900 to-black text-white relative shadow-md border border-slate-800">
                   <div className="absolute inset-0 z-0">
                     <img
@@ -1680,7 +1684,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     </div>
                     <div>
                       <p className="font-bold text-lg text-slate-900 font-mono-num">
-                        880{user.phone.replace(/^0/, '')}
+                        880{String(user?.phone || '').replace(/^0/, '')}
                       </p>
                       <p className="text-xs sm:text-sm text-slate-600 font-mono-num">
                         ID: {user.member_code} · {user.name}
@@ -1788,6 +1792,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   >
                     <Gift className="w-5 h-5 shrink-0" />
                     <span>বোনাস ও পুরস্কার</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadTargetStatus();
+                      setSubPage('target');
+                    }}
+                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                  >
+                    <Target className="w-5 h-5 shrink-0" />
+                    <span>টার্গেট</span>
                   </button>
 
                   <button

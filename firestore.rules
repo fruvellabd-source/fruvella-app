@@ -413,6 +413,9 @@ service cloud.firestore {
           'withdraw_time_label',
           'min_withdraw',
           'min_topup',
+          'target_days',
+          'target_recharge_amount',
+          'target_bonus_amount',
           'topup_enabled',
           'withdraw_enabled',
           'orders_enabled',
@@ -454,6 +457,9 @@ service cloud.firestore {
         (!('withdraw_time_label' in data) || (data.withdraw_time_label is string && data.withdraw_time_label.size() <= 80)) &&
         (!('min_withdraw' in data) || (data.min_withdraw is number && data.min_withdraw >= 0)) &&
         (!('min_topup' in data) || (data.min_topup is number && data.min_topup >= 0)) &&
+        (!('target_days' in data) || (data.target_days is number && data.target_days >= 1 && data.target_days <= 3650)) &&
+        (!('target_recharge_amount' in data) || (data.target_recharge_amount is number && data.target_recharge_amount >= 0 && data.target_recharge_amount <= 100000000)) &&
+        (!('target_bonus_amount' in data) || (data.target_bonus_amount is number && data.target_bonus_amount >= 0 && data.target_bonus_amount <= 10000000)) &&
         (!('topup_enabled' in data) || data.topup_enabled is bool) &&
         (!('withdraw_enabled' in data) || data.withdraw_enabled is bool) &&
         (!('orders_enabled' in data) || data.orders_enabled is bool) &&
@@ -803,13 +809,33 @@ service cloud.firestore {
 
         allow delete: if false;
       }
+
+      // --- Subcollection: /members/{uid}/target_claims/{cycleId} (Master Gate) ---
+      match /target_claims/{cycleId} {
+        allow get: if isValidId(uid) && isValidId(cycleId) && (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+
+        allow create: if isValidId(uid) && isValidId(cycleId) &&
+          (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid)) &&
+          !exists(/databases/$(database)/documents/members/$(uid)/target_claims/$(cycleId)) &&
+          incoming().keys().hasAll(['cycleIndex', 'reward', 'createdAt']) &&
+          incoming().keys().hasOnly(['cycleIndex', 'reward', 'createdAt']) &&
+          incoming().cycleIndex is number && incoming().cycleIndex >= 1 && incoming().cycleIndex <= 10000 &&
+          incoming().reward is number && incoming().reward >= 0 && incoming().reward <= 10000000 &&
+          incoming().createdAt == request.time;
+
+        allow update, delete: if false;
+      }
     }
 
     // --- Collection: /withdraw_requests/{reqNum} ---
     match /withdraw_requests/{reqNum} {
       allow get: if isValidId(reqNum) && (
-        (isSignedIn() && resource.data.uid == request.auth.uid) ||
-        isAdmin()
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
         resource.data.uid == request.auth.uid ||
@@ -838,8 +864,8 @@ service cloud.firestore {
     // --- Collection: /topup_requests/{reqNum} ---
     match /topup_requests/{reqNum} {
       allow get: if isValidId(reqNum) && (
-        (isSignedIn() && resource.data.uid == request.auth.uid) ||
-        isAdmin()
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
         resource.data.uid == request.auth.uid ||
@@ -847,11 +873,38 @@ service cloud.firestore {
       );
       allow create: if isValidId(reqNum) &&
         isSignedIn() &&
+        !exists(/databases/$(database)/documents/topup_requests/$(reqNum)) &&
         incoming().uid == request.auth.uid &&
+        incoming().request_number == reqNum &&
         incoming().status == 'pending' &&
-        incoming().amount is number && incoming().amount >= 200 &&
+        incoming().amount is number && incoming().amount >= 200 && incoming().amount <= 10000000 &&
         incoming().method in ['bkash', 'nagad'] &&
-        incoming().createdAt is timestamp;
+        (!('channel' in incoming()) || incoming().channel in ['bkash', 'nagad']) &&
+        (!('target_number' in incoming()) || (incoming().target_number is string && incoming().target_number.size() >= 11 && incoming().target_number.size() <= 20)) &&
+        (!('wallet_number' in incoming()) || (incoming().wallet_number is string && incoming().wallet_number.size() >= 11 && incoming().wallet_number.size() <= 20)) &&
+        (!('sender_number' in incoming()) || (incoming().sender_number is string && incoming().sender_number.size() <= 20)) &&
+        incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
+        (!('created_at' in incoming()) || (incoming().created_at is string && incoming().created_at.size() <= 64)) &&
+        incoming().createdAt == request.time &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+        incoming().keys().hasAll(['request_number', 'uid', 'amount', 'method', 'trx_id', 'status', 'createdAt']) &&
+        incoming().keys().hasOnly([
+          'request_number',
+          'uid',
+          'member_code',
+          'amount',
+          'method',
+          'channel',
+          'target_number',
+          'wallet_number',
+          'receiver_number',
+          'sender_number',
+          'trx_id',
+          'status',
+          'created_at',
+          'createdAt',
+          'updatedAt'
+        ]);
       allow update: if isValidId(reqNum) &&
         isSignedIn() && (
           (isAdmin() && incoming().status in ['approved', 'rejected']) ||
@@ -959,7 +1012,11 @@ service cloud.firestore {
 
     // --- Collection: /payment_accounts/{docId} ---
     match /payment_accounts/{docId} {
-      allow get, list: if isSignedIn() && (
+      allow get: if isValidId(docId) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
+      );
+      allow list: if isSignedIn() && (
         resource.data.uid == request.auth.uid ||
         isAdmin()
       );
@@ -976,7 +1033,11 @@ service cloud.firestore {
 
     // --- Collection: /payment_change_requests/{reqNum} ---
     match /payment_change_requests/{reqNum} {
-      allow get, list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow get: if isValidId(reqNum) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
+      );
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isSignedIn() && incoming().uid == request.auth.uid;
       allow update: if isAdmin();
       allow delete: if isAdmin();
@@ -984,9 +1045,9 @@ service cloud.firestore {
 
     // --- Collection: /orders/{orderNumber} (Global sync collection) ---
     match /orders/{orderNumber} {
-      allow get: if isValidId(orderNumber) && isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
-        isAdmin()
+      allow get: if isValidId(orderNumber) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
         resource.data.uid == request.auth.uid ||
@@ -1020,7 +1081,11 @@ service cloud.firestore {
 
     // --- Collection: /transactions/{txNumber} ---
     match /transactions/{txNumber} {
-      allow get, list: if isSignedIn() && (
+      allow get: if isValidId(txNumber) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
+      );
+      allow list: if isSignedIn() && (
         resource.data.uid == request.auth.uid ||
         isAdmin()
       );
@@ -1034,7 +1099,11 @@ service cloud.firestore {
 
     // --- Collection: /weekly_salary_claims/{claimId} ---
     match /weekly_salary_claims/{claimId} {
-      allow get, list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow get: if isValidId(claimId) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
+      );
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isSignedIn() && incoming().uid == request.auth.uid;
       allow update: if isAdmin();
       allow delete: if isAdmin();
@@ -1042,7 +1111,13 @@ service cloud.firestore {
 
     // --- Collection: /notifications/{notifId} ---
     match /notifications/{notifId} {
-      allow get, list: if resource.data.uid == null || (
+      allow get: if isValidId(notifId) && (
+        isAdmin() ||
+        resource == null ||
+        resource.data.uid == null ||
+        (isSignedIn() && resource.data.uid == request.auth.uid)
+      );
+      allow list: if resource.data.uid == null || (
         isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin())
       );
       allow create: if isAdmin() || (

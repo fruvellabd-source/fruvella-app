@@ -1,4 +1,13 @@
-import { scrypt as scryptInternal } from 'scrypt-js';
+import * as scryptPkg from 'scrypt-js';
+
+const scryptInternal = ((scryptPkg as any).default?.scrypt || (scryptPkg as any).scrypt) as (
+  password: Uint8Array,
+  salt: Uint8Array,
+  N: number,
+  r: number,
+  p: number,
+  dkLen: number
+) => Promise<Uint8Array>;
 
 // Matches Node.js crypto.scryptSync(password, saltString, 64) byte-for-byte
 export async function scrypt(

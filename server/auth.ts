@@ -218,6 +218,8 @@ export interface AuthenticatedRequest extends Request {
     status: string;
     must_change_password?: number;
     admin_permissions?: string | null;
+    created_at?: string;
+    referral_code?: string;
   };
 }
 
@@ -275,12 +277,12 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
 
   const user = db
     .prepare(
-      `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions FROM users WHERE id = ?`
+      `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE id = ?`
     )
     .get(decoded.userId) as AuthenticatedRequest['authUser'] | undefined;
 
-  if (!user) {
-    return res.status(401).json({ error: 'সদস্য অ্যাকাউন্ট খুঁজে পাওয়া যায়নি।' });
+  if (!user || String(user.role) === 'deleted' || user.status === 'deleted') {
+    return res.status(401).json({ error: 'সদস্য অ্যাকাউন্ট খুঁজে পাওয়া যায়নি বা স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
   }
 
   if (decoded.role === 'admin' && user.role !== 'admin') {

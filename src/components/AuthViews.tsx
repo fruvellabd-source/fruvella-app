@@ -635,7 +635,7 @@ export function AuthViews({
               </div>
 
               <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 font-medium">
-                রেফার কোড থাকলে লিখুন, অথবা কোড ছাড়াই সরাসরি নতুন অ্যাকাউন্ট খুলুন।
+                নতুন অ্যাকাউন্ট খুলতে সঠিক রেফার কোড দিন।
               </div>
 
               {(maintenanceModeOn || liveSettings.registration_enabled === 'false') && (
@@ -693,15 +693,16 @@ export function AuthViews({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  রেফার কোড <span className="text-slate-500">(ঐচ্ছিক)</span>
+                  রেফার কোড
                 </label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 focus-within:border-[#C8102E]">
                   <Gift className="w-4 h-4 text-[#C8102E] shrink-0" />
                   <input
                     type="text"
+                    required
                     value={regInvite}
                     onChange={(e) => setRegInvite(e.target.value)}
-                    placeholder="রেফার কোড থাকলে লিখুন (না থাকলে খালি রাখুন)"
+                    placeholder="সঠিক রেফার কোড দিন"
                     className="w-full text-sm font-mono-num focus:outline-none"
                   />
                 </div>
@@ -715,7 +716,7 @@ export function AuthViews({
                   >
                     {referralPreview.valid
                       ? `যাচাইকৃত রেফারেল কোড (${referralPreview.referrerName || 'সক্রিয়'})`
-                      : 'এই রেফার কোডটি পাওয়া যায়নি — চাইলে এটি মুছে কোড ছাড়াই নিবন্ধন করতে পারবেন।'}
+                      : 'অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'}
                   </p>
                 )}
               </div>
