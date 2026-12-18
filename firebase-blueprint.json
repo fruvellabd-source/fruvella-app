@@ -624,6 +624,9 @@
     "/sub_admins/{uid}": {
       "description": "Sub-administrators with delegated permissions."
     },
+    "/deleted_members/{docId}": {
+      "description": "Archived records of deleted member accounts and financial balances supporting instant admin restoration."
+    },
     "/audit_logs/{logId}": {
       "description": "Audit trails for admin and agent actions."
     },

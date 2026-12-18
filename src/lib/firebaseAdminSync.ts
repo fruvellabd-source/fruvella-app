@@ -1067,6 +1067,20 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       createdAt: serverTimestamp(),
     }).catch(() => {});
 
+    // 4. Archive into deleted_members in Firestore for instant restore capability
+    const delDocId = `del_${targetUid || targetPhone}`;
+    await setDoc(doc(db, 'deleted_members', delDocId), {
+      original_uid: targetUid || null,
+      member_code: targetMemberCode || null,
+      name: settledSnapshot.name || 'সদস্য',
+      phone: targetPhone,
+      referral_code: targetRefCode || null,
+      snapshot_json: JSON.stringify(settledSnapshot),
+      deleted_by_admin: adminUser.email || 'Admin',
+      deleted_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+
     return { ok: true, deletedUid: targetUid || undefined };
   } catch (err: any) {
     console.warn('Firestore member delete error:', err?.message || err);
@@ -1076,5 +1090,96 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
     };
   }
 }
+
+export async function fetchDeletedMembersFromFirestoreByAdmin(): Promise<any[]> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) return [];
+  try {
+    const snap = await getDocs(query(collection(db, 'deleted_members'), limit(100)));
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        doc_id: d.id,
+        member_code: data.member_code || '',
+        name: data.name || 'সদস্য',
+        phone: data.phone || '',
+        snapshot_json: data.snapshot_json || '{}',
+        deleted_by_admin_name: data.deleted_by_admin || 'Admin',
+        deleted_at: data.deleted_at || new Date().toISOString(),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function restoreMemberInFirestoreByAdmin(params: {
+  docId: string;
+  name: string;
+  phone: string;
+  memberCode?: string | null;
+  referralCode?: string | null;
+  walletBalance?: number;
+  topupWalletBalance?: number;
+  pendingAmount?: number;
+  referralBonusTotal?: number;
+  productBonusTotal?: number;
+  originalUid?: string | null;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return { ok: false, error: 'Firebase অ্যাডমিন অনুমোদন প্রয়োজন।' };
+  }
+  try {
+    const cleanPhone = normalizeBdPhoneClient(params.phone) || String(params.phone).trim();
+    const targetUid = params.originalUid || `usr_${cleanPhone}`;
+    const memberCode = params.memberCode || `FRV-${Math.floor(200000 + Math.random() * 800000)}`;
+    const referralCode = params.referralCode || String(Math.floor(100000 + Math.random() * 900000));
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'phone_index', cleanPhone), {
+      uid: targetUid,
+      phone: cleanPhone,
+      member_code: memberCode,
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'members', targetUid), {
+      uid: targetUid,
+      member_code: memberCode,
+      name: params.name || 'সদস্য',
+      phone: cleanPhone,
+      role: 'member',
+      status: 'active',
+      referral_code: referralCode,
+      wallet_balance: Math.max(0, Number(params.walletBalance || 0)),
+      topup_wallet_balance: Math.max(0, Number(params.topupWalletBalance || 0)),
+      pending_amount: Math.max(0, Number(params.pendingAmount || 0)),
+      received_amount: 0,
+      referral_bonus_total: Math.max(0, Number(params.referralBonusTotal || 0)),
+      product_bonus_total: Math.max(0, Number(params.productBonusTotal || 0)),
+      login_bonus_awarded: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'member_referral_index', referralCode), {
+      uid: targetUid,
+      name: params.name || 'সদস্য',
+      member_code: memberCode,
+      createdAt: serverTimestamp(),
+    });
+    batch.delete(doc(db, 'deleted_members', params.docId));
+    await batch.commit();
+
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firebase থেকে সদস্য পুনরুদ্ধার করা যায়নি।' };
+  }
+}
+
 
 

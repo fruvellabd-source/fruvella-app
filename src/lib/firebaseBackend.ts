@@ -51,8 +51,10 @@ import {
   deleteMemberFromFirestoreByAdmin,
   deleteProductFromFirestore,
   fetchConfigSnapshotsFromFirestore,
+  fetchDeletedMembersFromFirestoreByAdmin,
   isFirebaseAdminSessionEmail,
   logErrorToFirestore,
+  restoreMemberInFirestoreByAdmin,
   rollbackConfigSnapshotInFirestore,
   saveConfigSnapshotToFirestore,
   syncAllProductsToFirestore,
@@ -3892,6 +3894,51 @@ export async function handleFirebaseApiRequest(
       },
       message: `সদস্য ${mPhone} এর অ্যাকাউন্ট সম্পূর্ণ মুছে ফেলা হয়েছে।`,
     };
+  }
+
+  // Admin Deleted Members List
+  if (cleanPath === '/api/admin/deleted-members' && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const list = await fetchDeletedMembersFromFirestoreByAdmin();
+    return { deletedMembers: list };
+  }
+
+  // Admin Restore Deleted Member
+  if (cleanPath.startsWith('/api/admin/deleted-members/') && cleanPath.endsWith('/restore') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const docId = decodeURIComponent(cleanPath.replace('/api/admin/deleted-members/', '').replace('/restore', '').trim());
+    const delSnap = await getDoc(doc(db, 'deleted_members', docId)).catch(() => null);
+    if (!delSnap || !delSnap.exists()) {
+      throw Object.assign(new Error('ডিলিট হওয়া সদস্যের রেকর্ড পাওয়া যায়নি।'), { status: 404 });
+    }
+    const data = delSnap.data();
+    let snap: any = {};
+    try { snap = JSON.parse(data.snapshot_json || '{}'); } catch {}
+
+    const res = await restoreMemberInFirestoreByAdmin({
+      docId,
+      name: data.name || 'সদস্য',
+      phone: data.phone,
+      memberCode: data.member_code,
+      referralCode: data.referral_code,
+      walletBalance: snap.settled_wallet_balance || 0,
+      topupWalletBalance: snap.settled_topup_wallet_balance || 0,
+      pendingAmount: snap.settled_pending_amount || 0,
+      referralBonusTotal: snap.settled_referral_bonus_total || 0,
+      productBonusTotal: snap.settled_product_bonus_total || 0,
+      originalUid: data.original_uid,
+    });
+
+    if (!res.ok) {
+      throw Object.assign(new Error(res.error || 'সদস্য পুনরুদ্ধার করা যায়নি।'), { status: 400 });
+    }
+    return { ok: true, message: 'সদস্যের অ্যাকাউন্ট সফলভাবে পুনরুদ্ধার করা হয়েছে।' };
   }
 
   // Target Status (Configurable days cycle; scoped to own records under least-privilege rules)

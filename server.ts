@@ -6136,8 +6136,10 @@ app.post('/api/admin/deleted-members/:id/restore', requireAuth, requireAdmin, re
       `UPDATE users
        SET status = 'active',
            role = 'member',
+           member_code = ?,
            name = ?,
            phone = ?,
+           referral_code = ?,
            wallet_balance = ?,
            topup_wallet_balance = ?,
            pending_amount = ?,
@@ -6146,8 +6148,10 @@ app.post('/api/admin/deleted-members/:id/restore', requireAuth, requireAdmin, re
            suspension_reason = NULL
        WHERE id = ?`
     ).run(
+      row.member_code,
       row.name,
       phone,
+      snap.referral_code || generateReferralCode(),
       snap.settled_wallet_balance || 0,
       snap.settled_topup_wallet_balance || 0,
       snap.settled_pending_amount || 0,

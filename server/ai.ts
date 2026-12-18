@@ -431,37 +431,28 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
       config: {
         systemInstruction,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        abortSignal: AbortSignal.timeout(3000),
+        abortSignal: AbortSignal.timeout(4000),
       },
     });
   } catch (primaryErr: any) {
-    const msg = String(primaryErr?.message || primaryErr?.name || '');
-    if (
-      msg.includes('503') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.includes('429') ||
-      msg.includes('high demand') ||
-      msg.includes('TimeoutError') ||
-      msg.includes('AbortError') ||
-      msg.includes('aborted')
-    ) {
+    try {
       response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         contents: prompt,
         config: {
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          abortSignal: AbortSignal.timeout(4000),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          abortSignal: AbortSignal.timeout(5000),
         },
       });
-    } else {
-      throw primaryErr;
+    } catch {
+      return resolveRuleBasedSupportReply(ctx);
     }
   }
 
   let rawText = (response?.text || '').trim();
   if (!rawText) {
-    throw new Error('AI থেকে উত্তর পাওয়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা এজেন্টের সাথে কথা বলুন।');
+    return resolveRuleBasedSupportReply(ctx);
   }
 
   const needsAgent = rawText.startsWith('[AGENT]');
@@ -591,28 +582,19 @@ export async function generateSupportReplyStream(
   try {
     rawText = (await runStream('gemini-3.5-flash-lite', ThinkingLevel.MINIMAL)).trim();
   } catch (primaryErr: any) {
-    const msg = String(primaryErr?.message || primaryErr?.name || '');
-    if (
-      msg.includes('503') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.includes('429') ||
-      msg.includes('high demand') ||
-      msg.includes('TimeoutError') ||
-      msg.includes('AbortError') ||
-      msg.includes('aborted')
-    ) {
-      try {
-        rawText = (await runStream('gemini-4-hydrogen', ThinkingLevel.LOW)).trim();
-      } catch {
-        throw new Error('সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।');
-      }
-    } else {
-      throw new Error('সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।');
+    try {
+      rawText = (await runStream('gemini-2.5-flash', ThinkingLevel.MINIMAL)).trim();
+    } catch {
+      const fallbackRes = resolveRuleBasedSupportReply(ctx);
+      onChunk(fallbackRes.replyBn);
+      return fallbackRes;
     }
   }
 
   if (!rawText) {
-    throw new Error('সার্ভার এখন ব্যস্ত আছে, একটু পরে আবার চেষ্টা করুন।');
+    const fallbackRes = resolveRuleBasedSupportReply(ctx);
+    onChunk(fallbackRes.replyBn);
+    return fallbackRes;
   }
 
   const needsAgent = rawText.startsWith('[AGENT]');

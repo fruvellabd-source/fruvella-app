@@ -73,10 +73,12 @@ import {
   deleteProductFromFirestore,
   fetchAdminPrimaryFromFirestore,
   fetchAllMembersFromFirestoreByAdmin,
+  fetchDeletedMembersFromFirestoreByAdmin,
   fetchPaymentChannelsFromFirestore,
   isFirebaseAdminSessionEmail,
   lockPrimaryAdminInFirestore,
   registerFirebaseAdmin,
+  restoreMemberInFirestoreByAdmin,
   rollbackFirebaseAdminRegistration,
   signInFirebaseAdmin,
   signOutFirebaseAdmin,
@@ -448,8 +450,22 @@ export function AdminPortal({
         }
       }
 
+      let deletedList = delMems.deletedMembers || [];
+      if (
+        !isFirebaseDirectMode() &&
+        auth.currentUser &&
+        isFirebaseAdminSessionEmail(auth.currentUser.email)
+      ) {
+        const fsDeleted = await fetchDeletedMembersFromFirestoreByAdmin().catch(() => []);
+        if (fsDeleted.length > 0) {
+          const seenPhones = new Set(deletedList.map((d: any) => d.phone));
+          const extra = fsDeleted.filter((fd: any) => !seenPhones.has(fd.phone));
+          deletedList = [...deletedList, ...extra];
+        }
+      }
+
       setOverview(ov);
-      setDeletedMembers(delMems.deletedMembers || []);
+      setDeletedMembers(deletedList);
       if (!firestoreReconciledRef.current) {
         void reconcileFirestoreOnce(ov, token);
       }
@@ -478,17 +494,36 @@ export function AdminPortal({
       notify('এক্সপোর্ট করার মতো কোনো সদস্য পাওয়া যায়নি।');
       return;
     }
-    const headers = ['ID', 'Member Code', 'Name', 'Phone', 'Wallet Balance (BDT)', 'Topup Balance (BDT)', 'Status', 'Referral Code', 'Referred By', 'Created At'];
+    const headers = [
+      'ID',
+      'Member Code',
+      'Name',
+      'Phone',
+      'Wallet Balance (BDT)',
+      'Topup Balance (BDT)',
+      'Pending Amount (BDT)',
+      'Received Amount (BDT)',
+      'Referral Bonus Total (BDT)',
+      'Product Bonus Total (BDT)',
+      'Status',
+      'Referral Code',
+      'Referred By',
+      'Registration Date'
+    ];
     const rows = list.map((m: any) => [
       m.id,
-      m.member_code,
+      `"${m.member_code}"`,
       `"${String(m.name || '').replace(/"/g, '""')}"`,
       `"${String(m.phone || '').replace(/"/g, '""')}"`,
-      m.wallet_balance || 0,
-      m.topup_wallet_balance || 0,
+      Number(m.wallet_balance || 0),
+      Number(m.topup_wallet_balance || 0),
+      Number(m.pending_amount || 0),
+      Number(m.received_amount || 0),
+      Number(m.referral_bonus_total || 0),
+      Number(m.product_bonus_total || 0),
       m.status || 'active',
-      m.referral_code || '',
-      m.referred_by_code || (m.referred_by_admin ? 'Admin' : ''),
+      `"${m.referral_code || ''}"`,
+      `"${m.referred_by_code || (m.referred_by_admin ? 'Admin' : '')}"`,
       `"${String(m.created_at || '')}"`
     ]);
     const csvContent = [headers.join(','), ...rows.map((r: any[]) => r.join(','))].join('\n');
@@ -499,7 +534,7 @@ export function AdminPortal({
     a.download = `fruvella_members_export_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    notify('সকল সদস্যের তথ্য CSV ফাইলে সফলভাবে ডাউনলোড হয়েছে!');
+    notify('সকল সদস্যের বিস্তারিত তথ্য CSV ফাইলে সফলভাবে ডাউনলোড হয়েছে!');
   }
 
   useEffect(() => {
@@ -769,7 +804,7 @@ export function AdminPortal({
         if (
           !isFirebaseDirectMode() &&
           primaryErr?.status === 404 &&
-          url.startsWith('/api/admin/members/') &&
+          (url.startsWith('/api/admin/members/') || url.startsWith('/api/admin/deleted-members')) &&
           auth.currentUser &&
           isFirebaseAdminSessionEmail(auth.currentUser.email)
         ) {
@@ -6189,6 +6224,22 @@ export function AdminPortal({
                                 {},
                                 'সদস্যের অ্যাকাউন্ট সফলভাবে পুনরুদ্ধার করা হয়েছে!'
                               );
+                              if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+                                let snap: any = {};
+                                try { snap = JSON.parse(dm.snapshot_json || '{}'); } catch {}
+                                await restoreMemberInFirestoreByAdmin({
+                                  docId: dm.doc_id || `del_${dm.phone}`,
+                                  name: dm.name,
+                                  phone: dm.phone,
+                                  memberCode: dm.member_code,
+                                  referralCode: snap.referral_code,
+                                  walletBalance: snap.settled_wallet_balance || 0,
+                                  topupWalletBalance: snap.settled_topup_wallet_balance || 0,
+                                  pendingAmount: snap.settled_pending_amount || 0,
+                                  referralBonusTotal: snap.settled_referral_bonus_total || 0,
+                                  productBonusTotal: snap.settled_product_bonus_total || 0,
+                                }).catch(() => {});
+                              }
                               if (res) {
                                 loadData();
                               }
@@ -6229,6 +6280,15 @@ export function AdminPortal({
                     >
                       <RefreshCw className="w-4 h-4" />
                       দৈনিক ব্যাকআপ চালান
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportMembersCsv}
+                      className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                      title="সকল সদস্যের তথ্য CSV / Excel ফাইলে ডাউনলোড করুন"
+                    >
+                      <Download className="w-4 h-4" />
+                      সদস্য CSV এক্সপোর্ট
                     </button>
                     <button
                       type="button"

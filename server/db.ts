@@ -1225,6 +1225,7 @@ export function createDatabaseBackup(backupName: string, createdBy: string) {
     'legacy_migrations',
     'admin_audit_logs',
     'admin_referral_codes',
+    'deleted_members',
   ];
 
   const snapshot: Record<string, any[]> = {};
@@ -1345,6 +1346,7 @@ export function restoreDatabaseBackup(snapshotPayload: any) {
     'legacy_migrations',
     'admin_audit_logs',
     'admin_referral_codes',
+    'deleted_members',
   ];
 
   const trx = db.transaction(() => {
