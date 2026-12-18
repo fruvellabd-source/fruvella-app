@@ -6070,6 +6070,19 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
       deletedRefMarker,
       uid
     );
+
+    db.prepare(
+      `INSERT INTO deleted_members (original_user_id, member_code, name, phone, snapshot_json, deleted_by_admin_name, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      uid,
+      targetUser.member_code,
+      targetUser.name,
+      mPhone,
+      JSON.stringify(settledSnapshot),
+      req.authUser!.name,
+      now
+    );
   });
   deleteTrx();
 
@@ -6091,8 +6104,81 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
       phone: mPhone,
       referral_code: oldRefCode || null,
     },
-    message: `সদস্য ${mPhone} এর অ্যাকাউন্ট স্থায়ীভাবে ডিলিট করা হয়েছে।`,
+    message: `সদস্য ${mPhone} এর অ্যাকাউন্ট স্থায়ীভাবে ডিলিট ও আর্কাইভে সংরক্ষণ করা হয়েছে।`,
   });
+});
+
+app.get('/api/admin/deleted-members', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const list = db.prepare(`SELECT * FROM deleted_members ORDER BY id DESC LIMIT 100`).all();
+  res.json({ deletedMembers: list });
+});
+
+app.post('/api/admin/deleted-members/:id/restore', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+  const delId = Number(req.params.id);
+  const row = db.prepare(`SELECT * FROM deleted_members WHERE id = ?`).get(delId) as any;
+  if (!row) return res.status(404).json({ error: 'ডিলিট হওয়া সদস্যের রেকর্ড পাওয়া যায়নি।' });
+
+  let snap: any = {};
+  try { snap = JSON.parse(row.snapshot_json); } catch {}
+
+  const phone = row.phone;
+  const existingActive = db.prepare(`SELECT id FROM users WHERE phone = ? AND role = 'member' AND status != 'deleted'`).get(phone);
+  if (existingActive) {
+    return res.status(400).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যেই একটি সক্রিয় অ্যাকাউন্ট রয়েছে। প্রথমে সেই অ্যাকাউন্ট ডিলিট করুন।' });
+  }
+
+  const restoredUserId = row.original_user_id;
+  const existingUserRow = db.prepare(`SELECT id FROM users WHERE id = ?`).get(restoredUserId);
+
+  const now = new Date().toISOString();
+  if (existingUserRow) {
+    db.prepare(
+      `UPDATE users
+       SET status = 'active',
+           role = 'member',
+           name = ?,
+           phone = ?,
+           wallet_balance = ?,
+           topup_wallet_balance = ?,
+           pending_amount = ?,
+           referral_bonus_total = ?,
+           product_bonus_total = ?,
+           suspension_reason = NULL
+       WHERE id = ?`
+    ).run(
+      row.name,
+      phone,
+      snap.settled_wallet_balance || 0,
+      snap.settled_topup_wallet_balance || 0,
+      snap.settled_pending_amount || 0,
+      snap.settled_referral_bonus_total || 0,
+      snap.settled_product_bonus_total || 0,
+      restoredUserId
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO users (id, member_code, name, phone, password_hash, role, status, referral_code, wallet_balance, topup_wallet_balance, pending_amount, referral_bonus_total, product_bonus_total, created_at)
+       VALUES (?, ?, ?, ?, ?, 'member', 'active', ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      restoredUserId,
+      row.member_code,
+      row.name,
+      phone,
+      hashPassword('fruvella123'),
+      snap.referral_code || generateReferralCode(),
+      snap.settled_wallet_balance || 0,
+      snap.settled_topup_wallet_balance || 0,
+      snap.settled_pending_amount || 0,
+      snap.settled_referral_bonus_total || 0,
+      snap.settled_product_bonus_total || 0,
+      now
+    );
+  }
+
+  db.prepare(`DELETE FROM deleted_members WHERE id = ?`).run(delId);
+  bumpConfigVersion();
+  logAdminAudit(req.authUser!.id, req.authUser!.name, 'RESTORE_DELETED_MEMBER', 'user', row.member_code, { phone });
+  res.json({ ok: true, message: 'সদস্যের অ্যাকাউন্ট সফলভাবে পুনরুদ্ধার করা হয়েছে।' });
 });
 
 // Legacy temporary-password reset requests disabled; Admin issues one-time OTPs directly instead.

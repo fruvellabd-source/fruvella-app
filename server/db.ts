@@ -72,6 +72,17 @@ export function initDatabase() {
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
 
+    CREATE TABLE IF NOT EXISTS deleted_members (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      original_user_id INTEGER,
+      member_code TEXT NOT NULL,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      deleted_by_admin_name TEXT,
+      deleted_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS payment_accounts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL,

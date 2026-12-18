@@ -184,6 +184,7 @@ export function AdminPortal({
   const [memberDetails, setMemberDetails] = useState<any>(null);
   const [deleteMemberPhoneInput, setDeleteMemberPhoneInput] = useState('');
   const [confirmDeleteMemberStep, setConfirmDeleteMemberStep] = useState(false);
+  const [deletedMembers, setDeletedMembers] = useState<any[]>([]);
   const [fbAdminConnected, setFbAdminConnected] = useState(false);
   const [firestoreSyncError, setFirestoreSyncError] = useState('');
   const [creditForm, setCreditForm] = useState({
@@ -419,9 +420,10 @@ export function AdminPortal({
   const loadData = useCallback(async () => {
     const token = getAdminToken();
     try {
-      const [ov, tks] = await Promise.all([
+      const [ov, tks, delMems] = await Promise.all([
         apiFetch<any>('/api/admin/overview', {}, token || undefined),
         apiFetch<{ tickets: SupportTicket[] }>('/api/support-desk/tickets', {}, token || undefined),
+        apiFetch<{ deletedMembers: any[] }>('/api/admin/deleted-members', {}, token || undefined).catch(() => ({ deletedMembers: [] })),
       ]);
 
       // In Express mode, also merge any Firestore-only members when Firebase Admin session is active
@@ -447,6 +449,7 @@ export function AdminPortal({
       }
 
       setOverview(ov);
+      setDeletedMembers(delMems.deletedMembers || []);
       if (!firestoreReconciledRef.current) {
         void reconcileFirestoreOnce(ov, token);
       }
@@ -468,6 +471,36 @@ export function AdminPortal({
       return null;
     }
   }, [reconcileFirestoreOnce]);
+
+  function handleExportMembersCsv() {
+    const list = overview?.members || [];
+    if (list.length === 0) {
+      notify('এক্সপোর্ট করার মতো কোনো সদস্য পাওয়া যায়নি।');
+      return;
+    }
+    const headers = ['ID', 'Member Code', 'Name', 'Phone', 'Wallet Balance (BDT)', 'Topup Balance (BDT)', 'Status', 'Referral Code', 'Referred By', 'Created At'];
+    const rows = list.map((m: any) => [
+      m.id,
+      m.member_code,
+      `"${String(m.name || '').replace(/"/g, '""')}"`,
+      `"${String(m.phone || '').replace(/"/g, '""')}"`,
+      m.wallet_balance || 0,
+      m.topup_wallet_balance || 0,
+      m.status || 'active',
+      m.referral_code || '',
+      m.referred_by_code || (m.referred_by_admin ? 'Admin' : ''),
+      `"${String(m.created_at || '')}"`
+    ]);
+    const csvContent = [headers.join(','), ...rows.map((r: any[]) => r.join(','))].join('\n');
+    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fruvella_members_export_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify('সকল সদস্যের তথ্য CSV ফাইলে সফলভাবে ডাউনলোড হয়েছে!');
+  }
 
   useEffect(() => {
     if (!authed) return;
@@ -1641,9 +1674,20 @@ export function AdminPortal({
               {/* Member Search + Expiry Selector */}
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="font-bold text-base">
-                    সদস্য অনুসন্ধান ও পাসওয়ার্ড রিসেট OTP ({filteredMembers.length}/{members.length})
-                  </h2>
+                  <div className="flex items-center gap-3">
+                    <h2 className="font-bold text-base">
+                      সদস্য অনুসন্ধান ও পাসওয়ার্ড রিসেট OTP ({filteredMembers.length}/{members.length})
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={handleExportMembersCsv}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                      title="সকল সদস্যের তথ্য CSV ফাইলে ডাউনলোড করুন"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      CSV এক্সপোর্ট
+                    </button>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50">
                       <Search className="w-4 h-4 text-slate-400" />
@@ -6104,6 +6148,62 @@ export function AdminPortal({
           {/* 9. AUDIT LOGS & BACKUP / RESTORE (§22) */}
           {tab === 'audit_backups' && (
             <div className="space-y-6">
+              {/* Deleted Members Archive & Restore Section */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-bold text-base flex items-center gap-2">
+                      <Trash2 className="w-4 h-4 text-red-600" />
+                      মুছে ফেলা সদস্যদের আর্কাইভ ও পুনরুদ্ধার ({deletedMembers.length})
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      ডিলিট হওয়া সদস্যের তথ্য এখানে নিরাপদে সংরক্ষিত থাকে। অ্যাডমিন চাইলে যেকোনো সময় অ্যাকাউন্ট ও ব্যালেন্স পুনরায় পুনরুদ্ধার করতে পারেন।
+                    </p>
+                  </div>
+                </div>
+
+                {deletedMembers.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-2">কোনো ডিলিট হওয়া সদস্যের আর্কাইভ রেকর্ড নেই।</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 text-xs max-h-72 overflow-y-auto">
+                    {deletedMembers.map((dm: any) => {
+                      let snap: any = {};
+                      try { snap = JSON.parse(dm.snapshot_json || '{}'); } catch {}
+                      return (
+                        <div key={dm.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-slate-900">
+                              {dm.name} (<span className="font-mono-num">{dm.phone}</span>) · আইডি: {dm.member_code}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              ডিলিট করেছেন: {dm.deleted_by_admin_name || 'Admin'} · সময়: {formatDateTimeBn(dm.deleted_at)} · ওয়ালেট ব্যালেন্স ছিল: ৳{snap.settled_wallet_balance || 0}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              const res = await adminAction(
+                                `/api/admin/deleted-members/${dm.id}/restore`,
+                                'POST',
+                                {},
+                                'সদস্যের অ্যাকাউন্ট সফলভাবে পুনরুদ্ধার করা হয়েছে!'
+                              );
+                              if (res) {
+                                loadData();
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className="w-3 h-3" /> পুনরুদ্ধার করুন
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
