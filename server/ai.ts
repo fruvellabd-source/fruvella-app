@@ -366,12 +366,59 @@ ${memberLine}`;
   return { systemInstruction, prompt };
 }
 
+const PRODUCTS_QUESTION_PATTERN = /(ফল|fruit|পণ্য|দাম|price|ইউবারি|মেলন|আঙুর|तरমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
+const WITHDRAW_QUESTION_PATTERN = /(উইথড্র|টাকা তুল|প্রত্যাহার|withdraw|fee|ফি|কখন পাব|কতক্ষণ)/i;
+const ORDER_CYCLE_PATTERN = /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
+
+function resolveRuleBasedSupportReply(ctx: SupportAiContext): SupportAiResult {
+  const fast = resolveFastPathSupportReply(ctx);
+  if (fast) return fast;
+
+  const rawMsg = ctx.userMessage.trim().toLowerCase();
+
+  if (PRODUCTS_QUESTION_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: 'FRUVELLA-তে ১০টি প্রিমিয়াম বিদেশি ফল রয়েছে (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)। প্রতিটি পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্স ওয়ালেটে যুক্ত হবে। পণ্য পৃষ্ঠায় বিস্তারিত তালিকা দেখতে পারবেন।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'products_info',
+    };
+  }
+
+  if (WITHDRAW_QUESTION_PATTERN.test(rawMsg)) {
+    const fee = ctx.withdrawFeePercent || '9';
+    const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
+    return {
+      replyBn: `টাকা প্রত্যাহারের সর্বনিম্ন পরিমাণ ৳২০০ এবং ফি ${fee}%। অনুমোদন সম্পন্ন হলে ${time}-এর মধ্যে আপনার বিকাশ বা নগদ নম্বরে টাকা প্রেরণ করা হবে।`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'withdraw_info',
+    };
+  }
+
+  if (ORDER_CYCLE_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: 'পণ্য সংগ্রহের ঠিক ২৪ ঘণ্টা পর থেকে পরবর্তী ২৪ ঘণ্টার মধ্যে লভ্যাংশ গ্রহণের বাটন উন্মুক্ত হয়। ২৪ ঘণ্টার আগে লভ্যাংশ গ্রহণ করা যায় না।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'cycle_info',
+    };
+  }
+
+  return {
+    replyBn: 'FRUVELLA গ্রাহক সেবায় স্বাগতম! আপনার কী সমস্যা হচ্ছে (যেমন—রিচার্জ, উইথড্র, বোনাস বা অ্যাকাউন্ট) তা ছোট করে লিখে জানান, সাথে আপনার অ্যাকাউন্ট নাম্বার দিন।',
+    canAnswer: true,
+    needsAgent: false,
+    topicKey: 'general',
+  };
+}
+
 export async function generateSupportReply(ctx: SupportAiContext): Promise<SupportAiResult> {
   const fast = resolveFastPathSupportReply(ctx);
   if (fast) return fast;
 
   if (!process.env.GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY কনফিগার করা হয়নি। অনুগ্রহ করে Settings > Secrets প্যানেলে API কী সেট করুন।');
+    return resolveRuleBasedSupportReply(ctx);
   }
 
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
@@ -512,7 +559,9 @@ export async function generateSupportReplyStream(
   }
 
   if (!process.env.GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY কনফিগার করা হয়নি। অনুগ্রহ করে Settings > Secrets প্যানেলে API কী সেট করুন।');
+    const res = resolveRuleBasedSupportReply(ctx);
+    onChunk(res.replyBn);
+    return res;
   }
 
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
