@@ -8,6 +8,7 @@ import {
   fetchMemberTopupsFromFirestore,
   fetchMemberTransactionsFromFirestore,
   fetchOrdersFromFirestore,
+  isDeletedMemberInFirestore,
   signOutFirebaseMember,
   syncMemberSnapshotToFirestore,
 } from './lib/firebaseMemberSync.ts';
@@ -97,6 +98,15 @@ export default function App() {
 
     async function restoreSession(fbUser: import('firebase/auth').User | null) {
       try {
+        if (fbUser) {
+          const isDeleted = await isDeletedMemberInFirestore(fbUser.uid, null).catch(() => false);
+          if (isDeleted) {
+            setCustomerToken(null);
+            await signOutFirebaseMember();
+            return;
+          }
+        }
+
         const token = getCustomerToken();
         if (token) {
           try {
@@ -104,6 +114,12 @@ export default function App() {
             if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
               let effectiveUser = res.user;
               if (fbUser) {
+                const deletedByUidOrPhone = await isDeletedMemberInFirestore(fbUser.uid, res.user.phone).catch(() => false);
+                if (deletedByUidOrPhone) {
+                  setCustomerToken(null);
+                  await signOutFirebaseMember();
+                  return;
+                }
                 const fsProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
                 if (fsProfile) {
                   // Never let a stale container reset drop verified Firestore balances
@@ -123,50 +139,71 @@ export default function App() {
               return;
             }
           } catch (err: any) {
-            // Only clear local token if /api/me explicitly rejected AND Firebase Auth is not signed in
-            if (err && err.status === 401 && !fbUser) {
-              setCustomerToken(null);
+            if (err && err.status === 401) {
+              if (!fbUser) {
+                setCustomerToken(null);
+              } else {
+                const fsStillExists = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
+                if (!fsStillExists) {
+                  setCustomerToken(null);
+                  await signOutFirebaseMember();
+                  return;
+                }
+              }
             }
           }
         }
 
-        // If Firebase Auth holds a persisted member session, restore or rehydrate SQLite seamlessly
+        // If Firebase Auth holds a persisted member session, restore or rehydrate SQLite seamlessly (unless deleted)
         if (fbUser) {
+          const firestoreProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
+          const deletedCheck = await isDeletedMemberInFirestore(fbUser.uid, firestoreProfile?.phone).catch(() => false);
+          if (deletedCheck) {
+            setCustomerToken(null);
+            await signOutFirebaseMember();
+            return;
+          }
           const [
             firebaseIdToken,
-            firestoreProfile,
             firestoreOrders,
             firestorePaymentAccounts,
             firestoreTopups,
             firestoreTransactions,
           ] = await Promise.all([
             fbUser.getIdToken(),
-            fetchMemberFromFirestore(fbUser.uid).catch(() => null),
             fetchOrdersFromFirestore(fbUser.uid).catch(() => []),
             fetchMemberPaymentAccountsFromFirestore(fbUser.uid).catch(() => []),
             fetchMemberTopupsFromFirestore(fbUser.uid).catch(() => []),
             fetchMemberTransactionsFromFirestore(fbUser.uid).catch(() => []),
           ]);
-          const restored = await apiFetch<{ ok: boolean; token: string; user: UserProfile }>(
-            '/api/auth/firebase-session',
-            {
-              method: 'POST',
-              body: JSON.stringify({
-                firebaseIdToken,
-                firestoreProfile,
-                firestoreOrders,
-                firestorePaymentAccounts,
-                firestoreTopups,
-                firestoreTransactions,
-              }),
-            },
-            null
-          );
-          if (mounted && restored.user && restored.user.role === 'member') {
-            setCustomerToken(restored.token);
-            setCustomerUser(restored.user);
-            syncMemberSnapshotToFirestore(fbUser.uid, restored.user).catch(() => {});
-            return;
+          try {
+            const restored = await apiFetch<{ ok: boolean; token: string; user: UserProfile }>(
+              '/api/auth/firebase-session',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  firebaseIdToken,
+                  firestoreProfile,
+                  firestoreOrders,
+                  firestorePaymentAccounts,
+                  firestoreTopups,
+                  firestoreTransactions,
+                }),
+              },
+              null
+            );
+            if (mounted && restored.user && restored.user.role === 'member') {
+              setCustomerToken(restored.token);
+              setCustomerUser(restored.user);
+              syncMemberSnapshotToFirestore(fbUser.uid, restored.user).catch(() => {});
+              return;
+            }
+          } catch (sessErr: any) {
+            if (sessErr && (sessErr.status === 401 || sessErr.status === 404)) {
+              setCustomerToken(null);
+              await signOutFirebaseMember();
+              return;
+            }
           }
         }
 

@@ -49,6 +49,23 @@ service cloud.firestore {
         request.auth.token.email.matches('^admin\\.01[0-9]{9}@auth\\.fruvella\\.app$');
     }
 
+    function deletedUidDocId(uid) {
+      return 'del_uid_' + uid;
+    }
+
+    function deletedPhoneDocId(phone) {
+      return 'del_phone_' + phone;
+    }
+
+    function isUidDeleted(uid) {
+      return exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid)));
+    }
+
+    function isDeletedPhoneSameUid(phone, uid) {
+      return exists(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))) &&
+        get(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))).data.uid == uid;
+    }
+
     // --- Validation Blueprints (Create + Update) ---
     function isValidMemberProfile(data, uid) {
       return data.keys().hasAll([
@@ -130,7 +147,7 @@ service cloud.firestore {
 
     function isValidPhoneIndex(data, phoneId) {
       return data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'status', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         isValidPhone(data.phone) &&
         data.phone == phoneId &&
@@ -138,6 +155,7 @@ service cloud.firestore {
         data.member_code.size() >= 3 &&
         data.member_code.size() <= 32 &&
         data.member_code.matches('^[A-Z0-9_\\-]+$') &&
+        (!('auth_email' in data) || data.auth_email == null || (data.auth_email is string && data.auth_email.size() <= 160)) &&
         data.status in ['active', 'suspended'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -669,6 +687,8 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) &&
         isSignedIn() &&
+        !isUidDeleted(request.auth.uid) &&
+        !isDeletedPhoneSameUid(phoneId, request.auth.uid) &&
         isValidPhoneIndex(incoming(), phoneId) &&
         incoming().uid == request.auth.uid &&
         incoming().status == 'active' &&
@@ -687,7 +707,7 @@ service cloud.firestore {
             existing().uid == request.auth.uid &&
             existing().status == 'active' &&
             incoming().status == existing().status &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'auth_email', 'updatedAt'])
           )
         );
       allow delete: if isValidPhone(phoneId) && isAdmin();
@@ -762,7 +782,9 @@ service cloud.firestore {
 
       allow create: if isValidId(uid) &&
         isOwner(uid) &&
+        !isUidDeleted(uid) &&
         isValidMemberProfile(incoming(), uid) &&
+        !isDeletedPhoneSameUid(incoming().phone, uid) &&
         incoming().status == 'active' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
@@ -832,6 +854,7 @@ service cloud.firestore {
 
         allow create: if isValidId(uid) && isValidId(orderNumber) &&
           (isOwner(uid) || isAdmin()) &&
+          !isUidDeleted(uid) &&
           exists(/databases/$(database)/documents/members/$(uid)) &&
           get(/databases/$(database)/documents/members/$(uid)).data.uid == uid &&
           isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
@@ -1097,6 +1120,7 @@ service cloud.firestore {
       allow create: if isValidId(orderNumber) && isSignedIn() && (
         (
           incoming().uid == request.auth.uid &&
+          !isUidDeleted(request.auth.uid) &&
           isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
           incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout']
         ) ||
@@ -1316,10 +1340,25 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Legacy deleted_members cleanup (admin-only delete, no new archive creation)
+    // Tombstone blocklist for permanently deleted member uid + phone (prevents stale restoration)
     match /deleted_members/{docId} {
-      allow get, list: if isAdmin();
-      allow create, update: if false;
+      allow get: if isValidId(docId) && (
+        isAdmin() ||
+        (isSignedIn() && docId == deletedUidDocId(request.auth.uid)) ||
+        docId.matches('^del_phone_01[0-9]{9}$')
+      );
+      allow list: if isAdmin();
+      allow create, update: if isValidId(docId) &&
+        isAdmin() &&
+        incoming().keys().hasAll(['deleted_at', 'createdAt']) &&
+        incoming().keys().hasOnly(['uid', 'phone', 'member_code', 'referral_code', 'deleted_at', 'deleted_by', 'createdAt']) &&
+        (!('uid' in incoming()) || incoming().uid == null || isValidId(incoming().uid)) &&
+        (!('phone' in incoming()) || incoming().phone == null || isValidPhone(incoming().phone)) &&
+        (!('member_code' in incoming()) || incoming().member_code == null || (incoming().member_code is string && incoming().member_code.size() <= 32)) &&
+        (!('referral_code' in incoming()) || incoming().referral_code == null || (incoming().referral_code is string && incoming().referral_code.size() <= 32)) &&
+        (!('deleted_by' in incoming()) || incoming().deleted_by == null || isValidId(incoming().deleted_by)) &&
+        incoming().deleted_at is string && incoming().deleted_at.size() <= 64 &&
+        incoming().createdAt == request.time;
       allow delete: if isValidId(docId) && isAdmin();
     }
 

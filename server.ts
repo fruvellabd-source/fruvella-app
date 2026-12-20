@@ -765,8 +765,45 @@ function verifyResetToken(token: string): { userId: number; otpId: number } | nu
 
 function parsePhoneFromFirebaseEmail(email?: string): string | null {
   if (!email) return null;
-  const m = String(email).trim().toLowerCase().match(/^member\.(01\d{9})@auth\.fruvella\.app$/);
+  const m = String(email).trim().toLowerCase().match(/^member\.(01\d{9})(?:\.[a-z0-9]+)?@auth\.fruvella\.app$/);
   return m ? m[1] : null;
+}
+
+function isMemberMarkedDeleted(
+  uid?: string | null,
+  phone?: string | null,
+  profileCreatedAt?: string | null
+): boolean {
+  try {
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    if (cleanUid) {
+      const byUid = db
+        .prepare(`SELECT id FROM deleted_members WHERE firebase_uid = ? LIMIT 1`)
+        .get(cleanUid);
+      if (byUid) return true;
+    }
+
+    const cleanPhone = phone ? normalizeBdPhone(phone) || String(phone).trim() : '';
+    if (cleanPhone) {
+      const byPhone = db
+        .prepare(`SELECT firebase_uid, deleted_at FROM deleted_members WHERE phone = ? ORDER BY id DESC LIMIT 1`)
+        .get(cleanPhone) as { firebase_uid?: string | null; deleted_at?: string | null } | undefined;
+      if (byPhone) {
+        if (cleanUid && byPhone.firebase_uid && String(byPhone.firebase_uid) === cleanUid) {
+          return true;
+        }
+        if (!profileCreatedAt) {
+          return true;
+        }
+        if (!byPhone.deleted_at || String(profileCreatedAt) <= String(byPhone.deleted_at)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // ignore read errors on startup
+  }
+  return false;
 }
 
 function rehydrateMemberFromFirestore(opts: {
@@ -781,10 +818,18 @@ function rehydrateMemberFromFirestore(opts: {
   const fp = firestoreProfile && typeof firestoreProfile === 'object' ? firestoreProfile : null;
   if (fp && fp.uid && String(fp.uid) !== uid) return null;
 
+  // NEVER restore a deleted member account (uid or pre-deletion phone snapshot)
+  if (isMemberMarkedDeleted(uid, phone, typeof fp?.created_at === 'string' ? fp.created_at : null)) {
+    return null;
+  }
+
   const existingByUid = db.prepare(`SELECT * FROM users WHERE firebase_uid = ?`).get(uid) as any;
   if (existingByUid) return existingByUid;
   const existingByPhone = db.prepare(`SELECT * FROM users WHERE phone = ?`).get(phone) as any;
   if (existingByPhone) {
+    if (existingByPhone.firebase_uid && String(existingByPhone.firebase_uid) !== uid) {
+      return null;
+    }
     if (!existingByPhone.firebase_uid) {
       db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(uid, existingByPhone.id);
     }
@@ -918,7 +963,7 @@ app.post('/api/auth/register', async (req, res) => {
       error: 'বর্তমানে নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।',
     });
   }
-  const { name, phone: rawPhone, password, inviteCode, firebaseIdToken } = req.body || {};
+  const { name, phone: rawPhone, password, inviteCode, firebaseIdToken, firebaseAuthEmail } = req.body || {};
   const phone = normalizeBdPhone(rawPhone);
   if (!name || String(name).trim().length < 2) {
     return res.status(400).json({ error: 'অনুগ্রহ করে আপনার সঠিক নাম লিখুন।' });
@@ -938,6 +983,10 @@ app.post('/api/auth/register', async (req, res) => {
   }
 
   let verifiedFirebaseUid: string | null = null;
+  let verifiedFirebaseEmail: string | null =
+    typeof firebaseAuthEmail === 'string' && firebaseAuthEmail.trim()
+      ? firebaseAuthEmail.trim().toLowerCase().slice(0, 160)
+      : null;
   if (firebaseIdToken) {
     const decoded = await verifyFirebaseIdToken(String(firebaseIdToken));
     if (!decoded) {
@@ -947,6 +996,11 @@ app.post('/api/auth/register', async (req, res) => {
     if (tokenPhone && tokenPhone !== phone) {
       return res.status(400).json({ error: 'মোবাইল নম্বর ও Firebase অ্যাকাউন্ট মিলছে না।' });
     }
+    if (isMemberMarkedDeleted(decoded.uid, null)) {
+      return res.status(409).json({
+        error: 'এই পুরনো ডিলিট হওয়া Firebase সেশন দিয়ে নিবন্ধন করা যাবে না। অনুগ্রহ করে আবার নিবন্ধন করুন।',
+      });
+    }
     const dupUid = db.prepare(`SELECT id FROM users WHERE firebase_uid = ?`).get(decoded.uid);
     if (dupUid) {
       return res
@@ -954,6 +1008,9 @@ app.post('/api/auth/register', async (req, res) => {
         .json({ error: 'এই Firebase অ্যাকাউন্টে ইতিমধ্যে নিবন্ধন সম্পন্ন হয়েছে।' });
     }
     verifiedFirebaseUid = decoded.uid;
+    if (decoded.email) {
+      verifiedFirebaseEmail = String(decoded.email).trim().toLowerCase().slice(0, 160);
+    }
   }
 
   const cleanInvite = String(inviteCode || '').trim();
@@ -1015,13 +1072,14 @@ app.post('/api/auth/register', async (req, res) => {
     const info = db
       .prepare(
         `INSERT INTO users (
-          firebase_uid, member_code, name, phone, password_hash, role, status,
+          firebase_uid, firebase_auth_email, member_code, name, phone, password_hash, role, status,
           referral_code, referred_by_user_id, referred_by_admin, referred_by_code,
           referral_bonus_awarded, wallet_balance, login_bonus_awarded, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'member', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, 'member', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         verifiedFirebaseUid,
+        verifiedFirebaseEmail,
         memberCode,
         String(name).trim(),
         phone,
@@ -1162,14 +1220,23 @@ app.post('/api/auth/login', async (req, res) => {
     });
   }
 
-  if (decodedFirebase && !user.firebase_uid) {
+  if (decodedFirebase && !user.firebase_uid && !isMemberMarkedDeleted(decodedFirebase.uid, null)) {
     const tokenPhone = parsePhoneFromFirebaseEmail(decodedFirebase.email);
     const uidInUse = db
       .prepare(`SELECT id FROM users WHERE firebase_uid = ? AND id != ?`)
       .get(decodedFirebase.uid, user.id);
     if ((!tokenPhone || tokenPhone === phone) && !uidInUse) {
-      db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(decodedFirebase.uid, user.id);
+      db.prepare(`UPDATE users SET firebase_uid = ?, firebase_auth_email = COALESCE(firebase_auth_email, ?) WHERE id = ?`).run(
+        decodedFirebase.uid,
+        decodedFirebase.email ? String(decodedFirebase.email).trim().toLowerCase().slice(0, 160) : null,
+        user.id
+      );
     }
+  } else if (decodedFirebase?.email && user.firebase_uid === decodedFirebase.uid && !user.firebase_auth_email) {
+    db.prepare(`UPDATE users SET firebase_auth_email = ? WHERE id = ?`).run(
+      String(decodedFirebase.email).trim().toLowerCase().slice(0, 160),
+      user.id
+    );
   }
 
   // Auto-award ৳200 Login Bonus strictly once per member if enabled and not yet awarded
@@ -1222,6 +1289,7 @@ app.post('/api/auth/login', async (req, res) => {
     ok: true,
     token,
     user: sanitizeUser(freshUser),
+    firebaseAuthEmail: freshUser.firebase_auth_email || null,
     loginBonusAwardedNow: awardedNow ? loginBonusAmount : 0,
   });
 });
@@ -1242,6 +1310,10 @@ app.post('/api/auth/firebase-session', async (req, res) => {
       : null;
   const phone = emailPhone || profilePhone;
 
+  if (isMemberMarkedDeleted(uid, phone, typeof firestoreProfile?.created_at === 'string' ? firestoreProfile.created_at : null)) {
+    return res.status(404).json({ error: 'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক স্থায়ীভাবে ডিলিট করা হয়েছে।' });
+  }
+
   let user = db.prepare(`SELECT * FROM users WHERE firebase_uid = ?`).get(uid) as any;
   let rehydratedFromFirebase = false;
 
@@ -1250,7 +1322,11 @@ app.post('/api/auth/firebase-session', async (req, res) => {
     if (byPhone) {
       if (!byPhone.firebase_uid || byPhone.firebase_uid === uid) {
         if (!byPhone.firebase_uid) {
-          db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(uid, byPhone.id);
+          db.prepare(`UPDATE users SET firebase_uid = ?, firebase_auth_email = COALESCE(firebase_auth_email, ?) WHERE id = ?`).run(
+            uid,
+            decoded.email ? String(decoded.email).trim().toLowerCase().slice(0, 160) : null,
+            byPhone.id
+          );
         }
         user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(byPhone.id);
       }
@@ -6197,8 +6273,12 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
     try { db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(uid); } catch {}
     try { db.prepare(`DELETE FROM account_status_history WHERE user_id = ?`).run(uid); } catch {}
 
-    // 8. Clean up any existing row from deleted_members archive
-    try { db.prepare(`DELETE FROM deleted_members WHERE original_user_id = ? OR phone = ?`).run(uid, mPhone); } catch {}
+    // 8. Record tombstone in deleted_members so this deleted UID + pre-deletion snapshot can NEVER restore
+    const deletedAtIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO deleted_members (firebase_uid, phone, member_code, deleted_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(targetUser.firebase_uid ? String(targetUser.firebase_uid).trim() : null, mPhone, memberCode || null, deletedAtIso);
 
     // 9. Permanently delete the user record itself from users table!
     db.prepare(`DELETE FROM users WHERE id = ?`).run(uid);

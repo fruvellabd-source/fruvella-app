@@ -46,7 +46,10 @@ import {
   type RechargeFlowState,
 } from './rechargeFlowShared.ts';
 import {
+  isDeletedMemberInFirestore,
   normalizeBdPhoneClient,
+  registerFirebaseMember,
+  resolveMemberAuthEmail,
   toMemberAuthEmail,
 } from './firebaseMemberSync.ts';
 import {
@@ -757,40 +760,23 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'), { status: 400 });
     }
 
-    const email = toMemberAuthEmail(cleanPhone);
-    let userCred;
+    let userCred: { user: import('firebase/auth').User; uid: string; idToken: string; authEmail: string };
     try {
-      userCred = await createUserWithEmailAndPassword(auth, email, password);
+      userCred = await registerFirebaseMember(cleanPhone, password);
     } catch (err: any) {
-      if (err.code === 'auth/email-already-in-use') {
-        try {
-          userCred = await signInWithEmailAndPassword(auth, email, password);
-        } catch (signInErr: any) {
-          if (
-            signInErr?.code === 'auth/wrong-password' ||
-            signInErr?.code === 'auth/invalid-credential'
-          ) {
-            throw Object.assign(
-              new Error(
-                'এই মোবাইল নম্বরের আগের লগইন সেশন এখনো সংরক্ষিত রয়েছে। অনুগ্রহ করে আগের পাসওয়ার্ড ব্যবহার করুন অথবা সাপোর্ট থেকে পাসওয়ার্ড রিসেট OTP নিন।'
-              ),
-              { status: 400 }
-            );
-          }
-          throw Object.assign(new Error(signInErr?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
-        }
-      } else {
-        throw Object.assign(new Error(err.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
+      if (err?.code === 'fruvella/phone-in-use') {
+        throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
       }
+      throw Object.assign(new Error(err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
     }
 
-    const uid = userCred.user.uid;
+    const uid = userCred.uid;
     if (referrerUid && referrerUid === uid) {
       resolvedRefCode = '';
     }
     const memberCode = `FRV-${Math.floor(200000 + Math.random() * 800000)}`;
     const refCode = await allocateUniqueReferralCode();
-    const token = await userCred.user.getIdToken();
+    const token = userCred.idToken;
     const loginBonusEnabled = liveSettings.login_bonus_enabled !== 'false';
     const loginBonusAmt = loginBonusEnabled ? Number(liveSettings.login_bonus_amount || 200) : 0;
 
@@ -823,6 +809,7 @@ export async function handleFirebaseApiRequest(
       uid,
       phone: cleanPhone,
       member_code: memberCode,
+      auth_email: userCred.authEmail,
       status: 'active',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -884,7 +871,7 @@ export async function handleFirebaseApiRequest(
       if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
     }
 
-    const email = toMemberAuthEmail(cleanPhone);
+    const email = await resolveMemberAuthEmail(cleanPhone);
     let uid: string | null = null;
     let token: string | null = null;
 
@@ -893,9 +880,12 @@ export async function handleFirebaseApiRequest(
       uid = cred.user.uid;
       token = await cred.user.getIdToken();
     } catch {
-      // Check legacy_accounts in Firestore
-      const legSnap = await getDoc(doc(db, 'legacy_accounts', cleanPhone));
-      if (legSnap.exists()) {
+      // Check legacy_accounts in Firestore ONLY if not permanently deleted
+      const [legSnap, delPhoneSnap] = await Promise.all([
+        getDoc(doc(db, 'legacy_accounts', cleanPhone)),
+        getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
+      ]);
+      if (legSnap.exists() && !delPhoneSnap?.exists()) {
         const leg = legSnap.data();
         const matches = await verifyScryptPassword(password, leg.password_hash);
         if (matches) {
@@ -907,6 +897,10 @@ export async function handleFirebaseApiRequest(
             enrolledCred = await signInWithEmailAndPassword(auth, email, password);
           }
           uid = enrolledCred.user.uid;
+          if (await isDeletedMemberInFirestore(uid, cleanPhone)) {
+            await signOut(auth).catch(() => {});
+            throw Object.assign(new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'), { status: 401 });
+          }
           token = await enrolledCred.user.getIdToken();
 
           const legRefCode =
@@ -942,6 +936,7 @@ export async function handleFirebaseApiRequest(
             uid,
             phone: cleanPhone,
             member_code: userProfile.member_code,
+            auth_email: email,
             status: 'active',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -970,50 +965,17 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
     }
 
-    // Load member profile
-    const memSnap = await getDoc(doc(db, 'members', uid));
-    if (!memSnap.exists()) {
-      const uniqueCode = await allocateUniqueReferralCode();
-      const userProfile: UserProfile = {
-        id: Math.floor(100 + Math.random() * 900),
-        firebase_uid: uid,
-        member_code: `FRV-${Math.floor(200000 + Math.random() * 800000)}`,
-        name: 'সদস্য',
-        phone: cleanPhone,
-        role: 'member',
-        status: 'active',
-        referral_code: uniqueCode,
-        referred_by_admin: 0,
-        referred_by_code: '',
-        wallet_balance: 200,
-        topup_wallet_balance: 0,
-        pending_amount: 0,
-        received_amount: 0,
-        referral_bonus_total: 0,
-        product_bonus_total: 0,
-        is_migrated: 0,
-        migration_verified: 0,
-        login_bonus_awarded: 1,
-        created_at: new Date().toISOString(),
-      };
-      const recBatch = writeBatch(db);
-      recBatch.set(doc(db, 'phone_index', cleanPhone), {
-        uid,
-        phone: cleanPhone,
-        member_code: userProfile.member_code,
-        status: 'active',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      recBatch.set(doc(db, 'member_referral_index', uniqueCode), {
-        uid,
-        name: userProfile.name,
-        member_code: userProfile.member_code,
-        createdAt: serverTimestamp(),
-      });
-      recBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, true));
-      await recBatch.commit().catch(() => {});
-      return { ok: true, user: userProfile, token };
+    // Load member profile — NEVER auto-recreate missing or deleted profiles!
+    const [memSnap, isDel] = await Promise.all([
+      getDoc(doc(db, 'members', uid)),
+      isDeletedMemberInFirestore(uid, cleanPhone),
+    ]);
+    if (isDel || !memSnap.exists()) {
+      await signOut(auth).catch(() => {});
+      throw Object.assign(
+        new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি। নতুন করে নিবন্ধন করুন।'),
+        { status: 401 }
+      );
     }
 
     return {
@@ -1027,11 +989,16 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/auth/firebase-session' && method === 'POST') {
     const cur = auth.currentUser;
     if (cur) {
-      const memSnap = await getDoc(doc(db, 'members', cur.uid));
-      if (memSnap.exists()) {
+      const [memSnap, isDel] = await Promise.all([
+        getDoc(doc(db, 'members', cur.uid)),
+        isDeletedMemberInFirestore(cur.uid, null),
+      ]);
+      if (!isDel && memSnap.exists()) {
         const token = await cur.getIdToken();
         return { ok: true, user: memSnap.data(), token };
       }
+      await signOut(auth).catch(() => {});
+      throw Object.assign(new Error('অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401 });
     }
     return { ok: true };
   }
@@ -1149,7 +1116,7 @@ export async function handleFirebaseApiRequest(
     await updateDoc(tokSnap.ref, { used_at: serverTimestamp() });
 
     // Update password in Firebase Auth
-    const email = toMemberAuthEmail(cleanPhone);
+    const email = await resolveMemberAuthEmail(cleanPhone);
     try {
       if (auth.currentUser) {
         await updatePassword(auth.currentUser, newPassword);
@@ -1181,34 +1148,16 @@ export async function handleFirebaseApiRequest(
       return cachedMe.data;
     }
 
-    const memSnap = await getDoc(doc(db, 'members', cur.uid));
-    let user: UserProfile;
-    if (memSnap.exists()) {
-      user = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
-    } else {
-      const derivedPhone = cur.email ? cur.email.replace('member.', '').replace('@auth.fruvella.app', '') : '';
-      const generatedCode = await allocateUniqueReferralCode();
-      user = {
-        id: 1,
-        firebase_uid: cur.uid,
-        member_code: 'FRV-200201',
-        name: 'সদস্য',
-        phone: derivedPhone,
-        role: 'member',
-        status: 'active',
-        referral_code: generatedCode,
-        wallet_balance: 200,
-        topup_wallet_balance: 0,
-        pending_amount: 0,
-        received_amount: 0,
-        referral_bonus_total: 0,
-        product_bonus_total: 0,
-        is_migrated: 0,
-        migration_verified: 0,
-        login_bonus_awarded: 1,
-        created_at: new Date().toISOString(),
-      };
+    const [memSnap, isDel] = await Promise.all([
+      getDoc(doc(db, 'members', cur.uid)),
+      isDeletedMemberInFirestore(cur.uid, null),
+    ]);
+    if (isDel || !memSnap.exists()) {
+      _meCache.delete(cur.uid);
+      await signOut(auth).catch(() => {});
+      throw Object.assign(new Error('আপনার অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401 });
     }
+    const user: UserProfile = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
 
     // Orders
     let orders: OrderRecord[] = [];

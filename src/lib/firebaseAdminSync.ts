@@ -1030,107 +1030,130 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       return { ok: false, error: 'সদস্যের তথ্য পাওয়া যায়নি।' };
     }
 
-    // 1. Permanently delete all member subcollections, profile, orders, transactions,
-    //    topups, withdrawals, claims, payment accounts, otps, and tickets from Firestore:
-    const refsToDelete: Array<ReturnType<typeof doc>> = [];
+    // 1. Permanently purge all member subcollections, profile, orders, transactions,
+    //    topups, withdrawals, claims, payment accounts, otps, phone_index, legacy_accounts, and tickets from Firestore:
+    const purgeQuery = async (buildQuery: () => ReturnType<typeof query>) => {
+      for (let iter = 0; iter < 25; iter++) {
+        const snap = await getDocs(buildQuery()).catch(() => null);
+        if (!snap || snap.empty) break;
+        for (let i = 0; i < snap.docs.length; i += 400) {
+          const batch = writeBatch(db);
+          for (const d of snap.docs.slice(i, i + 400)) {
+            batch.delete(d.ref);
+          }
+          await batch.commit();
+        }
+        if (snap.docs.length < 300) break;
+      }
+    };
+
+    const purgeTicketThread = async (buildQuery: () => ReturnType<typeof query>) => {
+      for (let iter = 0; iter < 10; iter++) {
+        const tSnap = await getDocs(buildQuery()).catch(() => null);
+        if (!tSnap || tSnap.empty) break;
+        for (const tDoc of tSnap.docs) {
+          await purgeQuery(() => query(collection(db, `support_tickets/${tDoc.id}/messages`), limit(300)));
+        }
+        for (let i = 0; i < tSnap.docs.length; i += 400) {
+          const batch = writeBatch(db);
+          for (const d of tSnap.docs.slice(i, i + 400)) {
+            batch.delete(d.ref);
+          }
+          await batch.commit();
+        }
+        if (tSnap.docs.length < 50) break;
+      }
+    };
+
+    // Collect any order numbers from subcollection so global /orders/{orderNumber} is also wiped
+    const extraGlobalOrderRefs: Array<ReturnType<typeof doc>> = [];
     if (targetUid) {
-      refsToDelete.push(doc(db, 'members', targetUid));
-      const [
-        memberOrdersSnap,
-        memberClaimsSnap,
-        ordersSnap,
-        txSnap,
-        topupSnap,
-        withdrawSnap,
-        paySnap,
-        payReqSnap,
-        salarySnap,
-        notifSnap,
-        supportSnap,
-      ] = await Promise.all([
-        getDocs(query(collection(db, `members/${targetUid}/orders`), limit(300))).catch(() => null),
-        getDocs(query(collection(db, `members/${targetUid}/target_claims`), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'orders'), where('uid', '==', targetUid), limit(300))).catch(() => null),
-        getDocs(query(collection(db, 'transactions'), where('uid', '==', targetUid), limit(300))).catch(() => null),
-        getDocs(query(collection(db, 'topup_requests'), where('uid', '==', targetUid), limit(300))).catch(() => null),
-        getDocs(query(collection(db, 'withdraw_requests'), where('uid', '==', targetUid), limit(300))).catch(() => null),
-        getDocs(query(collection(db, 'payment_accounts'), where('uid', '==', targetUid), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'payment_change_requests'), where('uid', '==', targetUid), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'weekly_salary_claims'), where('uid', '==', targetUid), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'notifications'), where('uid', '==', targetUid), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'support_tickets'), where('uid', '==', targetUid), limit(50))).catch(() => null),
+      const mOrdSnap = await getDocs(query(collection(db, `members/${targetUid}/orders`), limit(300))).catch(() => null);
+      if (mOrdSnap) {
+        for (const d of mOrdSnap.docs) {
+          extraGlobalOrderRefs.push(doc(db, 'orders', d.id));
+        }
+      }
+      await purgeTicketThread(() => query(collection(db, 'support_tickets'), where('uid', '==', targetUid), limit(50)));
+      await Promise.all([
+        purgeQuery(() => query(collection(db, `members/${targetUid}/orders`), limit(300))),
+        purgeQuery(() => query(collection(db, `members/${targetUid}/target_claims`), limit(300))),
+        purgeQuery(() => query(collection(db, 'orders'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'transactions'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'topup_requests'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'withdraw_requests'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'payment_accounts'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'payment_change_requests'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'weekly_salary_claims'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'notifications'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'otps'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'phone_index'), where('uid', '==', targetUid), limit(50))),
+        purgeQuery(() => query(collection(db, 'member_referral_index'), where('uid', '==', targetUid), limit(50))),
       ]);
-      for (const snap of [
-        memberOrdersSnap,
-        memberClaimsSnap,
-        ordersSnap,
-        txSnap,
-        topupSnap,
-        withdrawSnap,
-        paySnap,
-        payReqSnap,
-        salarySnap,
-        notifSnap,
-        supportSnap,
-      ]) {
-        if (snap) {
-          for (const d of snap.docs) {
-            refsToDelete.push(d.ref);
-          }
-        }
-      }
-      if (supportSnap) {
-        for (const tDoc of supportSnap.docs) {
-          const msgSnap = await getDocs(
-            query(collection(db, `support_tickets/${tDoc.id}/messages`), limit(200))
-          ).catch(() => null);
-          if (msgSnap) {
-            for (const mDoc of msgSnap.docs) {
-              refsToDelete.push(mDoc.ref);
-            }
-          }
-        }
-      }
     }
 
     if (targetPhone) {
-      refsToDelete.push(doc(db, 'phone_index', targetPhone));
-      refsToDelete.push(doc(db, 'legacy_accounts', targetPhone));
-      const [otpSnap, phoneTopupSnap, phoneWithdrawSnap, guestSupportSnap] = await Promise.all([
-        getDocs(query(collection(db, 'otps'), where('phone', '==', targetPhone), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'topup_requests'), where('sender_number', '==', targetPhone), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'withdraw_requests'), where('account_number', '==', targetPhone), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'support_tickets'), where('guest_phone', '==', targetPhone), limit(50))).catch(() => null),
+      await purgeTicketThread(() =>
+        query(collection(db, 'support_tickets'), where('guest_phone', '==', targetPhone), limit(50))
+      );
+      await Promise.all([
+        purgeQuery(() => query(collection(db, 'otps'), where('phone', '==', targetPhone), limit(300))),
+        purgeQuery(() => query(collection(db, 'topup_requests'), where('sender_number', '==', targetPhone), limit(300))),
+        purgeQuery(() => query(collection(db, 'withdraw_requests'), where('account_number', '==', targetPhone), limit(300))),
+        purgeQuery(() => query(collection(db, 'members'), where('phone', '==', targetPhone), limit(50))),
       ]);
-      for (const snap of [otpSnap, phoneTopupSnap, phoneWithdrawSnap, guestSupportSnap]) {
-        if (snap) {
-          for (const d of snap.docs) {
-            refsToDelete.push(d.ref);
-          }
-        }
-      }
     }
 
+    const directRefsToDelete: Array<ReturnType<typeof doc>> = [...extraGlobalOrderRefs];
+    if (targetUid) {
+      directRefsToDelete.push(doc(db, 'members', targetUid));
+      directRefsToDelete.push(doc(db, 'invite_bonus_claims', targetUid));
+    }
+    if (targetPhone) {
+      directRefsToDelete.push(doc(db, 'phone_index', targetPhone));
+      directRefsToDelete.push(doc(db, 'legacy_accounts', targetPhone));
+    }
     if (targetRefCode) {
-      refsToDelete.push(doc(db, 'member_referral_index', targetRefCode));
+      directRefsToDelete.push(doc(db, 'member_referral_index', targetRefCode));
     }
 
-    // Delete in batches of 400
-    for (let i = 0; i < refsToDelete.length; i += 400) {
+    for (let i = 0; i < directRefsToDelete.length; i += 400) {
       const batch = writeBatch(db);
-      for (const r of refsToDelete.slice(i, i + 400)) {
+      for (const r of directRefsToDelete.slice(i, i + 400)) {
         batch.delete(r);
       }
       await batch.commit();
     }
 
-    // Best-effort cleanup of any legacy deleted_members doc without failing main delete
+    // Record permanent tombstones in deleted_members (uid + phone) so stale sessions NEVER restore
+    const deletedAtIso = new Date().toISOString();
+    const tombstoneBatch = writeBatch(db);
     if (targetUid) {
-      await deleteDoc(doc(db, 'deleted_members', `del_${targetUid}`)).catch(() => {});
+      tombstoneBatch.set(doc(db, 'deleted_members', `del_uid_${targetUid}`), {
+        uid: targetUid,
+        phone: targetPhone || null,
+        member_code: targetMemberCode || null,
+        referral_code: targetRefCode || null,
+        deleted_at: deletedAtIso,
+        deleted_by: adminUser.uid,
+        createdAt: serverTimestamp(),
+      });
+      // Clean up legacy del_ prefix if any
+      tombstoneBatch.delete(doc(db, 'deleted_members', `del_${targetUid}`));
     }
     if (targetPhone) {
-      await deleteDoc(doc(db, 'deleted_members', `del_${targetPhone}`)).catch(() => {});
+      tombstoneBatch.set(doc(db, 'deleted_members', `del_phone_${targetPhone}`), {
+        uid: targetUid || null,
+        phone: targetPhone,
+        member_code: targetMemberCode || null,
+        referral_code: targetRefCode || null,
+        deleted_at: deletedAtIso,
+        deleted_by: adminUser.uid,
+        createdAt: serverTimestamp(),
+      });
+      tombstoneBatch.delete(doc(db, 'deleted_members', `del_${targetPhone}`));
     }
+    await tombstoneBatch.commit();
     invalidateAdminMembersCache();
 
     // 2. Safely settle downline referral links pointing to this deleted member's referral code
@@ -1165,7 +1188,7 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
         phone: targetPhone || null,
         referral_code: targetRefCode || null,
       }),
-      created_at: new Date().toISOString(),
+      created_at: deletedAtIso,
       createdAt: serverTimestamp(),
     }).catch(() => {});
 

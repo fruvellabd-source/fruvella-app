@@ -72,7 +72,13 @@ export function initDatabase() {
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
 
-    DROP TABLE IF EXISTS deleted_members;
+    CREATE TABLE IF NOT EXISTS deleted_members (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      firebase_uid TEXT,
+      phone TEXT NOT NULL,
+      member_code TEXT,
+      deleted_at TEXT NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS payment_accounts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -550,6 +556,11 @@ function ensureMigrations() {
 
   ensureColumn('support_recharge_sessions', 'state_json', 'TEXT');
 
+  ensureColumn('users', 'firebase_auth_email', 'TEXT');
+  ensureColumn('deleted_members', 'firebase_uid', 'TEXT');
+  ensureColumn('deleted_members', 'member_code', 'TEXT');
+  ensureColumn('deleted_members', 'deleted_at', 'TEXT');
+
   ensureColumn('orders', 'total_days', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('orders', 'days_claimed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('orders', 'invite_bonus_amount', 'REAL NOT NULL DEFAULT 0');
@@ -563,6 +574,8 @@ function ensureMigrations() {
     CREATE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code);
     CREATE INDEX IF NOT EXISTS idx_users_referred_by_user ON users(referred_by_user_id);
     CREATE INDEX IF NOT EXISTS idx_users_referred_by_code ON users(referred_by_code);
+    CREATE INDEX IF NOT EXISTS idx_deleted_members_uid ON deleted_members(firebase_uid);
+    CREATE INDEX IF NOT EXISTS idx_deleted_members_phone ON deleted_members(phone);
     CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status);
     CREATE INDEX IF NOT EXISTS idx_orders_status_first24 ON orders(status, first_24h_ends_at);
     CREATE INDEX IF NOT EXISTS idx_topups_user_status ON topup_requests(user_id, status);
@@ -1142,8 +1155,27 @@ function seedInitialSettingsAndCatalog() {
 
 export function generateMemberCode(): string {
   const row = db.prepare(`SELECT MAX(id) as maxId FROM users`).get() as { maxId: number | null };
-  const nextNum = 200201 + (row?.maxId ?? 0);
-  return `FRV-${nextNum}`;
+  let seqMax = Number(row?.maxId ?? 0);
+  try {
+    const seqRow = db
+      .prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'users'`)
+      .get() as { seq: number } | undefined;
+    if (seqRow && Number(seqRow.seq) > seqMax) {
+      seqMax = Number(seqRow.seq);
+    }
+  } catch {
+    // ignore if sqlite_sequence not yet created
+  }
+  let candidateNum = 200201 + seqMax;
+  let candidate = `FRV-${candidateNum}`;
+  while (
+    db.prepare(`SELECT id FROM users WHERE member_code = ?`).get(candidate) ||
+    db.prepare(`SELECT id FROM deleted_members WHERE member_code = ?`).get(candidate)
+  ) {
+    candidateNum += 1;
+    candidate = `FRV-${candidateNum}`;
+  }
+  return candidate;
 }
 
 export function generateReferralCode(): string {

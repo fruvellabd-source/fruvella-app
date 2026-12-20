@@ -33,6 +33,7 @@ import { apiFetch, formatBdt, isFirebaseDirectMode, setCustomerToken } from '../
 import { auth } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
+  isDeletedMemberInFirestore,
   subscribeMemberFromFirestore,
   syncFirebasePassword,
   syncMemberSnapshotToFirestore,
@@ -118,6 +119,8 @@ const WEEKLY_MILESTONES = [
 ];
 
 export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
+  const onLogoutRef = useRef(onLogout);
+  onLogoutRef.current = onLogout;
   const [tab, setTab] = useState<CustomerTab>('home');
   const [subPage, setSubPage] = useState<SubPage>(null);
   const [lang, setLang] = useState<'bn' | 'en'>('bn');
@@ -354,6 +357,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
       if (data.user && data.user.role === 'member' && auth.currentUser) {
         const fbUid = auth.currentUser.uid;
+        const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone).catch(() => false);
+        if (isDel) {
+          onLogoutRef.current();
+          return;
+        }
         if (!isFirebaseDirectMode()) {
           syncMemberSnapshotToFirestore(fbUid, data.user, data.orders || []).catch(() => {});
         }
@@ -365,8 +373,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           })
           .catch(() => {});
       }
-    } catch {
-      // preserve session gracefully
+    } catch (err: any) {
+      if (err && err.status === 401) {
+        onLogoutRef.current();
+      }
     }
   }, []);
 
@@ -426,21 +436,27 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     });
     const activeFbUid = auth.currentUser?.uid || '';
     const unsubFbMember = activeFbUid
-      ? subscribeMemberFromFirestore(activeFbUid, (fbMember) => {
-          setUser((prev) => ({
-            ...prev,
-            name: fbMember.name || prev.name,
-            status: fbMember.status,
-            suspension_reason: fbMember.suspension_reason ?? prev.suspension_reason,
-            wallet_balance: fbMember.wallet_balance,
-            topup_wallet_balance: fbMember.topup_wallet_balance,
-            pending_amount: fbMember.pending_amount,
-            received_amount: fbMember.received_amount,
-            referral_bonus_total: fbMember.referral_bonus_total,
-            product_bonus_total: fbMember.product_bonus_total,
-            login_bonus_awarded: fbMember.login_bonus_awarded ? 1 : 0,
-          }));
-        })
+      ? subscribeMemberFromFirestore(
+          activeFbUid,
+          (fbMember) => {
+            setUser((prev) => ({
+              ...prev,
+              name: fbMember.name || prev.name,
+              status: fbMember.status,
+              suspension_reason: fbMember.suspension_reason ?? prev.suspension_reason,
+              wallet_balance: fbMember.wallet_balance,
+              topup_wallet_balance: fbMember.topup_wallet_balance,
+              pending_amount: fbMember.pending_amount,
+              received_amount: fbMember.received_amount,
+              referral_bonus_total: fbMember.referral_bonus_total,
+              product_bonus_total: fbMember.product_bonus_total,
+              login_bonus_awarded: fbMember.login_bonus_awarded ? 1 : 0,
+            }));
+          },
+          () => {
+            onLogoutRef.current();
+          }
+        )
       : () => {};
     loadLiveConfig();
     loadMe();

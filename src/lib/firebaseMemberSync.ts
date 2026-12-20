@@ -41,6 +41,42 @@ export function toMemberAuthEmail(phone: string): string {
   return `member.${norm}@auth.fruvella.app`;
 }
 
+export function toFreshMemberAuthEmail(phone: string): string {
+  const norm = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
+  const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  return `member.${norm}.r${suffix}@auth.fruvella.app`;
+}
+
+export async function isDeletedMemberInFirestore(
+  uid?: string | null,
+  phone?: string | null
+): Promise<boolean> {
+  try {
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    if (cleanUid && VALID_ID_RE.test(cleanUid)) {
+      const uidDelSnap = await getDoc(doc(db, 'deleted_members', `del_uid_${cleanUid}`)).catch(() => null);
+      if (uidDelSnap?.exists()) return true;
+    }
+
+    const cleanPhone = phone ? normalizeBdPhoneClient(phone) : null;
+    if (cleanPhone && VALID_PHONE_RE.test(cleanPhone)) {
+      const phoneDelSnap = await getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null);
+      if (phoneDelSnap?.exists()) {
+        if (!cleanUid) return true;
+        const delUid = String(phoneDelSnap.data()?.uid || '').trim();
+        if (delUid && delUid === cleanUid) return true;
+        const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+        if (!pIdxSnap?.exists() || String(pIdxSnap.data()?.uid || '') !== cleanUid) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // ignore transient lookup failures
+  }
+  return false;
+}
+
 export interface FirestoreMemberSnapshot {
   uid: string;
   member_code: string;
@@ -125,22 +161,71 @@ function sanitizeMemberDocPayload(uid: string, user: UserProfile) {
 export async function registerFirebaseMember(
   phone: string,
   password: string
-): Promise<{ user: FirebaseUser; uid: string; idToken: string }> {
+): Promise<{ user: FirebaseUser; uid: string; idToken: string; authEmail: string }> {
   await authPersistenceReady;
-  const email = toMemberAuthEmail(phone);
-  const cred = await createUserWithEmailAndPassword(auth, email, password);
-  const idToken = await cred.user.getIdToken();
-  return { user: cred.user, uid: cred.user.uid, idToken };
+  const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
+
+  const [phoneIdxSnap, delPhoneSnap] = await Promise.all([
+    VALID_PHONE_RE.test(cleanPhone) ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : null,
+    VALID_PHONE_RE.test(cleanPhone)
+      ? getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null)
+      : null,
+  ]);
+
+  if (phoneIdxSnap?.exists()) {
+    throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে।'), {
+      code: 'fruvella/phone-in-use',
+    });
+  }
+
+  // If this phone previously belonged to a deleted member, allocate a fresh auth email so a brand-new UID is created
+  let chosenEmail = delPhoneSnap?.exists() ? toFreshMemberAuthEmail(cleanPhone) : toMemberAuthEmail(cleanPhone);
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, chosenEmail, password);
+    const idToken = await cred.user.getIdToken();
+    return { user: cred.user, uid: cred.user.uid, idToken, authEmail: chosenEmail };
+  } catch (err: any) {
+    if (String(err?.code || '') === 'auth/email-already-in-use') {
+      // phone_index does NOT exist for this phone, so retry once with a fresh auth email
+      chosenEmail = toFreshMemberAuthEmail(cleanPhone);
+      const cred = await createUserWithEmailAndPassword(auth, chosenEmail, password);
+      const idToken = await cred.user.getIdToken();
+      return { user: cred.user, uid: cred.user.uid, idToken, authEmail: chosenEmail };
+    }
+    throw err;
+  }
+}
+
+export async function resolveMemberAuthEmail(phone: string, explicitEmail?: string | null): Promise<string> {
+  if (explicitEmail && explicitEmail.includes('@')) {
+    return explicitEmail.trim().toLowerCase();
+  }
+  const cleanPhone = normalizeBdPhoneClient(phone);
+  if (cleanPhone && VALID_PHONE_RE.test(cleanPhone)) {
+    const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+    const indexedEmail = pIdxSnap?.exists() ? String(pIdxSnap.data()?.auth_email || '').trim().toLowerCase() : '';
+    if (indexedEmail && indexedEmail.includes('@')) {
+      return indexedEmail;
+    }
+  }
+  return toMemberAuthEmail(phone);
 }
 
 export async function signInFirebaseMember(
   phone: string,
-  password: string
-): Promise<{ uid: string | null; idToken: string | null; needsEnroll: boolean }> {
+  password: string,
+  explicitEmail?: string | null
+): Promise<{ uid: string | null; idToken: string | null; needsEnroll: boolean; deleted?: boolean }> {
   await authPersistenceReady;
-  const email = toMemberAuthEmail(phone);
+  const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
+  const email = await resolveMemberAuthEmail(cleanPhone, explicitEmail);
   try {
     const cred = await signInWithEmailAndPassword(auth, email, password);
+    const isDeleted = await isDeletedMemberInFirestore(cred.user.uid, cleanPhone);
+    if (isDeleted) {
+      await signOut(auth).catch(() => {});
+      return { uid: null, idToken: null, needsEnroll: false, deleted: true };
+    }
     const idToken = await cred.user.getIdToken();
     return { uid: cred.user.uid, idToken, needsEnroll: false };
   } catch (err: any) {
@@ -159,14 +244,28 @@ export async function signInFirebaseMember(
 export async function enrollLegacyFirebaseMember(
   phone: string,
   password: string
-): Promise<{ uid: string; idToken: string } | null> {
+): Promise<{ uid: string; idToken: string; authEmail: string } | null> {
   await authPersistenceReady;
-  const email = toMemberAuthEmail(phone);
+  const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
+  const delPhoneSnap = VALID_PHONE_RE.test(cleanPhone)
+    ? await getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null)
+    : null;
+  let email = delPhoneSnap?.exists() ? toFreshMemberAuthEmail(cleanPhone) : toMemberAuthEmail(cleanPhone);
   try {
     const cred = await createUserWithEmailAndPassword(auth, email, password);
     const idToken = await cred.user.getIdToken();
-    return { uid: cred.user.uid, idToken };
-  } catch {
+    return { uid: cred.user.uid, idToken, authEmail: email };
+  } catch (err: any) {
+    if (String(err?.code || '') === 'auth/email-already-in-use') {
+      try {
+        email = toFreshMemberAuthEmail(cleanPhone);
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        const idToken = await cred.user.getIdToken();
+        return { uid: cred.user.uid, idToken, authEmail: email };
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }
@@ -230,14 +329,28 @@ export async function fetchMemberFromFirestore(uid: string): Promise<FirestoreMe
 
 export function subscribeMemberFromFirestore(
   uid: string,
-  onUpdate: (member: FirestoreMemberSnapshot) => void
+  onUpdate: (member: FirestoreMemberSnapshot) => void,
+  onDeleted?: () => void
 ): () => void {
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return () => {};
+  let sawExisting = false;
+  let deletedNotified = false;
   try {
     return onSnapshot(
       doc(db, 'members', uid),
       (snap) => {
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          isDeletedMemberInFirestore(uid, null)
+            .then((isDel) => {
+              if ((isDel || sawExisting) && !deletedNotified) {
+                deletedNotified = true;
+                onDeleted?.();
+              }
+            })
+            .catch(() => {});
+          return;
+        }
+        sawExisting = true;
         const data = snap.data() as Record<string, any>;
         let createdAtIso: string | undefined;
         if (data.createdAt && typeof data.createdAt.toDate === 'function') {
@@ -303,11 +416,25 @@ export async function syncMemberSnapshotToFirestore(
   const payload = sanitizeMemberDocPayload(uid, user);
   if (!payload) return;
 
+  // CRITICAL: Never restore or sync a deleted account (uid or deleted phone tombstone) back to Firestore!
+  const deletedInList = await isDeletedMemberInFirestore(uid, payload.phone);
+  if (deletedInList) {
+    lastMemberFingerprintMap.delete(uid);
+    for (const k of Array.from(lastOrderFingerprintMap.keys())) {
+      if (k.startsWith(`${uid}:`)) lastOrderFingerprintMap.delete(k);
+    }
+    await signOutFirebaseMember();
+    return;
+  }
+
   const fingerprint = JSON.stringify([
     payload.member_code,
     payload.name,
     payload.status,
   ]);
+
+  let memberDocReady = lastMemberFingerprintMap.get(uid) === fingerprint;
+  const authEmail = String(auth.currentUser.email || '').trim().toLowerCase().slice(0, 160);
 
   if (lastMemberFingerprintMap.get(uid) !== fingerprint) {
     const memberRef = doc(db, 'members', uid);
@@ -321,16 +448,24 @@ export async function syncMemberSnapshotToFirestore(
     }
 
     if (!existingSnap.exists()) {
+      const phoneSnap = await getDoc(phoneRef).catch(() => null);
+      if (phoneSnap?.exists() && String(phoneSnap.data()?.uid || '') !== uid) {
+        return;
+      }
       try {
-        const batch = writeBatch(db);
-        batch.set(phoneRef, {
+        const phoneDocData: Record<string, any> = {
           uid,
           phone: payload.phone,
           member_code: payload.member_code,
           status: 'active',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (authEmail && authEmail.includes('@')) {
+          phoneDocData.auth_email = authEmail;
+        }
+        const batch = writeBatch(db);
+        batch.set(phoneRef, phoneDocData);
         batch.set(memberRef, {
           ...payload,
           status: 'active',
@@ -339,8 +474,10 @@ export async function syncMemberSnapshotToFirestore(
         });
         await batch.commit();
         lastMemberFingerprintMap.set(uid, fingerprint);
+        memberDocReady = true;
       } catch (err: any) {
         console.warn(`Firestore member create mirror skipped (members/${uid}):`, err?.message || err);
+        return;
       }
     } else {
       // CRITICAL: Never overwrite financial balances (wallet_balance, topup_wallet_balance, etc.)
@@ -357,8 +494,11 @@ export async function syncMemberSnapshotToFirestore(
         }).catch(() => {});
       }
       lastMemberFingerprintMap.set(uid, fingerprint);
+      memberDocReady = true;
     }
   }
+
+  if (!memberDocReady) return;
 
   // Ensure this member's unique referral code is indexed in member_referral_index so referral links always resolve
   try {

@@ -19,6 +19,7 @@ import {
   normalizeBdPhoneClient,
   registerFirebaseMember,
   signInFirebaseMember,
+  signOutFirebaseMember,
   syncMemberSnapshotToFirestore,
 } from '../lib/firebaseMemberSync.ts';
 import { UserProfile } from '../types.ts';
@@ -211,7 +212,7 @@ export function AuthViews({
       }
 
       // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
-      let fbRes: { uid: string | null; idToken: string | null; needsEnroll: boolean } = {
+      let fbRes: { uid: string | null; idToken: string | null; needsEnroll: boolean; deleted?: boolean } = {
         uid: null,
         idToken: null,
         needsEnroll: false,
@@ -220,7 +221,7 @@ export function AuthViews({
       let firestoreOrders: any[] = [];
       try {
         fbRes = await signInFirebaseMember(normPhone, loginPassword);
-        if (fbRes.uid) {
+        if (fbRes.uid && !fbRes.deleted) {
           [firestoreProfile, firestoreOrders] = await Promise.all([
             fetchMemberFromFirestore(fbRes.uid).catch(() => null),
             fetchOrdersFromFirestore(fbRes.uid).catch(() => []),
@@ -230,7 +231,7 @@ export function AuthViews({
         // Proceed cleanly to server verification; never lose legacy SQLite login access
       }
 
-      const res = await apiFetch<{ token: string; user: UserProfile }>(
+      const res = await apiFetch<{ token: string; user: UserProfile; firebaseAuthEmail?: string | null }>(
         '/api/auth/login',
         {
           method: 'POST',
@@ -248,6 +249,14 @@ export function AuthViews({
       );
 
       let activeUid = fbRes.uid;
+      if (!activeUid && fbRes.needsEnroll && res.user.role === 'member' && res.firebaseAuthEmail) {
+        const retryFb = await signInFirebaseMember(res.user.phone || normPhone, loginPassword, res.firebaseAuthEmail).catch(
+          () => null
+        );
+        if (retryFb?.uid) {
+          activeUid = retryFb.uid;
+        }
+      }
       if (!activeUid && fbRes.needsEnroll && res.user.role === 'member') {
         const enrolled = await enrollLegacyFirebaseMember(res.user.phone || normPhone, loginPassword);
         if (enrolled) {
@@ -276,6 +285,7 @@ export function AuthViews({
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
+      await signOutFirebaseMember().catch(() => {});
       setError(err.message);
       loadCaptcha();
     } finally {
@@ -314,18 +324,20 @@ export function AuthViews({
         throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
       }
 
-      // Create permanent Firebase Auth user (anchored by permanent UID when Email/Password provider is active)
+      // Create permanent Firebase Auth user (allocating a fresh UID if phone previously belonged to a deleted member)
       let fbUid = '';
       let fbToken = '';
+      let fbAuthEmail = '';
       try {
         const fbCreated = await registerFirebaseMember(cleanPhone, regPassword);
         createdFirebaseUser = fbCreated.user;
         fbUid = fbCreated.uid;
         fbToken = fbCreated.idToken;
+        fbAuthEmail = fbCreated.authEmail;
       } catch (fbErr: any) {
         const code = String(fbErr?.code || '');
-        if (code === 'auth/email-already-in-use') {
-          throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে Firebase অ্যাকাউন্ট আছে। অনুগ্রহ করে লগইন করুন।');
+        if (code === 'auth/email-already-in-use' || code === 'fruvella/phone-in-use') {
+          throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। অনুগ্রহ করে লগইন করুন।');
         }
         if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
           console.warn('Firebase Email/Password provider not yet enabled in Firebase Console; using server session.');
@@ -344,6 +356,7 @@ export function AuthViews({
             password: regPassword,
             inviteCode: cleanInvite || undefined,
             firebaseIdToken: fbToken || undefined,
+            firebaseAuthEmail: fbAuthEmail || undefined,
           }),
         },
         null
