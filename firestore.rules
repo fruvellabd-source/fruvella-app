@@ -175,6 +175,15 @@ service cloud.firestore {
           'days_claimed',
           'product_bonus_amount',
           'bonus_eligible',
+          'method',
+          'payment_method',
+          'channel',
+          'trx_id',
+          'sender_number',
+          'target_number',
+          'wallet_number',
+          'receiver_number',
+          'payment_status',
           'status',
           'ordered_at',
           'first_24h_ends_at',
@@ -205,7 +214,17 @@ service cloud.firestore {
         data.days_claimed is number && data.days_claimed >= 0 && data.days_claimed <= 3650 &&
         (!('product_bonus_amount' in data) || (data.product_bonus_amount is number && data.product_bonus_amount >= 0)) &&
         (!('bonus_eligible' in data) || data.bonus_eligible is number) &&
+        (!('method' in data) || data.method == null || (data.method is string && data.method.size() <= 40)) &&
+        (!('payment_method' in data) || data.payment_method == null || (data.payment_method is string && data.payment_method.size() <= 40)) &&
+        (!('channel' in data) || data.channel == null || (data.channel is string && data.channel.size() <= 40)) &&
+        (!('trx_id' in data) || data.trx_id == null || (data.trx_id is string && data.trx_id.size() <= 80)) &&
+        (!('sender_number' in data) || data.sender_number == null || (data.sender_number is string && data.sender_number.size() <= 24)) &&
+        (!('target_number' in data) || data.target_number == null || (data.target_number is string && data.target_number.size() <= 24)) &&
+        (!('wallet_number' in data) || data.wallet_number == null || (data.wallet_number is string && data.wallet_number.size() <= 24)) &&
+        (!('receiver_number' in data) || data.receiver_number == null || (data.receiver_number is string && data.receiver_number.size() <= 24)) &&
+        (!('payment_status' in data) || data.payment_status == null || (data.payment_status is string && data.payment_status.size() <= 40)) &&
         data.status in [
+          'pending',
           'waiting_24h',
           'claim_window_open',
           'claim_pending_payout',
@@ -911,10 +930,13 @@ service cloud.firestore {
         incoming().status == 'pending' &&
         incoming().amount is number && incoming().amount >= 200 && incoming().amount <= 10000000 &&
         incoming().method in ['bkash', 'nagad'] &&
+        (!('payment_method' in incoming()) || incoming().payment_method == null || (incoming().payment_method is string && incoming().payment_method.size() <= 40)) &&
         (!('channel' in incoming()) || incoming().channel in ['bkash', 'nagad']) &&
-        (!('target_number' in incoming()) || (incoming().target_number is string && incoming().target_number.size() >= 11 && incoming().target_number.size() <= 20)) &&
-        (!('wallet_number' in incoming()) || (incoming().wallet_number is string && incoming().wallet_number.size() >= 11 && incoming().wallet_number.size() <= 20)) &&
-        (!('sender_number' in incoming()) || (incoming().sender_number is string && incoming().sender_number.size() <= 20)) &&
+        (!('target_number' in incoming()) || incoming().target_number == null || (incoming().target_number is string && incoming().target_number.size() <= 24)) &&
+        (!('wallet_number' in incoming()) || incoming().wallet_number == null || (incoming().wallet_number is string && incoming().wallet_number.size() <= 24)) &&
+        (!('receiver_number' in incoming()) || incoming().receiver_number == null || (incoming().receiver_number is string && incoming().receiver_number.size() <= 24)) &&
+        (!('sender_number' in incoming()) || incoming().sender_number == null || (incoming().sender_number is string && incoming().sender_number.size() <= 24)) &&
+        (!('payment_status' in incoming()) || incoming().payment_status == null || (incoming().payment_status is string && incoming().payment_status.size() <= 40)) &&
         incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
         (!('created_at' in incoming()) || (incoming().created_at is string && incoming().created_at.size() <= 64)) &&
         incoming().createdAt == request.time &&
@@ -926,11 +948,13 @@ service cloud.firestore {
           'member_code',
           'amount',
           'method',
+          'payment_method',
           'channel',
           'target_number',
           'wallet_number',
           'receiver_number',
           'sender_number',
+          'payment_status',
           'trx_id',
           'status',
           'created_at',
