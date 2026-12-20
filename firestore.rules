@@ -1201,10 +1201,6 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    match /deleted_members/{docId} {
-      allow get, list, write: if isAdmin();
-    }
-
     match /audit_logs/{logId} {
       allow get, list: if isAdmin();
       allow create: if isSignedIn();

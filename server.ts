@@ -5962,7 +5962,7 @@ app.post('/api/admin/members/:id/unlock-login', requireAuth, requireAdmin, requi
   res.json({ ok: true });
 });
 
-// Admin Permanent Member Deletion with Phone Confirmation (Preserves Financial & Audit Records)
+// Admin Permanent Member Deletion with Phone Confirmation (Hard delete: user, balances, orders, transactions completely removed)
 app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
   const memberId = decodeURIComponent(String(req.params.id || '')).trim();
   const { confirmPhone } = req.body || {};
@@ -5985,23 +5985,9 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
     return res.status(400).json({ error: 'সদস্যের সঠিক মোবাইল নম্বর লিখে নিশ্চিত করতে হবে।' });
   }
 
-  const now = new Date().toISOString();
   const uid = Number(targetUser.id);
   const oldRefCode = String(targetUser.referral_code || '').trim();
-  const deletedPhoneMarker = `DEL_${uid}_${Date.now()}_${mPhone}`;
-  const deletedRefMarker = `DEL_${uid}_${oldRefCode || Date.now()}`;
-  const deletedMemberCode = `DEL-${uid}-${targetUser.member_code}`;
-  const settledSnapshot = {
-    id: uid,
-    member_code: targetUser.member_code,
-    phone: mPhone,
-    referral_code: oldRefCode,
-    settled_wallet_balance: Number(targetUser.wallet_balance || 0),
-    settled_topup_wallet_balance: Number(targetUser.topup_wallet_balance || 0),
-    settled_pending_amount: Number(targetUser.pending_amount || 0),
-    settled_referral_bonus_total: Number(targetUser.referral_bonus_total || 0),
-    settled_product_bonus_total: Number(targetUser.product_bonus_total || 0),
-  };
+  const memberCode = String(targetUser.member_code || '').trim();
 
   const deleteTrx = db.transaction(() => {
     // 1. Settle downline referral relationships pointing to this member
@@ -6011,88 +5997,60 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
          WHERE referred_by_user_id = ? OR (referred_by_code IS NOT NULL AND UPPER(referred_by_code) = UPPER(?))`
       ).run(uid, oldRefCode);
     } catch {}
+
+    // 2. Clear legacy migration staging
     try {
-      db.prepare(`UPDATE legacy_migrations SET migrated_user_id = NULL WHERE migrated_user_id = ?`).run(uid);
+      db.prepare(`DELETE FROM legacy_migrations WHERE migrated_user_id = ?`).run(uid);
     } catch {}
 
-    // 2. Remove active login sessions, personal payout channels, OTPs, notifications & claim locks
-    try { db.prepare(`DELETE FROM user_sessions WHERE user_id = ?`).run(uid); } catch {}
+    // 3. Delete support messages & tickets
+    try {
+      const tickets = db.prepare(`SELECT id FROM support_tickets WHERE user_id = ?`).all(uid) as any[];
+      for (const t of tickets) {
+        db.prepare(`DELETE FROM support_messages WHERE ticket_id = ?`).run(t.id);
+      }
+      db.prepare(`DELETE FROM support_tickets WHERE user_id = ?`).run(uid);
+      db.prepare(`DELETE FROM support_recharge_sessions WHERE user_id = ?`).run(uid);
+    } catch {}
+
+    // 4. Delete orders and daily ledgers
+    try { db.prepare(`DELETE FROM daily_ledgers WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM orders WHERE user_id = ?`).run(uid); } catch {}
+
+    // 5. Delete financial records and channels: transactions, topup_requests, withdraw_requests, payment_accounts, payment_change_requests
+    try { db.prepare(`DELETE FROM transactions WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM topup_requests WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM withdraw_requests WHERE user_id = ?`).run(uid); } catch {}
     try { db.prepare(`DELETE FROM payment_accounts WHERE user_id = ?`).run(uid); } catch {}
     try { db.prepare(`DELETE FROM payment_change_requests WHERE user_id = ?`).run(uid); } catch {}
-    try { db.prepare(`DELETE FROM otps WHERE user_id = ? OR phone = ?`).run(uid, mPhone); } catch {}
-    try { db.prepare(`DELETE FROM password_reset_requests WHERE user_id = ?`).run(uid); } catch {}
-    try { db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(uid); } catch {}
+
+    // 6. Delete claims & bonus records
     try { db.prepare(`DELETE FROM weekly_salary_claims WHERE user_id = ?`).run(uid); } catch {}
     try { db.prepare(`DELETE FROM target_claims WHERE user_id = ?`).run(uid); } catch {}
     try { db.prepare(`DELETE FROM timed_bonus_claims WHERE user_id = ?`).run(uid); } catch {}
-    try { db.prepare(`DELETE FROM support_recharge_sessions WHERE user_id = ?`).run(uid); } catch {}
 
-    // 3. Record permanent deletion in account_status_history (audit intact)
-    try {
-      db.prepare(
-        `INSERT INTO account_status_history (user_id, previous_status, new_status, reason, changed_by_user_id, created_at)
-         VALUES (?, ?, 'deleted', ?, ?, ?)`
-      ).run(uid, targetUser.status || 'active', 'অ্যাডমিন কর্তৃক অ্যাকাউন্ট স্থায়ীভাবে ডিলিট', req.authUser!.id, now);
-    } catch {}
+    // 7. Delete auth sessions, OTPs, password reset requests, notifications, status history
+    try { db.prepare(`DELETE FROM user_sessions WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM otps WHERE user_id = ? OR phone = ?`).run(uid, mPhone); } catch {}
+    try { db.prepare(`DELETE FROM password_reset_requests WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(uid); } catch {}
+    try { db.prepare(`DELETE FROM account_status_history WHERE user_id = ?`).run(uid); } catch {}
 
-    // 4. Preserve orders, daily_ledgers, transactions, topup_requests, withdraw_requests intact for audit
-    //    while permanently deactivating the member record and freeing phone/firebase_uid for fresh re-registration.
-    const randomPass = hashPassword(crypto.randomBytes(32).toString('hex'));
-    db.prepare(
-      `UPDATE users
-       SET firebase_uid = NULL,
-           member_code = ?,
-           name = ?,
-           phone = ?,
-           password_hash = ?,
-           temp_password_hash = NULL,
-           role = 'deleted',
-           status = 'deleted',
-           suspension_reason = 'অ্যাডমিন কর্তৃক স্থায়ীভাবে ডিলিট',
-           referral_code = ?,
-           referred_by_user_id = NULL,
-           referred_by_admin = 0,
-           referred_by_code = NULL,
-           referral_bonus_awarded = 0,
-           wallet_balance = 0,
-           topup_wallet_balance = 0,
-           pending_amount = 0,
-           received_amount = 0,
-           referral_bonus_total = 0,
-           product_bonus_total = 0,
-           login_bonus_awarded = 0
-       WHERE id = ?`
-    ).run(
-      deletedMemberCode,
-      `ডিলিটকৃত সদস্য (${targetUser.member_code})`,
-      deletedPhoneMarker,
-      randomPass,
-      deletedRefMarker,
-      uid
-    );
+    // 8. Clean up any existing row from deleted_members archive
+    try { db.prepare(`DELETE FROM deleted_members WHERE original_user_id = ? OR phone = ?`).run(uid, mPhone); } catch {}
 
-    db.prepare(
-      `INSERT INTO deleted_members (original_user_id, member_code, name, phone, snapshot_json, deleted_by_admin_name, deleted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      uid,
-      targetUser.member_code,
-      targetUser.name,
-      mPhone,
-      JSON.stringify(settledSnapshot),
-      req.authUser!.name,
-      now
-    );
+    // 9. Permanently delete the user record itself from users table!
+    db.prepare(`DELETE FROM users WHERE id = ?`).run(uid);
   });
   deleteTrx();
 
   logAdminAudit(
     req.authUser!.id,
     req.authUser!.name,
-    'DELETE_MEMBER_ACCOUNT',
+    'PERMANENT_DELETE_MEMBER_ACCOUNT',
     'user',
-    targetUser.member_code,
-    settledSnapshot
+    memberCode,
+    { phone: mPhone, id: uid }
   );
 
   bumpConfigVersion();
@@ -6104,85 +6062,8 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
       phone: mPhone,
       referral_code: oldRefCode || null,
     },
-    message: `সদস্য ${mPhone} এর অ্যাকাউন্ট স্থায়ীভাবে ডিলিট ও আর্কাইভে সংরক্ষণ করা হয়েছে।`,
+    message: `সদস্য ${mPhone}-এর নাম, ব্যালেন্স, লেনদেন ও সমস্ত তথ্য চিরতরে ডিলিট করা হয়েছে।`,
   });
-});
-
-app.get('/api/admin/deleted-members', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
-  const list = db.prepare(`SELECT * FROM deleted_members ORDER BY id DESC LIMIT 100`).all();
-  res.json({ deletedMembers: list });
-});
-
-app.post('/api/admin/deleted-members/:id/restore', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
-  const delId = Number(req.params.id);
-  const row = db.prepare(`SELECT * FROM deleted_members WHERE id = ?`).get(delId) as any;
-  if (!row) return res.status(404).json({ error: 'ডিলিট হওয়া সদস্যের রেকর্ড পাওয়া যায়নি।' });
-
-  let snap: any = {};
-  try { snap = JSON.parse(row.snapshot_json); } catch {}
-
-  const phone = row.phone;
-  const existingActive = db.prepare(`SELECT id FROM users WHERE phone = ? AND role = 'member' AND status != 'deleted'`).get(phone);
-  if (existingActive) {
-    return res.status(400).json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যেই একটি সক্রিয় অ্যাকাউন্ট রয়েছে। প্রথমে সেই অ্যাকাউন্ট ডিলিট করুন।' });
-  }
-
-  const restoredUserId = row.original_user_id;
-  const existingUserRow = db.prepare(`SELECT id FROM users WHERE id = ?`).get(restoredUserId);
-
-  const now = new Date().toISOString();
-  if (existingUserRow) {
-    db.prepare(
-      `UPDATE users
-       SET status = 'active',
-           role = 'member',
-           member_code = ?,
-           name = ?,
-           phone = ?,
-           referral_code = ?,
-           wallet_balance = ?,
-           topup_wallet_balance = ?,
-           pending_amount = ?,
-           referral_bonus_total = ?,
-           product_bonus_total = ?,
-           suspension_reason = NULL
-       WHERE id = ?`
-    ).run(
-      row.member_code,
-      row.name,
-      phone,
-      snap.referral_code || generateReferralCode(),
-      snap.settled_wallet_balance || 0,
-      snap.settled_topup_wallet_balance || 0,
-      snap.settled_pending_amount || 0,
-      snap.settled_referral_bonus_total || 0,
-      snap.settled_product_bonus_total || 0,
-      restoredUserId
-    );
-  } else {
-    db.prepare(
-      `INSERT INTO users (id, member_code, name, phone, password_hash, role, status, referral_code, wallet_balance, topup_wallet_balance, pending_amount, referral_bonus_total, product_bonus_total, created_at)
-       VALUES (?, ?, ?, ?, ?, 'member', 'active', ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      restoredUserId,
-      row.member_code,
-      row.name,
-      phone,
-      hashPassword('fruvella123'),
-      snap.referral_code || generateReferralCode(),
-      snap.settled_wallet_balance || 0,
-      snap.settled_topup_wallet_balance || 0,
-      snap.settled_pending_amount || 0,
-      snap.settled_referral_bonus_total || 0,
-      snap.settled_product_bonus_total || 0,
-      now
-    );
-  }
-
-  db.prepare(`DELETE FROM deleted_members WHERE id = ?`).run(delId);
-  bumpConfigVersion();
-  logAdminAudit(req.authUser!.id, req.authUser!.name, 'RESTORE_DELETED_MEMBER', 'user', row.member_code, { phone });
-  res.json({ ok: true, message: 'সদস্যের অ্যাকাউন্ট সফলভাবে পুনরুদ্ধার করা হয়েছে।' });
 });
 
 // Legacy temporary-password reset requests disabled; Admin issues one-time OTPs directly instead.

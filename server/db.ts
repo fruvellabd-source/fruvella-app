@@ -72,16 +72,7 @@ export function initDatabase() {
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
 
-    CREATE TABLE IF NOT EXISTS deleted_members (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      original_user_id INTEGER,
-      member_code TEXT NOT NULL,
-      name TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      snapshot_json TEXT NOT NULL,
-      deleted_by_admin_name TEXT,
-      deleted_at TEXT NOT NULL
-    );
+    DROP TABLE IF EXISTS deleted_members;
 
     CREATE TABLE IF NOT EXISTS payment_accounts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1225,7 +1216,6 @@ export function createDatabaseBackup(backupName: string, createdBy: string) {
     'legacy_migrations',
     'admin_audit_logs',
     'admin_referral_codes',
-    'deleted_members',
   ];
 
   const snapshot: Record<string, any[]> = {};
@@ -1346,7 +1336,6 @@ export function restoreDatabaseBackup(snapshotPayload: any) {
     'legacy_migrations',
     'admin_audit_logs',
     'admin_referral_codes',
-    'deleted_members',
   ];
 
   const trx = db.transaction(() => {

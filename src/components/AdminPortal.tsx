@@ -31,6 +31,7 @@ import {
   Search,
   RefreshCw,
   Trash2,
+  AlertTriangle,
   Image as ImageIcon,
   Paperclip,
   X,
@@ -73,12 +74,10 @@ import {
   deleteProductFromFirestore,
   fetchAdminPrimaryFromFirestore,
   fetchAllMembersFromFirestoreByAdmin,
-  fetchDeletedMembersFromFirestoreByAdmin,
   fetchPaymentChannelsFromFirestore,
   isFirebaseAdminSessionEmail,
   lockPrimaryAdminInFirestore,
   registerFirebaseAdmin,
-  restoreMemberInFirestoreByAdmin,
   rollbackFirebaseAdminRegistration,
   signInFirebaseAdmin,
   signOutFirebaseAdmin,
@@ -186,7 +185,6 @@ export function AdminPortal({
   const [memberDetails, setMemberDetails] = useState<any>(null);
   const [deleteMemberPhoneInput, setDeleteMemberPhoneInput] = useState('');
   const [confirmDeleteMemberStep, setConfirmDeleteMemberStep] = useState(false);
-  const [deletedMembers, setDeletedMembers] = useState<any[]>([]);
   const [fbAdminConnected, setFbAdminConnected] = useState(false);
   const [firestoreSyncError, setFirestoreSyncError] = useState('');
   const [creditForm, setCreditForm] = useState({
@@ -422,10 +420,9 @@ export function AdminPortal({
   const loadData = useCallback(async () => {
     const token = getAdminToken();
     try {
-      const [ov, tks, delMems] = await Promise.all([
+      const [ov, tks] = await Promise.all([
         apiFetch<any>('/api/admin/overview', {}, token || undefined),
         apiFetch<{ tickets: SupportTicket[] }>('/api/support-desk/tickets', {}, token || undefined),
-        apiFetch<{ deletedMembers: any[] }>('/api/admin/deleted-members', {}, token || undefined).catch(() => ({ deletedMembers: [] })),
       ]);
 
       // In Express mode, also merge any Firestore-only members when Firebase Admin session is active
@@ -450,22 +447,7 @@ export function AdminPortal({
         }
       }
 
-      let deletedList = delMems.deletedMembers || [];
-      if (
-        !isFirebaseDirectMode() &&
-        auth.currentUser &&
-        isFirebaseAdminSessionEmail(auth.currentUser.email)
-      ) {
-        const fsDeleted = await fetchDeletedMembersFromFirestoreByAdmin().catch(() => []);
-        if (fsDeleted.length > 0) {
-          const seenPhones = new Set(deletedList.map((d: any) => d.phone));
-          const extra = fsDeleted.filter((fd: any) => !seenPhones.has(fd.phone));
-          deletedList = [...deletedList, ...extra];
-        }
-      }
-
       setOverview(ov);
-      setDeletedMembers(deletedList);
       if (!firestoreReconciledRef.current) {
         void reconcileFirestoreOnce(ov, token);
       }
@@ -2398,9 +2380,13 @@ export function AdminPortal({
                           সদস্যের অ্যাকাউন্ট স্থায়ীভাবে ডিলিট করুন
                         </button>
                       ) : (
-                        <div className="p-3.5 rounded-xl bg-white border border-red-300 space-y-2.5">
-                          <p className="text-xs font-bold text-red-800">
-                            ইনলাইন নিশ্চিতকরণ: ডিলিট সম্পন্ন করতে নিচে সদস্যের মোবাইল নম্বর ({memberDetails.member.phone}) লিখুন
+                        <div className="p-3.5 rounded-xl bg-red-50 border border-red-300 space-y-2.5">
+                          <p className="text-xs font-bold text-red-900 flex items-center gap-1.5">
+                            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                            এই সদস্যের সব তথ্য চিরতরে মুছে যাবে, ফেরত আনা যাবে না। আপনি কি নিশ্চিত?
+                          </p>
+                          <p className="text-[11px] text-red-700">
+                            চূড়ান্তভাবে স্থায়ী ডিলিট করতে নিচে সদস্যের সঠিক মোবাইল নম্বর (<strong className="font-mono-num">{memberDetails.member.phone}</strong>) লিখুন:
                           </p>
                           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                             <input
@@ -2423,6 +2409,11 @@ export function AdminPortal({
                                   const rawTyped = deleteMemberPhoneInput.trim();
                                   const normalizedTyped = normalizeBdPhoneClient(rawTyped) || rawTyped;
                                   if (normalizedTyped !== memberDetails.member.phone) return;
+
+                                  const confirmed = window.confirm(
+                                    'এই সদস্যের সব তথ্য চিরতরে মুছে যাবে, ফেরত আনা যাবে না। আপনি কি নিশ্চিত?'
+                                  );
+                                  if (!confirmed) return;
 
                                   const deletedTargetId = memberDetails.member.id;
                                   const deletedTargetUid = memberDetails.member.firebase_uid || null;
@@ -2459,7 +2450,7 @@ export function AdminPortal({
                                       deleteUrl,
                                       'POST',
                                       { confirmPhone: normalizedTyped },
-                                      'সদস্যের অ্যাকাউন্ট স্থায়ীভাবে ডিলিট করা হয়েছে।'
+                                      'সদস্যের সমস্ত তথ্য পার্মানেন্টভাবে ডিলিট করা হয়েছে।'
                                     );
                                     if (res) {
                                       removeDeletedFromLocalList();
@@ -2520,7 +2511,7 @@ export function AdminPortal({
                                       setDeleteMemberPhoneInput('');
                                       setConfirmDeleteMemberStep(false);
                                       setMemberDetails(null);
-                                      notify('সদস্যের অ্যাকাউন্ট সার্ভার ও Firebase থেকে স্থায়ীভাবে ডিলিট করা হয়েছে।');
+                                      notify('সদস্যের সমস্ত তথ্য সার্ভার ও Firebase থেকে চিরতরে ডিলিট করা হয়েছে।');
                                       await loadData();
                                     }
                                   } catch (err: any) {
@@ -6183,78 +6174,6 @@ export function AdminPortal({
           {/* 9. AUDIT LOGS & BACKUP / RESTORE (§22) */}
           {tab === 'audit_backups' && (
             <div className="space-y-6">
-              {/* Deleted Members Archive & Restore Section */}
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-bold text-base flex items-center gap-2">
-                      <Trash2 className="w-4 h-4 text-red-600" />
-                      মুছে ফেলা সদস্যদের আর্কাইভ ও পুনরুদ্ধার ({deletedMembers.length})
-                    </h2>
-                    <p className="text-xs text-slate-500">
-                      ডিলিট হওয়া সদস্যের তথ্য এখানে নিরাপদে সংরক্ষিত থাকে। অ্যাডমিন চাইলে যেকোনো সময় অ্যাকাউন্ট ও ব্যালেন্স পুনরায় পুনরুদ্ধার করতে পারেন।
-                    </p>
-                  </div>
-                </div>
-
-                {deletedMembers.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-2">কোনো ডিলিট হওয়া সদস্যের আর্কাইভ রেকর্ড নেই।</p>
-                ) : (
-                  <div className="divide-y divide-slate-100 text-xs max-h-72 overflow-y-auto">
-                    {deletedMembers.map((dm: any) => {
-                      let snap: any = {};
-                      try { snap = JSON.parse(dm.snapshot_json || '{}'); } catch {}
-                      return (
-                        <div key={dm.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <p className="font-bold text-slate-900">
-                              {dm.name} (<span className="font-mono-num">{dm.phone}</span>) · আইডি: {dm.member_code}
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              ডিলিট করেছেন: {dm.deleted_by_admin_name || 'Admin'} · সময়: {formatDateTimeBn(dm.deleted_at)} · ওয়ালেট ব্যালেন্স ছিল: ৳{snap.settled_wallet_balance || 0}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              const res = await adminAction(
-                                `/api/admin/deleted-members/${dm.id}/restore`,
-                                'POST',
-                                {},
-                                'সদস্যের অ্যাকাউন্ট সফলভাবে পুনরুদ্ধার করা হয়েছে!'
-                              );
-                              if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
-                                let snap: any = {};
-                                try { snap = JSON.parse(dm.snapshot_json || '{}'); } catch {}
-                                await restoreMemberInFirestoreByAdmin({
-                                  docId: dm.doc_id || `del_${dm.phone}`,
-                                  name: dm.name,
-                                  phone: dm.phone,
-                                  memberCode: dm.member_code,
-                                  referralCode: snap.referral_code,
-                                  walletBalance: snap.settled_wallet_balance || 0,
-                                  topupWalletBalance: snap.settled_topup_wallet_balance || 0,
-                                  pendingAmount: snap.settled_pending_amount || 0,
-                                  referralBonusTotal: snap.settled_referral_bonus_total || 0,
-                                  productBonusTotal: snap.settled_product_bonus_total || 0,
-                                }).catch(() => {});
-                              }
-                              if (res) {
-                                loadData();
-                              }
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold inline-flex items-center gap-1"
-                          >
-                            <RefreshCw className="w-3 h-3" /> পুনরুদ্ধার করুন
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
