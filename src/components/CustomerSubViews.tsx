@@ -1551,11 +1551,7 @@ export function LinkPaymentAccountView({
       <SubPageHeader title="পেমেন্ট অ্যাকাউন্ট লিঙ্ক করুন" onBack={onBack} />
       <div className="max-w-lg mx-auto p-4">
         <div className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80">
-          {pendingRequests.some((r) => r.status === 'pending_admin') && (
-            <div className="p-3 rounded-xl bg-orange-50 border border-orange-200 text-xs text-orange-900 font-semibold">
-              আপনার পেমেন্ট অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন যাচাইয়ের অপেক্ষায় রয়েছে।
-            </div>
-          )}
+
 
           <form onSubmit={onSubmit} className="space-y-4">
             <div>

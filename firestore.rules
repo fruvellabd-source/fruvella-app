@@ -1076,7 +1076,7 @@ service cloud.firestore {
           ])
         )
       );
-      allow delete: if false;
+      allow delete: if isAdmin();
     }
 
     // --- Collection: /transactions/{txNumber} ---
@@ -1094,7 +1094,7 @@ service cloud.firestore {
         isAdmin()
       );
       allow update: if isAdmin();
-      allow delete: if false;
+      allow delete: if isAdmin();
     }
 
     // --- Collection: /weekly_salary_claims/{claimId} ---
