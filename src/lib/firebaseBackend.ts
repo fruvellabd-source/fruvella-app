@@ -8,6 +8,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getCountFromServer,
   getDoc,
   getDocs,
   increment,
@@ -17,6 +18,7 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -450,7 +452,45 @@ function firestoreMemberToUserProfile(uid: string, d: Record<string, any>, fallb
   };
 }
 
-async function loadMergedAppSettings(): Promise<Record<string, string>> {
+let _appSettingsCache: { ts: number; data: Record<string, string> } | null = null;
+let _productsCache: { ts: number; data: Product[] } | null = null;
+let _snapshotsCache: { ts: number; data: any[] } | null = null;
+let _adminOverviewCache: { ts: number; data: any } | null = null;
+const _meCache = new Map<string, { ts: number; data: any }>();
+
+const SETTINGS_CACHE_TTL_MS = 60_000;
+const PRODUCTS_CACHE_TTL_MS = 60_000;
+const SNAPSHOTS_CACHE_TTL_MS = 120_000;
+const ADMIN_OVERVIEW_CACHE_TTL_MS = 20_000;
+const ME_CACHE_TTL_MS = 15_000;
+
+export function invalidateFirebaseReadCaches(options?: {
+  settings?: boolean;
+  products?: boolean;
+  snapshots?: boolean;
+  overview?: boolean;
+  uid?: string | 'all';
+}) {
+  if (!options) {
+    _appSettingsCache = null;
+    _productsCache = null;
+    _snapshotsCache = null;
+    _adminOverviewCache = null;
+    _meCache.clear();
+    return;
+  }
+  if (options.settings) _appSettingsCache = null;
+  if (options.products) _productsCache = null;
+  if (options.snapshots) _snapshotsCache = null;
+  if (options.overview) _adminOverviewCache = null;
+  if (options.uid === 'all') _meCache.clear();
+  else if (options.uid) _meCache.delete(options.uid);
+}
+
+async function loadMergedAppSettings(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && _appSettingsCache && Date.now() - _appSettingsCache.ts < SETTINGS_CACHE_TTL_MS) {
+    return { ..._appSettingsCache.data };
+  }
   const settings: Record<string, string> = { ...DEFAULT_APP_SETTINGS };
   try {
     const [appSnap, paySnap, maintSnap] = await Promise.all([
@@ -498,6 +538,7 @@ async function loadMergedAppSettings(): Promise<Record<string, string>> {
   } catch {
     // keep defaults
   }
+  _appSettingsCache = { ts: Date.now(), data: { ...settings } };
   return settings;
 }
 
@@ -517,7 +558,10 @@ function sortAndIndexProducts(list: Product[]): Product[] {
   return [...active, ...inactive];
 }
 
-async function loadSortedProducts(): Promise<Product[]> {
+async function loadSortedProducts(forceRefresh = false): Promise<Product[]> {
+  if (!forceRefresh && _productsCache && Date.now() - _productsCache.ts < PRODUCTS_CACHE_TTL_MS) {
+    return _productsCache.data;
+  }
   let products: Product[] = [];
   try {
     const pSnap = await getDocs(collection(db, 'products'));
@@ -535,7 +579,9 @@ async function loadSortedProducts(): Promise<Product[]> {
   if (products.length === 0) {
     products = [...STATIC_PRODUCTS];
   }
-  return sortAndIndexProducts(products);
+  const sorted = sortAndIndexProducts(products);
+  _productsCache = { ts: Date.now(), data: sorted };
+  return sorted;
 }
 
 export async function handleFirebaseApiRequest(
@@ -544,7 +590,26 @@ export async function handleFirebaseApiRequest(
 ): Promise<any> {
   const method = (options.method || 'GET').toUpperCase();
   const cleanPath = path.split('?')[0].replace(/\/+$/, '');
+  const queryString = path.includes('?') ? path.split('?')[1] : '';
+  const queryParams = new URLSearchParams(queryString);
   const body = parseRequestBody(options);
+
+  if (method !== 'GET') {
+    if (cleanPath.startsWith('/api/admin/')) {
+      invalidateFirebaseReadCaches({
+        settings: cleanPath.includes('settings') || cleanPath.includes('payment-channels') || cleanPath.includes('logo') || cleanPath.includes('config-versions'),
+        products: cleanPath.includes('products') || cleanPath.includes('config-versions'),
+        snapshots: cleanPath.includes('settings') || cleanPath.includes('products') || cleanPath.includes('payment-channels') || cleanPath.includes('config-versions'),
+        overview: true,
+        uid: 'all',
+      });
+    } else if (!cleanPath.startsWith('/api/ai') && !cleanPath.startsWith('/api/support/ai')) {
+      invalidateFirebaseReadCaches({
+        overview: true,
+        uid: auth.currentUser?.uid || 'all',
+      });
+    }
+  }
 
   if (cleanPath.startsWith('/api/admin') || cleanPath.startsWith('/api/support-desk')) {
     await authPersistenceReady;
@@ -694,7 +759,22 @@ export async function handleFirebaseApiRequest(
       userCred = await createUserWithEmailAndPassword(auth, email, password);
     } catch (err: any) {
       if (err.code === 'auth/email-already-in-use') {
-        userCred = await signInWithEmailAndPassword(auth, email, password);
+        try {
+          userCred = await signInWithEmailAndPassword(auth, email, password);
+        } catch (signInErr: any) {
+          if (
+            signInErr?.code === 'auth/wrong-password' ||
+            signInErr?.code === 'auth/invalid-credential'
+          ) {
+            throw Object.assign(
+              new Error(
+                'এই মোবাইল নম্বরের আগের লগইন সেশন এখনো সংরক্ষিত রয়েছে। অনুগ্রহ করে আগের পাসওয়ার্ড ব্যবহার করুন অথবা সাপোর্ট থেকে পাসওয়ার্ড রিসেট OTP নিন।'
+              ),
+              { status: 400 }
+            );
+          }
+          throw Object.assign(new Error(signInErr?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
+        }
       } else {
         throw Object.assign(new Error(err.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
       }
@@ -1091,6 +1171,11 @@ export async function handleFirebaseApiRequest(
     if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অনুগ্রহ করে প্রথমে সদস্য অ্যাকাউন্টে লগইন করুন।'), { status: 401 });
     }
+    const forceMeRefresh = queryParams.get('fresh') === '1';
+    const cachedMe = _meCache.get(cur.uid);
+    if (!forceMeRefresh && cachedMe && Date.now() - cachedMe.ts < ME_CACHE_TTL_MS) {
+      return cachedMe.data;
+    }
 
     const memSnap = await getDoc(doc(db, 'members', cur.uid));
     let user: UserProfile;
@@ -1207,7 +1292,7 @@ export async function handleFirebaseApiRequest(
     let yesterdayReceived = 0;
     try {
       const txSnap = await getDocs(
-        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(250))
+        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(50))
       );
       const nowDay = new Date().toISOString().slice(0, 10);
       const yestDay = new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
@@ -1244,7 +1329,7 @@ export async function handleFirebaseApiRequest(
     let topups: TopupRequest[] = [];
     try {
       const topSnap = await getDocs(
-        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(150))
+        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(40))
       );
       topups = topSnap.docs
         .map((d, i) => {
@@ -1275,7 +1360,7 @@ export async function handleFirebaseApiRequest(
     let withdrawals: WithdrawRequest[] = [];
     try {
       const wSnap = await getDocs(
-        query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(150))
+        query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(40))
       );
       withdrawals = wSnap.docs
         .map((d, i) => {
@@ -1338,7 +1423,7 @@ export async function handleFirebaseApiRequest(
 
     const liveSettings = await loadMergedAppSettings();
 
-    return {
+    const mePayload = {
       user,
       orders,
       paymentAccounts,
@@ -1370,6 +1455,8 @@ export async function handleFirebaseApiRequest(
       supportUnreadCount: 0,
       serverNow: new Date().toISOString(),
     };
+    _meCache.set(cur.uid, { ts: Date.now(), data: mePayload });
+    return mePayload;
   }
 
   // 13. Topup Active Numbers (Strictly Admin configured numbers only)
@@ -2807,11 +2894,45 @@ export async function handleFirebaseApiRequest(
     throw Object.assign(new Error('অ্যাডমিন সেশন পাওয়া যায়নি।'), { status: 401 });
   }
 
+  // Admin Members Cursor Pagination (20 per page)
+  if (cleanPath === '/api/admin/members/page' && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const pageLimitRaw = Number(queryParams.get('limit') || 50);
+    const pageLimit = Number.isFinite(pageLimitRaw) ? Math.min(Math.max(Math.trunc(pageLimitRaw), 1), 100) : 50;
+    const cursorId = (queryParams.get('cursor') || '').trim();
+    const membersRef = collection(db, 'members');
+    let mQuery = query(membersRef, limit(pageLimit));
+    if (cursorId) {
+      const cursorSnap = await getDoc(doc(db, 'members', cursorId)).catch(() => null);
+      if (cursorSnap?.exists()) {
+        mQuery = query(membersRef, startAfter(cursorSnap), limit(pageLimit));
+      }
+    }
+    const mSnap = await getDocs(mQuery);
+    const pagedMembers = mSnap.docs.map((d, i) =>
+      firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1)
+    );
+    const lastDocId = mSnap.docs.length === pageLimit ? mSnap.docs[mSnap.docs.length - 1].id : null;
+    return {
+      ok: true,
+      members: pagedMembers,
+      nextMemberCursor: lastDocId,
+      hasMoreMembers: mSnap.docs.length === pageLimit,
+    };
+  }
+
   // Admin Overview (Strictly requires Admin Firebase Authentication)
   if (cleanPath === '/api/admin/overview') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন লগইন ছাড়া এই ড্যাশবোর্ড খোলা যাবে না।'), { status: 401 });
+    }
+    const forceOvRefresh = queryParams.get('fresh') === '1';
+    if (!forceOvRefresh && _adminOverviewCache && Date.now() - _adminOverviewCache.ts < ADMIN_OVERVIEW_CACHE_TTL_MS) {
+      return _adminOverviewCache.data;
     }
 
     let members: any[] = [];
@@ -2823,29 +2944,50 @@ export async function handleFirebaseApiRequest(
     let supportTickets: any[] = [];
     let errorLogs: any[] = [];
     let configVersions: any[] = [];
+    let totalMembersCount = 0;
+    let nextMemberCursor: string | null = null;
+    let hasMoreMembers = false;
+    let firestoreError = '';
+
+    const loadSnapshotsCached = async () => {
+      if (!forceOvRefresh && _snapshotsCache && Date.now() - _snapshotsCache.ts < SNAPSHOTS_CACHE_TTL_MS) {
+        return _snapshotsCache.data;
+      }
+      const list = await fetchConfigSnapshotsFromFirestore().catch(() => []);
+      _snapshotsCache = { ts: Date.now(), data: list };
+      return list;
+    };
 
     const [liveSettings, products, snapshots] = await Promise.all([
-      loadMergedAppSettings(),
-      loadSortedProducts(),
-      fetchConfigSnapshotsFromFirestore().catch(() => []),
+      loadMergedAppSettings(forceOvRefresh),
+      loadSortedProducts(forceOvRefresh),
+      loadSnapshotsCached(),
     ]);
     configVersions = snapshots;
 
+    const OVERVIEW_MEMBERS_LIMIT = 50;
     try {
-      const mSnap = await getDocs(query(collection(db, 'members'), limit(150)));
+      const [mSnap, countSnap] = await Promise.all([
+        getDocs(query(collection(db, 'members'), limit(OVERVIEW_MEMBERS_LIMIT))),
+        getCountFromServer(collection(db, 'members')).catch(() => null),
+      ]);
       members = mSnap.docs.map((d, i) => firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1));
+      hasMoreMembers = mSnap.docs.length === OVERVIEW_MEMBERS_LIMIT;
+      nextMemberCursor = hasMoreMembers ? mSnap.docs[mSnap.docs.length - 1].id : null;
+      totalMembersCount = countSnap ? Number(countSnap.data().count || members.length) : members.length;
+
       const memberMap = new Map<string, any>(
         members.map((m) => [m.firebase_uid || String(m.id), m])
       );
 
       const [topSnap, wSnap, ordSnap, notifSnap, admCodeSnap, tktSnap, errSnap] = await Promise.all([
-        getDocs(query(collection(db, 'topup_requests'), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'withdraw_requests'), limit(100))).catch(() => null),
-        getDocs(query(collection(db, 'orders'), limit(150))).catch(() => null),
-        getDocs(query(collection(db, 'notifications'), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'admin_referral_codes'), limit(50))).catch(() => null),
-        getDocs(query(collection(db, 'support_tickets'), limit(80))).catch(() => null),
-        getDocs(query(collection(db, 'error_logs'), orderBy('createdAt', 'desc'), limit(60))).catch(() => null),
+        getDocs(query(collection(db, 'topup_requests'), limit(40))).catch(() => null),
+        getDocs(query(collection(db, 'withdraw_requests'), limit(40))).catch(() => null),
+        getDocs(query(collection(db, 'orders'), limit(40))).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), limit(25))).catch(() => null),
+        getDocs(query(collection(db, 'admin_referral_codes'), limit(25))).catch(() => null),
+        getDocs(query(collection(db, 'support_tickets'), limit(30))).catch(() => null),
+        getDocs(query(collection(db, 'error_logs'), orderBy('createdAt', 'desc'), limit(25))).catch(() => null),
       ]);
 
       if (topSnap) {
@@ -2918,8 +3060,8 @@ export async function handleFirebaseApiRequest(
           ...d.data(),
         }));
       }
-    } catch {
-      // fallback
+    } catch (err: any) {
+      firestoreError = String(err?.message || '');
     }
 
     const sessionPhone = cur.email?.replace(/^admin\./, '').replace(/@auth\.fruvella\.app$/, '') || '';
@@ -2934,7 +3076,7 @@ export async function handleFirebaseApiRequest(
     }
 
     const stats = {
-      totalMembers: members.length,
+      totalMembers: totalMembersCount || members.length,
       activeMembers: members.filter((m) => m.status === 'active').length,
       suspendedMembers: members.filter((m) => m.status === 'suspended').length,
       totalOrders: orders.length,
@@ -2945,7 +3087,7 @@ export async function handleFirebaseApiRequest(
       verifiedPayments: topups.filter((t) => t.status === 'approved').length + withdrawals.filter((w) => w.status === 'approved').length,
       totalTopupApproved: topups.filter((t) => t.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
       totalWithdrawApproved: withdrawals.filter((w) => w.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
-      totalLoginBonus: members.length * Number(liveSettings.login_bonus_amount || 200),
+      totalLoginBonus: (totalMembersCount || members.length) * Number(liveSettings.login_bonus_amount || 200),
       totalDailyClaims: orders.reduce((a, o) => a + Number(o.days_claimed || 0) * Number(o.daily_payout_amount || 0), 0),
       totalReferralBonus: members.reduce((a, m) => a + Number(m.referral_bonus_total || 0), 0),
       totalProductBonus: members.reduce((a, m) => a + Number(m.product_bonus_total || 0), 0),
@@ -2956,10 +3098,14 @@ export async function handleFirebaseApiRequest(
       lastBackupStatus: 'ok',
     };
 
-    return {
+    const overviewPayload = {
       stats,
       settings: liveSettings,
       members,
+      hasMoreMembers,
+      nextMemberCursor,
+      totalMembersCount: totalMembersCount || members.length,
+      ...(firestoreError ? { firestoreError } : {}),
       agents: [],
       subAdmins: [],
       products,
@@ -2981,6 +3127,8 @@ export async function handleFirebaseApiRequest(
       errorLogs,
       adminPrimary,
     };
+    _adminOverviewCache = { ts: Date.now(), data: overviewPayload };
+    return overviewPayload;
   }
 
   // Admin Support Desk Routes (Never permanently deletes any message; supports Archive / Hide)
@@ -3951,6 +4099,39 @@ export async function handleFirebaseApiRequest(
 
     const mRef = doc(db, 'members', cur.uid);
     const claimRef = doc(db, 'members', cur.uid, 'target_claims', String(cycleIndex - 1));
+    const memPreview = await getDoc(mRef);
+    if (!memPreview.exists()) throw Object.assign(new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।'), { status: 404 });
+    const pm = memPreview.data();
+    const createdMs = pm.createdAt?.toMillis
+      ? pm.createdAt.toMillis()
+      : pm.created_at
+      ? new Date(pm.created_at).getTime()
+      : Date.now();
+    const cycleMs = Math.max(1, targetDays) * 86400000;
+    const cycleStartMs = createdMs + (Number(cycleIndex) - 1) * cycleMs;
+    const cycleEndMs = cycleStartMs + cycleMs;
+    const topupsSnap = await getDocs(
+      query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(100))
+    );
+    let verifiedRecharge = 0;
+    for (const td of topupsSnap.docs) {
+      const tData = td.data();
+      if (tData.status !== 'approved') continue;
+      const tTime = tData.verified_at
+        ? new Date(tData.verified_at).getTime()
+        : tData.createdAt?.toMillis
+        ? tData.createdAt.toMillis()
+        : 0;
+      if (tTime >= cycleStartMs && tTime < cycleEndMs) {
+        verifiedRecharge += Number(tData.amount || 0);
+      }
+    }
+    if (verifiedRecharge < targetRecharge) {
+      throw Object.assign(
+        new Error(`টার্গেট এখনো পূরণ হয়নি (সম্পন্ন: ৳${verifiedRecharge} / লক্ষ্য: ৳${targetRecharge})।`),
+        { status: 400 }
+      );
+    }
 
     await runTransaction(db, async (tx) => {
       const [mSnap, cSnap] = await Promise.all([tx.get(mRef), tx.get(claimRef)]);

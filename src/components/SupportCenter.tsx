@@ -285,10 +285,10 @@ export function SupportCenter({
     loadQuickTopics();
     flushQueuedMessages();
     const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
       loadTicket();
-      loadQuickTopics();
       flushQueuedMessages();
-    }, 2500);
+    }, 10000);
     const onOnline = () => {
       setError('');
       flushQueuedMessages().then(() => loadTicket());

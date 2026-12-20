@@ -886,13 +886,23 @@ export async function rollbackConfigSnapshotInFirestore(versionId: string): Prom
   return { settings: parsedSettings, products: parsedProducts };
 }
 
-export async function fetchAllMembersFromFirestoreByAdmin(): Promise<UserProfile[]> {
+let _cachedAdminMembers: { ts: number; list: UserProfile[] } | null = null;
+const ADMIN_MEMBERS_CACHE_MS = 60_000;
+
+export function invalidateAdminMembersCache() {
+  _cachedAdminMembers = null;
+}
+
+export async function fetchAllMembersFromFirestoreByAdmin(forceRefresh = false): Promise<UserProfile[]> {
   await authPersistenceReady;
   const adminUser = auth.currentUser;
   if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) return [];
+  if (!forceRefresh && _cachedAdminMembers && Date.now() - _cachedAdminMembers.ts < ADMIN_MEMBERS_CACHE_MS) {
+    return _cachedAdminMembers.list;
+  }
   try {
-    const snap = await getDocs(query(collection(db, 'members'), limit(300)));
-    return snap.docs.map((d, i) => {
+    const snap = await getDocs(query(collection(db, 'members'), limit(50)));
+    const list = snap.docs.map((d, i) => {
       const data = d.data() as Record<string, any>;
       return {
         id: Number(data.id || i + 1),
@@ -900,8 +910,8 @@ export async function fetchAllMembersFromFirestoreByAdmin(): Promise<UserProfile
         member_code: String(data.member_code || 'FRV-200001'),
         name: String(data.name || 'সদস্য'),
         phone: String(data.phone || ''),
-        role: 'member',
-        status: data.status === 'suspended' ? 'suspended' : 'active',
+        role: 'member' as const,
+        status: (data.status === 'suspended' ? 'suspended' : 'active') as 'active' | 'suspended',
         suspension_reason: data.suspension_reason ? String(data.suspension_reason) : null,
         referral_code: String(data.referral_code || ''),
         referred_by_admin: data.referred_by_admin ? 1 : 0,
@@ -922,8 +932,10 @@ export async function fetchAllMembersFromFirestoreByAdmin(): Promise<UserProfile
             : String(data.created_at || new Date().toISOString()),
       };
     });
+    _cachedAdminMembers = { ts: Date.now(), list };
+    return list;
   } catch {
-    return [];
+    return _cachedAdminMembers?.list || [];
   }
 }
 
@@ -1036,13 +1048,23 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
           }
         }
       }
-      refsToDelete.push(doc(db, 'deleted_members', `del_${targetUid}`));
+      if (supportSnap) {
+        for (const tDoc of supportSnap.docs) {
+          const msgSnap = await getDocs(
+            query(collection(db, `support_tickets/${tDoc.id}/messages`), limit(200))
+          ).catch(() => null);
+          if (msgSnap) {
+            for (const mDoc of msgSnap.docs) {
+              refsToDelete.push(mDoc.ref);
+            }
+          }
+        }
+      }
     }
 
     if (targetPhone) {
       refsToDelete.push(doc(db, 'phone_index', targetPhone));
       refsToDelete.push(doc(db, 'legacy_accounts', targetPhone));
-      refsToDelete.push(doc(db, 'deleted_members', `del_${targetPhone}`));
       const [otpSnap, phoneTopupSnap, phoneWithdrawSnap, guestSupportSnap] = await Promise.all([
         getDocs(query(collection(db, 'otps'), where('phone', '==', targetPhone), limit(50))).catch(() => null),
         getDocs(query(collection(db, 'topup_requests'), where('sender_number', '==', targetPhone), limit(100))).catch(() => null),
@@ -1070,6 +1092,15 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       }
       await batch.commit();
     }
+
+    // Best-effort cleanup of any legacy deleted_members doc without failing main delete
+    if (targetUid) {
+      await deleteDoc(doc(db, 'deleted_members', `del_${targetUid}`)).catch(() => {});
+    }
+    if (targetPhone) {
+      await deleteDoc(doc(db, 'deleted_members', `del_${targetPhone}`)).catch(() => {});
+    }
+    invalidateAdminMembersCache();
 
     // 2. Safely settle downline referral links pointing to this deleted member's referral code
     if (targetRefCode) {

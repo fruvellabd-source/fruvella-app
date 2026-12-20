@@ -111,7 +111,9 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
   useEffect(() => {
     if (!agent) return;
     loadTickets();
-    const timer = setInterval(loadTickets, 2500);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') loadTickets();
+    }, 15000);
     const onFocus = () => loadTickets();
     window.addEventListener('focus', onFocus);
     return () => {

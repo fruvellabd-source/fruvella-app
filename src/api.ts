@@ -473,8 +473,10 @@ export function formatDateTimeBn(iso: string | undefined | null): string {
 }
 
 export function formatCountdown(targetIso: string, nowMs: number): string {
-  const diff = new Date(targetIso).getTime() - nowMs;
-  if (diff <= 0) return '00:00:00';
+  const rawDiff = new Date(targetIso).getTime() - nowMs;
+  if (!Number.isFinite(rawDiff) || rawDiff <= 0) return '00:00:00';
+  const MAX_24H_MS = 24 * 3600 * 1000;
+  const diff = Math.min(rawDiff, MAX_24H_MS);
   const totalSec = Math.floor(diff / 1000);
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);

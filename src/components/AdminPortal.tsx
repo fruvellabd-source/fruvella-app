@@ -75,6 +75,7 @@ import {
   fetchAdminPrimaryFromFirestore,
   fetchAllMembersFromFirestoreByAdmin,
   fetchPaymentChannelsFromFirestore,
+  invalidateAdminMembersCache,
   isFirebaseAdminSessionEmail,
   lockPrimaryAdminInFirestore,
   registerFirebaseAdmin,
@@ -156,8 +157,11 @@ export function AdminPortal({
   } | null>(null);
   const [adminUploadingMedia, setAdminUploadingMedia] = useState(false);
 
-  // Member Search, One-time Reset OTP & Sub-Admin RBAC state
+  // Member Search, Pagination, One-time Reset OTP & Sub-Admin RBAC state
+  const MEMBERS_PAGE_SIZE = 50;
   const [memberSearch, setMemberSearch] = useState('');
+  const [memberPage, setMemberPage] = useState(1);
+  const [loadingMoreMembers, setLoadingMoreMembers] = useState(false);
   const [otpExpiryMinutes, setOtpExpiryMinutes] = useState('5');
   const [otpPurpose, setOtpPurpose] = useState<
     'admin_password_reset' | 'payment_account_change' | 'password_change'
@@ -292,6 +296,7 @@ export function AdminPortal({
   const [logoUrlInput, setLogoUrlInput] = useState('');
   const logoInitializedRef = useRef(false);
   const firestoreReconciledRef = useRef(false);
+  const initialFsMembersLoadedRef = useRef(false);
   const tabRef = useRef<AdminTab>(initialTab);
   tabRef.current = tab;
   const [simCalc, setSimCalc] = useState({ price: '2500', daily: '45', days: '36' });
@@ -417,21 +422,24 @@ export function AdminPortal({
     }
   }, []);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (forceRefresh = false) => {
     const token = getAdminToken();
     try {
+      const ovUrl = forceRefresh ? '/api/admin/overview?fresh=1' : '/api/admin/overview';
       const [ov, tks] = await Promise.all([
-        apiFetch<any>('/api/admin/overview', {}, token || undefined),
+        apiFetch<any>(ovUrl, {}, token || undefined),
         apiFetch<{ tickets: SupportTicket[] }>('/api/support-desk/tickets', {}, token || undefined),
       ]);
 
-      // In Express mode, also merge any Firestore-only members when Firebase Admin session is active
+      // In Express mode, merge Firestore-only members once on initial load or explicit refresh (cached 60s)
       if (
         !isFirebaseDirectMode() &&
         auth.currentUser &&
-        isFirebaseAdminSessionEmail(auth.currentUser.email)
+        isFirebaseAdminSessionEmail(auth.currentUser.email) &&
+        (!initialFsMembersLoadedRef.current || forceRefresh)
       ) {
-        const fsMembers = await fetchAllMembersFromFirestoreByAdmin().catch(() => []);
+        initialFsMembersLoadedRef.current = true;
+        const fsMembers = await fetchAllMembersFromFirestoreByAdmin(forceRefresh).catch(() => []);
         if (fsMembers.length > 0) {
           const existingList: UserProfile[] = Array.isArray(ov.members) ? ov.members : [];
           const seenUids = new Set(existingList.map((m) => String(m.firebase_uid || '')).filter(Boolean));
@@ -445,6 +453,12 @@ export function AdminPortal({
             ov.members = [...existingList, ...extra];
           }
         }
+      }
+
+      if (ov?.firestoreError) {
+        setFirestoreSyncError(String(ov.firestoreError));
+      } else if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+        setFirestoreSyncError('');
       }
 
       setOverview(ov);
@@ -469,6 +483,45 @@ export function AdminPortal({
       return null;
     }
   }, [reconcileFirestoreOnce]);
+
+  const handleLoadMoreMembers = useCallback(async () => {
+    const cursor = overview?.nextMemberCursor;
+    if (!cursor || loadingMoreMembers) return;
+    setLoadingMoreMembers(true);
+    try {
+      const token = getAdminToken();
+      const res = await apiFetch<{
+        ok: boolean;
+        members: UserProfile[];
+        nextMemberCursor: string | null;
+        hasMoreMembers: boolean;
+      }>(
+        `/api/admin/members/page?limit=${MEMBERS_PAGE_SIZE}&cursor=${encodeURIComponent(String(cursor))}`,
+        {},
+        token || undefined
+      );
+      if (res?.members?.length) {
+        setOverview((prev: any) => {
+          if (!prev) return prev;
+          const existing: UserProfile[] = Array.isArray(prev.members) ? prev.members : [];
+          const seen = new Set(existing.map((m) => m.firebase_uid || m.phone || String(m.id)));
+          const appended = res.members.filter((m) => !seen.has(m.firebase_uid || m.phone || String(m.id)));
+          return {
+            ...prev,
+            members: [...existing, ...appended],
+            nextMemberCursor: res.nextMemberCursor,
+            hasMoreMembers: res.hasMoreMembers,
+          };
+        });
+      } else {
+        setOverview((prev: any) => (prev ? { ...prev, hasMoreMembers: false, nextMemberCursor: null } : prev));
+      }
+    } catch (err: any) {
+      notify(err?.message || 'আরও সদস্য লোড করা যায়নি।');
+    } finally {
+      setLoadingMoreMembers(false);
+    }
+  }, [overview?.nextMemberCursor, loadingMoreMembers]);
 
   function handleExportMembersCsv() {
     const list = overview?.members || [];
@@ -522,9 +575,17 @@ export function AdminPortal({
   useEffect(() => {
     if (!authed) return;
     loadData();
-    const pollIntervalMs = isFirebaseDirectMode() ? 12000 : 2500;
-    const timer = setInterval(loadData, pollIntervalMs);
-    const onFocus = () => loadData();
+    const pollIntervalMs = 30000;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadData();
+      }
+    }, pollIntervalMs);
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void loadData();
+      }
+    };
     window.addEventListener('focus', onFocus);
 
     const unsubSettings = subscribeAppSettingsFromFirestore((fsSettings) => {
@@ -1372,6 +1433,11 @@ export function AdminPortal({
       m.referral_code.toLowerCase().includes(q)
     );
   });
+  const totalMemberPages = Math.max(1, Math.ceil(filteredMembers.length / MEMBERS_PAGE_SIZE));
+  const safeMemberPage = Math.min(memberPage, totalMemberPages);
+  const memberSliceStart = (safeMemberPage - 1) * MEMBERS_PAGE_SIZE;
+  const paginatedMembers = filteredMembers.slice(memberSliceStart, memberSliceStart + MEMBERS_PAGE_SIZE);
+  const totalKnownMembers = Number(overview?.totalMembersCount || stats.totalMembers || members.length);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
@@ -1693,7 +1759,7 @@ export function AdminPortal({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
                     <h2 className="font-bold text-base">
-                      সদস্য অনুসন্ধান ও পাসওয়ার্ড রিসেট OTP ({filteredMembers.length}/{members.length})
+                      সদস্য অনুসন্ধান ও পাসওয়ার্ড রিসেট OTP ({filteredMembers.length}/{totalKnownMembers})
                     </h2>
                     <button
                       type="button"
@@ -1711,7 +1777,10 @@ export function AdminPortal({
                       <input
                         type="text"
                         value={memberSearch}
-                        onChange={(e) => setMemberSearch(e.target.value)}
+                        onChange={(e) => {
+                          setMemberSearch(e.target.value);
+                          setMemberPage(1);
+                        }}
                         placeholder="নাম, মোবাইল, আইডি বা রেফার কোড..."
                         className="bg-transparent text-xs sm:text-sm focus:outline-none w-52"
                       />
@@ -1757,14 +1826,14 @@ export function AdminPortal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredMembers.length === 0 ? (
+                      {paginatedMembers.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="py-6 text-center text-slate-500">
                             কোনো মিল পাওয়া যায়নি।
                           </td>
                         </tr>
                       ) : (
-                        filteredMembers.map((m) => (
+                        paginatedMembers.map((m) => (
                           <tr key={m.firebase_uid || `${m.phone}-${m.id}`}>
                             <td className="py-2.5 pr-3 font-mono-num font-bold text-emerald-800">
                               {m.member_code}
@@ -1872,6 +1941,45 @@ export function AdminPortal({
                     </tbody>
                   </table>
                 </div>
+                {(filteredMembers.length > MEMBERS_PAGE_SIZE || (overview?.hasMoreMembers && overview?.nextMemberCursor)) && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
+                    <span className="text-slate-600 font-semibold">
+                      দেখানো হচ্ছে {filteredMembers.length === 0 ? 0 : memberSliceStart + 1}–
+                      {Math.min(memberSliceStart + MEMBERS_PAGE_SIZE, filteredMembers.length)} (লোডকৃত {filteredMembers.length} / মোট {totalKnownMembers} জন)
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safeMemberPage <= 1}
+                        onClick={() => setMemberPage((p) => Math.max(1, p - 1))}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 font-bold text-slate-700"
+                      >
+                        আগের ৫০ জন
+                      </button>
+                      <span className="font-mono-num font-bold text-slate-700 px-1">
+                        পৃষ্ঠা {safeMemberPage} / {totalMemberPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeMemberPage >= totalMemberPages}
+                        onClick={() => setMemberPage((p) => Math.min(totalMemberPages, p + 1))}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 font-bold text-slate-700"
+                      >
+                        পরের ৫০ জন
+                      </button>
+                      {overview?.hasMoreMembers && overview?.nextMemberCursor && (
+                        <button
+                          type="button"
+                          disabled={loadingMoreMembers}
+                          onClick={handleLoadMoreMembers}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold"
+                        >
+                          {loadingMoreMembers ? 'লোড হচ্ছে...' : 'আরও ৫০ জন লোড করুন'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Sub-Admin RBAC Management */}
@@ -2453,11 +2561,12 @@ export function AdminPortal({
                                       'সদস্যের সমস্ত তথ্য পার্মানেন্টভাবে ডিলিট করা হয়েছে।'
                                     );
                                     if (res) {
+                                      invalidateAdminMembersCache();
                                       removeDeletedFromLocalList();
                                       setDeleteMemberPhoneInput('');
                                       setConfirmDeleteMemberStep(false);
                                       setMemberDetails(null);
-                                      await loadData();
+                                      await loadData(true);
                                     }
                                     return;
                                   }
@@ -2506,13 +2615,14 @@ export function AdminPortal({
                                     }
 
                                     if (sqlOk && fsDel.ok) {
+                                      invalidateAdminMembersCache();
                                       setFirestoreSyncError('');
                                       removeDeletedFromLocalList();
                                       setDeleteMemberPhoneInput('');
                                       setConfirmDeleteMemberStep(false);
                                       setMemberDetails(null);
                                       notify('সদস্যের সমস্ত তথ্য সার্ভার ও Firebase থেকে চিরতরে ডিলিট করা হয়েছে।');
-                                      await loadData();
+                                      await loadData(true);
                                     }
                                   } catch (err: any) {
                                     notify(err.message || 'সদস্য ডিলিট করা যায়নি।');
@@ -3863,7 +3973,7 @@ export function AdminPortal({
                       onClick={() => {
                         setSelectedTicketId(t.id);
                         if ((t.unread_for_agent || 0) > 0) {
-                          markSupportTicketRead(t.id).then(loadData);
+                          markSupportTicketRead(t.id).then(() => { void loadData(); });
                         }
                       }}
                       className={`p-3 rounded-xl border cursor-pointer text-xs space-y-1 ${

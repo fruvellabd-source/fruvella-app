@@ -7707,16 +7707,16 @@ async function startServer() {
   await ensureDailyBackup(false);
   setInterval(() => {
     void ensureDailyBackup(false);
-  }, 6 * 3600 * 1000);
+  }, 12 * 3600 * 1000);
 
-  // Check support waiting queue every 5 seconds for the 30-second auto-notice
+  // Check support waiting queue every 30 seconds for the 30-second notice
   setInterval(() => {
     try {
       evaluateSupportWaitNotices();
     } catch (err) {
       console.error('Support wait notice scheduler error:', err);
     }
-  }, 5000);
+  }, 30000);
 
   app.post('/api/admin/hydrate-from-firestore', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const { firestoreProducts, firestoreAppSettings, firestorePaymentChannels } = req.body || {};

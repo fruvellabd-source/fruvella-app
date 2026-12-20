@@ -396,6 +396,8 @@ export function FruitVisual({
         <img
           src={src}
           alt={nameBn}
+          loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
           className="w-full h-full object-cover"

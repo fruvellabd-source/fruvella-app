@@ -1,4 +1,4 @@
-const VERSION_CHECK_INTERVAL_MS = 45000;
+const VERSION_CHECK_INTERVAL_MS = 300000;
 const RELOADED_VERSION_STORAGE_KEY = 'fruvella_reloaded_version';
 
 let started = false;

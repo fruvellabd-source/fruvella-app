@@ -1142,46 +1142,22 @@ export function evaluateOrderWindows(userId?: number) {
     .all(nowIso, ...params) as Array<any>;
 
   for (const ord of waitingOrders) {
-    if (nowIso < ord.second_24h_ends_at) {
-      db.prepare(`UPDATE orders SET status = 'claim_window_open' WHERE id = ?`).run(ord.id);
-      db.prepare(
-        `UPDATE daily_ledgers SET payment_status = 'claimable' WHERE order_id = ? AND payment_status = 'waiting'`
-      ).run(ord.id);
-      db.prepare(
-        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
-         VALUES (?, ?, ?, 'product', ?)`
-      ).run(
-        ord.user_id,
-        'অর্থ গ্রহণের সময় শুরু হয়েছে',
-        `পণ্য সংগ্রহ #${ord.order_number} (${ord.product_name_bn})-এর প্রথম ২৪ ঘণ্টা সম্পন্ন হয়েছে। পরবর্তী ২৪ ঘণ্টার মধ্যে ৳${ord.daily_payout_amount} গ্রহণ করুন।`,
-        nowIso
-      );
-    }
-  }
-
-  const fourHoursAheadIso = new Date(now.getTime() + 4 * 3600 * 1000).toISOString();
-  const expiringOrders = db
-    .prepare(
-      `SELECT * FROM orders
-       WHERE status = 'claim_window_open' AND expiry_notified = 0
-         AND second_24h_ends_at <= ? AND second_24h_ends_at > ? ${whereClause}`
-    )
-    .all(fourHoursAheadIso, nowIso, ...params) as Array<any>;
-
-  for (const ord of expiringOrders) {
-    db.prepare(`UPDATE orders SET expiry_notified = 1 WHERE id = ?`).run(ord.id);
+    db.prepare(`UPDATE orders SET status = 'claim_window_open' WHERE id = ?`).run(ord.id);
+    db.prepare(
+      `UPDATE daily_ledgers SET payment_status = 'claimable' WHERE order_id = ? AND payment_status = 'waiting'`
+    ).run(ord.id);
     db.prepare(
       `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
        VALUES (?, ?, ?, 'product', ?)`
     ).run(
       ord.user_id,
-      'অর্থ গ্রহণের সময় শেষ হতে চলেছে',
-      `পণ্য সংগ্রহ #${ord.order_number}-এর অর্থ গ্রহণের সময় ৪ ঘণ্টার কম বাকি। অনুগ্রহ করে সময় শেষ হওয়ার আগেই গ্রহণ করুন।`,
+      'অর্থ গ্রহণের সময় শুরু হয়েছে',
+      `পণ্য সংগ্রহ #${ord.order_number} (${ord.product_name_bn})-এর ২৪ ঘণ্টা সম্পন্ন হয়েছে। এখনই ৳${ord.daily_payout_amount} গ্রহণ করতে পারবেন।`,
       nowIso
     );
   }
 
-  // Zero auto-cancellation: missedOrders block removed entirely so orders stay active forever.
+  // Zero auto-cancellation and zero expiry scares: orders stay active forever until claimed.
 }
 
 export function createDatabaseBackup(backupName: string, createdBy: string) {

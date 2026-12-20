@@ -97,18 +97,7 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
   const rawMsg = ctx.userMessage.trim();
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
 
-  // 1. App Launch & Longevity / Extended Feature Guide Fixed Answer
-  if (/(অ্যাপ\s*কবে|কবে\s*থেকে\s*চালু|কতদিন\s*থাকবে|কত\s*দিন\s*থাকবে|কিভাবে\s*আয়|রিচার্জ\s*কিভাবে|টার্গেট|উত্তোলন|বিকাশ|নগদ|রেফার|পণ্য|app\s*launch|app\s*kobe|kobe\s*chalu)/i.test(rawMsg)) {
-    return {
-      replyBn:
-        'FRUVELLA অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। এই অ্যাপ ইনশাআল্লাহ ৩ থেকে ৪ বছর থাকবে। আপনি নিশ্চিন্তে ব্যবহার করতে পারেন।\n\nআপনি এখানে পণ্য কিনে আয় করতে পারবেন, রিচার্জ করতে পারবেন, টার্গেট পূরণ করে বোনাস পাবেন, আর বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন।\n\nআপনার টাকা, অর্ডার, সবকিছু নিরাপদ থাকবে। কোনো সমস্যা হলে আমাদের জানাবেন। - FRUVELLA টিম',
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'app_launch_longevity_extended',
-    };
-  }
-
-  // 2. Confidentiality shield (<1ms): NEVER reveal admin personal details/secrets or other members' data
+  // 1. Confidentiality shield (<1ms): ALWAYS run FIRST so nothing bypasses it
   if (isConfidentialRequest(rawMsg)) {
     return {
       replyBn:
@@ -116,6 +105,21 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
       canAnswer: true,
       needsAgent: false,
       topicKey: 'confidential',
+    };
+  }
+
+  // 2. App Launch & Longevity / Extended Feature Guide (skip when user asks for OTP or forgot password)
+  if (
+    !OTP_REQUEST_PATTERN.test(rawMsg) &&
+    !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
+    /(অ্যাপ\s*কবে|কবে\s*থেকে\s*চালু|কতদিন\s*থাকবে|কত\s*দিন\s*থাকবে|কিভাবে\s*আয়|রিচার্জ\s*কিভাবে|app\s*launch|app\s*kobe|kobe\s*chalu)/i.test(rawMsg)
+  ) {
+    return {
+      replyBn:
+        'FRUVELLA অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। এই অ্যাপ ইনশাআল্লাহ ৩ থেকে ৪ বছর থাকবে। আপনি নিশ্চিন্তে ব্যবহার করতে পারেন।\n\nআপনি এখানে পণ্য কিনে আয় করতে পারবেন, রিচার্জ করতে পারবেন, টার্গেট পূরণ করে বোনাস পাবেন, আর বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন।\n\nআপনার টাকা, অর্ডার, সবকিছু নিরাপদ থাকবে। কোনো সমস্যা হলে আমাদের জানাবেন। - FRUVELLA টিম',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'app_launch_longevity_extended',
     };
   }
 
@@ -188,7 +192,7 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
       });
       if (issued?.otpCode) {
         return {
-          replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার ${purposeLabel}-এর জন্য একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। এই কোডটি শুধুমাত্র একবার ব্যবহার করা যাবে—ব্যবহারের সাথে সাথেই এটি বাতিল হয়ে যাবে।`,
+          replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার ${purposeLabel}-এর জন্য একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। এই কোডটি শুধুমাত্র একবার ব্যবহার করা যাবে—ব্যবহারের সাথে সাথেই এটি ব্যবহৃত হয়ে যাবে (আর কাজ করবে না)।`,
           canAnswer: true,
           needsAgent: false,
           topicKey: 'otp_issued',
@@ -240,7 +244,7 @@ function resolveFastPathSupportReply(ctx: SupportAiContext): SupportAiResult | n
         });
         if (issued?.otpCode) {
           return {
-            replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার পাসওয়ার্ড রিসেটের একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়ে কোডটি ব্যবহার করুন—একবার ব্যবহারের পরই কোডটি বাতিল হয়ে যাবে।`,
+            replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার পাসওয়ার্ড রিসেটের একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়ে কোডটি ব্যবহার করুন—একবার ব্যবহারের পরই কোডটি ব্যবহৃত হয়ে যাবে (আর কাজ করবে না)।`,
             canAnswer: true,
             needsAgent: false,
             topicKey: 'otp_issued',

@@ -459,8 +459,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         setTimeout(() => setSyncingOnReconnect(false), 1200);
       }
     };
-    const pollIntervalMs = isFirebaseDirectMode() ? 10000 : 2000;
-    const poll = setInterval(refreshAll, pollIntervalMs);
+    const pollIntervalMs = 30000;
+    const poll = setInterval(() => {
+      if (document.visibilityState === 'visible') refreshAll();
+    }, pollIntervalMs);
     const onFocus = () => refreshAll();
     const onVisibility = () => {
       if (document.visibilityState === 'visible') refreshAll();
@@ -531,9 +533,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }, [subPage, loadActiveTopupNumbers, loadTargetStatus]);
 
   useEffect(() => {
-    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    if (subPage !== 'my_products') return;
+    setNowMs(Date.now());
+    const tick = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    }, 1000);
     return () => clearInterval(tick);
-  }, []);
+  }, [subPage]);
 
   function copyValue(val: string) {
     navigator.clipboard?.writeText(val).catch(() => {});

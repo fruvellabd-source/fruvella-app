@@ -586,26 +586,36 @@ export function MyProductsView({
                     </div>
                   </div>
 
-                  {ord.status === 'waiting_24h' && (
-                    <button
-                      type="button"
-                      disabled
-                      className="w-full py-3 rounded-full bg-slate-500/70 text-white font-bold text-sm font-mono-num"
-                    >
-                      {firstLeft}
-                    </button>
-                  )}
-
-                  {ord.status === 'claim_window_open' && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => onClaimOrder(ord.id)}
-                      className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors"
-                    >
-                      গ্রহণ করুন ({formatBdt(ord.daily_payout_amount)})
-                    </button>
-                  )}
+                  {(() => {
+                    const firstEndsMs = new Date(ord.first_24h_ends_at).getTime();
+                    const isReadyToClaim =
+                      ord.status === 'claim_window_open' ||
+                      (ord.status === 'waiting_24h' && Number.isFinite(firstEndsMs) && nowMs >= firstEndsMs);
+                    if (isReadyToClaim) {
+                      return (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onClaimOrder(ord.id)}
+                          className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors"
+                        >
+                          গ্রহণ করুন ({formatBdt(ord.daily_payout_amount)})
+                        </button>
+                      );
+                    }
+                    if (ord.status === 'waiting_24h') {
+                      return (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full py-3 rounded-full bg-slate-500/70 text-white font-bold text-sm font-mono-num"
+                        >
+                          {firstLeft}
+                        </button>
+                      );
+                    }
+                    return null;
+                  })()}
 
                   {ord.status === 'completed' && (
                     <div className="text-center text-xs font-bold text-emerald-700 py-1">
@@ -845,7 +855,7 @@ export function TopupFlowView({
             <div>
               <h2 className="text-xl font-bold text-slate-900">যাচাই করা হচ্ছে</h2>
               <p className="text-xs text-slate-600 mt-1">
-                ট্রানজ্যাকশন আইডি পাওয়া গেছে। অ্যাডমিন যাচাইয়ের অপেক্ষায় আছে।
+                ট্রানজ্যাকশন আইডি সফলভাবে জমা হয়েছে। যাচাই সম্পন্ন হলেই ব্যালেন্স যুক্ত হবে।
               </p>
             </div>
 
