@@ -550,6 +550,24 @@ export async function syncAppSettingsToFirestore(
     referral_tier_b_percent: toNum(settings.referral_tier_b_percent, 15, 0, 100),
     referral_tier_c_percent: toNum(settings.referral_tier_c_percent, 7, 0, 100),
     referral_tier_d_percent: toNum(settings.referral_tier_d_percent, 4, 0, 100),
+    referral_tier_b_amount: (() => {
+      const s = String(settings.referral_tier_b_amount ?? '').trim();
+      if (s === '') return '';
+      const n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? String(Math.round(Math.min(1000000, n) * 100) / 100) : '';
+    })(),
+    referral_tier_c_amount: (() => {
+      const s = String(settings.referral_tier_c_amount ?? '').trim();
+      if (s === '') return '';
+      const n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? String(Math.round(Math.min(1000000, n) * 100) / 100) : '';
+    })(),
+    referral_tier_d_amount: (() => {
+      const s = String(settings.referral_tier_d_amount ?? '').trim();
+      if (s === '') return '';
+      const n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? String(Math.round(Math.min(1000000, n) * 100) / 100) : '';
+    })(),
     referral_min_product_price: toNum(settings.referral_min_product_price, 0, 0, 10000000),
     referral_require_referrer_product: settings.referral_require_referrer_product === 'true',
     referral_referrer_min_product_price: toNum(settings.referral_referrer_min_product_price, 0, 0, 10000000),

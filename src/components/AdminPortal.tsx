@@ -3118,7 +3118,7 @@ export function AdminPortal({
                         <th className="py-2 pr-3">লোগো ও নাম</th>
                         <th className="py-2 pr-3">মেয়াদ ও সীমা</th>
                         <th className="py-2 pr-3">দাম / দৈনিক / মোট</th>
-                        <th className="py-2 pr-3">আমন্ত্রণ ও আপলোড বোনাস</th>
+                        <th className="py-2 pr-3">আমন্ত্রণ ও আপগ্রেড বোনাস</th>
                         <th className="py-2">নিয়ন্ত্রণ</th>
                       </tr>
                     </thead>
@@ -3152,7 +3152,7 @@ export function AdminPortal({
                           </td>
                           <td className="py-2.5 pr-3 font-mono-num text-xs">
                             <p className="text-orange-600">আমন্ত্রণ: {formatBdt(p.invite_bonus || 0)}</p>
-                            <p className="text-emerald-700">আপলোড: {formatBdt(p.upload_bonus || 0)}</p>
+                            <p className="text-emerald-700">আপগ্রেড: {formatBdt(p.upload_bonus || 0)}</p>
                           </td>
                           <td className="py-2.5 flex flex-wrap gap-2">
                             <button
@@ -3309,7 +3309,7 @@ export function AdminPortal({
                         />
                       </div>
                       <div>
-                        <label className="block font-semibold text-slate-600 mb-1">আপলোড বোনাস (৳)</label>
+                        <label className="block font-semibold text-slate-600 mb-1">আপগ্রেড বোনাস (২য় পণ্য থেকে, ৳)</label>
                         <input
                           type="number"
                           min={0}

@@ -144,6 +144,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     C: any[];
     D: any[];
     percents: { B: number; C: number; D: number };
+    fixedAmounts?: { B: number | null; C: number | null; D: number | null };
   }>({ B: [], C: [], D: [], percents: { B: 15, C: 7, D: 4 } });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [todayReceived, setTodayReceived] = useState(0);
@@ -1034,7 +1035,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           <TeamAndInviteView
             user={user}
             referrals={referrals}
-            teamTiers={teamTiers}
+            teamTiers={{
+              ...teamTiers,
+              fixedAmounts: {
+                B: tierBFixed ?? teamTiers.fixedAmounts?.B ?? null,
+                C: tierCFixed ?? teamTiers.fixedAmounts?.C ?? null,
+                D: tierDFixed ?? teamTiers.fixedAmounts?.D ?? null,
+              },
+            }}
             referralBonusAmt={referralBonusAmt}
             inviteLink={inviteLink}
             copiedText={copiedText}
@@ -1577,7 +1585,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             ★ {p.logo_badge || p.name_bn}
                           </span>
                           <span className="font-mono-num">
-                            মেয়াদ {p.cycle_days || 1} দিন · আমন্ত্রণ ৳{p.invite_bonus || 0} · আপলোড ৳
+                            মেয়াদ {p.cycle_days || 1} দিন · আমন্ত্রণ ৳{p.invite_bonus || 0} · আপগ্রেড ৳
                             {p.upload_bonus || 0}
                           </span>
                         </div>
@@ -1676,7 +1684,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               <TeamAndInviteView
                 user={user}
                 referrals={referrals}
-                teamTiers={teamTiers}
+                teamTiers={{
+                  ...teamTiers,
+                  fixedAmounts: {
+                    B: tierBFixed ?? teamTiers.fixedAmounts?.B ?? null,
+                    C: tierCFixed ?? teamTiers.fixedAmounts?.C ?? null,
+                    D: tierDFixed ?? teamTiers.fixedAmounts?.D ?? null,
+                  },
+                }}
                 referralBonusAmt={referralBonusAmt}
                 inviteLink={inviteLink}
                 copiedText={copiedText}

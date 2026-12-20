@@ -1541,6 +1541,7 @@ app.get('/api/me', requireAuth, (req: AuthenticatedRequest, res) => {
       : [];
 
   const [tierBPct, tierCPct, tierDPct] = getTierPercents();
+  const [tierBFixed, tierCFixed, tierDFixed] = getTierFixedAmounts();
 
   const notifications = db
     .prepare(`SELECT * FROM notifications WHERE user_id = ? OR user_id IS NULL ORDER BY id DESC LIMIT 30`)
@@ -1617,6 +1618,7 @@ app.get('/api/me', requireAuth, (req: AuthenticatedRequest, res) => {
       C: tierCMembers,
       D: tierDMembers,
       percents: { B: tierBPct, C: tierCPct, D: tierDPct },
+      fixedAmounts: { B: tierBFixed, C: tierCFixed, D: tierDFixed },
     },
     notifications,
     todayReceived,

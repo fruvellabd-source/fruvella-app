@@ -19,6 +19,7 @@ export interface UserProfile {
   received_amount: number;
   referral_bonus_total: number;
   product_bonus_total: number;
+  referral_bonus_awarded?: number;
   is_migrated: number;
   legacy_member_id?: string | null;
   migration_verified: number;

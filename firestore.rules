@@ -411,6 +411,9 @@ service cloud.firestore {
           'referral_tier_b_percent',
           'referral_tier_c_percent',
           'referral_tier_d_percent',
+          'referral_tier_b_amount',
+          'referral_tier_c_amount',
+          'referral_tier_d_amount',
           'referral_min_product_price',
           'referral_require_referrer_product',
           'referral_referrer_min_product_price',
@@ -455,6 +458,9 @@ service cloud.firestore {
         (!('referral_tier_b_percent' in data) || (data.referral_tier_b_percent is number && data.referral_tier_b_percent >= 0 && data.referral_tier_b_percent <= 100)) &&
         (!('referral_tier_c_percent' in data) || (data.referral_tier_c_percent is number && data.referral_tier_c_percent >= 0 && data.referral_tier_c_percent <= 100)) &&
         (!('referral_tier_d_percent' in data) || (data.referral_tier_d_percent is number && data.referral_tier_d_percent >= 0 && data.referral_tier_d_percent <= 100)) &&
+        (!('referral_tier_b_amount' in data) || (data.referral_tier_b_amount is string && data.referral_tier_b_amount.size() <= 24) || (data.referral_tier_b_amount is number && data.referral_tier_b_amount >= 0 && data.referral_tier_b_amount <= 1000000)) &&
+        (!('referral_tier_c_amount' in data) || (data.referral_tier_c_amount is string && data.referral_tier_c_amount.size() <= 24) || (data.referral_tier_c_amount is number && data.referral_tier_c_amount >= 0 && data.referral_tier_c_amount <= 1000000)) &&
+        (!('referral_tier_d_amount' in data) || (data.referral_tier_d_amount is string && data.referral_tier_d_amount.size() <= 24) || (data.referral_tier_d_amount is number && data.referral_tier_d_amount >= 0 && data.referral_tier_d_amount <= 1000000)) &&
         (!('referral_min_product_price' in data) || (data.referral_min_product_price is number && data.referral_min_product_price >= 0)) &&
         (!('referral_require_referrer_product' in data) || data.referral_require_referrer_product is bool) &&
         (!('referral_referrer_min_product_price' in data) || (data.referral_referrer_min_product_price is number && data.referral_referrer_min_product_price >= 0)) &&
@@ -782,9 +788,11 @@ service cloud.firestore {
             existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
             getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.referrer_uid == uid &&
             getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount > 0 &&
-            getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount <= 10000 &&
-            incoming().wallet_balance == existing().wallet_balance + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount &&
-            incoming().referral_bonus_total == existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount
+            getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount <= 100000 &&
+            incoming().wallet_balance >= existing().wallet_balance + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount - 0.01 &&
+            incoming().wallet_balance <= existing().wallet_balance + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount + 0.01 &&
+            incoming().referral_bonus_total >= existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount - 0.01 &&
+            incoming().referral_bonus_total <= existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount + 0.01
           )
         );
 
@@ -1145,7 +1153,7 @@ service cloud.firestore {
         incoming().referrer_uid != request.auth.uid &&
         incoming().order_number is string && incoming().order_number.size() >= 3 && incoming().order_number.size() <= 48 &&
         incoming().product_id is number &&
-        incoming().amount is number && incoming().amount > 0 && incoming().amount <= 10000 &&
+        incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000 &&
         incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin();

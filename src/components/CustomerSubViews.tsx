@@ -145,6 +145,7 @@ export function TeamAndInviteView({
     C: any[];
     D: any[];
     percents: { B: number; C: number; D: number };
+    fixedAmounts?: { B: number | null; C: number | null; D: number | null };
   };
   referralBonusAmt: number;
   inviteLink: string;
@@ -157,6 +158,9 @@ export function TeamAndInviteView({
   const pctB = teamTiers?.percents?.B ?? 15;
   const pctC = teamTiers?.percents?.C ?? 7;
   const pctD = teamTiers?.percents?.D ?? 4;
+  const fixB = teamTiers?.fixedAmounts?.B ?? null;
+  const fixC = teamTiers?.fixedAmounts?.C ?? null;
+  const fixD = teamTiers?.fixedAmounts?.D ?? null;
   const listB = teamTiers?.B || referrals;
   const listC = teamTiers?.C || [];
   const listD = teamTiers?.D || [];
@@ -209,21 +213,27 @@ export function TeamAndInviteView({
           </button>
         </div>
 
-        {/* Multi-Tier B / C / D Bonus Summary (Percentage Only — Concise Member View) */}
+        {/* Multi-Tier B / C / D Bonus Summary */}
         <div className="grid grid-cols-3 gap-2.5">
           <div className="rounded-2xl bg-white border border-rose-200 p-3 text-center shadow-sm">
             <p className="text-[11px] font-bold text-slate-600">লেভেল B</p>
-            <p className="text-lg font-extrabold font-mono-num text-[#C8102E]">{pctB}%</p>
+            <p className="text-lg font-extrabold font-mono-num text-[#C8102E]">
+              {fixB !== null ? formatBdt(fixB) : `${pctB}%`}
+            </p>
             <p className="text-[11px] text-slate-500 font-mono-num">{listB.length} জন</p>
           </div>
           <div className="rounded-2xl bg-white border border-amber-200 p-3 text-center shadow-sm">
             <p className="text-[11px] font-bold text-slate-600">লেভেল C</p>
-            <p className="text-lg font-extrabold font-mono-num text-orange-600">{pctC}%</p>
+            <p className="text-lg font-extrabold font-mono-num text-orange-600">
+              {fixC !== null ? formatBdt(fixC) : `${pctC}%`}
+            </p>
             <p className="text-[11px] text-slate-500 font-mono-num">{listC.length} জন</p>
           </div>
           <div className="rounded-2xl bg-white border border-emerald-200 p-3 text-center shadow-sm">
             <p className="text-[11px] font-bold text-slate-600">লেভেল D</p>
-            <p className="text-lg font-extrabold font-mono-num text-emerald-700">{pctD}%</p>
+            <p className="text-lg font-extrabold font-mono-num text-emerald-700">
+              {fixD !== null ? formatBdt(fixD) : `${pctD}%`}
+            </p>
             <p className="text-[11px] text-slate-500 font-mono-num">{listD.length} জন</p>
           </div>
         </div>

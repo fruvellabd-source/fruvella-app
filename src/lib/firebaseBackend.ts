@@ -444,6 +444,7 @@ function firestoreMemberToUserProfile(uid: string, d: Record<string, any>, fallb
     received_amount: Number(d.received_amount || 0),
     referral_bonus_total: Number(d.referral_bonus_total || 0),
     product_bonus_total: Number(d.product_bonus_total || 0),
+    referral_bonus_awarded: d.referral_bonus_awarded ? 1 : 0,
     is_migrated: d.is_migrated ? 1 : 0,
     legacy_member_id: d.legacy_member_id ? String(d.legacy_member_id) : null,
     migration_verified: d.migration_verified ? 1 : 0,
@@ -1445,6 +1446,26 @@ export async function handleFirebaseApiRequest(
           C: Number(liveSettings.referral_tier_c_percent || 7),
           D: Number(liveSettings.referral_tier_d_percent || 4),
         },
+        fixedAmounts: {
+          B: (() => {
+            const s = String(liveSettings.referral_tier_b_amount ?? '').trim();
+            if (s === '') return null;
+            const n = Number(s);
+            return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+          })(),
+          C: (() => {
+            const s = String(liveSettings.referral_tier_c_amount ?? '').trim();
+            if (s === '') return null;
+            const n = Number(s);
+            return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+          })(),
+          D: (() => {
+            const s = String(liveSettings.referral_tier_d_amount ?? '').trim();
+            if (s === '') return null;
+            const n = Number(s);
+            return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+          })(),
+        },
       },
       notifications,
       todayReceived,
@@ -1955,7 +1976,7 @@ export async function handleFirebaseApiRequest(
       !buyerAlreadyAwardedRef &&
       buyerRefCode &&
       oneTimeInviteAmt > 0 &&
-      oneTimeInviteAmt <= 10000 &&
+      oneTimeInviteAmt <= 100000 &&
       Number(prod.price) >= minProdPrice
     ) {
       try {
@@ -3685,6 +3706,7 @@ export async function handleFirebaseApiRequest(
         true
       );
     }
+    invalidateFirebaseReadCaches({ settings: true, overview: true, snapshots: true, uid: 'all' });
     return { ok: true, settings: mergedSettings };
   }
 
@@ -3708,6 +3730,7 @@ export async function handleFirebaseApiRequest(
     if (!resRollback) {
       throw Object.assign(new Error('নির্বাচিত ভার্সন স্ন্যাপশট পাওয়া যায়নি।'), { status: 404 });
     }
+    invalidateFirebaseReadCaches({ settings: true, products: true, overview: true, snapshots: true, uid: 'all' });
     return {
       ok: true,
       settings: resRollback.settings,
