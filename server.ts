@@ -1726,18 +1726,26 @@ app.get('/api/target/status', requireAuth, (req: AuthenticatedRequest, res) => {
   const myRefCode = user.referral_code || '';
 
   const tierB = db.prepare(
-    `SELECT id, referral_code FROM users WHERE referred_by_id = ? OR (referred_by_code = ? AND referred_by_code != '')`
-  ).all(myId, myRefCode) as { id: number; referral_code: string }[];
+    myRefCode
+      ? `SELECT id, referral_code FROM users WHERE referred_by_user_id = ? OR referred_by_code = ?`
+      : `SELECT id, referral_code FROM users WHERE referred_by_user_id = ?`
+  ).all(...(myRefCode ? [myId, myRefCode] : [myId])) as { id: number; referral_code: string }[];
   const tierBIds = tierB.map((u) => u.id);
   const tierBCodes = tierB.map((u) => u.referral_code).filter(Boolean);
 
   let tierC: { id: number; referral_code: string }[] = [];
   if (tierBIds.length > 0) {
     const phId = tierBIds.map(() => '?').join(',');
-    const phCode = tierBCodes.length > 0 ? tierBCodes.map(() => '?').join(',') : "''";
-    tierC = db.prepare(
-      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
-    ).all(...tierBIds, ...tierBCodes) as { id: number; referral_code: string }[];
+    if (tierBCodes.length > 0) {
+      const phCode = tierBCodes.map(() => '?').join(',');
+      tierC = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId}) OR referred_by_code IN (${phCode})`
+      ).all(...tierBIds, ...tierBCodes) as { id: number; referral_code: string }[];
+    } else {
+      tierC = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId})`
+      ).all(...tierBIds) as { id: number; referral_code: string }[];
+    }
   }
   const tierCIds = tierC.map((u) => u.id);
   const tierCCodes = tierC.map((u) => u.referral_code).filter(Boolean);
@@ -1745,10 +1753,16 @@ app.get('/api/target/status', requireAuth, (req: AuthenticatedRequest, res) => {
   let tierD: { id: number; referral_code: string }[] = [];
   if (tierCIds.length > 0) {
     const phId = tierCIds.map(() => '?').join(',');
-    const phCode = tierCCodes.length > 0 ? tierCCodes.map(() => '?').join(',') : "''";
-    tierD = db.prepare(
-      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
-    ).all(...tierCIds, ...tierCCodes) as { id: number; referral_code: string }[];
+    if (tierCCodes.length > 0) {
+      const phCode = tierCCodes.map(() => '?').join(',');
+      tierD = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId}) OR referred_by_code IN (${phCode})`
+      ).all(...tierCIds, ...tierCCodes) as { id: number; referral_code: string }[];
+    } else {
+      tierD = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId})`
+      ).all(...tierCIds) as { id: number; referral_code: string }[];
+    }
   }
   const tierDIds = tierD.map((u) => u.id);
 
@@ -1812,18 +1826,26 @@ app.post('/api/target/claim', requireAuth, requireActiveMember, (req: Authentica
   const myRefCode = user.referral_code || '';
 
   const tierB = db.prepare(
-    `SELECT id, referral_code FROM users WHERE referred_by_id = ? OR (referred_by_code = ? AND referred_by_code != '')`
-  ).all(myId, myRefCode) as { id: number; referral_code: string }[];
+    myRefCode
+      ? `SELECT id, referral_code FROM users WHERE referred_by_user_id = ? OR referred_by_code = ?`
+      : `SELECT id, referral_code FROM users WHERE referred_by_user_id = ?`
+  ).all(...(myRefCode ? [myId, myRefCode] : [myId])) as { id: number; referral_code: string }[];
   const tierBIds = tierB.map((u) => u.id);
   const tierBCodes = tierB.map((u) => u.referral_code).filter(Boolean);
 
   let tierC: { id: number; referral_code: string }[] = [];
   if (tierBIds.length > 0) {
     const phId = tierBIds.map(() => '?').join(',');
-    const phCode = tierBCodes.length > 0 ? tierBCodes.map(() => '?').join(',') : "''";
-    tierC = db.prepare(
-      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
-    ).all(...tierBIds, ...tierBCodes) as { id: number; referral_code: string }[];
+    if (tierBCodes.length > 0) {
+      const phCode = tierBCodes.map(() => '?').join(',');
+      tierC = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId}) OR referred_by_code IN (${phCode})`
+      ).all(...tierBIds, ...tierBCodes) as { id: number; referral_code: string }[];
+    } else {
+      tierC = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId})`
+      ).all(...tierBIds) as { id: number; referral_code: string }[];
+    }
   }
   const tierCIds = tierC.map((u) => u.id);
   const tierCCodes = tierC.map((u) => u.referral_code).filter(Boolean);
@@ -1831,10 +1853,16 @@ app.post('/api/target/claim', requireAuth, requireActiveMember, (req: Authentica
   let tierD: { id: number; referral_code: string }[] = [];
   if (tierCIds.length > 0) {
     const phId = tierCIds.map(() => '?').join(',');
-    const phCode = tierCCodes.length > 0 ? tierCCodes.map(() => '?').join(',') : "''";
-    tierD = db.prepare(
-      `SELECT id, referral_code FROM users WHERE referred_by_id IN (${phId}) OR referred_by_code IN (${phCode})`
-    ).all(...tierCIds, ...tierCCodes) as { id: number; referral_code: string }[];
+    if (tierCCodes.length > 0) {
+      const phCode = tierCCodes.map(() => '?').join(',');
+      tierD = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId}) OR referred_by_code IN (${phCode})`
+      ).all(...tierCIds, ...tierCCodes) as { id: number; referral_code: string }[];
+    } else {
+      tierD = db.prepare(
+        `SELECT id, referral_code FROM users WHERE referred_by_user_id IN (${phId})`
+      ).all(...tierCIds) as { id: number; referral_code: string }[];
+    }
   }
   const tierDIds = tierD.map((u) => u.id);
 

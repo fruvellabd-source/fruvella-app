@@ -494,6 +494,17 @@ function ensureMigrations() {
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid) WHERE firebase_uid IS NOT NULL`);
   ensureColumn('users', 'referred_by_admin', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'referred_by_code', 'TEXT');
+  ensureColumn('users', 'referred_by_user_id', 'INTEGER');
+  ensureColumn('users', 'referred_by_id', 'INTEGER');
+  try {
+    db.exec(`
+      UPDATE users SET referred_by_id = referred_by_user_id WHERE referred_by_id IS NULL AND referred_by_user_id IS NOT NULL;
+      UPDATE users SET referred_by_user_id = referred_by_id WHERE referred_by_user_id IS NULL AND referred_by_id IS NOT NULL;
+    `);
+    db.prepare(
+      `DELETE FROM error_logs WHERE message LIKE '%referred_by_id%' OR (action LIKE '%/target/status%' AND message LIKE '%no such column%')`
+    ).run();
+  } catch {}
 
   ensureColumn('otps', 'failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('otps', 'max_attempts', 'INTEGER NOT NULL DEFAULT 5');
