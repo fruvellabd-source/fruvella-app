@@ -20,6 +20,8 @@ import {
   Sparkles,
   Users,
   Loader2,
+  Upload,
+  ImagePlus,
 } from 'lucide-react';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
@@ -476,7 +478,7 @@ export function MyProductsView({
 
   const filtered = orders.filter((o) =>
     filter === 'active'
-      ? ['waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(o.status)
+      ? ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(o.status)
       : ['completed', 'missed_window', 'cancelled', 'refunded'].includes(o.status)
   );
 
@@ -701,7 +703,26 @@ export function TopupFlowView({
 }) {
   const [selectedTopupDetail, setSelectedTopupDetail] = useState<TopupRequest | null>(null);
   const [revealingNumber, setRevealingNumber] = useState(false);
+  const [cashierPageLoading, setCashierPageLoading] = useState(subView === 'cashier');
+  const [paymentScreenshotPreview, setPaymentScreenshotPreview] = useState<string | null>(null);
+  const [paymentScreenshotName, setPaymentScreenshotName] = useState<string>('');
+  const [cashierValidationError, setCashierValidationError] = useState<string>('');
   const revealTimerRef = useRef<number | null>(null);
+  const cashierLoadTimerRef = useRef<number | null>(null);
+  const screenshotInputRef = useRef<HTMLInputElement | null>(null);
+  const screenshotObjectUrlRef = useRef<string | null>(null);
+
+  const clearPaymentScreenshot = () => {
+    if (screenshotObjectUrlRef.current) {
+      URL.revokeObjectURL(screenshotObjectUrlRef.current);
+      screenshotObjectUrlRef.current = null;
+    }
+    setPaymentScreenshotPreview(null);
+    setPaymentScreenshotName('');
+    if (screenshotInputRef.current) {
+      screenshotInputRef.current.value = '';
+    }
+  };
 
   const triggerNumberRevealDelay = () => {
     if (revealTimerRef.current) {
@@ -716,21 +737,85 @@ export function TopupFlowView({
 
   useEffect(() => {
     if (subView === 'cashier') {
-      triggerNumberRevealDelay();
+      if (cashierLoadTimerRef.current) {
+        window.clearTimeout(cashierLoadTimerRef.current);
+      }
+      setCashierValidationError('');
+      clearPaymentScreenshot();
+      setRevealingNumber(false);
+      setCashierPageLoading(true);
+      cashierLoadTimerRef.current = window.setTimeout(() => {
+        setCashierPageLoading(false);
+        cashierLoadTimerRef.current = null;
+      }, 5000);
     } else {
+      if (cashierLoadTimerRef.current) {
+        window.clearTimeout(cashierLoadTimerRef.current);
+        cashierLoadTimerRef.current = null;
+      }
       if (revealTimerRef.current) {
         window.clearTimeout(revealTimerRef.current);
         revealTimerRef.current = null;
       }
+      setCashierPageLoading(false);
       setRevealingNumber(false);
+      setCashierValidationError('');
+      clearPaymentScreenshot();
     }
     return () => {
+      if (cashierLoadTimerRef.current) {
+        window.clearTimeout(cashierLoadTimerRef.current);
+        cashierLoadTimerRef.current = null;
+      }
       if (revealTimerRef.current) {
         window.clearTimeout(revealTimerRef.current);
         revealTimerRef.current = null;
       }
     };
   }, [subView]);
+
+  useEffect(() => {
+    return () => {
+      if (screenshotObjectUrlRef.current) {
+        URL.revokeObjectURL(screenshotObjectUrlRef.current);
+        screenshotObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const handlePaymentScreenshotChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
+      clearPaymentScreenshot();
+      return;
+    }
+    if (screenshotObjectUrlRef.current) {
+      URL.revokeObjectURL(screenshotObjectUrlRef.current);
+    }
+    const nextUrl = URL.createObjectURL(file);
+    screenshotObjectUrlRef.current = nextUrl;
+    setPaymentScreenshotPreview(nextUrl);
+    setPaymentScreenshotName(file.name);
+    setCashierValidationError('');
+  };
+
+  const handleCashierConfirmSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (cashierPageLoading || busy || revealingNumber) return;
+    const cleanTrx = topupTrxId.trim();
+    if (!cleanTrx) {
+      setCashierValidationError('দয়া করে TrxID দিন');
+      return;
+    }
+    if (!paymentScreenshotPreview) {
+      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
+      return;
+    }
+    setCashierValidationError('');
+    onSubmitTopup(e);
+  };
 
   const topupEnabled = settings.topup_enabled !== 'false';
   const bkashEnabled =
@@ -939,6 +1024,19 @@ export function TopupFlowView({
   }
 
   if (subView === 'cashier') {
+    if (cashierPageLoading) {
+      return (
+        <div
+          className="fixed inset-0 z-50 bg-white flex flex-col items-center justify-center px-6 select-none"
+          aria-busy="true"
+          aria-live="polite"
+        >
+          <Loader2 className="w-12 h-12 animate-spin text-[#C8102E]" />
+          <p className="mt-4 text-base font-bold text-slate-900">লোড হচ্ছে...</p>
+        </div>
+      );
+    }
+
     const isBkash = topupChannel === 'bkash';
     return (
       <div className="min-h-[82vh] bg-white">
@@ -1017,25 +1115,99 @@ export function TopupFlowView({
             )}
           </div>
 
-          <form onSubmit={onSubmitTopup} className="space-y-3 pt-2">
-            <label className="block text-sm font-bold text-slate-900">
-              সেন্ড মানির TrxID নাম্বারটি লিখুন <span className="text-[#C8102E]">(প্রয়োজন)</span>
-            </label>
-            <input
-              type="text"
-              required
-              disabled={!topupEnabled || !currentMerchant || revealingNumber}
-              value={topupTrxId}
-              onChange={(e) => setTopupTrxId(e.target.value)}
-              placeholder="TrxID অবশ্যই পূরণ করতে হবে!"
-              className="w-full px-4 py-3 rounded-xl border-2 border-[#C8102E] font-mono-num text-sm focus:outline-none disabled:bg-slate-100"
-            />
+          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-3 pt-2">
+            <div>
+              <label className="block text-sm font-bold text-slate-900 mb-1.5">
+                সেন্ড মানির TrxID নাম্বারটি লিখুন <span className="text-[#C8102E]">(প্রয়োজন)</span>
+              </label>
+              <input
+                type="text"
+                disabled={!topupEnabled || !currentMerchant || revealingNumber}
+                value={topupTrxId}
+                onChange={(e) => {
+                  setTopupTrxId(e.target.value);
+                  if (cashierValidationError) setCashierValidationError('');
+                }}
+                placeholder="TrxID অবশ্যই পূরণ করতে হবে!"
+                className="w-full px-4 py-3 rounded-xl border-2 border-[#C8102E] font-mono-num text-sm focus:outline-none disabled:bg-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-900 mb-1.5">
+                পেমেন্ট স্ক্রিনশট <span className="text-[#C8102E]">(বাধ্যতামূলক)</span>
+              </label>
+              <input
+                ref={screenshotInputRef}
+                type="file"
+                accept="image/*"
+                disabled={!topupEnabled || !currentMerchant || revealingNumber}
+                onChange={handlePaymentScreenshotChange}
+                className="hidden"
+              />
+
+              {paymentScreenshotPreview ? (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 flex items-center gap-3">
+                  <img
+                    src={paymentScreenshotPreview}
+                    alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
+                    className="w-16 h-16 rounded-lg object-cover border border-slate-200 shrink-0 bg-white"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold text-emerald-800">স্ক্রিনশট নির্বাচিত হয়েছে</p>
+                    <p className="text-[11px] text-slate-600 truncate mt-0.5">
+                      {paymentScreenshotName || 'payment_screenshot.jpg'}
+                    </p>
+                    <div className="flex items-center gap-3 mt-1.5">
+                      <button
+                        type="button"
+                        disabled={busy || revealingNumber}
+                        onClick={() => screenshotInputRef.current?.click()}
+                        className="text-[11px] font-bold text-[#0F764A] hover:underline inline-flex items-center gap-1"
+                      >
+                        <Upload className="w-3 h-3" />
+                        পরিবর্তন করুন
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || revealingNumber}
+                        onClick={clearPaymentScreenshot}
+                        className="text-[11px] font-bold text-[#C8102E] hover:underline inline-flex items-center gap-1"
+                      >
+                        <X className="w-3 h-3" />
+                        মুছুন
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!topupEnabled || !currentMerchant || revealingNumber}
+                  onClick={() => screenshotInputRef.current?.click()}
+                  className="w-full px-4 py-3.5 rounded-xl border-2 border-dashed border-slate-300 hover:border-[#C8102E] bg-[#F4F5F7] text-slate-700 flex items-center justify-center gap-2 text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  <ImagePlus className="w-4 h-4 text-[#C8102E]" />
+                  <span>গ্যালারি থেকে বিকাশ/নগদ পেমেন্ট স্ক্রিনশট বেছে নিন</span>
+                </button>
+              )}
+            </div>
+
+            {cashierValidationError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-bold text-[#C8102E]"
+              >
+                {cashierValidationError}
+              </div>
+            )}
+
             <button
               type="submit"
-              disabled={busy || revealingNumber || !topupTrxId.trim() || !topupEnabled || !currentMerchant}
+              disabled={busy || revealingNumber || !topupEnabled || !currentMerchant}
               className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
             >
-              {busy ? 'জমা হচ্ছে...' : 'নিশ্চিত'}
+              {busy ? 'জমা হচ্ছে...' : 'কনফার্ম করুন'}
             </button>
           </form>
         </div>

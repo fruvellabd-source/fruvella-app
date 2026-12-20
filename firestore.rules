@@ -829,6 +829,7 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/members/$(uid)) &&
           get(/databases/$(database)/documents/members/$(uid)).data.uid == uid &&
           isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
+          (isAdmin() || incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout']) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
 
@@ -845,6 +846,8 @@ service cloud.firestore {
               existing().status != 'completed' &&
               existing().status != 'cancelled' &&
               existing().status != 'refunded' &&
+              incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+              incoming().days_claimed >= existing().days_claimed &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'days_claimed',
                 'status',
@@ -1112,7 +1115,11 @@ service cloud.firestore {
         isAdmin()
       );
       allow create: if isValidId(orderNumber) && isSignedIn() && (
-        (incoming().uid == request.auth.uid && isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber)) ||
+        (
+          incoming().uid == request.auth.uid &&
+          isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
+          incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout']
+        ) ||
         isAdmin()
       );
       allow update: if isValidId(orderNumber) && isSignedIn() && (
@@ -1120,9 +1127,12 @@ service cloud.firestore {
         (
           existing().uid == request.auth.uid &&
           incoming().uid == existing().uid &&
+          isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
           existing().status != 'completed' &&
           existing().status != 'cancelled' &&
           existing().status != 'refunded' &&
+          incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+          incoming().days_claimed >= existing().days_claimed &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'days_claimed',
             'status',

@@ -392,7 +392,14 @@ export async function syncMemberSnapshotToFirestore(
       const ordRef = doc(db, 'members', uid, 'orders', orderNum);
       try {
         const ordSnap = await getDoc(ordRef);
+        const rawIncomingStatus = String(ord.status || 'waiting_24h');
+        const safeCreateStatus = ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(rawIncomingStatus)
+          ? rawIncomingStatus
+          : 'pending';
         if (!ordSnap.exists()) {
+          if (['cancelled', 'refunded', 'missed_window'].includes(rawIncomingStatus)) {
+            continue;
+          }
           await setDoc(ordRef, {
             uid,
             order_number: orderNum,
@@ -404,17 +411,32 @@ export async function syncMemberSnapshotToFirestore(
             daily_payout_amount: Math.max(0, Number(ord.daily_payout_amount || 0)),
             total_days: Math.max(1, Number(ord.total_days || 1)),
             days_claimed: Math.max(0, Number(ord.days_claimed || 0)),
-            status: ord.status || 'waiting_24h',
+            status: safeCreateStatus,
             ordered_at: String(ord.ordered_at || new Date().toISOString()).slice(0, 64),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         } else {
-          const prevStatus = ordSnap.data()?.status;
-          if (prevStatus !== 'completed' && prevStatus !== 'cancelled' && prevStatus !== 'refunded') {
+          const prevData = ordSnap.data() || {};
+          const prevStatus = String(prevData.status || 'waiting_24h');
+          const prevDays = Math.max(0, Number(prevData.days_claimed || 0));
+          const nextDays = Math.max(prevDays, Math.max(0, Number(ord.days_claimed || 0)));
+          const statusRank: Record<string, number> = {
+            pending: 1,
+            waiting_24h: 2,
+            claim_window_open: 3,
+            claim_pending_payout: 4,
+            completed: 5,
+          };
+          const canAdvanceStatus =
+            !['completed', 'cancelled', 'refunded', 'paused', 'missed_window'].includes(prevStatus) &&
+            !['cancelled', 'refunded', 'paused', 'missed_window'].includes(rawIncomingStatus) &&
+            (statusRank[rawIncomingStatus] || 0) >= (statusRank[prevStatus] || 0);
+
+          if (canAdvanceStatus && (rawIncomingStatus !== prevStatus || nextDays > prevDays)) {
             await updateDoc(ordRef, {
-              days_claimed: Math.max(0, Number(ord.days_claimed || 0)),
-              status: ord.status || 'waiting_24h',
+              days_claimed: nextDays,
+              status: rawIncomingStatus,
               updatedAt: serverTimestamp(),
             });
           }
