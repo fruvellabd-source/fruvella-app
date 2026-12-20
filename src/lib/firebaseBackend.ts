@@ -1351,6 +1351,7 @@ export async function handleFirebaseApiRequest(
             trx_id: String(td.trx_id || ''),
             amount: Number(td.amount || 0),
             status: (td.status as TopupRequest['status']) || 'pending',
+            screenshot_url: td.screenshot_url ? String(td.screenshot_url) : null,
             admin_note: td.admin_note ? String(td.admin_note) : null,
             created_at: createdIso,
           } as TopupRequest;
@@ -1519,14 +1520,24 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/topups' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
-    const { amount, method: payMethod, channel, targetNumber, submittedWalletNumber, trxId, senderNumber, clientRequestId } = body;
+    const { amount, method: payMethod, channel, targetNumber, submittedWalletNumber, trxId, senderNumber, clientRequestId, screenshotUrl } = body;
     const numAmt = Number(amount);
     if (!numAmt || numAmt < 200) {
       throw Object.assign(new Error('সর্বনিম্ন টপ-আপ পরিমাণ ৳২০০।'), { status: 400 });
     }
     const cleanTrx = String(trxId || '').trim();
     if (cleanTrx.length < 4 || cleanTrx.length > 80) {
-      throw Object.assign(new Error('সঠিক ট্রানজ্যাকশন আইডি (TrxID) লিখুন।'), { status: 400 });
+      throw Object.assign(new Error('দয়া করে TrxID দিন'), { status: 400 });
+    }
+    const cleanScreenshot = typeof screenshotUrl === 'string' ? screenshotUrl.trim() : '';
+    if (cleanScreenshot.length > 700000) {
+      throw Object.assign(new Error('স্ক্রিনশট ফাইলটি অনেক বড়। অনুগ্রহ করে ছোট ছবি আপলোড করুন।'), { status: 400 });
+    }
+    if (
+      cleanScreenshot.length < 30 ||
+      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot)
+    ) {
+      throw Object.assign(new Error('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না'), { status: 400 });
     }
 
     const payChannel: 'bkash' | 'nagad' = (channel || payMethod) === 'nagad' ? 'nagad' : 'bkash';
@@ -1577,6 +1588,7 @@ export async function handleFirebaseApiRequest(
               channel: ex.channel || ex.method || payChannel,
               wallet_number: String(ex.wallet_number || ex.target_number || resolvedTargetNumber),
               trx_id: String(ex.trx_id || cleanTrx),
+              screenshot_url: ex.screenshot_url ? String(ex.screenshot_url) : cleanScreenshot,
               amount: Number(ex.amount || numAmt),
               status: ex.status || 'pending',
               created_at: String(ex.created_at || new Date().toISOString()),
@@ -1602,6 +1614,7 @@ export async function handleFirebaseApiRequest(
       wallet_number: resolvedTargetNumber,
       sender_number: cleanSender,
       trx_id: cleanTrx,
+      screenshot_url: cleanScreenshot,
       status: 'pending',
       created_at: createdIso,
       createdAt: serverTimestamp(),
@@ -1609,6 +1622,7 @@ export async function handleFirebaseApiRequest(
     };
 
     await setDoc(topupRef, newTopup);
+    invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
     return {
       ok: true,
       topup: {
@@ -1618,6 +1632,7 @@ export async function handleFirebaseApiRequest(
         channel: payChannel,
         wallet_number: resolvedTargetNumber,
         trx_id: cleanTrx,
+        screenshot_url: cleanScreenshot,
         amount: numAmt,
         status: 'pending',
         admin_note: null,
@@ -3653,6 +3668,7 @@ export async function handleFirebaseApiRequest(
           topup_wallet_balance: Number(checkMemSnap.data()?.topup_wallet_balance || 0),
         };
       }
+      invalidateFirebaseReadCaches({ overview: true, uid: uidForCheck || 'all' });
     } catch (err: any) {
       await logErrorToFirestore({
         source: 'firebaseBackend',

@@ -557,6 +557,14 @@ export async function syncMemberTopupToFirestore(
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
   const reqNum = String(topup?.request_number || '').trim();
   if (!reqNum || !VALID_ID_RE.test(reqNum)) return;
+  const rawScreenshot = typeof topup.screenshot_url === 'string' ? topup.screenshot_url.trim() : '';
+  const cleanScreenshot =
+    rawScreenshot.length >= 30 &&
+    rawScreenshot.length <= 700000 &&
+    /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(rawScreenshot)
+      ? rawScreenshot
+      : '';
+  if (!cleanScreenshot) return;
   try {
     const ref = doc(db, 'topup_requests', reqNum);
     const snap = await getDoc(ref);
@@ -570,6 +578,7 @@ export async function syncMemberTopupToFirestore(
       method: payChannel,
       channel: payChannel,
       trx_id: String(topup.trx_id || '').trim().slice(0, 80),
+      screenshot_url: cleanScreenshot,
       status: 'pending',
       created_at: String(topup.created_at || new Date().toISOString()).slice(0, 64),
       createdAt: serverTimestamp(),
@@ -610,6 +619,7 @@ export async function fetchMemberTopupsFromFirestore(uid: string): Promise<Topup
           method: td.channel === 'nagad' || td.method === 'nagad' ? 'nagad' : 'bkash',
           wallet_number: String(td.wallet_number || td.target_number || ''),
           trx_id: String(td.trx_id || ''),
+          screenshot_url: td.screenshot_url ? String(td.screenshot_url) : null,
           amount: Number(td.amount || 0),
           status: (td.status as TopupRequest['status']) || 'pending',
           verified_by: td.verified_by ? String(td.verified_by) : undefined,

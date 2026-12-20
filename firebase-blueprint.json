@@ -366,6 +366,7 @@
         "sender_number": { "type": "string", "maxLength": 24 },
         "payment_status": { "type": "string", "maxLength": 40 },
         "trx_id": { "type": "string", "maxLength": 80 },
+        "screenshot_url": { "type": "string", "maxLength": 700000 },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "verified_by": { "type": "string", "enum": ["ADMIN", "AI"] },
         "admin_note": { "type": "string" },
@@ -377,7 +378,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["request_number", "uid", "member_code", "amount", "method", "status", "createdAt"]
+      "required": ["request_number", "uid", "member_code", "amount", "method", "trx_id", "screenshot_url", "status", "createdAt"]
     },
     "UsedRechargeProof": {
       "title": "UsedRechargeProof",

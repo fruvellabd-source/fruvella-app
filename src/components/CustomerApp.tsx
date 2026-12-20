@@ -36,6 +36,7 @@ import {
   subscribeMemberFromFirestore,
   syncFirebasePassword,
   syncMemberSnapshotToFirestore,
+  syncMemberTopupToFirestore,
 } from '../lib/firebaseMemberSync.ts';
 import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
 import {
@@ -658,9 +659,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     }
   }
 
-  async function handleTopupSubmit(e: React.FormEvent) {
+  async function handleTopupSubmit(e: React.FormEvent, screenshotDataUrl?: string) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) return;
+    if (!screenshotDataUrl) {
+      showToast('err', 'দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
+      return;
+    }
     inFlightActionRef.current = true;
     setBusy(true);
     try {
@@ -673,11 +678,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           channel: topupChannel,
           trxId: topupTrxId,
           submittedWalletNumber,
+          screenshotUrl: screenshotDataUrl,
           clientRequestId,
         }),
       });
-      setActivePendingTopup(res.topup);
-      setEditTrxInput(res.topup.trx_id);
+      const savedTopup: TopupRequest = {
+        ...res.topup,
+        screenshot_url: res.topup?.screenshot_url || screenshotDataUrl,
+      };
+      if (!isFirebaseDirectMode() && auth.currentUser) {
+        void syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup);
+      }
+      setActivePendingTopup(savedTopup);
+      setEditTrxInput(savedTopup.trx_id);
       setTopupTrxId('');
       setSubPage('topup_pending');
       await loadMe();

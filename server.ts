@@ -2404,7 +2404,7 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   if (getSetting('topup_enabled', 'true') !== 'true') {
     return res.status(403).json({ error: 'বর্তমানে টপ-আপ সেবা সাময়িকভাবে বন্ধ রয়েছে।' });
   }
-  const { amount, channel, trxId, submittedWalletNumber, senderNumber } = req.body || {};
+  const { amount, channel, trxId, submittedWalletNumber, senderNumber, screenshotUrl } = req.body || {};
   const numericAmount = Number(amount);
   const minTopup = Number(getSetting('min_topup', '200'));
   if (!numericAmount || numericAmount < minTopup) {
@@ -2415,7 +2415,17 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   }
   const cleanTrx = String(trxId || '').trim();
   if (cleanTrx.length < 4) {
-    return res.status(400).json({ error: 'সঠিক ট্রানজ্যাকশন আইডি (TrxID) দিন।' });
+    return res.status(400).json({ error: 'দয়া করে TrxID দিন' });
+  }
+  const cleanScreenshot = typeof screenshotUrl === 'string' ? screenshotUrl.trim() : '';
+  if (cleanScreenshot.length > 700000) {
+    return res.status(400).json({ error: 'স্ক্রিনশট ফাইলটি অনেক বড়। অনুগ্রহ করে ছোট ছবি আপলোড করুন।' });
+  }
+  if (
+    cleanScreenshot.length < 30 ||
+    !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot)
+  ) {
+    return res.status(400).json({ error: 'দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না' });
   }
   const cleanSender = senderNumber ? normalizeBdPhone(String(senderNumber)) || String(senderNumber).trim() : null;
 
@@ -2463,10 +2473,10 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
 
   const info = db
     .prepare(
-      `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, sender_number, trx_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, sender_number, trx_id, screenshot_url, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
     )
-    .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, now);
+    .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, cleanScreenshot, now);
 
   bumpConfigVersion();
   const payload = {
@@ -6480,15 +6490,20 @@ app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPer
 
 // Top-up & Withdraw Verification
 app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdminPermission('payments'), (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
+  const rawParam = decodeURIComponent(String(req.params.id || '')).trim();
   const { decision, adminNote } = req.body || {};
   if (!['approved', 'rejected'].includes(decision)) {
     return res.status(400).json({ error: 'সঠিক সিদ্ধান্ত দিন।' });
   }
-  const topup = db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(id) as any;
+  const topup = (
+    /^\d+$/.test(rawParam)
+      ? db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(Number(rawParam))
+      : db.prepare(`SELECT * FROM topup_requests WHERE request_number = ?`).get(rawParam)
+  ) as any;
   if (!topup || topup.status !== 'pending') {
     return res.status(400).json({ error: 'টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে বা পাওয়া যায়নি।' });
   }
+  const id = Number(topup.id);
 
   const now = new Date().toISOString();
   let alreadyProcessed = false;

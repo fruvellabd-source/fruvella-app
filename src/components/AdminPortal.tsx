@@ -204,12 +204,13 @@ export function AdminPortal({
   // Optional Rejection Reason Modal for Topups & Withdrawals
   const [rejectionModal, setRejectionModal] = useState<{
     type: 'topup' | 'withdraw';
-    id: number;
+    id: number | string;
     requestNumber: string;
     memberName?: string;
     amount: number;
   } | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
+  const [previewTopupModal, setPreviewTopupModal] = useState<TopupRequest | null>(null);
 
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);
@@ -2515,6 +2516,72 @@ export function AdminPortal({
                       </div>
                     </div>
 
+                    <div className="p-3.5 rounded-2xl border border-slate-200 space-y-2 max-h-56 overflow-y-auto text-xs">
+                      <h4 className="font-bold text-slate-900">
+                        সদস্যের টপ-আপ ও পেমেন্ট স্ক্রিনশট ({memberDetails.topups?.length || 0})
+                      </h4>
+                      {(memberDetails.topups || []).length === 0 ? (
+                        <p className="text-slate-500">কোনো টপ-আপ অনুরোধ নেই।</p>
+                      ) : (
+                        (memberDetails.topups || []).map((t: TopupRequest) => (
+                          <div
+                            key={t.request_number || t.id}
+                            className="py-2 border-b border-slate-100 flex items-center justify-between gap-3"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {t.screenshot_url ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewTopupModal({
+                                      ...t,
+                                      member_name: memberDetails.member?.name || t.member_name,
+                                      member_code: memberDetails.member?.member_code || t.member_code,
+                                    })
+                                  }
+                                  className="shrink-0 rounded-lg overflow-hidden border border-slate-200 hover:border-[#0F764A] transition-colors"
+                                  title="স্ক্রিনশট বড় করে দেখুন"
+                                >
+                                  <img
+                                    src={t.screenshot_url}
+                                    alt={`TrxID ${t.trx_id}`}
+                                    className="w-11 h-11 object-cover bg-slate-50"
+                                  />
+                                </button>
+                              ) : (
+                                <div className="w-11 h-11 rounded-lg border border-dashed border-slate-300 bg-slate-50 flex items-center justify-center text-[9px] text-slate-400 shrink-0 text-center px-1">
+                                  ছবি নেই
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-bold text-slate-900 font-mono-num">
+                                  {formatBdt(t.amount)} · {(t.channel || t.method || 'bkash').toUpperCase()}
+                                </p>
+                                <p className="text-[11px] text-slate-600 font-mono-num truncate">
+                                  TrxID: {t.trx_id} · {t.status}
+                                </p>
+                              </div>
+                            </div>
+                            {t.screenshot_url && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewTopupModal({
+                                    ...t,
+                                    member_name: memberDetails.member?.name || t.member_name,
+                                    member_code: memberDetails.member?.member_code || t.member_code,
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-slate-50 text-[11px] font-bold text-slate-700 shrink-0 inline-flex items-center gap-1"
+                              >
+                                <Eye className="w-3 h-3" /> স্ক্রিনশট
+                              </button>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+
                     {/* Permanent Member Deletion Section (Only for Admin, Click -> Inline Phone Confirmation) */}
                     <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-3">
                       <div className="flex items-start justify-between gap-2">
@@ -3623,62 +3690,102 @@ export function AdminPortal({
                   <p className="text-sm text-slate-500">কোনো টপ-আপ অনুরোধ নেই।</p>
                 ) : (
                   <div className="divide-y divide-slate-100 text-sm">
-                    {topups.map((t) => (
-                      <div key={t.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <p className="font-bold">
-                            {t.member_name || 'সদস্য'} ({t.member_code || 'FRV-200001'}) · {formatBdt(t.amount)}
-                          </p>
-                          <p className="text-xs text-slate-500 font-mono-num">
-                            {(t.channel || t.method || 'bkash').toUpperCase()} ({t.wallet_number || t.target_number || 'সক্রিয় নম্বর'}) · TrxID: {t.trx_id} · {formatDateTimeBn(t.created_at)}
-                          </p>
-                          {t.status === 'rejected' && t.admin_note && (
-                            <p className="text-xs text-red-700 font-semibold">কারণ: {t.admin_note}</p>
+                    {topups.map((t) => {
+                      const verifyTargetId = isFirebaseDirectMode() ? t.request_number || t.id : t.id;
+                      return (
+                        <div
+                          key={t.request_number || t.id}
+                          className="py-3 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            {t.screenshot_url ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewTopupModal(t)}
+                                className="shrink-0 rounded-xl overflow-hidden border border-slate-200 hover:border-emerald-600 transition-colors bg-slate-50"
+                                title="পেমেন্ট স্ক্রিনশট বড় করে দেখুন"
+                              >
+                                <img
+                                  src={t.screenshot_url}
+                                  alt={`TrxID ${t.trx_id} স্ক্রিনশট`}
+                                  className="w-14 h-14 object-cover"
+                                />
+                              </button>
+                            ) : (
+                              <div className="w-14 h-14 rounded-xl border border-dashed border-slate-300 bg-slate-50 flex flex-col items-center justify-center text-[10px] text-slate-400 shrink-0 px-1 text-center">
+                                <ImageIcon className="w-4 h-4 mb-0.5 text-slate-300" />
+                                <span>ছবি নেই</span>
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="font-bold">
+                                {t.member_name || 'সদস্য'} ({t.member_code || 'FRV-200001'}) · {formatBdt(t.amount)}
+                              </p>
+                              <p className="text-xs text-slate-500 font-mono-num">
+                                {(t.channel || t.method || 'bkash').toUpperCase()} ({t.wallet_number || t.target_number || 'সক্রিয় নম্বর'}) · TrxID: {t.trx_id} · {formatDateTimeBn(t.created_at)}
+                              </p>
+                              {t.screenshot_url && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewTopupModal(t)}
+                                  className="mt-1 inline-flex items-center gap-1 text-xs font-bold text-[#0F764A] hover:underline"
+                                >
+                                  <Eye className="w-3.5 h-3.5" /> স্ক্রিনশট দেখুন
+                                </button>
+                              )}
+                              {t.status === 'rejected' && t.admin_note && (
+                                <p className="text-xs text-red-700 font-semibold mt-0.5">কারণ: {t.admin_note}</p>
+                              )}
+                            </div>
+                          </div>
+                          {t.status === 'pending' ? (
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  adminAction(
+                                    `/api/admin/topups/${encodeURIComponent(String(verifyTargetId))}/verify`,
+                                    'POST',
+                                    {
+                                      decision: 'approved',
+                                    }
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" /> অনুমোদন
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setRejectionModal({
+                                    type: 'topup',
+                                    id: verifyTargetId,
+                                    requestNumber: t.request_number,
+                                    memberName: t.member_name,
+                                    amount: t.amount,
+                                  });
+                                  setRejectionReason('');
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                <XCircle className="w-3.5 h-3.5" /> বাতিল
+                              </button>
+                            </div>
+                          ) : t.status === 'approved' ? (
+                            <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Success
+                            </span>
+                          ) : (
+                            <span className="px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-extrabold inline-flex items-center gap-1">
+                              <XCircle className="w-3.5 h-3.5" /> বাতিল
+                            </span>
                           )}
                         </div>
-                        {t.status === 'pending' ? (
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                adminAction(`/api/admin/topups/${t.id}/verify`, 'POST', {
-                                  decision: 'approved',
-                                })
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
-                            >
-                              <CheckCircle2 className="w-3.5 h-3.5" /> অনুমোদন
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => {
-                                setRejectionModal({
-                                  type: 'topup',
-                                  id: t.id,
-                                  requestNumber: t.request_number,
-                                  memberName: t.member_name,
-                                  amount: t.amount,
-                                });
-                                setRejectionReason('');
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
-                            >
-                              <XCircle className="w-3.5 h-3.5" /> বাতিল
-                            </button>
-                          </div>
-                        ) : t.status === 'approved' ? (
-                          <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold inline-flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Success
-                          </span>
-                        ) : (
-                          <span className="px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-extrabold inline-flex items-center gap-1">
-                            <XCircle className="w-3.5 h-3.5" /> বাতিল
-                          </span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -3745,9 +3852,123 @@ export function AdminPortal({
                 )}
               </div>
 
+              {/* Payment Screenshot Preview & Direct Verify Modal */}
+              {previewTopupModal && (
+                <div className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4">
+                  <div className="bg-white rounded-3xl p-5 w-full max-w-lg space-y-4 max-h-[92vh] overflow-y-auto">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="font-bold text-base text-slate-900">
+                          পেমেন্ট স্ক্রিনশট যাচাই ({previewTopupModal.request_number})
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          {previewTopupModal.member_name || 'সদস্য'} ({previewTopupModal.member_code || 'FRV-200001'}) ·{' '}
+                          <span className="font-bold text-slate-900">{formatBdt(previewTopupModal.amount)}</span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewTopupModal(null)}
+                        className="p-1.5 rounded-full hover:bg-slate-100 text-slate-600"
+                        aria-label="বন্ধ করুন"
+                      >
+                        <X className="w-5 h-5" />
+                      </button>
+                    </div>
+
+                    <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1 font-mono-num">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">চ্যানেল ও নম্বর</span>
+                        <span className="font-bold text-slate-900">
+                          {(previewTopupModal.channel || previewTopupModal.method || 'bkash').toUpperCase()} (
+                          {previewTopupModal.wallet_number || previewTopupModal.target_number || 'সক্রিয় নম্বর'})
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">TrxID</span>
+                        <span className="font-bold text-[#C8102E]">{previewTopupModal.trx_id}</span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">সময়</span>
+                        <span className="text-slate-700">{formatDateTimeBn(previewTopupModal.created_at)}</span>
+                      </div>
+                    </div>
+
+                    {previewTopupModal.screenshot_url ? (
+                      <div className="rounded-2xl border border-slate-200 bg-slate-950/5 p-2 flex items-center justify-center">
+                        <img
+                          src={previewTopupModal.screenshot_url}
+                          alt={`TrxID ${previewTopupModal.trx_id} পেমেন্ট স্ক্রিনশট`}
+                          className="max-h-[55vh] w-auto object-contain rounded-xl"
+                        />
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500">
+                        এই অনুরোধে কোনো স্ক্রিনশট পাওয়া যায়নি।
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewTopupModal(null)}
+                        className="px-4 py-2 rounded-xl bg-slate-100 text-sm font-semibold text-slate-700"
+                      >
+                        বন্ধ করুন
+                      </button>
+                      {previewTopupModal.status === 'pending' && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              const target = previewTopupModal;
+                              const verifyTargetId = isFirebaseDirectMode()
+                                ? target.request_number || target.id
+                                : target.id;
+                              setPreviewTopupModal(null);
+                              setRejectionModal({
+                                type: 'topup',
+                                id: verifyTargetId,
+                                requestNumber: target.request_number,
+                                memberName: target.member_name,
+                                amount: target.amount,
+                              });
+                              setRejectionReason('');
+                            }}
+                            className="px-4 py-2 rounded-xl bg-red-600 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1"
+                          >
+                            <XCircle className="w-4 h-4" /> বাতিল (Reject)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              const target = previewTopupModal;
+                              const verifyTargetId = isFirebaseDirectMode()
+                                ? target.request_number || target.id
+                                : target.id;
+                              setPreviewTopupModal(null);
+                              adminAction(
+                                `/api/admin/topups/${encodeURIComponent(String(verifyTargetId))}/verify`,
+                                'POST',
+                                { decision: 'approved' }
+                              );
+                            }}
+                            className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-4 h-4" /> অনুমোদন (Approve)
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Optional Rejection Reason Modal (for Recharge/Topup & Withdraw) */}
               {rejectionModal && (
-                <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+                <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4">
                   <div className="bg-white rounded-3xl p-6 w-full max-w-md space-y-3">
                     <h3 className="font-bold text-base text-slate-900">
                       {rejectionModal.type === 'topup' ? 'রিচার্জ বাতিল করুন' : 'উইথড্র বাতিল ও ফেরত দিন'} (
@@ -3782,8 +4003,8 @@ export function AdminPortal({
                         onClick={() => {
                           const targetUrl =
                             rejectionModal.type === 'topup'
-                              ? `/api/admin/topups/${rejectionModal.id}/verify`
-                              : `/api/admin/withdrawals/${rejectionModal.id}/verify`;
+                              ? `/api/admin/topups/${encodeURIComponent(String(rejectionModal.id))}/verify`
+                              : `/api/admin/withdrawals/${encodeURIComponent(String(rejectionModal.id))}/verify`;
                           adminAction(
                             targetUrl,
                             'POST',

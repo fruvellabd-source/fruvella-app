@@ -182,6 +182,7 @@ export interface TopupRequest {
   status: 'pending' | 'approved' | 'rejected';
   verified_by?: 'ADMIN' | 'AI' | string;
   admin_note?: string | null;
+  screenshot_url?: string | null;
   tx_screenshot_hash?: string;
   home_screenshot_hash?: string;
   record_screenshot_hash?: string;

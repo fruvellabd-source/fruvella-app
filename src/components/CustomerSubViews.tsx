@@ -654,6 +654,64 @@ export function MyProductsView({
 /* ============================================================================
  * 5. TOP-UP & CASHIER & HISTORY & DETAIL (Matches 09-07-06..40 + 11-24-44)
  * ========================================================================== */
+const SCREENSHOT_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+
+async function compressPaymentScreenshotToDataUrl(file: File): Promise<string> {
+  const readAsDataUrl = () =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') resolve(reader.result);
+        else reject(new Error('Invalid file read result'));
+      };
+      reader.onerror = () => reject(reader.error || new Error('File read failed'));
+      reader.readAsDataURL(file);
+    });
+
+  const rawDataUrl = await readAsDataUrl();
+
+  const loadImage = (src: string) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Image decode failed'));
+      img.src = src;
+    });
+
+  try {
+    const img = await loadImage(rawDataUrl);
+    const attempts = [
+      { maxDim: 960, quality: 0.76 },
+      { maxDim: 800, quality: 0.62 },
+      { maxDim: 640, quality: 0.5 },
+    ];
+    for (const attempt of attempts) {
+      const scale = Math.min(1, attempt.maxDim / Math.max(img.width || 1, img.height || 1));
+      const targetW = Math.max(1, Math.round((img.width || 1) * scale));
+      const targetH = Math.max(1, Math.round((img.height || 1) * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) break;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const jpegUrl = canvas.toDataURL('image/jpeg', attempt.quality);
+      if (jpegUrl.length >= 30 && jpegUrl.length <= 650000 && SCREENSHOT_DATA_URL_RE.test(jpegUrl)) {
+        return jpegUrl;
+      }
+    }
+  } catch {
+    // Fallback to raw data URL below if within Firestore size & format rules
+  }
+
+  if (rawDataUrl.length >= 30 && rawDataUrl.length <= 650000 && SCREENSHOT_DATA_URL_RE.test(rawDataUrl)) {
+    return rawDataUrl;
+  }
+  throw new Error('স্ক্রিনশট প্রসেস করা যায়নি অথবা ফাইলটি অনেক বড়।');
+}
+
 export function TopupFlowView({
   subView,
   setSubView,
@@ -695,7 +753,7 @@ export function TopupFlowView({
   topups: TopupRequest[];
   busy: boolean;
   onCopy: (v: string) => void;
-  onSubmitTopup: (e: React.FormEvent) => void;
+  onSubmitTopup: (e: React.FormEvent, screenshotDataUrl?: string) => void;
   onUpdateTrx: () => void;
   onRotateNumbers: () => void;
   onBackToAccount: () => void;
@@ -705,6 +763,8 @@ export function TopupFlowView({
   const [revealingNumber, setRevealingNumber] = useState(false);
   const [cashierPageLoading, setCashierPageLoading] = useState(subView === 'cashier');
   const [paymentScreenshotPreview, setPaymentScreenshotPreview] = useState<string | null>(null);
+  const [paymentScreenshotDataUrl, setPaymentScreenshotDataUrl] = useState<string | null>(null);
+  const [compressingScreenshot, setCompressingScreenshot] = useState(false);
   const [paymentScreenshotName, setPaymentScreenshotName] = useState<string>('');
   const [cashierValidationError, setCashierValidationError] = useState<string>('');
   const revealTimerRef = useRef<number | null>(null);
@@ -718,6 +778,8 @@ export function TopupFlowView({
       screenshotObjectUrlRef.current = null;
     }
     setPaymentScreenshotPreview(null);
+    setPaymentScreenshotDataUrl(null);
+    setCompressingScreenshot(false);
     setPaymentScreenshotName('');
     if (screenshotInputRef.current) {
       screenshotInputRef.current.value = '';
@@ -783,7 +845,7 @@ export function TopupFlowView({
     };
   }, []);
 
-  const handlePaymentScreenshotChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePaymentScreenshotChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!file.type.startsWith('image/')) {
@@ -797,24 +859,40 @@ export function TopupFlowView({
     const nextUrl = URL.createObjectURL(file);
     screenshotObjectUrlRef.current = nextUrl;
     setPaymentScreenshotPreview(nextUrl);
+    setPaymentScreenshotDataUrl(null);
     setPaymentScreenshotName(file.name);
     setCashierValidationError('');
+    setCompressingScreenshot(true);
+    try {
+      const compressedDataUrl = await compressPaymentScreenshotToDataUrl(file);
+      setPaymentScreenshotDataUrl(compressedDataUrl);
+      setPaymentScreenshotPreview(compressedDataUrl);
+      if (screenshotObjectUrlRef.current === nextUrl) {
+        URL.revokeObjectURL(nextUrl);
+        screenshotObjectUrlRef.current = null;
+      }
+    } catch {
+      clearPaymentScreenshot();
+      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
+    } finally {
+      setCompressingScreenshot(false);
+    }
   };
 
   const handleCashierConfirmSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (cashierPageLoading || busy || revealingNumber) return;
+    if (cashierPageLoading || busy || revealingNumber || compressingScreenshot) return;
     const cleanTrx = topupTrxId.trim();
     if (!cleanTrx) {
       setCashierValidationError('দয়া করে TrxID দিন');
       return;
     }
-    if (!paymentScreenshotPreview) {
+    if (!paymentScreenshotDataUrl || !SCREENSHOT_DATA_URL_RE.test(paymentScreenshotDataUrl)) {
       setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
       return;
     }
     setCashierValidationError('');
-    onSubmitTopup(e);
+    onSubmitTopup(e, paymentScreenshotDataUrl);
   };
 
   const topupEnabled = settings.topup_enabled !== 'false';
@@ -888,6 +966,16 @@ export function TopupFlowView({
             {selectedTopupDetail.status === 'rejected' && selectedTopupDetail.admin_note && (
               <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
                 বাতিলের কারণ: {selectedTopupDetail.admin_note}
+              </div>
+            )}
+            {selectedTopupDetail.screenshot_url && (
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <p className="text-xs font-bold text-slate-600">জমা দেওয়া পেমেন্ট স্ক্রিনশট</p>
+                <img
+                  src={selectedTopupDetail.screenshot_url}
+                  alt="পেমেন্ট স্ক্রিনশট"
+                  className="w-full max-h-64 object-contain rounded-xl border border-slate-200 bg-white"
+                />
               </div>
             )}
           </div>
@@ -983,6 +1071,16 @@ export function TopupFlowView({
                 <span className="text-slate-500">স্থিতি</span>
                 <span className="font-bold text-orange-600">যাচাই করা হচ্ছে</span>
               </div>
+              {activePendingTopup.screenshot_url && (
+                <div className="pt-2 border-t border-slate-200 text-left space-y-1.5">
+                  <span className="text-xs font-bold text-slate-500 block">জমা দেওয়া পেমেন্ট স্ক্রিনশট</span>
+                  <img
+                    src={activePendingTopup.screenshot_url}
+                    alt="পেমেন্ট স্ক্রিনশট"
+                    className="w-full max-h-48 object-contain rounded-xl border border-slate-200 bg-white"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 text-left">
@@ -1204,10 +1302,14 @@ export function TopupFlowView({
 
             <button
               type="submit"
-              disabled={busy || revealingNumber || !topupEnabled || !currentMerchant}
+              disabled={busy || revealingNumber || compressingScreenshot || !topupEnabled || !currentMerchant}
               className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
             >
-              {busy ? 'জমা হচ্ছে...' : 'কনফার্ম করুন'}
+              {compressingScreenshot
+                ? 'স্ক্রিনশট প্রস্তুত হচ্ছে...'
+                : busy
+                ? 'জমা হচ্ছে...'
+                : 'কনফার্ম করুন'}
             </button>
           </form>
         </div>

@@ -515,6 +515,7 @@ function ensureMigrations() {
 
   ensureColumn('topup_requests', 'sender_number', 'TEXT');
   ensureColumn('topup_requests', 'verified_by', 'TEXT');
+  ensureColumn('topup_requests', 'screenshot_url', 'TEXT');
 
   ensureColumn('support_tickets', 'guest_session_id', 'TEXT');
   ensureColumn('support_tickets', 'guest_phone', 'TEXT');
