@@ -219,6 +219,21 @@ function getTierPercents(): [number, number, number] {
   return [b, c, d];
 }
 
+function getTierFixedAmounts(): [number | null, number | null, number | null] {
+  const parseOpt = (key: string): number | null => {
+    const raw = String(getSetting(key, '') ?? '').trim();
+    if (raw === '') return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.round(Math.min(1000000, n) * 100) / 100;
+  };
+  return [
+    parseOpt('referral_tier_b_amount'),
+    parseOpt('referral_tier_c_amount'),
+    parseOpt('referral_tier_d_amount'),
+  ];
+}
+
 function isUserEligibleForReferralBonus(user: any, requireProduct: boolean, minRefProdPrice: number): boolean {
   if (!user || user.role !== 'member' || user.status !== 'active') return false;
   if (!requireProduct) return true;
@@ -257,6 +272,7 @@ function distributeMultiTierReferralBonus(opts: {
     Number(getSetting('referral_referrer_min_product_price', '0')) || 0
   );
   const tierPercents = getTierPercents();
+  const tierFixedAmounts = getTierFixedAmounts();
   const tierLabels = ['B', 'C', 'D'];
   const awarded: Array<{ tier: string; userId: number; amount: number }> = [];
 
@@ -274,11 +290,16 @@ function distributeMultiTierReferralBonus(opts: {
 
     currUserId = upline.referred_by_user_id || null;
 
+    const fixedAmt = tierFixedAmounts[idx];
+    const useFixed = fixedAmt !== null;
     const pct = tierPercents[idx];
-    if (pct <= 0) continue;
+    if (!useFixed && pct <= 0) continue;
+    if (useFixed && fixedAmt <= 0) continue;
     if (!isUserEligibleForReferralBonus(upline, requireRefProd, minRefProdPrice)) continue;
 
-    const bonus = Math.round(opts.baseAmount * (pct / 100) * 100) / 100;
+    const bonus = useFixed
+      ? Math.round(fixedAmt * 100) / 100
+      : Math.round(opts.baseAmount * (pct / 100) * 100) / 100;
     if (bonus <= 0) continue;
 
     const newBal = Math.round((Number(upline.wallet_balance) + bonus) * 100) / 100;
@@ -295,6 +316,8 @@ function distributeMultiTierReferralBonus(opts: {
         ? ` · দিন ${opts.dayNumber}/${opts.order.total_days}`
         : '';
 
+    const rateLabel = useFixed ? `নির্ধারিত ৳${bonus}` : `${pct}%`;
+
     db.prepare(
       `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
        VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
@@ -304,7 +327,7 @@ function distributeMultiTierReferralBonus(opts: {
       bonus,
       newBal,
       opts.order.order_number,
-      `${tierLabels[idx]} স্তর (${pct}%) বোনাস — ${opts.buyerUser.name} (${opts.order.product_name_bn})${daySuffix}`,
+      `${tierLabels[idx]} স্তর (${rateLabel}) বোনাস — ${opts.buyerUser.name} (${opts.order.product_name_bn})${daySuffix}`,
       opts.nowIso
     );
 
@@ -314,7 +337,9 @@ function distributeMultiTierReferralBonus(opts: {
     ).run(
       upline.id,
       `${tierLabels[idx]} স্তর রেফার বোনাস যুক্ত হয়েছে`,
-      `আপনার ${tierLabels[idx]} স্তরের সদস্য ${opts.buyerUser.name}-এর "${opts.order.product_name_bn}" থেকে ${pct}% হিসেবে ৳${bonus} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+      useFixed
+        ? `আপনার ${tierLabels[idx]} স্তরের সদস্য ${opts.buyerUser.name}-এর "${opts.order.product_name_bn}" থেকে নির্ধারিত ৳${bonus} আপনার ওয়ালেটে যুক্ত হয়েছে।`
+        : `আপনার ${tierLabels[idx]} স্তরের সদস্য ${opts.buyerUser.name}-এর "${opts.order.product_name_bn}" থেকে ${pct}% হিসেবে ৳${bonus} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
       opts.nowIso
     );
 
@@ -949,10 +974,6 @@ app.post('/api/auth/register', async (req, res) => {
   }
 
   const passwordHash = hashPassword(String(password));
-  const referralBonusEnabled = getSetting('referral_bonus_enabled', 'true') === 'true';
-  const referralBonusAmount = referralBonusEnabled
-    ? Number(getSetting('referral_bonus_amount', '120')) || 0
-    : 0;
   const loginBonusEnabled = getSetting('login_bonus_enabled', 'true') === 'true';
   const loginBonusAmount = loginBonusEnabled ? Number(getSetting('login_bonus_amount', '200')) || 0 : 0;
 
@@ -992,7 +1013,7 @@ app.post('/api/auth/register', async (req, res) => {
         referrer ? referrer.id : null,
         referredByAdmin,
         referredByCode,
-        referrer ? 1 : 0,
+        0,
         loginBonusAmount,
         loginBonusAmount > 0 ? 1 : 0,
         now
@@ -1035,37 +1056,8 @@ app.post('/api/auth/register', async (req, res) => {
       now
     );
 
-    if (referrer && referralBonusAmount > 0) {
-      const updatedBal = Number(referrer.wallet_balance) + referralBonusAmount;
-      const updatedRefTotal = Number(referrer.referral_bonus_total) + referralBonusAmount;
-      db.prepare(
-        `UPDATE users SET wallet_balance = ?, referral_bonus_total = ? WHERE id = ?`
-      ).run(updatedBal, updatedRefTotal, referrer.id);
-
-      const txNum = generateUniqueCode('REF');
-      db.prepare(
-        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
-         VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
-      ).run(
-        txNum,
-        referrer.id,
-        referralBonusAmount,
-        updatedBal,
-        memberCode,
-        `নতুন সদস্য ${String(name).trim()} (${memberCode}) আমন্ত্রণে এককালীন বোনাস`,
-        now
-      );
-
-      db.prepare(
-        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
-         VALUES (?, ?, ?, 'notice', ?)`
-      ).run(
-        referrer.id,
-        'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
-        `আপনার আমন্ত্রণে ${String(name).trim()} যোগ দিয়েছেন। আপনার ওয়ালেটে এককালীন ৳${referralBonusAmount} বোনাস যুক্ত হয়েছে।`,
-        now
-      );
-    }
+    // Permanent rule: Invite bonus is NOT awarded at signup — it is awarded strictly ONCE
+    // when the referred member purchases their 1st product.
 
     db.prepare(
       `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
@@ -2702,13 +2694,14 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
       ? Math.round(Number(product.total_return) * qty * 100) / 100
       : Math.round(dailyPayout * totalDays * 100) / 100;
 
-  // Product-dependent upload bonus & invite bonus (set directly by Admin on each product!)
+  // Permanent bonus rules:
+  // 1) Upgrade bonus (upload_bonus): 1st product gets 0; 2nd product onward gets upgrade bonus.
+  // 2) Invite bonus (invite_bonus): Referrer receives it strictly ONCE on buyer's 1st product purchase.
   const uploadBonusPerUnit = Number(product.upload_bonus || 0);
   const inviteBonusPerUnit = Number(product.invite_bonus || 0);
-  const productBonusAmount = Math.round(uploadBonusPerUnit * qty * 100) / 100;
-  const inviteBonusAmount = user.referred_by_user_id
-    ? Math.round(inviteBonusPerUnit * qty * 100) / 100
-    : 0;
+  let productBonusAmount = 0;
+  let inviteBonusAmount = 0;
+  let isFirstProductOrder = false;
 
   const now = new Date();
   const orderedAt = now.toISOString();
@@ -2719,9 +2712,27 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
   const txOrder = generateUniqueCode('TXP');
 
   const trx = db.transaction(() => {
+    const freshBuyer = db
+      .prepare(`SELECT id, name, referred_by_user_id, referral_bonus_awarded, topup_wallet_balance, wallet_balance, pending_amount, product_bonus_total FROM users WHERE id = ?`)
+      .get(user.id) as any;
+
+    const priorUnitsRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(quantity), 0) AS qty
+         FROM orders
+         WHERE user_id = ? AND status IN ('waiting_24h', 'claim_window_open', 'completed')`
+      )
+      .get(user.id) as { qty: number };
+    const priorUnits = Number(priorUnitsRow?.qty || 0);
+    isFirstProductOrder = priorUnits === 0;
+
+    // Upgrade bonus: 1st product unit gives NO bonus; 2nd product unit onward gives upgrade bonus
+    const eligibleUpgradeBonusQty = priorUnits >= 1 ? qty : Math.max(0, qty - 1);
+    productBonusAmount = Math.round(uploadBonusPerUnit * eligibleUpgradeBonusQty * 100) / 100;
+
     let remaining = totalCost;
-    let newTopup = Number(user.topup_wallet_balance);
-    let newWallet = Number(user.wallet_balance);
+    let newTopup = Number(freshBuyer.topup_wallet_balance);
+    let newWallet = Number(freshBuyer.wallet_balance);
 
     if (newTopup >= remaining) {
       newTopup = Math.round((newTopup - remaining) * 100) / 100;
@@ -2732,9 +2743,9 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
       newWallet = Math.round((newWallet - remaining) * 100) / 100;
     }
 
-    const newPending = Math.round((Number(user.pending_amount) + totalPendingForOrder) * 100) / 100;
+    const newPending = Math.round((Number(freshBuyer.pending_amount) + totalPendingForOrder) * 100) / 100;
     let finalWallet = newWallet;
-    let newProductBonusTotal = Number(user.product_bonus_total);
+    let newProductBonusTotal = Number(freshBuyer.product_bonus_total);
 
     if (productBonusAmount > 0) {
       finalWallet = Math.round((finalWallet + productBonusAmount) * 100) / 100;
@@ -2818,56 +2829,70 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
         productBonusAmount,
         finalWallet,
         orderNumber,
-        `${product.name_bn} আপলোড/পণ্য বোনাস অটো যুক্ত (#${orderNumber})`,
+        `${product.name_bn} আপগ্রেড/আপলোড বোনাস অটো যুক্ত (#${orderNumber})`,
         orderedAt
       );
     }
 
-    // Auto-credit product-specific fixed invite bonus if configured (> 0)
+    // Permanent Invite Bonus Rule (ALWAYS active):
+    // When a referred member buys their 1st product, their referrer receives invite bonus STRICTLY ONCE.
+    // Never award a 2nd time for the same referred member.
     const minProdPrice = Math.max(0, Number(getSetting('referral_min_product_price', '0')) || 0);
     const requireRefProd = getSetting('referral_require_referrer_product', 'false') === 'true';
     const minRefProdPrice = Math.max(0, Number(getSetting('referral_referrer_min_product_price', '0')) || 0);
+    const oneTimeInviteAmount = Math.round(inviteBonusPerUnit * 100) / 100;
 
-    const referralBonusEnabled = getSetting('referral_bonus_enabled', 'true') === 'true';
     if (
-      referralBonusEnabled &&
-      user.referred_by_user_id &&
-      inviteBonusAmount > 0 &&
+      isFirstProductOrder &&
+      freshBuyer.referred_by_user_id &&
+      Number(freshBuyer.referral_bonus_awarded || 0) === 0 &&
+      oneTimeInviteAmount > 0 &&
       Number(product.price) >= minProdPrice
     ) {
       const refUser = db
         .prepare(`SELECT * FROM users WHERE id = ?`)
-        .get(user.referred_by_user_id) as any;
+        .get(freshBuyer.referred_by_user_id) as any;
       if (refUser && isUserEligibleForReferralBonus(refUser, requireRefProd, minRefProdPrice)) {
-        const refNewBal = Math.round((Number(refUser.wallet_balance) + inviteBonusAmount) * 100) / 100;
-        const refNewTotal =
-          Math.round((Number(refUser.referral_bonus_total) + inviteBonusAmount) * 100) / 100;
-        db.prepare(`UPDATE users SET wallet_balance = ?, referral_bonus_total = ? WHERE id = ?`).run(
-          refNewBal,
-          refNewTotal,
-          refUser.id
-        );
-        db.prepare(
-          `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
-           VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
-        ).run(
-          generateUniqueCode('RFB'),
-          refUser.id,
-          inviteBonusAmount,
-          refNewBal,
-          orderNumber,
-          `${user.name} (${product.name_bn}) পণ্য সংগ্রহে আমন্ত্রণ বোনাস`,
-          orderedAt
-        );
-        db.prepare(
-          `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
-           VALUES (?, ?, ?, 'notice', ?)`
-        ).run(
-          refUser.id,
-          'পণ্য আমন্ত্রণ বোনাস যুক্ত হয়েছে',
-          `আপনার আমন্ত্রিত সদস্য ${user.name} "${product.name_bn}" সংগ্রহ করায় ৳${inviteBonusAmount} আমন্ত্রণ বোনাস অটো যুক্ত হয়েছে।`,
-          orderedAt
-        );
+        // Atomic once-only guard so concurrent orders can NEVER pay twice
+        const claimFlip = db
+          .prepare(`UPDATE users SET referral_bonus_awarded = 1 WHERE id = ? AND referral_bonus_awarded = 0`)
+          .run(user.id);
+        if (claimFlip.changes === 1) {
+          inviteBonusAmount = oneTimeInviteAmount;
+          db.prepare(`UPDATE orders SET invite_bonus_amount = ? WHERE id = ?`).run(
+            inviteBonusAmount,
+            ordInfo.lastInsertRowid
+          );
+          const refNewBal = Math.round((Number(refUser.wallet_balance) + inviteBonusAmount) * 100) / 100;
+          const refNewTotal =
+            Math.round((Number(refUser.referral_bonus_total) + inviteBonusAmount) * 100) / 100;
+          db.prepare(`UPDATE users SET wallet_balance = ?, referral_bonus_total = ? WHERE id = ?`).run(
+            refNewBal,
+            refNewTotal,
+            refUser.id
+          );
+          db.prepare(
+            `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+             VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
+          ).run(
+            generateUniqueCode('RFB'),
+            refUser.id,
+            inviteBonusAmount,
+            refNewBal,
+            orderNumber,
+            `${freshBuyer.name}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
+            orderedAt
+          );
+          db.prepare(
+            `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+             VALUES (?, ?, ?, 'notice', ?)`
+          ).run(
+            refUser.id,
+            'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+            `আপনার আমন্ত্রিত সদস্য ${freshBuyer.name} তার ১ম পণ্য "${product.name_bn}" সংগ্রহ করায় এককালীন ৳${inviteBonusAmount} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
+            orderedAt
+          );
+        }
       }
     }
 
@@ -2911,8 +2936,10 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
     order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId),
     message:
       productBonusAmount > 0
-        ? `পণ্য সংগ্রহ সম্পন্ন হয়েছে এবং ৳${productBonusAmount} আপলোড বোনাস অটো যুক্ত হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।`
-        : 'পণ্য সংগ্রহ সফলভাবে সম্পন্ন হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।',
+        ? `পণ্য সংগ্রহ সম্পন্ন হয়েছে এবং ৳${productBonusAmount} আপগ্রেড বোনাস অটো যুক্ত হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।`
+        : isFirstProductOrder
+          ? '১ম পণ্য সংগ্রহ সফলভাবে সম্পন্ন হয়েছে! ২য় পণ্য কেনা থেকে আপগ্রেড বোনাস পাবেন। প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।'
+          : 'পণ্য সংগ্রহ সফলভাবে সম্পন্ন হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।',
   };
   saveIdempotencyResponse('order_create', req.authUser!.id, idemKey, 200, payload);
   res.json(payload);
@@ -4829,6 +4856,9 @@ app.post('/api/admin/login', async (req, res) => {
             'referral_tier_b_percent',
             'referral_tier_c_percent',
             'referral_tier_d_percent',
+            'referral_tier_b_amount',
+            'referral_tier_c_amount',
+            'referral_tier_d_amount',
             'referral_min_product_price',
             'referral_require_referrer_product',
             'referral_referrer_min_product_price',
@@ -7008,6 +7038,9 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'referral_tier_b_percent',
     'referral_tier_c_percent',
     'referral_tier_d_percent',
+    'referral_tier_b_amount',
+    'referral_tier_c_amount',
+    'referral_tier_d_amount',
     'referral_min_product_price',
     'referral_require_referrer_product',
     'referral_referrer_min_product_price',
@@ -7064,6 +7097,21 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
         return res.status(400).json({ error: 'রেফার বোনাস শতকরা হার অবশ্যই ০ থেকে ১০০-এর মধ্যে হতে হবে।' });
       }
       req.body[pctKey] = String(n);
+    }
+  }
+
+  for (const amtKey of ['referral_tier_b_amount', 'referral_tier_c_amount', 'referral_tier_d_amount']) {
+    if (req.body[amtKey] !== undefined) {
+      const raw = String(req.body[amtKey] ?? '').trim();
+      if (raw === '') {
+        req.body[amtKey] = '';
+      } else {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0 || n > 1000000) {
+          return res.status(400).json({ error: 'B/C/D বোনাসের টাকার পরিমাণ অবশ্যই ০ থেকে ১০,০০,০০০-এর মধ্যে হতে হবে।' });
+        }
+        req.body[amtKey] = String(Math.round(n * 100) / 100);
+      }
     }
   }
 
@@ -7864,6 +7912,9 @@ async function startServer() {
           'referral_tier_b_percent',
           'referral_tier_c_percent',
           'referral_tier_d_percent',
+          'referral_tier_b_amount',
+          'referral_tier_c_amount',
+          'referral_tier_d_amount',
           'referral_min_product_price',
           'referral_require_referrer_product',
           'referral_referrer_min_product_price',

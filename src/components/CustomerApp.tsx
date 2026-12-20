@@ -815,6 +815,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);
   const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 7);
   const tierDPct = Number(settings.referral_tier_d_percent ?? teamTiers.percents?.D ?? 4);
+  const parseTierFixed = (val: unknown): number | null => {
+    const s = String(val ?? '').trim();
+    if (s === '') return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+  };
+  const tierBFixed = parseTierFixed(settings.referral_tier_b_amount);
+  const tierCFixed = parseTierFixed(settings.referral_tier_c_amount);
+  const tierDFixed = parseTierFixed(settings.referral_tier_d_amount);
   const bonusBasis = settings.referral_bonus_basis || 'daily_return';
   const getProductReferralTotals = (p: Product, qty = 1) => {
     const unitReturn =
@@ -823,11 +832,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         : Number(p.daily_return) * Math.max(1, Number(p.cycle_days || 1));
     const baseAmt = (bonusBasis === 'product_price' ? Number(p.price) : unitReturn) * qty;
     return {
-      b: Math.round(baseAmt * (tierBPct / 100) * 100) / 100,
-      c: Math.round(baseAmt * (tierCPct / 100) * 100) / 100,
-      d: Math.round(baseAmt * (tierDPct / 100) * 100) / 100,
+      b: tierBFixed !== null ? tierBFixed : Math.round(baseAmt * (tierBPct / 100) * 100) / 100,
+      c: tierCFixed !== null ? tierCFixed : Math.round(baseAmt * (tierCPct / 100) * 100) / 100,
+      d: tierDFixed !== null ? tierDFixed : Math.round(baseAmt * (tierDPct / 100) * 100) / 100,
     };
   };
+  const priorValidUnits = orders
+    .filter((o) => !['cancelled', 'refunded'].includes(String(o.status || '')))
+    .reduce((acc, o) => acc + Math.max(1, Number(o.quantity || 1)), 0);
 
   const categories = ['সব ফল', ...Array.from(new Set(products.map((p) => p.category)))];
   const filteredProducts =
@@ -1627,7 +1639,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                               <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
                                 <span className="font-bold text-amber-950 shrink-0">মোট পাবেন:</span>
                                 <span className="font-mono-num font-bold text-[#C8102E] text-right">
-                                  B {tierBPct}% ({formatBdt(tierBonus.b)}) · C {tierCPct}% ({formatBdt(tierBonus.c)}) · D {tierDPct}% ({formatBdt(tierBonus.d)})
+                                  B {tierBFixed !== null ? formatBdt(tierBonus.b) : `${tierBPct}% (${formatBdt(tierBonus.b)})`} · C {tierCFixed !== null ? formatBdt(tierBonus.c) : `${tierCPct}% (${formatBdt(tierBonus.c)})`} · D {tierDFixed !== null ? formatBdt(tierBonus.d) : `${tierDPct}% (${formatBdt(tierBonus.d)})`}
                                 </span>
                               </div>
                             );
@@ -1976,11 +1988,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       {formatBdt(user.topup_wallet_balance + user.wallet_balance)}
                     </strong>
                   </div>
-                  <div className="flex justify-between">
-                    <span>তাৎক্ষণিক আপলোড বোনাস:</span>
-                    <strong className="text-[#C8102E] font-mono-num">
-                      +{formatBdt((p.upload_bonus || 0) * orderQty)}
-                    </strong>
+                  <div className="flex justify-between gap-2">
+                    <span>আপগ্রেড বোনাস:</span>
+                    {(() => {
+                      const eligibleBonusQty = priorValidUnits >= 1 ? orderQty : Math.max(0, orderQty - 1);
+                      return eligibleBonusQty > 0 ? (
+                        <strong className="text-[#C8102E] font-mono-num">
+                          +{formatBdt((p.upload_bonus || 0) * eligibleBonusQty)}
+                        </strong>
+                      ) : (
+                        <strong className="text-slate-600 text-right">
+                          ১ম পণ্যে নেই (২য় পণ্য থেকে পাবেন)
+                        </strong>
+                      );
+                    })()}
                   </div>
                   {(() => {
                     const tierModalBonus = getProductReferralTotals(p, orderQty);
@@ -1988,7 +2009,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       <div className="flex justify-between items-center gap-2 pt-1 border-t border-amber-200/80">
                         <span>রেফার বোনাস (মোট পাবেন):</span>
                         <strong className="font-mono-num text-[#C8102E] text-right">
-                          B {tierBPct}% ({formatBdt(tierModalBonus.b)}) · C {tierCPct}% ({formatBdt(tierModalBonus.c)}) · D {tierDPct}% ({formatBdt(tierModalBonus.d)})
+                          B {tierBFixed !== null ? formatBdt(tierModalBonus.b) : `${tierBPct}% (${formatBdt(tierModalBonus.b)})`} · C {tierCFixed !== null ? formatBdt(tierModalBonus.c) : `${tierCPct}% (${formatBdt(tierModalBonus.c)})`} · D {tierDFixed !== null ? formatBdt(tierModalBonus.d) : `${tierDPct}% (${formatBdt(tierModalBonus.d)})`}
                         </strong>
                       </div>
                     );

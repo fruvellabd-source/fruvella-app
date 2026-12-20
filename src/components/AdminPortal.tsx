@@ -3078,6 +3078,15 @@ export function AdminPortal({
                   const bPct = Number(overview?.settings?.referral_tier_b_percent ?? 15);
                   const cPct = Number(overview?.settings?.referral_tier_c_percent ?? 7);
                   const dPct = Number(overview?.settings?.referral_tier_d_percent ?? 4);
+                  const parseFix = (v: unknown): number | null => {
+                    const s = String(v ?? '').trim();
+                    if (s === '') return null;
+                    const n = Number(s);
+                    return Number.isFinite(n) && n >= 0 ? n : null;
+                  };
+                  const bFix = parseFix(overview?.settings?.referral_tier_b_amount);
+                  const cFix = parseFix(overview?.settings?.referral_tier_c_amount);
+                  const dFix = parseFix(overview?.settings?.referral_tier_d_amount);
                   const basis = overview?.settings?.referral_bonus_basis || 'daily_return';
                   const baseVal = basis === 'product_price' ? Number(newProd.price || 0) : tot;
                   return baseVal > 0 ? (
@@ -3086,7 +3095,7 @@ export function AdminPortal({
                         স্বয়ংক্রিয় হিসাব: মোট রিটার্ন {formatBdt(tot)} ({days} দিন × {formatBdt(d)})
                       </span>
                       <span className="font-mono-num font-bold text-emerald-800">
-                        B {bPct}% ({formatBdt((baseVal * bPct) / 100)}) · C {cPct}% ({formatBdt((baseVal * cPct) / 100)}) · D {dPct}% ({formatBdt((baseVal * dPct) / 100)})
+                        B {bFix !== null ? formatBdt(bFix) : `${bPct}% (${formatBdt((baseVal * bPct) / 100)})`} · C {cFix !== null ? formatBdt(cFix) : `${cPct}% (${formatBdt((baseVal * cPct) / 100)})`} · D {dFix !== null ? formatBdt(dFix) : `${dPct}% (${formatBdt((baseVal * dPct) / 100)})`}
                       </span>
                     </div>
                   ) : null;
@@ -4845,6 +4854,18 @@ export function AdminPortal({
                   const tierB = settingsForm.referral_tier_b_percent ?? overview?.settings?.referral_tier_b_percent ?? '15';
                   const tierC = settingsForm.referral_tier_c_percent ?? overview?.settings?.referral_tier_c_percent ?? '7';
                   const tierD = settingsForm.referral_tier_d_percent ?? overview?.settings?.referral_tier_d_percent ?? '4';
+                  const tierBAmt = settingsForm.referral_tier_b_amount ?? overview?.settings?.referral_tier_b_amount ?? '';
+                  const tierCAmt = settingsForm.referral_tier_c_amount ?? overview?.settings?.referral_tier_c_amount ?? '';
+                  const tierDAmt = settingsForm.referral_tier_d_amount ?? overview?.settings?.referral_tier_d_amount ?? '';
+                  const parseFix = (v: unknown): number | null => {
+                    const s = String(v ?? '').trim();
+                    if (s === '') return null;
+                    const n = Number(s);
+                    return Number.isFinite(n) && n >= 0 ? n : null;
+                  };
+                  const tierBFix = parseFix(tierBAmt);
+                  const tierCFix = parseFix(tierCAmt);
+                  const tierDFix = parseFix(tierDAmt);
                   const minPrice = settingsForm.referral_min_product_price ?? overview?.settings?.referral_min_product_price ?? '0';
                   const reqRefProd =
                     settingsForm.referral_require_referrer_product ??
@@ -4862,9 +4883,9 @@ export function AdminPortal({
                   const simDaysNum = Math.max(1, Number(simCalc.days || 1));
                   const simTotalReturn = Math.round(simDailyNum * simDaysNum * 100) / 100;
                   const simBase = bonusBasis === 'product_price' ? simPriceNum : simTotalReturn;
-                  const simB = Math.round(simBase * (Number(tierB || 0) / 100) * 100) / 100;
-                  const simC = Math.round(simBase * (Number(tierC || 0) / 100) * 100) / 100;
-                  const simD = Math.round(simBase * (Number(tierD || 0) / 100) * 100) / 100;
+                  const simB = tierBFix !== null ? tierBFix : Math.round(simBase * (Number(tierB || 0) / 100) * 100) / 100;
+                  const simC = tierCFix !== null ? tierCFix : Math.round(simBase * (Number(tierC || 0) / 100) * 100) / 100;
+                  const simD = tierDFix !== null ? tierDFix : Math.round(simBase * (Number(tierD || 0) / 100) * 100) / 100;
 
                   return (
                     <div className="space-y-6">
@@ -4878,12 +4899,15 @@ export function AdminPortal({
                               referral_tier_b_percent: tierB,
                               referral_tier_c_percent: tierC,
                               referral_tier_d_percent: tierD,
+                              referral_tier_b_amount: String(tierBAmt).trim(),
+                              referral_tier_c_amount: String(tierCAmt).trim(),
+                              referral_tier_d_amount: String(tierDAmt).trim(),
                               referral_min_product_price: minPrice,
                               referral_require_referrer_product: reqRefProd,
                               referral_referrer_min_product_price: refMinPrice,
                               referral_bonus_basis: bonusBasis,
                             },
-                            'মাল্টি-টিয়ার রেফার বোনাস নিয়ম (B / C / D) ও যোগ্যতা শর্ত সংরক্ষিত হয়েছে!'
+                            'B / C / D বোনাসের টাকার পরিমাণ ও নিয়ম সফলভাবে সংরক্ষিত হয়েছে!'
                           );
                         }}
                         className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4"
@@ -4893,14 +4917,82 @@ export function AdminPortal({
                             মাল্টি-টিয়ার রেফার বোনাস নিয়ন্ত্রণ (B / C / D) ও যোগ্যতা শর্ত
                           </h3>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            এই অভ্যন্তরীণ সূত্র, শতাংশ ও যোগ্যতার শর্ত শুধু অ্যাডমিন দেখতে ও পরিবর্তন করতে পারবেন। গ্রাহক অ্যাপে শুধু মোট প্রাপ্য বোনাস ও শতাংশ দেখানো হয়।
+                            B, C, D বোনাস বর্তমানে যেভাবে চালু আছে সেভাবেই থাকবে। নিচে টাকার পরিমাণ (৳) সেট করলে যেকোনো সময় কমানো বা বাড়ানো যাবে—অ্যাডমিন যে পরিমাণ সেট করবেন হুবহু ঐ টাকাই সদস্য পাবেন।
                           </p>
+                          <div className="mt-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 space-y-0.5">
+                            <p>• <strong>আপগ্রেড বোনাস:</strong> নতুন সদস্যের ১ম পণ্যে বোনাস নেই; ২য় পণ্য থেকে বোনাস যুক্ত হবে।</p>
+                            <p>• <strong>আমন্ত্রণ বোনাস:</strong> নতুন সদস্য ১ম পণ্য কিনলেই রেফারকারী শুধু ১ বার পাবেন (স্থায়ী নিয়ম)।</p>
+                          </div>
+                        </div>
+
+                        <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                          <div>
+                            <h4 className="text-xs font-bold text-amber-950">
+                              B, C, D বোনাসের নির্দিষ্ট টাকার পরিমাণ (৳) — কমানো / বাড়ানো
+                            </h4>
+                            <p className="text-[11px] text-amber-900/80">
+                              এখানে টাকা দিলে সদস্য হুবহু ওই টাকাই পাবেন। ফাঁকা রাখলে নিচের শতাংশ (%) নিয়ম অনুযায়ী হিসাব হবে।
+                            </p>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                            <div>
+                              <label className="block font-bold text-slate-800 mb-1">
+                                B বোনাস (৳ নির্দিষ্ট টাকা)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={1000000}
+                                placeholder="যেমন: 100 (ফাঁকা = % নিয়ম)"
+                                value={tierBAmt}
+                                onChange={(e) =>
+                                  setSettingsForm({ ...settingsForm, referral_tier_b_amount: e.target.value })
+                                }
+                                className="w-full px-3 py-2 rounded-xl border border-amber-300 bg-white font-mono-num text-sm"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-bold text-slate-800 mb-1">
+                                C বোনাস (৳ নির্দিষ্ট টাকা)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={1000000}
+                                placeholder="যেমন: 50 (ফাঁকা = % নিয়ম)"
+                                value={tierCAmt}
+                                onChange={(e) =>
+                                  setSettingsForm({ ...settingsForm, referral_tier_c_amount: e.target.value })
+                                }
+                                className="w-full px-3 py-2 rounded-xl border border-amber-300 bg-white font-mono-num text-sm"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-bold text-slate-800 mb-1">
+                                D বোনাস (৳ নির্দিষ্ট টাকা)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={1000000}
+                                placeholder="যেমন: 25 (ফাঁকা = % নিয়ম)"
+                                value={tierDAmt}
+                                onChange={(e) =>
+                                  setSettingsForm({ ...settingsForm, referral_tier_d_amount: e.target.value })
+                                }
+                                className="w-full px-3 py-2 rounded-xl border border-amber-300 bg-white font-mono-num text-sm"
+                              />
+                            </div>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                           <div>
                             <label className="block font-bold text-slate-700 mb-1">
-                              লেভেল B (১ম ধাপ %)
+                              লেভেল B (১ম ধাপ % — টাকা ফাঁকা থাকলে)
                             </label>
                             <input
                               type="number"
@@ -4916,7 +5008,7 @@ export function AdminPortal({
                           </div>
                           <div>
                             <label className="block font-bold text-slate-700 mb-1">
-                              লেভেল C (২য় ধাপ %)
+                              লেভেল C (২য় ধাপ % — টাকা ফাঁকা থাকলে)
                             </label>
                             <input
                               type="number"
@@ -4932,7 +5024,7 @@ export function AdminPortal({
                           </div>
                           <div>
                             <label className="block font-bold text-slate-700 mb-1">
-                              লেভেল D (৩য় ধাপ %)
+                              লেভেল D (৩য় ধাপ % — টাকা ফাঁকা থাকলে)
                             </label>
                             <input
                               type="number"
@@ -5047,7 +5139,7 @@ export function AdminPortal({
                               মোট রিটার্ন: {formatBdt(simTotalReturn)} ({simDaysNum} দিন)
                             </span>
                             <span className="font-bold text-emerald-800">
-                              B ({tierB}%): {formatBdt(simB)} · C ({tierC}%): {formatBdt(simC)} · D ({tierD}%):{' '}
+                              B ({tierBFix !== null ? 'নির্ধারিত' : `${tierB}%`}): {formatBdt(simB)} · C ({tierCFix !== null ? 'নির্ধারিত' : `${tierC}%`}): {formatBdt(simC)} · D ({tierDFix !== null ? 'নির্ধারিত' : `${tierD}%`}):{' '}
                               {formatBdt(simD)}
                             </span>
                           </div>

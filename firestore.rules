@@ -86,6 +86,7 @@ service cloud.firestore {
           'received_amount',
           'referral_bonus_total',
           'product_bonus_total',
+          'referral_bonus_awarded',
           'login_bonus_awarded',
           'is_migrated',
           'legacy_member_id',
@@ -118,6 +119,7 @@ service cloud.firestore {
         data.received_amount is number && data.received_amount >= 0 && data.received_amount <= 100000000 &&
         data.referral_bonus_total is number && data.referral_bonus_total >= 0 && data.referral_bonus_total <= 100000000 &&
         data.product_bonus_total is number && data.product_bonus_total >= 0 && data.product_bonus_total <= 100000000 &&
+        (!('referral_bonus_awarded' in data) || data.referral_bonus_awarded is bool) &&
         data.login_bonus_awarded is bool &&
         (!('is_migrated' in data) || data.is_migrated is bool) &&
         (!('legacy_member_id' in data) || (data.legacy_member_id is string && data.legacy_member_id.size() <= 64)) &&
@@ -750,6 +752,7 @@ service cloud.firestore {
           (
             isOwner(uid) &&
             (existing().status != 'suspended' || incoming().status == 'suspended') &&
+            (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || incoming().referral_bonus_awarded == true) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name',
               'status',
@@ -760,12 +763,28 @@ service cloud.firestore {
               'received_amount',
               'referral_bonus_total',
               'product_bonus_total',
+              'referral_bonus_awarded',
               'login_bonus_awarded',
               'is_migrated',
               'legacy_member_id',
               'migration_verified',
               'updatedAt'
             ])
+          ) ||
+          (
+            request.auth.uid != uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'wallet_balance',
+              'referral_bonus_total',
+              'updatedAt'
+            ]) &&
+            !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+            existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+            getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.referrer_uid == uid &&
+            getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount > 0 &&
+            getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount <= 10000 &&
+            incoming().wallet_balance == existing().wallet_balance + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount &&
+            incoming().referral_bonus_total == existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount
           )
         );
 
@@ -1098,9 +1117,37 @@ service cloud.firestore {
       );
       allow create: if isSignedIn() && (
         incoming().uid == request.auth.uid ||
-        isAdmin()
+        isAdmin() ||
+        (
+          txNumber == ('RFB_FIRST_' + request.auth.uid) &&
+          !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+          existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+          incoming().uid == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.referrer_uid &&
+          incoming().type == 'referral_bonus' &&
+          incoming().amount == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount
+        )
       );
       allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /invite_bonus_claims/{buyerUid} (Immutable once-per-member first-product invite bonus sentinel) ---
+    match /invite_bonus_claims/{buyerUid} {
+      allow get: if isValidId(buyerUid) && (isOwner(buyerUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(buyerUid) &&
+        isOwner(buyerUid) &&
+        !exists(/databases/$(database)/documents/invite_bonus_claims/$(buyerUid)) &&
+        incoming().keys().hasAll(['buyer_uid', 'referrer_uid', 'order_number', 'product_id', 'amount', 'createdAt']) &&
+        incoming().keys().hasOnly(['buyer_uid', 'referrer_uid', 'order_number', 'product_id', 'amount', 'createdAt']) &&
+        incoming().buyer_uid == request.auth.uid &&
+        isValidId(incoming().referrer_uid) &&
+        incoming().referrer_uid != request.auth.uid &&
+        incoming().order_number is string && incoming().order_number.size() >= 3 && incoming().order_number.size() <= 48 &&
+        incoming().product_id is number &&
+        incoming().amount is number && incoming().amount > 0 && incoming().amount <= 10000 &&
+        incoming().createdAt == request.time;
+      allow update: if false;
       allow delete: if isAdmin();
     }
 
@@ -1128,8 +1175,15 @@ service cloud.firestore {
         isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin())
       );
       allow create: if isAdmin() || (
-        isSignedIn() &&
-        incoming().uid == request.auth.uid
+        isSignedIn() && (
+          incoming().uid == request.auth.uid ||
+          (
+            notifId == ('notif_rfb_first_' + request.auth.uid) &&
+            !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+            existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+            incoming().uid == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.referrer_uid
+          )
+        )
       );
       allow update, delete: if isAdmin() || (
         isSignedIn() &&

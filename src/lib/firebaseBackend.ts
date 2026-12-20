@@ -330,6 +330,9 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   referral_tier_b_percent: '15',
   referral_tier_c_percent: '7',
   referral_tier_d_percent: '4',
+  referral_tier_b_amount: '',
+  referral_tier_c_amount: '',
+  referral_tier_d_amount: '',
   referral_min_product_price: '0',
   referral_require_referrer_product: 'false',
   referral_referrer_min_product_price: '0',
@@ -1794,8 +1797,16 @@ export async function handleFirebaseApiRequest(
 
     const maxPerUser = Math.max(1, Number(prod.max_per_user || 10));
     const existingOrdersSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
-    const alreadyBoughtQty = existingOrdersSnap.docs
-      .filter((d) => Number(d.data().product_id) === Number(prod.id) && !['cancelled', 'refunded'].includes(String(d.data().status)))
+    const validExistingOrders = existingOrdersSnap.docs.filter(
+      (d) => !['cancelled', 'refunded'].includes(String(d.data().status || ''))
+    );
+    const priorValidUnits = validExistingOrders.reduce(
+      (acc, d) => acc + Math.max(1, Number(d.data().quantity || 1)),
+      0
+    );
+    const isFirstProductOrder = priorValidUnits === 0;
+    const alreadyBoughtQty = validExistingOrders
+      .filter((d) => Number(d.data().product_id) === Number(prod.id))
       .reduce((acc, d) => acc + Number(d.data().quantity || 1), 0);
     if (alreadyBoughtQty + qty > maxPerUser) {
       throw Object.assign(
@@ -1813,7 +1824,13 @@ export async function handleFirebaseApiRequest(
     const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
     const firstEndsIso = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
     const secondEndsIso = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
-    const uploadBonusAmt = Math.round(Number(prod.upload_bonus || 0) * qty * 100) / 100;
+    // Permanent Upgrade Bonus rule: 1st product unit gives NO bonus; 2nd product unit onward gives upgrade bonus
+    const eligibleUpgradeBonusQty = priorValidUnits >= 1 ? qty : Math.max(0, qty - 1);
+    const uploadBonusAmt = Math.round(Number(prod.upload_bonus || 0) * eligibleUpgradeBonusQty * 100) / 100;
+    const oneTimeInviteAmt = Math.round(Number(prod.invite_bonus || 0) * 100) / 100;
+    let buyerNameForRef = 'সদস্য';
+    let buyerRefCode = '';
+    let buyerAlreadyAwardedRef = false;
 
     try {
       await runTransaction(db, async (tx) => {
@@ -1826,6 +1843,9 @@ export async function handleFirebaseApiRequest(
         }
         if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
         const mData = mSnap.data();
+        buyerNameForRef = String(mData.name || 'সদস্য').trim();
+        buyerRefCode = String(mData.referred_by_code || '').trim().toUpperCase();
+        buyerAlreadyAwardedRef = Boolean(mData.referral_bonus_awarded);
         let curTopup = Number(mData.topup_wallet_balance || 0);
         let curWallet = Number(mData.wallet_balance || 0);
         if (curTopup + curWallet < totalAmount) {
@@ -1909,7 +1929,7 @@ export async function handleFirebaseApiRequest(
             balance_after: finalWallet,
             status: 'completed',
             reference_id: orderNum,
-            description_bn: `${prod.name_bn} পণ্য বোনাস যুক্ত (#${orderNum})`,
+            description_bn: `${prod.name_bn} আপগ্রেড/আপলোড বোনাস যুক্ত (#${orderNum})`,
             created_at: orderedAtIso,
             createdAt: serverTimestamp(),
           });
@@ -1926,12 +1946,84 @@ export async function handleFirebaseApiRequest(
       throw err;
     }
 
+    // Permanent Invite Bonus rule (ALWAYS active):
+    // When a referred member purchases their 1st product, their referrer receives invite bonus STRICTLY ONCE.
+    // Never award a 2nd time for the same referred member (enforced by immutable invite_bonus_claims/{buyerUid}).
+    const minProdPrice = Math.max(0, Number(liveSettings.referral_min_product_price || '0') || 0);
+    if (
+      isFirstProductOrder &&
+      !buyerAlreadyAwardedRef &&
+      buyerRefCode &&
+      oneTimeInviteAmt > 0 &&
+      oneTimeInviteAmt <= 10000 &&
+      Number(prod.price) >= minProdPrice
+    ) {
+      try {
+        const claimRef = doc(db, 'invite_bonus_claims', cur.uid);
+        const [claimSnap, refIdxSnap] = await Promise.all([
+          getDoc(claimRef),
+          getDoc(doc(db, 'member_referral_index', buyerRefCode)),
+        ]);
+        if (!claimSnap.exists() && refIdxSnap.exists()) {
+          const refUid = String(refIdxSnap.data()?.uid || '').trim();
+          if (refUid && refUid !== cur.uid) {
+            const refBatch = writeBatch(db);
+            refBatch.set(claimRef, {
+              buyer_uid: cur.uid,
+              referrer_uid: refUid,
+              order_number: orderNum,
+              product_id: Number(prod.id || 1),
+              amount: oneTimeInviteAmt,
+              createdAt: serverTimestamp(),
+            });
+            refBatch.update(doc(db, 'members', cur.uid), {
+              referral_bonus_awarded: true,
+              updatedAt: serverTimestamp(),
+            });
+            refBatch.update(doc(db, 'members', refUid), {
+              wallet_balance: increment(oneTimeInviteAmt),
+              referral_bonus_total: increment(oneTimeInviteAmt),
+              updatedAt: serverTimestamp(),
+            });
+            const txRefNum = `RFB_FIRST_${cur.uid}`;
+            refBatch.set(doc(db, 'transactions', txRefNum), {
+              tx_number: txRefNum,
+              uid: refUid,
+              type: 'referral_bonus',
+              amount: oneTimeInviteAmt,
+              balance_after: oneTimeInviteAmt,
+              status: 'completed',
+              reference_id: orderNum,
+              description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
+              created_at: orderedAtIso,
+              createdAt: serverTimestamp(),
+            });
+            const notifRefId = `notif_rfb_first_${cur.uid}`;
+            refBatch.set(doc(db, 'notifications', notifRefId), {
+              uid: refUid,
+              title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+              body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য "${prod.name_bn}" সংগ্রহ করায় এককালীন ৳${oneTimeInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
+              category: 'notice',
+              created_at: orderedAtIso,
+              createdAt: serverTimestamp(),
+            });
+            await refBatch.commit();
+          }
+        }
+      } catch (refErr: any) {
+        console.warn('First-product invite bonus payout skipped:', refErr?.message || refErr);
+      }
+    }
+
+    _meCache.delete(cur.uid);
     return {
       ok: true,
       message:
         uploadBonusAmt > 0
-          ? `${prod.name_bn} সংগ্রহ সম্পন্ন এবং ৳${uploadBonusAmt} বোনাস যুক্ত হয়েছে!`
-          : `${prod.name_bn} সফলভাবে সংগ্রহ করা হয়েছে। ২৪ ঘণ্টা পর প্রথম লভ্যাংশ পাবেন।`,
+          ? `${prod.name_bn} সংগ্রহ সম্পন্ন এবং ৳${uploadBonusAmt} আপগ্রেড বোনাস যুক্ত হয়েছে!`
+          : isFirstProductOrder
+            ? `${prod.name_bn} (১ম পণ্য) সফলভাবে সংগ্রহ করা হয়েছে! ২য় পণ্য কেনা থেকে আপগ্রেড বোনাস পাবেন।`
+            : `${prod.name_bn} সফলভাবে সংগ্রহ করা হয়েছে। ২৪ ঘণ্টা পর পরবর্তী লভ্যাংশ পাবেন।`,
     };
   }
 
