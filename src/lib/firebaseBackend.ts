@@ -765,6 +765,17 @@ export async function handleFirebaseApiRequest(
         createdAt: serverTimestamp(),
       });
     }
+    const notifId = `notif_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    regBatch.set(doc(db, 'notifications', notifId), {
+      uid,
+      title_bn: 'FRUVELLA পরিবারে আপনাকে স্বাগতম',
+      body_bn:
+        'আসসালামু আলাইকুম, FRUVELLA পরিবারে আপনাকে স্বাগতম। ❤️\nআমাদের অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। ইনশাআল্লাহ এই অ্যাপ ৩ থেকে ৪ বছর থাকবে।\n\nআপনি এখন থেকে -\n✅ পণ্য কিনে আয় করতে পারবেন\n✅ রিচার্জ করলে সাথে সাথে টার্গেটে যোগ হবে\n✅ বিকাশ / নগদ OTP দিয়ে যোগ করতে পারবেন\n✅ বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন\n\nআপনার টাকা আর তথ্য সব নিরাপদ থাকবে, কোনো কিছু কখনো বাতিল হবে না।\nকোনো সমস্যা হলে আমাদের জানাবেন। - FRUVELLA টিম',
+      category: 'notice',
+      created_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    });
+
     await regBatch.commit();
 
     if (isAdminRef && resolvedRefCode) {

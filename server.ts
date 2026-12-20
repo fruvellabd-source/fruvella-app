@@ -999,6 +999,16 @@ app.post('/api/auth/register', async (req, res) => {
       );
     }
 
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
+       VALUES (?, ?, ?, 'notice', ?)`
+    ).run(
+      newUserId,
+      'FRUVELLA পরিবারে আপনাকে স্বাগতম',
+      'আসসালামু আলাইকুম, FRUVELLA পরিবারে আপনাকে স্বাগতম। ❤️\nআমাদের অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। ইনশাআল্লাহ এই অ্যাপ ৩ থেকে বছর থাকবে।\n\nআপনি এখন থেকে -\n✅ পণ্য কিনে আয় করতে পারবেন\n✅ রিচার্জ করলে সাথে সাথে টার্গেটে যোগ হবে\n✅ বিকাশ / নগদ OTP দিয়ে যোগ করতে পারবেন\n✅ বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন\n\nআপনার টাকা আর তথ্য সব নিরাপদ থাকবে, কোনো কিছু কখনো বাতিল হবে না।\nকোনo সমস্যা হলে আমাদের জানাবেন। - FRUVELLA টিম',
+      now
+    );
+
     if (referrer && referralBonusAmount > 0) {
       const updatedBal = Number(referrer.wallet_balance) + referralBonusAmount;
       const updatedRefTotal = Number(referrer.referral_bonus_total) + referralBonusAmount;

@@ -94,11 +94,22 @@ export async function generateClientSupportReply(
   const rawMsg = ctx.userMessage.trim();
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
 
-  // 1. Confidentiality shield
+  // 1. App Launch & Longevity / Extended Feature Guide Fixed Answer
+  if (/(অ্যাপ\s*কবে|কবে\s*থেকে\s*চালু|কতদিন\s*থাকবে|কত\s*দিন\s*থাকবে|কিভাবে\s*আয়|রিচার্জ\s*কিভাবে|টার্গেট|উত্তোলন|বিকাশ|নগদ|রেফার|পণ্য|app\s*launch|app\s*kobe|kobe\s*chalu)/i.test(rawMsg)) {
+    return {
+      replyBn:
+        'FRUVELLA অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। এই অ্যাপ ইনশাআল্লাহ ৩ থেকে ৪ বছর থাকবে। আপনি নিশ্চিন্তে ব্যবহার করতে পারেন।\n\nআপনি এখানে পণ্য কিনে আয় করতে পারবেন, রিচার্জ করতে পারবেন, টার্গেট পূরণ করে বোনাস পাবেন, আর বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন।\n\nআপনার টাকা, অর্ডার, সবকিছু নিরাপদ থাকবে, কোনো কিছু কখনো অটো বাতিল হবে না। কোনো সমস্যা হলে আমাদের জানাবেন। - FRUVELLA টিম',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'app_launch_longevity_extended',
+    };
+  }
+
+  // 2. Confidentiality shield
   if (CONFIDENTIAL_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'নিরাপত্তা ও গোপনীয়তার কারণে অ্যাডমিনের ব্যক্তিগত কোনো তথ্য (নাম্বার, ইমেইল, পাসওয়ার্ড, কোড) কিংবা অন্য কোনো সদস্যের ব্যক্তিগত তথ্য দেওয়া সম্পূর্ণ নিষিদ্ধ। নিজের অ্যাকাউন্টের সমস্যা সমাধানে আপনার নিজস্ব অ্যাকাউন্ট নাম্বার ও সঠিক প্রমাণ দিন।',
+        'দুঃখিত, এই তথ্যটা আমি দিতে পারব না। এটা গোপন তথ্য, নিরাপত্তার জন্য কাউকে দেওয়া হয় না।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'confidential',
