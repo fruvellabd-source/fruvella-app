@@ -1626,30 +1626,6 @@ export async function handleFirebaseApiRequest(
     const liveSettings = await loadMergedAppSettings();
     const nowIso = new Date().toISOString();
 
-    if (liveSettings.otp_require_admin_approval === 'true') {
-      const reqNum = generateUniqueId('PCR');
-      const reqRef = doc(db, 'payment_change_requests', reqNum);
-      await setDoc(reqRef, {
-        request_number: reqNum,
-        uid: cur.uid,
-        method: cleanMethod,
-        account_holder: cleanHolder,
-        account_number: cleanNum,
-        status: 'pending_admin',
-        created_at: nowIso,
-        createdAt: serverTimestamp(),
-      });
-      const verifyReq = await getDoc(reqRef);
-      if (!verifyReq.exists()) {
-        throw Object.assign(new Error('আবেদন সংরক্ষণ যাচাই ব্যর্থ হয়েছে।'), { status: 500 });
-      }
-      return {
-        ok: true,
-        pendingAdmin: true,
-        message: 'আপনার বিকাশ/নগদ অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন অনুমোদনের জন্য জমা হয়েছে।',
-      };
-    }
-
     const docId = `pa_${cur.uid}_${cleanNum}`;
     const existingSnap = await getDocs(
       query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
@@ -1669,6 +1645,7 @@ export async function handleFirebaseApiRequest(
       }
     }
     const targetRef = doc(db, 'payment_accounts', docId);
+    const autoCode = generateUniqueId('ACC');
     batch.set(targetRef, {
       docId,
       uid: cur.uid,
@@ -1677,6 +1654,7 @@ export async function handleFirebaseApiRequest(
       account_holder: cleanHolder,
       approval_status: 'approved',
       is_primary: true,
+      auto_code: autoCode,
       created_at: nowIso,
       updated_at: nowIso,
       createdAt: serverTimestamp(),
@@ -1684,25 +1662,11 @@ export async function handleFirebaseApiRequest(
     });
     await batch.commit();
 
-    const confirmSnap = await getDoc(targetRef);
-    if (!confirmSnap.exists() || String(confirmSnap.data()?.account_number || '') !== cleanNum) {
-      throw Object.assign(new Error('পেমেন্ট অ্যাকাউন্ট সংরক্ষণ যাচাই করা যায়নি। আবার চেষ্টা করুন।'), { status: 500 });
-    }
-
     return {
       ok: true,
       pendingAdmin: false,
-      paymentAccount: {
-        id: 1,
-        user_id: 1,
-        method: cleanMethod,
-        account_holder: cleanHolder,
-        account_number: cleanNum,
-        approval_status: 'approved',
-        is_primary: 1,
-        updated_at: nowIso,
-      },
-      message: 'বিকাশ/নগদ অ্যাকাউন্ট স্থায়ীভাবে সংরক্ষিত হয়েছে।',
+      autoCode,
+      message: `বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
     };
   }
 

@@ -1793,17 +1793,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     <Gift className="w-5 h-5 shrink-0" />
                     <span>বোনাস ও পুরস্কার</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      loadTargetStatus();
-                      setSubPage('target');
-                    }}
-                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
-                  >
-                    <Target className="w-5 h-5 shrink-0" />
-                    <span>টার্গেট</span>
-                  </button>
+
 
                   <button
                     type="button"

@@ -1181,30 +1181,7 @@ export function evaluateOrderWindows(userId?: number) {
     );
   }
 
-  const missedOrders = db
-    .prepare(
-      `SELECT * FROM orders
-       WHERE status IN ('waiting_24h', 'claim_window_open') AND second_24h_ends_at <= ? ${whereClause}`
-    )
-    .all(nowIso, ...params) as Array<any>;
-
-  for (const ord of missedOrders) {
-    db.prepare(`UPDATE orders SET status = 'missed_window' WHERE id = ?`).run(ord.id);
-    db.prepare(
-      `UPDATE daily_ledgers
-       SET payment_status = 'missed_review', notes = 'দ্বিতীয় ২৪ ঘণ্টার নির্ধারিত সময় অতিক্রান্ত — নীতিমালা অনুযায়ী পর্যালোচনা তালিকাভুক্ত'
-       WHERE order_id = ? AND payment_status IN ('waiting', 'claimable')`
-    ).run(ord.id);
-    db.prepare(
-      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at)
-       VALUES (?, ?, ?, 'product', ?)`
-    ).run(
-      ord.user_id,
-      'নির্ধারিত গ্রহণের সময় অতিক্রান্ত',
-      `পণ্য সংগ্রহ #${ord.order_number}-এর দ্বিতীয় ২৪ ঘণ্টার সময়সীমা শেষ হয়েছে। নীতিমালা অনুযায়ী আপনার হিসাব পর্যালোচনা রেকর্ডে সংরক্ষিত আছে।`,
-      nowIso
-    );
-  }
+  // Zero auto-cancellation: missedOrders block removed entirely so orders stay active forever.
 }
 
 export function createDatabaseBackup(backupName: string, createdBy: string) {

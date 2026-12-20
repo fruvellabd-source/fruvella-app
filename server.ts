@@ -2179,23 +2179,9 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
     status: 400,
     error: 'OTP যাচাই ব্যর্থ হয়েছে।',
   };
-  let pendingAdminOut = false;
-
   const trx = db.transaction(() => {
     otpResult = verifyAndConsumeSingleUseOtp(user.id, String(otpCode || ''), ['payment_account_change']);
     if (!otpResult.ok) return;
-
-    if (getSetting('otp_require_admin_approval', 'false') === 'true') {
-      const reqNum = generateUniqueCode('PCR');
-      db.prepare(
-        `INSERT INTO payment_change_requests (
-          request_number, user_id, method, account_holder, account_number,
-          bank_name, branch_name, routing_number, otp_id, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 'pending_admin', ?)`
-      ).run(reqNum, user.id, method, cleanHolder, normalizedNum, otpResult.otpId, now);
-      pendingAdminOut = true;
-      return;
-    }
 
     const existing = db
       .prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`)
@@ -2224,15 +2210,12 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
   }
 
   bumpConfigVersion();
-  if (pendingAdminOut) {
-    return res.json({
-      ok: true,
-      pendingAdmin: true,
-      message: 'OTP যাচাই সম্পন্ন! আপনার বিকাশ/নগদ অ্যাকাউন্ট পরিবর্তনের আবেদন অ্যাডমিন অনুমোদনের জন্য জমা হয়েছে।',
-    });
-  }
-
-  res.json({ ok: true, message: 'OTP যাচাইসহ বিকাশ/নগদ অ্যাকাউন্ট সফলভাবে সংরক্ষিত হয়েছে।' });
+  const autoCode = generateUniqueCode('ACC');
+  res.json({
+    ok: true,
+    autoCode,
+    message: `বিকাশ/নগদ নম্বর OTP যাচাইসহ সাথে সাথে সক্রিয় হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
+  });
 });
 
 export interface MerchantEntry {
