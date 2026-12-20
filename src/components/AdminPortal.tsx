@@ -157,11 +157,15 @@ export function AdminPortal({
   } | null>(null);
   const [adminUploadingMedia, setAdminUploadingMedia] = useState(false);
 
-  // Member Search, Pagination, One-time Reset OTP & Sub-Admin RBAC state
+  // Member Search, Filter, Infinite Scroll (50 per batch), One-time Reset OTP & Sub-Admin RBAC state
   const MEMBERS_PAGE_SIZE = 50;
   const [memberSearch, setMemberSearch] = useState('');
+  const [memberStatusFilter, setMemberStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
+  const [serverSearchedMembers, setServerSearchedMembers] = useState<UserProfile[] | null>(null);
+  const [searchingMembers, setSearchingMembers] = useState(false);
   const [memberPage, setMemberPage] = useState(1);
   const [loadingMoreMembers, setLoadingMoreMembers] = useState(false);
+  const membersLoadMoreRef = useRef<HTMLDivElement | null>(null);
   const [otpExpiryMinutes, setOtpExpiryMinutes] = useState('5');
   const [otpPurpose, setOtpPurpose] = useState<
     'admin_password_reset' | 'payment_account_change' | 'password_change'
@@ -522,6 +526,70 @@ export function AdminPortal({
       setLoadingMoreMembers(false);
     }
   }, [overview?.nextMemberCursor, loadingMoreMembers]);
+
+  // Debounced server-side search + status filter (no full table pull even with 500+ members)
+  useEffect(() => {
+    if (!authed) return;
+    const q = memberSearch.trim();
+    if (!q && memberStatusFilter === 'all') {
+      setServerSearchedMembers(null);
+      setSearchingMembers(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingMembers(true);
+    const timer = setTimeout(async () => {
+      try {
+        const token = getAdminToken();
+        const params = new URLSearchParams();
+        if (q) params.set('q', q);
+        if (memberStatusFilter !== 'all') params.set('status', memberStatusFilter);
+        params.set('limit', String(MEMBERS_PAGE_SIZE));
+        const res = await apiFetch<{ ok: boolean; members: UserProfile[] }>(
+          `/api/admin/members/search?${params.toString()}`,
+          {},
+          token || undefined
+        );
+        if (!cancelled) {
+          setServerSearchedMembers(Array.isArray(res?.members) ? res.members : []);
+        }
+      } catch {
+        if (!cancelled) setServerSearchedMembers([]);
+      } finally {
+        if (!cancelled) setSearchingMembers(false);
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [authed, memberSearch, memberStatusFilter]);
+
+  // Infinite scroll: automatically loads next 50 members when sentinel enters viewport
+  useEffect(() => {
+    if (!authed || memberSearch.trim() || memberStatusFilter !== 'all') return;
+    if (!overview?.hasMoreMembers || !overview?.nextMemberCursor) return;
+    const el = membersLoadMoreRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && !loadingMoreMembers) {
+          void handleLoadMoreMembers();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [
+    authed,
+    memberSearch,
+    memberStatusFilter,
+    overview?.hasMoreMembers,
+    overview?.nextMemberCursor,
+    loadingMoreMembers,
+    handleLoadMoreMembers,
+  ]);
 
   function handleExportMembersCsv() {
     const list = overview?.members || [];
@@ -1423,20 +1491,13 @@ export function AdminPortal({
   const adminReferralCodes: AdminReferralCode[] = overview?.adminReferralCodes || [];
   const referralHistory: ReferralHistoryItem[] = overview?.referralHistory || [];
   const selectedTicket = tickets.find((t) => t.id === selectedTicketId) || null;
-  const filteredMembers = members.filter((m) => {
-    const q = memberSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      m.name.toLowerCase().includes(q) ||
-      m.phone.toLowerCase().includes(q) ||
-      m.member_code.toLowerCase().includes(q) ||
-      m.referral_code.toLowerCase().includes(q)
-    );
-  });
+  const isServerFiltering = Boolean(memberSearch.trim() || memberStatusFilter !== 'all');
+  const filteredMembers = isServerFiltering
+    ? (serverSearchedMembers ?? [])
+    : members;
   const totalMemberPages = Math.max(1, Math.ceil(filteredMembers.length / MEMBERS_PAGE_SIZE));
   const safeMemberPage = Math.min(memberPage, totalMemberPages);
-  const memberSliceStart = (safeMemberPage - 1) * MEMBERS_PAGE_SIZE;
-  const paginatedMembers = filteredMembers.slice(memberSliceStart, memberSliceStart + MEMBERS_PAGE_SIZE);
+  const paginatedMembers = isServerFiltering ? filteredMembers : filteredMembers;
   const totalKnownMembers = Number(overview?.totalMembersCount || stats.totalMembers || members.length);
 
   return (
@@ -1786,6 +1847,19 @@ export function AdminPortal({
                       />
                     </div>
                     <select
+                      value={memberStatusFilter}
+                      onChange={(e) => {
+                        setMemberStatusFilter(e.target.value as 'all' | 'active' | 'suspended');
+                        setMemberPage(1);
+                      }}
+                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
+                      title="অবস্থা অনুযায়ী ফিল্টার"
+                    >
+                      <option value="all">সব অবস্থা</option>
+                      <option value="active">সক্রিয়</option>
+                      <option value="suspended">সাময়িক স্থগিত</option>
+                    </select>
+                    <select
                       value={otpPurpose}
                       onChange={(e) =>
                         setOtpPurpose(
@@ -1941,45 +2015,28 @@ export function AdminPortal({
                     </tbody>
                   </table>
                 </div>
-                {(filteredMembers.length > MEMBERS_PAGE_SIZE || (overview?.hasMoreMembers && overview?.nextMemberCursor)) && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
-                    <span className="text-slate-600 font-semibold">
-                      দেখানো হচ্ছে {filteredMembers.length === 0 ? 0 : memberSliceStart + 1}–
-                      {Math.min(memberSliceStart + MEMBERS_PAGE_SIZE, filteredMembers.length)} (লোডকৃত {filteredMembers.length} / মোট {totalKnownMembers} জন)
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={safeMemberPage <= 1}
-                        onClick={() => setMemberPage((p) => Math.max(1, p - 1))}
-                        className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 font-bold text-slate-700"
-                      >
-                        আগের ৫০ জন
-                      </button>
-                      <span className="font-mono-num font-bold text-slate-700 px-1">
-                        পৃষ্ঠা {safeMemberPage} / {totalMemberPages}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={safeMemberPage >= totalMemberPages}
-                        onClick={() => setMemberPage((p) => Math.min(totalMemberPages, p + 1))}
-                        className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 font-bold text-slate-700"
-                      >
-                        পরের ৫০ জন
-                      </button>
-                      {overview?.hasMoreMembers && overview?.nextMemberCursor && (
-                        <button
-                          type="button"
-                          disabled={loadingMoreMembers}
-                          onClick={handleLoadMoreMembers}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold"
-                        >
-                          {loadingMoreMembers ? 'লোড হচ্ছে...' : 'আরও ৫০ জন লোড করুন'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
+                <div
+                  ref={membersLoadMoreRef}
+                  className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs"
+                >
+                  <span className="text-slate-600 font-semibold">
+                    {searchingMembers
+                      ? 'অনুসন্ধান করা হচ্ছে...'
+                      : isServerFiltering
+                      ? `খুঁজে পাওয়া গেছে ${filteredMembers.length} জন (সর্বোচ্চ ৫০টি ফলাফল)`
+                      : `লোডকৃত ${members.length} / মোট ${totalKnownMembers} জন`}
+                  </span>
+                  {!isServerFiltering && overview?.hasMoreMembers && overview?.nextMemberCursor && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreMembers}
+                      onClick={handleLoadMoreMembers}
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold"
+                    >
+                      {loadingMoreMembers ? 'পরের ৫০ জন লোড হচ্ছে...' : 'আরও ৫০ জন লোড করুন'}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Sub-Admin RBAC Management */}
@@ -2532,22 +2589,37 @@ export function AdminPortal({
                                   )}/delete`;
 
                                   const removeDeletedFromLocalList = () => {
+                                    const isDeletedMatch = (m: UserProfile) =>
+                                      m.phone !== deletedPhone &&
+                                      String(m.id) !== String(deletedTargetId) &&
+                                      (!deletedTargetUid || m.firebase_uid !== deletedTargetUid);
+                                    setServerSearchedMembers((prev) =>
+                                      Array.isArray(prev) ? prev.filter(isDeletedMatch) : prev
+                                    );
                                     setOverview((prev: any) => {
                                       if (!prev || !Array.isArray(prev.members)) return prev;
-                                      const nextMembers = prev.members.filter(
-                                        (m: UserProfile) =>
-                                          m.phone !== deletedPhone &&
-                                          String(m.id) !== String(deletedTargetId) &&
-                                          (!deletedTargetUid || m.firebase_uid !== deletedTargetUid)
+                                      const nextMembers = prev.members.filter(isDeletedMatch);
+                                      const nextTotal = Math.max(
+                                        nextMembers.length,
+                                        Number(prev.totalMembersCount || prev.stats?.totalMembers || nextMembers.length + 1) - 1
                                       );
                                       return {
                                         ...prev,
                                         members: nextMembers,
+                                        totalMembersCount: nextTotal,
                                         stats: {
                                           ...(prev.stats || {}),
-                                          totalMembers: nextMembers.length,
-                                          activeMembers: nextMembers.filter((m: UserProfile) => m.status === 'active').length,
-                                          suspendedMembers: nextMembers.filter((m: UserProfile) => m.status === 'suspended').length,
+                                          totalMembers: nextTotal,
+                                          activeMembers: Math.max(
+                                            0,
+                                            Number(prev.stats?.activeMembers || 0) -
+                                              (memberDetails.member.status === 'active' ? 1 : 0)
+                                          ),
+                                          suspendedMembers: Math.max(
+                                            0,
+                                            Number(prev.stats?.suspendedMembers || 0) -
+                                              (memberDetails.member.status === 'suspended' ? 1 : 0)
+                                          ),
                                         },
                                       };
                                     });

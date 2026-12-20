@@ -549,6 +549,25 @@ function ensureMigrations() {
   ensureColumn('orders', 'total_days', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('orders', 'days_claimed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('orders', 'invite_bonus_amount', 'REAL NOT NULL DEFAULT 0');
+
+  // Performance indexes for 300-500+ concurrent members (instant pagination, search, filters, claims)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_users_role_id ON users(role, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_users_role_status_id ON users(role, status, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);
+    CREATE INDEX IF NOT EXISTS idx_users_member_code ON users(member_code);
+    CREATE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code);
+    CREATE INDEX IF NOT EXISTS idx_users_referred_by_user ON users(referred_by_user_id);
+    CREATE INDEX IF NOT EXISTS idx_users_referred_by_code ON users(referred_by_code);
+    CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_orders_status_first24 ON orders(status, first_24h_ends_at);
+    CREATE INDEX IF NOT EXISTS idx_topups_user_status ON topup_requests(user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_topups_status_id ON topup_requests(status, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdraw_requests(user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdraw_requests(status, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_transactions_user_created ON transactions(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_transactions_type_status ON transactions(type, status);
+  `);
 }
 
 export function logSystemError(

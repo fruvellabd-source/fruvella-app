@@ -2894,7 +2894,7 @@ export async function handleFirebaseApiRequest(
     throw Object.assign(new Error('অ্যাডমিন সেশন পাওয়া যায়নি।'), { status: 401 });
   }
 
-  // Admin Members Cursor Pagination (20 per page)
+  // Admin Members Cursor Pagination (50 per page)
   if (cleanPath === '/api/admin/members/page' && method === 'GET') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
@@ -2903,15 +2903,20 @@ export async function handleFirebaseApiRequest(
     const pageLimitRaw = Number(queryParams.get('limit') || 50);
     const pageLimit = Number.isFinite(pageLimitRaw) ? Math.min(Math.max(Math.trunc(pageLimitRaw), 1), 100) : 50;
     const cursorId = (queryParams.get('cursor') || '').trim();
+    const statusFilter = (queryParams.get('status') || 'all').trim();
     const membersRef = collection(db, 'members');
-    let mQuery = query(membersRef, limit(pageLimit));
+    const constraints: any[] = [];
+    if (statusFilter === 'active' || statusFilter === 'suspended') {
+      constraints.push(where('status', '==', statusFilter));
+    }
     if (cursorId) {
       const cursorSnap = await getDoc(doc(db, 'members', cursorId)).catch(() => null);
       if (cursorSnap?.exists()) {
-        mQuery = query(membersRef, startAfter(cursorSnap), limit(pageLimit));
+        constraints.push(startAfter(cursorSnap));
       }
     }
-    const mSnap = await getDocs(mQuery);
+    constraints.push(limit(pageLimit));
+    const mSnap = await getDocs(query(membersRef, ...constraints));
     const pagedMembers = mSnap.docs.map((d, i) =>
       firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1)
     );
@@ -2922,6 +2927,69 @@ export async function handleFirebaseApiRequest(
       nextMemberCursor: lastDocId,
       hasMoreMembers: mSnap.docs.length === pageLimit,
     };
+  }
+
+  // Admin Instant Members Search + Status Filter (no full collection pull)
+  if (cleanPath === '/api/admin/members/search' && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawQ = (queryParams.get('q') || '').trim();
+    const qLower = rawQ.toLowerCase();
+    const statusFilter = (queryParams.get('status') || 'all').trim();
+    const limitRaw = Number(queryParams.get('limit') || 50);
+    const pageLimit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 50;
+
+    // 1. O(1) direct index lookups for exact phone or referral code
+    const cleanPhone = normalizeBdPhoneClient(rawQ);
+    if (cleanPhone) {
+      const pSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+      const uid = pSnap?.exists() ? String(pSnap.data().uid || '') : '';
+      if (uid) {
+        const mSnap = await getDoc(doc(db, 'members', uid)).catch(() => null);
+        if (mSnap?.exists()) {
+          const prof = firestoreMemberToUserProfile(mSnap.id, mSnap.data() as Record<string, any>, 1);
+          const matchStatus = statusFilter === 'all' || prof.status === statusFilter;
+          return { ok: true, members: matchStatus ? [prof] : [] };
+        }
+      }
+    }
+
+    if (/^[A-Za-z0-9_-]{4,24}$/.test(rawQ)) {
+      const refSnap = await getDoc(doc(db, 'member_referral_index', rawQ.toUpperCase())).catch(() => null);
+      const uid = refSnap?.exists() ? String(refSnap.data().uid || '') : '';
+      if (uid) {
+        const mSnap = await getDoc(doc(db, 'members', uid)).catch(() => null);
+        if (mSnap?.exists()) {
+          const prof = firestoreMemberToUserProfile(mSnap.id, mSnap.data() as Record<string, any>, 1);
+          const matchStatus = statusFilter === 'all' || prof.status === statusFilter;
+          return { ok: true, members: matchStatus ? [prof] : [] };
+        }
+      }
+    }
+
+    // 2. Bounded query by status (limit 100 for partial name/code filter, or exact pageLimit if no text)
+    const fetchCap = rawQ ? 100 : pageLimit;
+    const constraints: any[] = [];
+    if (statusFilter === 'active' || statusFilter === 'suspended') {
+      constraints.push(where('status', '==', statusFilter));
+    }
+    constraints.push(limit(fetchCap));
+    const snap = await getDocs(query(collection(db, 'members'), ...constraints));
+    const list = snap.docs
+      .map((d, i) => firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1))
+      .filter((m) => {
+        if (!qLower) return true;
+        return (
+          m.name.toLowerCase().includes(qLower) ||
+          m.phone.toLowerCase().includes(qLower) ||
+          m.member_code.toLowerCase().includes(qLower) ||
+          m.referral_code.toLowerCase().includes(qLower)
+        );
+      })
+      .slice(0, pageLimit);
+    return { ok: true, members: list };
   }
 
   // Admin Overview (Strictly requires Admin Firebase Authentication)

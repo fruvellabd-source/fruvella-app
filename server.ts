@@ -398,7 +398,30 @@ function recomputeProductSortOrders() {
   db.prepare(`UPDATE products SET sort_order = 9999 WHERE is_active != 1`).run();
 }
 
+let _configLiveCache: { ts: number; payload: any } | null = null;
+const CONFIG_LIVE_CACHE_TTL_MS = 30_000;
+
+function invalidateConfigLiveCache() {
+  _configLiveCache = null;
+}
+
+app.use((req, _res, next) => {
+  if (
+    req.method !== 'GET' &&
+    req.path.startsWith('/api/admin/') &&
+    !req.path.includes('/support') &&
+    !req.path.includes('/backup')
+  ) {
+    invalidateConfigLiveCache();
+  }
+  next();
+});
+
 app.get('/api/config/live', (_req, res) => {
+  if (_configLiveCache && Date.now() - _configLiveCache.ts < CONFIG_LIVE_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=15');
+    return res.json(_configLiveCache.payload);
+  }
   const settings = sanitizePublicSettings(getAllSettings());
   const products = db
     .prepare(`SELECT * FROM products WHERE is_active = 1 ORDER BY price ASC, sort_order ASC, id ASC`)
@@ -407,12 +430,15 @@ app.get('/api/config/live', (_req, res) => {
     .prepare(`SELECT * FROM notifications WHERE user_id IS NULL ORDER BY id DESC LIMIT 10`)
     .all();
 
-  res.json({
+  const payload = {
     configVersion: settings.config_version || '1',
     settings,
     products,
     globalNotices,
-  });
+  };
+  _configLiveCache = { ts: Date.now(), payload };
+  res.setHeader('Cache-Control', 'public, max-age=15');
+  res.json(payload);
 });
 
 app.get('/api/auth/captcha', (_req, res) => {
@@ -5414,10 +5440,25 @@ app.post(
 app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
   evaluateOrderWindows();
 
+  const OVERVIEW_MEMBERS_LIMIT = 50;
   const members = db
-    .prepare(`SELECT * FROM users WHERE role = 'member' ORDER BY id DESC`)
-    .all()
+    .prepare(`SELECT * FROM users WHERE role = 'member' ORDER BY id DESC LIMIT ?`)
+    .all(OVERVIEW_MEMBERS_LIMIT)
     .map(sanitizeUser);
+  const memberTotals = db
+    .prepare(
+      `SELECT
+         COUNT(*) as totalMembers,
+         SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as activeMembers,
+         SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspendedMembers,
+         COALESCE(SUM(referral_bonus_total), 0) as totalReferralBonus,
+         COALESCE(SUM(product_bonus_total), 0) as totalProductBonus
+       FROM users WHERE role = 'member'`
+    )
+    .get() as any;
+  const totalMembersCount = Number(memberTotals?.totalMembers || members.length);
+  const hasMoreMembers = totalMembersCount > members.length && members.length === OVERVIEW_MEMBERS_LIMIT;
+  const nextMemberCursor = hasMoreMembers ? String(members[members.length - 1].id) : null;
   const agents = db
     .prepare(`SELECT * FROM users WHERE role = 'agent' ORDER BY id DESC`)
     .all()
@@ -5496,9 +5537,9 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
 
   const allSettings = sanitizeAdminSettings(getAllSettings());
   const stats = {
-    totalMembers: members.length,
-    activeMembers: members.filter((m: any) => m.status === 'active').length,
-    suspendedMembers: members.filter((m: any) => m.status === 'suspended').length,
+    totalMembers: totalMembersCount,
+    activeMembers: Number(memberTotals?.activeMembers || 0),
+    suspendedMembers: Number(memberTotals?.suspendedMembers || 0),
     totalOrders: orders.length,
     pendingOrders: orders.filter(
       (o: any) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
@@ -5513,8 +5554,8 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     totalWithdrawApproved: withdrawals
       .filter((w: any) => w.status === 'approved')
       .reduce((acc: number, w: any) => acc + Number(w.amount), 0),
-    totalReferralBonus: members.reduce((acc: number, m: any) => acc + Number(m.referral_bonus_total), 0),
-    totalProductBonus: members.reduce((acc: number, m: any) => acc + Number(m.product_bonus_total), 0),
+    totalReferralBonus: Number(memberTotals?.totalReferralBonus || 0),
+    totalProductBonus: Number(memberTotals?.totalProductBonus || 0),
     totalLoginBonus: Number(loginBonusRow?.total || 0),
     totalDailyClaims: Number(dailyClaimsRow?.total || 0),
     newSupportRequests: supportTickets.filter((s) => s.status === 'agent_requested').length,
@@ -5566,6 +5607,9 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     stats,
     settings: allSettings,
     members,
+    hasMoreMembers,
+    nextMemberCursor,
+    totalMembersCount,
     agents,
     subAdmins,
     products,
@@ -5588,32 +5632,63 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
   });
 });
 
-// Member search + Admin-generated single-use Password Reset OTP (NEVER stored plaintext in DB/logs)
-app.get(
-  '/api/admin/members/search',
-  requireAuth,
-  requireAdmin,
-  requireAdminPermission('otp_reset'),
-  (req, res) => {
-    const q = String(req.query.q || '').trim();
-    if (!q) {
-      const list = db
-        .prepare(`SELECT id, member_code, name, phone, status, wallet_balance, created_at FROM users WHERE role = 'member' ORDER BY id DESC LIMIT 30`)
-        .all();
-      return res.json({ members: list });
-    }
-    const like = `%${q}%`;
-    const list = db
-      .prepare(
-        `SELECT id, member_code, name, phone, status, wallet_balance, created_at
-         FROM users
-         WHERE role = 'member' AND (phone LIKE ? OR member_code LIKE ? OR name LIKE ?)
-         ORDER BY id DESC LIMIT 30`
-      )
-      .all(like, like, like);
-    return res.json({ members: list });
+// Fast keyset pagination (50 members per page) for 300-500+ members infinite scroll
+app.get('/api/admin/members/page', requireAuth, requireAdmin, (req, res) => {
+  const limitRaw = Number(req.query.limit || 50);
+  const pageLimit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 50;
+  const cursorRaw = String(req.query.cursor || '').trim();
+  const cursorId = /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : 0;
+  const statusFilter = String(req.query.status || 'all').trim();
+  const whereParts = [`role = 'member'`];
+  const params: any[] = [];
+  if (statusFilter === 'active' || statusFilter === 'suspended') {
+    whereParts.push(`status = ?`);
+    params.push(statusFilter);
   }
-);
+  if (cursorId > 0) {
+    whereParts.push(`id < ?`);
+    params.push(cursorId);
+  }
+  params.push(pageLimit + 1);
+  const rows = db
+    .prepare(`SELECT * FROM users WHERE ${whereParts.join(' AND ')} ORDER BY id DESC LIMIT ?`)
+    .all(...params) as any[];
+  const hasMoreMembers = rows.length > pageLimit;
+  const pageRows = (hasMoreMembers ? rows.slice(0, pageLimit) : rows).map(sanitizeUser);
+  const nextMemberCursor = hasMoreMembers && pageRows.length > 0 ? String(pageRows[pageRows.length - 1].id) : null;
+  return res.json({
+    ok: true,
+    members: pageRows,
+    hasMoreMembers,
+    nextMemberCursor,
+  });
+});
+
+// Member search + filter (indexed lookup, max 50 rows, never pulls full table)
+app.get('/api/admin/members/search', requireAuth, requireAdmin, (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const statusFilter = String(req.query.status || 'all').trim();
+  const limitRaw = Number(req.query.limit || 50);
+  const pageLimit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 50;
+
+  const whereParts = [`role = 'member'`];
+  const params: any[] = [];
+  if (statusFilter === 'active' || statusFilter === 'suspended') {
+    whereParts.push(`status = ?`);
+    params.push(statusFilter);
+  }
+  if (q) {
+    const like = `%${q}%`;
+    whereParts.push(`(phone LIKE ? OR member_code LIKE ? OR referral_code LIKE ? OR name LIKE ?)`);
+    params.push(like, like, like, like);
+  }
+  params.push(pageLimit);
+  const list = db
+    .prepare(`SELECT * FROM users WHERE ${whereParts.join(' AND ')} ORDER BY id DESC LIMIT ?`)
+    .all(...params)
+    .map(sanitizeUser);
+  return res.json({ ok: true, members: list });
+});
 
 app.post(
   '/api/admin/members/:id/reset-otp',
