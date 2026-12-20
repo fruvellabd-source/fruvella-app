@@ -230,6 +230,9 @@ export function AdminPortal({
     max_per_user: '5',
     invite_bonus: '120',
     upload_bonus: '80',
+    tier_b_bonus: '',
+    tier_c_bonus: '',
+    tier_d_bonus: '',
     logo_badge: '',
     image_key: 'yubari_melon',
     stock_qty: '20',
@@ -2961,6 +2964,9 @@ export function AdminPortal({
                     max_per_user: '5',
                     invite_bonus: '120',
                     upload_bonus: '80',
+                    tier_b_bonus: '',
+                    tier_c_bonus: '',
+                    tier_d_bonus: '',
                     logo_badge: '',
                     image_key: 'yubari_melon',
                     stock_qty: '20',
@@ -3131,6 +3137,53 @@ export function AdminPortal({
                     />
                   </div>
                 </div>
+                <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                    <span className="font-bold text-emerald-950">পণ্যভিত্তিক B, C, D বোনাস (৳)</span>
+                    <span className="text-[11px] text-slate-600">ফাঁকা রাখলে আগের % নিয়ম চলবে</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">B বোনাস (৳)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000000}
+                        step="0.01"
+                        placeholder="ফাঁকা রাখলে % নিয়ম"
+                        value={newProd.tier_b_bonus}
+                        onChange={(e) => setNewProd({ ...newProd, tier_b_bonus: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">C বোনাস (৳)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000000}
+                        step="0.01"
+                        placeholder="ফাঁকা রাখলে % নিয়ম"
+                        value={newProd.tier_c_bonus}
+                        onChange={(e) => setNewProd({ ...newProd, tier_c_bonus: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">D বোনাস (৳)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000000}
+                        step="0.01"
+                        placeholder="ফাঁকা রাখলে % নিয়ম"
+                        value={newProd.tier_d_bonus}
+                        onChange={(e) => setNewProd({ ...newProd, tier_d_bonus: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono-num"
+                      />
+                    </div>
+                  </div>
+                </div>
                 <textarea
                   placeholder="পণ্যের বিবরণ"
                   value={newProd.description_bn}
@@ -3151,9 +3204,9 @@ export function AdminPortal({
                     const n = Number(s);
                     return Number.isFinite(n) && n >= 0 ? n : null;
                   };
-                  const bFix = parseFix(overview?.settings?.referral_tier_b_amount);
-                  const cFix = parseFix(overview?.settings?.referral_tier_c_amount);
-                  const dFix = parseFix(overview?.settings?.referral_tier_d_amount);
+                  const bFix = parseFix(newProd.tier_b_bonus) ?? parseFix(overview?.settings?.referral_tier_b_amount);
+                  const cFix = parseFix(newProd.tier_c_bonus) ?? parseFix(overview?.settings?.referral_tier_c_amount);
+                  const dFix = parseFix(newProd.tier_d_bonus) ?? parseFix(overview?.settings?.referral_tier_d_amount);
                   const basis = overview?.settings?.referral_bonus_basis || 'daily_return';
                   const baseVal = basis === 'product_price' ? Number(newProd.price || 0) : tot;
                   return baseVal > 0 ? (
@@ -3220,6 +3273,13 @@ export function AdminPortal({
                           <td className="py-2.5 pr-3 font-mono-num text-xs">
                             <p className="text-orange-600">আমন্ত্রণ: {formatBdt(p.invite_bonus || 0)}</p>
                             <p className="text-emerald-700">আপগ্রেড: {formatBdt(p.upload_bonus || 0)}</p>
+                            {(p.tier_b_bonus != null || p.tier_c_bonus != null || p.tier_d_bonus != null) ? (
+                              <p className="text-indigo-700 font-semibold mt-0.5">
+                                B: {p.tier_b_bonus != null ? formatBdt(p.tier_b_bonus) : '%'} · C: {p.tier_c_bonus != null ? formatBdt(p.tier_c_bonus) : '%'} · D: {p.tier_d_bonus != null ? formatBdt(p.tier_d_bonus) : '%'}
+                              </p>
+                            ) : (
+                              <p className="text-slate-400 mt-0.5">B/C/D: % নিয়ম</p>
+                            )}
                           </td>
                           <td className="py-2.5 flex flex-wrap gap-2">
                             <button
@@ -3412,6 +3472,68 @@ export function AdminPortal({
                         />
                       </div>
                     </div>
+                    <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                        <span className="font-bold text-emerald-950">পণ্যভিত্তিক B, C, D বোনাস (৳)</span>
+                        <span className="text-[11px] text-slate-600">ফাঁকা রাখলে আগের % নিয়ম চলবে</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">B বোনাস (৳)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={1000000}
+                            step="0.01"
+                            placeholder="ফাঁকা রাখলে % নিয়ম"
+                            value={editingProduct.tier_b_bonus ?? ''}
+                            onChange={(e) =>
+                              setEditingProduct({
+                                ...editingProduct,
+                                tier_b_bonus: e.target.value === '' ? null : Number(e.target.value),
+                              })
+                            }
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">C বোনাস (৳)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={1000000}
+                            step="0.01"
+                            placeholder="ফাঁকা রাখলে % নিয়ম"
+                            value={editingProduct.tier_c_bonus ?? ''}
+                            onChange={(e) =>
+                              setEditingProduct({
+                                ...editingProduct,
+                                tier_c_bonus: e.target.value === '' ? null : Number(e.target.value),
+                              })
+                            }
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">D বোনাস (৳)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={1000000}
+                            step="0.01"
+                            placeholder="ফাঁকা রাখলে % নিয়ম"
+                            value={editingProduct.tier_d_bonus ?? ''}
+                            onChange={(e) =>
+                              setEditingProduct({
+                                ...editingProduct,
+                                tier_d_bonus: e.target.value === '' ? null : Number(e.target.value),
+                              })
+                            }
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono-num"
+                          />
+                        </div>
+                      </div>
+                    </div>
                     <textarea
                       value={editingProduct.description_bn}
                       onChange={(e) =>
@@ -3434,7 +3556,12 @@ export function AdminPortal({
                           adminAction(
                             `/api/admin/products/${editingProduct.id}`,
                             'PATCH',
-                            editingProduct,
+                            {
+                              ...editingProduct,
+                              tier_b_bonus: editingProduct.tier_b_bonus ?? null,
+                              tier_c_bonus: editingProduct.tier_c_bonus ?? null,
+                              tier_d_bonus: editingProduct.tier_d_bonus ?? null,
+                            },
                             'পণ্য তথ্য আপডেট ও গ্রাহক অ্যাপে সাথে সাথে কার্যকর হয়েছে।'
                           );
                           setEditingProduct(null);

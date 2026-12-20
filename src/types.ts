@@ -46,6 +46,9 @@ export interface Product {
   max_per_user: number;
   invite_bonus: number;
   upload_bonus: number;
+  tier_b_bonus?: number | null;
+  tier_c_bonus?: number | null;
+  tier_d_bonus?: number | null;
   logo_badge?: string | null;
   stock_qty: number;
   availability_status: 'available' | 'limited' | 'out_of_stock';

@@ -377,6 +377,9 @@ service cloud.firestore {
           'max_per_user',
           'invite_bonus',
           'upload_bonus',
+          'tier_b_bonus',
+          'tier_c_bonus',
+          'tier_d_bonus',
           'logo_badge',
           'stock_qty',
           'availability_status',
@@ -403,6 +406,9 @@ service cloud.firestore {
         data.max_per_user is number && data.max_per_user >= 1 && data.max_per_user <= 1000 &&
         data.invite_bonus is number && data.invite_bonus >= 0 && data.invite_bonus <= 1000000 &&
         data.upload_bonus is number && data.upload_bonus >= 0 && data.upload_bonus <= 1000000 &&
+        (!('tier_b_bonus' in data) || data.tier_b_bonus == null || (data.tier_b_bonus is number && data.tier_b_bonus >= 0 && data.tier_b_bonus <= 1000000)) &&
+        (!('tier_c_bonus' in data) || data.tier_c_bonus == null || (data.tier_c_bonus is number && data.tier_c_bonus >= 0 && data.tier_c_bonus <= 1000000)) &&
+        (!('tier_d_bonus' in data) || data.tier_d_bonus == null || (data.tier_d_bonus is number && data.tier_d_bonus >= 0 && data.tier_d_bonus <= 1000000)) &&
         (!('logo_badge' in data) || (data.logo_badge is string && data.logo_badge.size() <= 80)) &&
         data.stock_qty is number && data.stock_qty >= 0 && data.stock_qty <= 1000000 &&
         data.availability_status in ['available', 'limited', 'out_of_stock'] &&
@@ -976,49 +982,6 @@ service cloud.firestore {
             existing().uid == request.auth.uid &&
             existing().status == 'pending' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
-          ) ||
-          (
-            existing().uid == request.auth.uid &&
-            existing().status == 'pending' &&
-            incoming().status == 'approved' &&
-            incoming().verified_by == 'AI' &&
-            incoming().admin_note == 'Success' &&
-            incoming().uid == existing().uid &&
-            incoming().amount == existing().amount &&
-            incoming().request_number == existing().request_number &&
-            incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
-            incoming().sender_number is string && incoming().sender_number.size() >= 11 && incoming().sender_number.size() <= 15 &&
-            incoming().tx_screenshot_hash is string && incoming().tx_screenshot_hash.size() >= 16 && incoming().tx_screenshot_hash.size() <= 128 &&
-            incoming().home_screenshot_hash is string && incoming().home_screenshot_hash.size() >= 16 && incoming().home_screenshot_hash.size() <= 128 &&
-            incoming().record_screenshot_hash is string && incoming().record_screenshot_hash.size() >= 16 && incoming().record_screenshot_hash.size() <= 128 &&
-            incoming().tx_screenshot_hash != incoming().home_screenshot_hash &&
-            incoming().tx_screenshot_hash != incoming().record_screenshot_hash &&
-            incoming().home_screenshot_hash != incoming().record_screenshot_hash &&
-            isValidId(incoming().trx_proof_id) &&
-            isValidId(incoming().tx_proof_id) &&
-            isValidId(incoming().home_proof_id) &&
-            isValidId(incoming().record_proof_id) &&
-            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().trx_proof_id)) &&
-            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().tx_proof_id)) &&
-            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().home_proof_id)) &&
-            existsAfter(/databases/$(database)/documents/used_recharge_proofs/$(incoming().record_proof_id)) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status',
-              'sender_number',
-              'trx_id',
-              'verified_by',
-              'admin_note',
-              'verified_at',
-              'processed_at',
-              'tx_screenshot_hash',
-              'home_screenshot_hash',
-              'record_screenshot_hash',
-              'trx_proof_id',
-              'tx_proof_id',
-              'home_proof_id',
-              'record_proof_id',
-              'updatedAt'
-            ])
           )
         );
       allow delete: if isAdmin();
@@ -1044,7 +1007,13 @@ service cloud.firestore {
 
     // --- Collection: /otps/{otpId} ---
     match /otps/{otpId} {
-      allow get: if isValidId(otpId);
+      allow get: if isValidId(otpId) && (
+        isAdmin() ||
+        (isSignedIn() && resource != null && (
+          ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
+          ('userId' in resource.data && resource.data.userId == request.auth.uid)
+        ))
+      );
       allow list: if isAdmin();
       allow create: if isValidId(otpId) && (
         isAdmin() ||
@@ -1064,7 +1033,13 @@ service cloud.firestore {
 
     // --- Collection: /password_reset_tokens/{tokenId} ---
     match /password_reset_tokens/{tokenId} {
-      allow get: if isValidId(tokenId);
+      allow get: if isValidId(tokenId) && (
+        isAdmin() ||
+        (isSignedIn() && resource != null && (
+          ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
+          ('userId' in resource.data && resource.data.userId == request.auth.uid)
+        ))
+      );
       allow list: if isAdmin();
       allow create: if isValidId(tokenId);
       allow update: if isValidId(tokenId) && (
@@ -1355,7 +1330,8 @@ service cloud.firestore {
 
     match /counters/{counterId} {
       allow get: if true;
-      allow list, write: if isSignedIn();
+      allow list: if isSignedIn();
+      allow write: if isAdmin();
     }
 
     // --- Collection: /test/connection (Startup connectivity probe) ---

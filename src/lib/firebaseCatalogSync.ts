@@ -40,6 +40,13 @@ export function getIsoTimeMs(iso?: string | null): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function parseOptionalTierBonus(val: unknown): number | null {
+  if (val === undefined || val === null || String(val).trim() === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(Math.min(1000000, n) * 100) / 100;
+}
+
 function docToProduct(data: Record<string, any>, idx: number): Product | null {
   const slug = String(data.slug || '').trim();
   if (!slug) return null;
@@ -60,6 +67,9 @@ function docToProduct(data: Record<string, any>, idx: number): Product | null {
     max_per_user: Number(data.max_per_user || 5),
     invite_bonus: Number(data.invite_bonus || 0),
     upload_bonus: Number(data.upload_bonus || 0),
+    tier_b_bonus: parseOptionalTierBonus(data.tier_b_bonus),
+    tier_c_bonus: parseOptionalTierBonus(data.tier_c_bonus),
+    tier_d_bonus: parseOptionalTierBonus(data.tier_d_bonus),
     logo_badge: data.logo_badge ? String(data.logo_badge) : null,
     stock_qty: Number(data.stock_qty || 0),
     availability_status:

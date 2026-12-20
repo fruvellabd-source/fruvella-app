@@ -543,6 +543,9 @@ function ensureMigrations() {
   ensureColumn('products', 'max_per_user', 'INTEGER NOT NULL DEFAULT 10');
   ensureColumn('products', 'invite_bonus', 'REAL NOT NULL DEFAULT 0');
   ensureColumn('products', 'upload_bonus', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn('products', 'tier_b_bonus', 'REAL');
+  ensureColumn('products', 'tier_c_bonus', 'REAL');
+  ensureColumn('products', 'tier_d_bonus', 'REAL');
   ensureColumn('products', 'logo_badge', 'TEXT');
 
   ensureColumn('support_recharge_sessions', 'state_json', 'TEXT');

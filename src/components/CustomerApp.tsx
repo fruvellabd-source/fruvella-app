@@ -845,10 +845,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         ? Number(p.total_return)
         : Number(p.daily_return) * Math.max(1, Number(p.cycle_days || 1));
     const baseAmt = (bonusBasis === 'product_price' ? Number(p.price) : unitReturn) * qty;
+    const prodB = parseTierFixed(p.tier_b_bonus);
+    const prodC = parseTierFixed(p.tier_c_bonus);
+    const prodD = parseTierFixed(p.tier_d_bonus);
+    const effB = prodB !== null ? prodB : tierBFixed;
+    const effC = prodC !== null ? prodC : tierCFixed;
+    const effD = prodD !== null ? prodD : tierDFixed;
     return {
-      b: tierBFixed !== null ? tierBFixed : Math.round(baseAmt * (tierBPct / 100) * 100) / 100,
-      c: tierCFixed !== null ? tierCFixed : Math.round(baseAmt * (tierCPct / 100) * 100) / 100,
-      d: tierDFixed !== null ? tierDFixed : Math.round(baseAmt * (tierDPct / 100) * 100) / 100,
+      b: effB !== null ? effB : Math.round(baseAmt * (tierBPct / 100) * 100) / 100,
+      c: effC !== null ? effC : Math.round(baseAmt * (tierCPct / 100) * 100) / 100,
+      d: effD !== null ? effD : Math.round(baseAmt * (tierDPct / 100) * 100) / 100,
+      bIsFixed: effB !== null,
+      cIsFixed: effC !== null,
+      dIsFixed: effD !== null,
     };
   };
   const priorValidUnits = orders
@@ -1660,7 +1669,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                               <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
                                 <span className="font-bold text-amber-950 shrink-0">মোট পাবেন:</span>
                                 <span className="font-mono-num font-bold text-[#C8102E] text-right">
-                                  B {tierBFixed !== null ? formatBdt(tierBonus.b) : `${tierBPct}% (${formatBdt(tierBonus.b)})`} · C {tierCFixed !== null ? formatBdt(tierBonus.c) : `${tierCPct}% (${formatBdt(tierBonus.c)})`} · D {tierDFixed !== null ? formatBdt(tierBonus.d) : `${tierDPct}% (${formatBdt(tierBonus.d)})`}
+                                  B {tierBonus.bIsFixed ? formatBdt(tierBonus.b) : `${tierBPct}% (${formatBdt(tierBonus.b)})`} · C {tierBonus.cIsFixed ? formatBdt(tierBonus.c) : `${tierCPct}% (${formatBdt(tierBonus.c)})`} · D {tierBonus.dIsFixed ? formatBdt(tierBonus.d) : `${tierDPct}% (${formatBdt(tierBonus.d)})`}
                                 </span>
                               </div>
                             );
@@ -2037,7 +2046,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       <div className="flex justify-between items-center gap-2 pt-1 border-t border-amber-200/80">
                         <span>রেফার বোনাস (মোট পাবেন):</span>
                         <strong className="font-mono-num text-[#C8102E] text-right">
-                          B {tierBFixed !== null ? formatBdt(tierModalBonus.b) : `${tierBPct}% (${formatBdt(tierModalBonus.b)})`} · C {tierCFixed !== null ? formatBdt(tierModalBonus.c) : `${tierCPct}% (${formatBdt(tierModalBonus.c)})`} · D {tierDFixed !== null ? formatBdt(tierModalBonus.d) : `${tierDPct}% (${formatBdt(tierModalBonus.d)})`}
+                          B {tierModalBonus.bIsFixed ? formatBdt(tierModalBonus.b) : `${tierBPct}% (${formatBdt(tierModalBonus.b)})`} · C {tierModalBonus.cIsFixed ? formatBdt(tierModalBonus.c) : `${tierCPct}% (${formatBdt(tierModalBonus.c)})`} · D {tierModalBonus.dIsFixed ? formatBdt(tierModalBonus.d) : `${tierDPct}% (${formatBdt(tierModalBonus.d)})`}
                         </strong>
                       </div>
                     );

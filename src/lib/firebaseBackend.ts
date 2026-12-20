@@ -3945,6 +3945,13 @@ export async function handleFirebaseApiRequest(
   }
 
   // Admin Products (POST create, PATCH update, DELETE delete)
+  const parseOptTierBonus = (val: unknown): number | null => {
+    if (val === undefined || val === null || String(val).trim() === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.round(Math.min(1000000, n) * 100) / 100;
+  };
+
   if (cleanPath === '/api/admin/products' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
@@ -3964,6 +3971,9 @@ export async function handleFirebaseApiRequest(
       max_per_user: Number(body.max_per_user || 5),
       invite_bonus: Number(body.invite_bonus || 80),
       upload_bonus: Number(body.upload_bonus || 50),
+      tier_b_bonus: parseOptTierBonus(body.tier_b_bonus),
+      tier_c_bonus: parseOptTierBonus(body.tier_c_bonus),
+      tier_d_bonus: parseOptTierBonus(body.tier_d_bonus),
       stock_qty: Number(body.stock_qty ?? 20),
       is_active: body.is_active === 0 || body.is_active === false ? 0 : 1,
       sort_order: Number(body.sort_order ?? 99),
@@ -4009,6 +4019,9 @@ export async function handleFirebaseApiRequest(
       max_per_user: body.max_per_user !== undefined ? Number(body.max_per_user) : existing.max_per_user,
       invite_bonus: body.invite_bonus !== undefined ? Number(body.invite_bonus) : existing.invite_bonus,
       upload_bonus: body.upload_bonus !== undefined ? Number(body.upload_bonus) : existing.upload_bonus,
+      tier_b_bonus: body.tier_b_bonus !== undefined ? parseOptTierBonus(body.tier_b_bonus) : (existing.tier_b_bonus ?? null),
+      tier_c_bonus: body.tier_c_bonus !== undefined ? parseOptTierBonus(body.tier_c_bonus) : (existing.tier_c_bonus ?? null),
+      tier_d_bonus: body.tier_d_bonus !== undefined ? parseOptTierBonus(body.tier_d_bonus) : (existing.tier_d_bonus ?? null),
       stock_qty: body.stock_qty !== undefined ? Number(body.stock_qty) : existing.stock_qty,
       is_active: body.is_active !== undefined ? (body.is_active === 0 || body.is_active === false ? 0 : 1) : existing.is_active,
       sort_order: body.sort_order !== undefined ? Number(body.sort_order) : existing.sort_order,

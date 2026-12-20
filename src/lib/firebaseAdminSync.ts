@@ -369,6 +369,16 @@ function sanitizeProductDocPayload(product: Product, uid: string): Record<string
     updatedAt: serverTimestamp(),
   };
 
+  const parseOptBonus = (val: unknown): number | null => {
+    if (val === undefined || val === null || String(val).trim() === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.round(Math.min(1000000, n) * 100) / 100;
+  };
+  docData.tier_b_bonus = parseOptBonus(product.tier_b_bonus);
+  docData.tier_c_bonus = parseOptBonus(product.tier_c_bonus);
+  docData.tier_d_bonus = parseOptBonus(product.tier_d_bonus);
+
   if (product.description_bn !== undefined && product.description_bn !== null) {
     docData.description_bn = String(product.description_bn).slice(0, 600);
   }
@@ -467,6 +477,9 @@ export async function syncAllProductsToFirestore(
       p.max_per_user,
       p.invite_bonus,
       p.upload_bonus,
+      p.tier_b_bonus ?? null,
+      p.tier_c_bonus ?? null,
+      p.tier_d_bonus ?? null,
       p.stock_qty,
       p.is_active,
       p.sort_order,

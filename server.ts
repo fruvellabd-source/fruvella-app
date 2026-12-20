@@ -234,6 +234,21 @@ function getTierFixedAmounts(): [number | null, number | null, number | null] {
   ];
 }
 
+function parseOptionalProductBonus(val: unknown): number | null {
+  if (val === undefined || val === null || String(val).trim() === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(Math.min(1000000, n) * 100) / 100;
+}
+
+function getProductTierOverrides(product: any): [number | null, number | null, number | null] {
+  return [
+    parseOptionalProductBonus(product?.tier_b_bonus),
+    parseOptionalProductBonus(product?.tier_c_bonus),
+    parseOptionalProductBonus(product?.tier_d_bonus),
+  ];
+}
+
 function isUserEligibleForReferralBonus(user: any, requireProduct: boolean, minRefProdPrice: number): boolean {
   if (!user || user.role !== 'member' || user.status !== 'active') return false;
   if (!requireProduct) return true;
@@ -273,6 +288,7 @@ function distributeMultiTierReferralBonus(opts: {
   );
   const tierPercents = getTierPercents();
   const tierFixedAmounts = getTierFixedAmounts();
+  const productTierOverrides = getProductTierOverrides(opts.product);
   const tierLabels = ['B', 'C', 'D'];
   const awarded: Array<{ tier: string; userId: number; amount: number }> = [];
 
@@ -290,7 +306,8 @@ function distributeMultiTierReferralBonus(opts: {
 
     currUserId = upline.referred_by_user_id || null;
 
-    const fixedAmt = tierFixedAmounts[idx];
+    const prodFixed = productTierOverrides[idx];
+    const fixedAmt = prodFixed !== null ? prodFixed : tierFixedAmounts[idx];
     const useFixed = fixedAmt !== null;
     const pct = tierPercents[idx];
     if (!useFixed && pct <= 0) continue;
@@ -4892,10 +4909,10 @@ app.post('/api/admin/login', async (req, res) => {
             INSERT INTO products (
               slug, name_bn, name_en, origin_country, category, description_bn,
               weight_label, price, daily_return, total_return, cycle_days, max_per_user,
-              invite_bonus, upload_bonus, logo_badge, stock_qty,
-              availability_status, image_key, custom_image_url, is_active, sort_order,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              invite_bonus, upload_bonus, tier_b_bonus, tier_c_bonus, tier_d_bonus,
+              logo_badge, stock_qty, availability_status, image_key, custom_image_url,
+              is_active, sort_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(slug) DO UPDATE SET
               name_bn = excluded.name_bn,
               name_en = excluded.name_en,
@@ -4910,6 +4927,9 @@ app.post('/api/admin/login', async (req, res) => {
               max_per_user = excluded.max_per_user,
               invite_bonus = excluded.invite_bonus,
               upload_bonus = excluded.upload_bonus,
+              tier_b_bonus = excluded.tier_b_bonus,
+              tier_c_bonus = excluded.tier_c_bonus,
+              tier_d_bonus = excluded.tier_d_bonus,
               logo_badge = excluded.logo_badge,
               stock_qty = excluded.stock_qty,
               availability_status = excluded.availability_status,
@@ -4938,6 +4958,9 @@ app.post('/api/admin/login', async (req, res) => {
               Math.max(1, Number(fp.max_per_user || 5)),
               Math.max(0, Number(fp.invite_bonus || 0)),
               Math.max(0, Number(fp.upload_bonus || 0)),
+              parseOptionalProductBonus(fp.tier_b_bonus),
+              parseOptionalProductBonus(fp.tier_c_bonus),
+              parseOptionalProductBonus(fp.tier_d_bonus),
               String(fp.logo_badge || fp.name_bn || ''),
               Math.max(0, Number(fp.stock_qty ?? 10)),
               String(fp.availability_status || 'available'),
@@ -6292,6 +6315,9 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
     max_per_user,
     invite_bonus,
     upload_bonus,
+    tier_b_bonus,
+    tier_c_bonus,
+    tier_d_bonus,
     logo_badge,
     image_key,
     stock_qty,
@@ -6334,15 +6360,19 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
   const maxUserNum = Math.max(1, Number(max_per_user || 5));
   const invBonusNum = Math.max(0, Number(invite_bonus ?? getSetting('referral_bonus_amount', '120')));
   const upBonusNum = Math.max(0, Number(upload_bonus ?? getSetting('product_bonus_amount', '80')));
+  const tierBBonusNum = parseOptionalProductBonus(tier_b_bonus);
+  const tierCBonusNum = parseOptionalProductBonus(tier_c_bonus);
+  const tierDBonusNum = parseOptionalProductBonus(tier_d_bonus);
 
   const info = db
     .prepare(
       `INSERT INTO products (
         slug, name_bn, name_en, origin_country, category, description_bn, weight_label,
         price, daily_return, total_return, cycle_days, max_per_user, invite_bonus, upload_bonus,
+        tier_b_bonus, tier_c_bonus, tier_d_bonus,
         logo_badge, stock_qty, availability_status, image_key,
         custom_image_url, is_active, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 99, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 99, ?, ?)`
     )
     .run(
       slug,
@@ -6359,6 +6389,9 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
       maxUserNum,
       invBonusNum,
       upBonusNum,
+      tierBBonusNum,
+      tierCBonusNum,
+      tierDBonusNum,
       logo_badge ? String(logo_badge).trim() : String(name_bn).trim(),
       qtyNum,
       avail,
@@ -6381,6 +6414,9 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
     max_per_user: maxUserNum,
     invite_bonus: invBonusNum,
     upload_bonus: upBonusNum,
+    tier_b_bonus: tierBBonusNum,
+    tier_c_bonus: tierCBonusNum,
+    tier_d_bonus: tierDBonusNum,
   });
 
   res.json({ ok: true, id: info.lastInsertRowid, product: createdProduct, products: allProducts });
@@ -6419,11 +6455,17 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
       ? Math.round(nextDaily * nextDays * 100) / 100
       : Number(prod.total_return || nextDaily * nextDays);
 
+  const nextTierB = b.tier_b_bonus !== undefined ? parseOptionalProductBonus(b.tier_b_bonus) : parseOptionalProductBonus(prod.tier_b_bonus);
+  const nextTierC = b.tier_c_bonus !== undefined ? parseOptionalProductBonus(b.tier_c_bonus) : parseOptionalProductBonus(prod.tier_c_bonus);
+  const nextTierD = b.tier_d_bonus !== undefined ? parseOptionalProductBonus(b.tier_d_bonus) : parseOptionalProductBonus(prod.tier_d_bonus);
+
   db.prepare(
     `UPDATE products SET
       name_bn = ?, name_en = ?, origin_country = ?, category = ?, description_bn = ?,
       weight_label = ?, price = ?, daily_return = ?, total_return = ?, cycle_days = ?,
-      max_per_user = ?, invite_bonus = ?, upload_bonus = ?, logo_badge = ?, image_key = ?,
+      max_per_user = ?, invite_bonus = ?, upload_bonus = ?,
+      tier_b_bonus = ?, tier_c_bonus = ?, tier_d_bonus = ?,
+      logo_badge = ?, image_key = ?,
       stock_qty = ?, availability_status = ?, custom_image_url = ?, is_active = ?, updated_at = ?
      WHERE id = ?`
   ).run(
@@ -6440,6 +6482,9 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
     b.max_per_user !== undefined ? Math.max(1, Number(b.max_per_user)) : Number(prod.max_per_user || 5),
     b.invite_bonus !== undefined ? Math.max(0, Number(b.invite_bonus)) : Number(prod.invite_bonus || 0),
     b.upload_bonus !== undefined ? Math.max(0, Number(b.upload_bonus)) : Number(prod.upload_bonus || 0),
+    nextTierB,
+    nextTierC,
+    nextTierD,
     b.logo_badge !== undefined ? String(b.logo_badge) : prod.logo_badge,
     b.image_key !== undefined ? String(b.image_key) : prod.image_key,
     nextStock,
@@ -7306,10 +7351,10 @@ app.post(
           INSERT INTO products (
             slug, name_bn, name_en, origin_country, category, description_bn,
             weight_label, price, daily_return, total_return, cycle_days, max_per_user,
-            invite_bonus, upload_bonus, logo_badge, stock_qty,
-            availability_status, image_key, custom_image_url, is_active, sort_order,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            invite_bonus, upload_bonus, tier_b_bonus, tier_c_bonus, tier_d_bonus,
+            logo_badge, stock_qty, availability_status, image_key, custom_image_url,
+            is_active, sort_order, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(slug) DO UPDATE SET
             name_bn = excluded.name_bn,
             name_en = excluded.name_en,
@@ -7324,6 +7369,9 @@ app.post(
             max_per_user = excluded.max_per_user,
             invite_bonus = excluded.invite_bonus,
             upload_bonus = excluded.upload_bonus,
+            tier_b_bonus = excluded.tier_b_bonus,
+            tier_c_bonus = excluded.tier_c_bonus,
+            tier_d_bonus = excluded.tier_d_bonus,
             logo_badge = excluded.logo_badge,
             stock_qty = excluded.stock_qty,
             availability_status = excluded.availability_status,
@@ -7350,6 +7398,9 @@ app.post(
             Math.max(1, Number(p.max_per_user || 5)),
             Math.max(0, Number(p.invite_bonus || 0)),
             Math.max(0, Number(p.upload_bonus || 0)),
+            parseOptionalProductBonus(p.tier_b_bonus),
+            parseOptionalProductBonus(p.tier_c_bonus),
+            parseOptionalProductBonus(p.tier_d_bonus),
             p.logo_badge ? String(p.logo_badge) : null,
             Math.max(0, Number(p.stock_qty ?? 10)),
             String(p.availability_status || 'available'),
@@ -7955,10 +8006,10 @@ async function startServer() {
           INSERT INTO products (
             slug, name_bn, name_en, origin_country, category, description_bn,
             weight_label, price, daily_return, total_return, cycle_days, max_per_user,
-            invite_bonus, upload_bonus, logo_badge, stock_qty,
-            availability_status, image_key, custom_image_url, is_active, sort_order,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            invite_bonus, upload_bonus, tier_b_bonus, tier_c_bonus, tier_d_bonus,
+            logo_badge, stock_qty, availability_status, image_key, custom_image_url,
+            is_active, sort_order, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(slug) DO UPDATE SET
             name_bn = excluded.name_bn,
             name_en = excluded.name_en,
@@ -7973,6 +8024,9 @@ async function startServer() {
             max_per_user = excluded.max_per_user,
             invite_bonus = excluded.invite_bonus,
             upload_bonus = excluded.upload_bonus,
+            tier_b_bonus = excluded.tier_b_bonus,
+            tier_c_bonus = excluded.tier_c_bonus,
+            tier_d_bonus = excluded.tier_d_bonus,
             logo_badge = excluded.logo_badge,
             stock_qty = excluded.stock_qty,
             availability_status = excluded.availability_status,
@@ -8001,6 +8055,9 @@ async function startServer() {
             Math.max(1, Number(fp.max_per_user || 5)),
             Math.max(0, Number(fp.invite_bonus || 0)),
             Math.max(0, Number(fp.upload_bonus || 0)),
+            parseOptionalProductBonus(fp.tier_b_bonus),
+            parseOptionalProductBonus(fp.tier_c_bonus),
+            parseOptionalProductBonus(fp.tier_d_bonus),
             String(fp.logo_badge || fp.name_bn || ''),
             Math.max(0, Number(fp.stock_qty ?? 10)),
             String(fp.availability_status || 'available'),
