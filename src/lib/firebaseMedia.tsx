@@ -10,11 +10,47 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
-import { resolveApiUrl } from '../api.ts';
+import { resolveApiUrl, getGuestSupportId, setGuestSupportId } from '../api.ts';
 import { sha256Hex } from './scryptVerifier.ts';
 
 const blobUrlCache = new Map<string, string>();
 const mediaHashCache = new Map<string, string>();
+
+function getOrCreateGuestSupportId(): string {
+  const existing = getGuestSupportId();
+  if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+    return existing;
+  }
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const generated = `gst_${hex}`;
+  setGuestSupportId(generated);
+  return generated;
+}
+
+function resolveUploadIdentity(ticketIdOverride?: string): { uid: string | null; ticketId: string } {
+  const currentUid = auth.currentUser?.uid || null;
+  const cleanOverride = String(ticketIdOverride || '').trim();
+  if (currentUid) {
+    if (
+      cleanOverride &&
+      (/^tkt_mem_[a-zA-Z0-9_-]+$/.test(cleanOverride) ||
+        /^tkt_guest_[a-zA-Z0-9_-]{8,64}$/.test(cleanOverride))
+    ) {
+      return { uid: currentUid, ticketId: cleanOverride };
+    }
+    return { uid: currentUid, ticketId: `tkt_mem_${currentUid}` };
+  }
+  if (cleanOverride && /^tkt_guest_[a-zA-Z0-9_-]{8,64}$/.test(cleanOverride)) {
+    return { uid: null, ticketId: cleanOverride };
+  }
+  return { uid: null, ticketId: `tkt_guest_${getOrCreateGuestSupportId()}` };
+}
 
 export async function getMediaHashFromUrl(rawUrl?: string | null): Promise<string> {
   if (!rawUrl) return '';
@@ -38,24 +74,22 @@ export async function getMediaHashFromUrl(rawUrl?: string | null): Promise<strin
 export async function uploadMediaDataUrlToFirestore(
   dataUrl: string,
   fileName = 'image.jpg',
-  mimeType = 'image/jpeg'
+  mimeType = 'image/jpeg',
+  ticketIdOverride?: string
 ): Promise<{ mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string; imageHash?: string }> {
   const isVideo = mimeType.startsWith('video/');
   const mediaType: 'image' | 'video' = isVideo ? 'video' : 'image';
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const cleanName = String(fileName || mediaType).slice(0, 80);
-
-  const currentUid = auth.currentUser?.uid || '';
-  if (!currentUid) {
-    throw new Error('ছবি বা ফাইল আপলোড করতে অনুগ্রহ করে লগইন করুন।');
-  }
+  const { uid, ticketId } = resolveUploadIdentity(ticketIdOverride);
 
   if (!isVideo) {
     const imageHash = await sha256Hex(dataUrl);
     const mediaRef = doc(db, 'support_media', mediaId);
     await setDoc(mediaRef, {
       mediaId,
-      uid: currentUid,
+      uid,
+      ticketId,
       mediaType: 'image',
       mimeType,
       fileName: cleanName,
@@ -77,7 +111,7 @@ export async function uploadMediaDataUrlToFirestore(
   const res = await fetch(dataUrl);
   const blob = await res.blob();
   const file = new File([blob], cleanName, { type: mimeType });
-  return uploadMediaToFirestore(file);
+  return uploadMediaToFirestore(file, undefined, ticketId);
 }
 
 export async function compressImageToDataUrl(
@@ -124,17 +158,14 @@ export async function compressImageToDataUrl(
 
 export async function uploadMediaToFirestore(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  ticketIdOverride?: string
 ): Promise<{ mediaUrl: string; mediaType: 'image' | 'video'; mediaName: string; imageHash?: string }> {
   const isVideo = file.type.startsWith('video/');
   const mediaType: 'image' | 'video' = isVideo ? 'video' : 'image';
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const cleanName = file.name.slice(0, 80);
-
-  const currentUid = auth.currentUser?.uid || '';
-  if (!currentUid) {
-    throw new Error('ছবি বা ফাইল আপলোড করতে অনুগ্রহ করে লগইন করুন।');
-  }
+  const { uid, ticketId } = resolveUploadIdentity(ticketIdOverride);
 
   if (!isVideo) {
     onProgress?.(25);
@@ -145,7 +176,8 @@ export async function uploadMediaToFirestore(
     const mediaRef = doc(db, 'support_media', mediaId);
     await setDoc(mediaRef, {
       mediaId,
-      uid: currentUid,
+      uid,
+      ticketId,
       mediaType: 'image',
       mimeType,
       fileName: cleanName,
@@ -180,7 +212,8 @@ export async function uploadMediaToFirestore(
   const mediaRef = doc(db, 'support_media', mediaId);
   await setDoc(mediaRef, {
     mediaId,
-    uid: currentUid,
+    uid,
+    ticketId,
     mediaType: 'video',
     mimeType: file.type || 'video/mp4',
     fileName: cleanName,
@@ -200,7 +233,7 @@ export async function uploadMediaToFirestore(
 
     const chunkRef = doc(db, 'support_media', mediaId, 'chunks', String(i));
     await setDoc(chunkRef, {
-      uid: currentUid,
+      uid,
       chunkIdx: i,
       chunkData: chunkBase64,
     });

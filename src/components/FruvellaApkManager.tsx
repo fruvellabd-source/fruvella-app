@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Copy, Download, ExternalLink, Smartphone, Trash2, Upload } from 'lucide-react';
 import { getAdminToken } from '../api.ts';
+import { auth } from '../firebase.ts';
 
 interface ApkStatus {
   available: boolean;
+  storage?: 'cloudflare-r2' | 'local-server';
   url: string;
   downloadPageUrl: string;
   fileName: string;
@@ -21,6 +23,17 @@ function formatBytes(bytes: number): string {
   return mb >= 1 ? `${mb.toFixed(2)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
 
+async function fetchJsonIfValid(url: string, init?: RequestInit): Promise<ApkStatus | null> {
+  try {
+    const res = await fetch(url, init);
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !ct.includes('application/json')) return null;
+    return (await res.json()) as ApkStatus;
+  } catch {
+    return null;
+  }
+}
+
 export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }) {
   const [status, setStatus] = useState<ApkStatus | null>(null);
   const [versionInput, setVersionInput] = useState('1.0.0');
@@ -28,19 +41,21 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
   const [copied, setCopied] = useState(false);
 
   const loadStatus = useCallback(async () => {
-    try {
-      const token = getAdminToken();
-      const res = await fetch('/api/admin/apk/status', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        cache: 'no-store',
-      });
-      if (res.ok) {
-        const data = (await res.json()) as ApkStatus;
-        setStatus(data);
-        if (data.versionLabel) setVersionInput(data.versionLabel);
-      }
-    } catch {
-      // ignore transient error
+    // Prefer Cloudflare R2 Worker status on live fruvella.xyz
+    const r2Data = await fetchJsonIfValid('/api/apk/r2/status', { cache: 'no-store' });
+    if (r2Data) {
+      setStatus(r2Data);
+      if (r2Data.versionLabel) setVersionInput(r2Data.versionLabel);
+      return;
+    }
+    const token = getAdminToken();
+    const serverData = await fetchJsonIfValid('/api/admin/apk/status', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      cache: 'no-store',
+    });
+    if (serverData) {
+      setStatus(serverData);
+      if (serverData.versionLabel) setVersionInput(serverData.versionLabel);
     }
   }, []);
 
@@ -63,15 +78,46 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       notify('শুধু সাইন করা .apk ফাইল আপলোড করুন।');
       return;
     }
-    if (file.size > 150 * 1024 * 1024) {
-      notify('APK ফাইল ১৫০ MB-এর বেশি হতে পারবে না।');
+    if (file.size > 100 * 1024 * 1024) {
+      notify('APK ফাইল ১০০ MB-এর বেশি হতে পারবে না (Cloudflare Workers Free সীমা)।');
       return;
     }
 
     setUploading(true);
     try {
-      const token = getAdminToken();
       const safeVer = encodeURIComponent(versionInput.trim() || '1.0.0');
+      const token = getAdminToken();
+
+      // 1) Try Cloudflare R2 Worker directly using logged-in Firebase Admin ID Token (works on static Spark Hosting!)
+      const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
+      if (firebaseIdToken) {
+        const r2Res = await fetch(`/api/apk/r2/upload?version=${safeVer}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/vnd.android.package-archive',
+            Authorization: `Bearer ${firebaseIdToken}`,
+          },
+          body: file,
+        }).catch(() => null);
+        if (r2Res) {
+          const ct = (r2Res.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const r2Json = await r2Res.json().catch(() => ({}));
+            if (r2Res.ok) {
+              setStatus(r2Json.status || null);
+              notify('fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!');
+              return;
+            }
+            // Surface explicit Worker auth/validation error instead of silently hiding it
+            if (r2Res.status !== 404 && r2Res.status !== 405) {
+              notify(r2Json.error || 'Cloudflare R2-তে APK আপলোড ব্যর্থ হয়েছে।');
+              return;
+            }
+          }
+        }
+      }
+
+      // 2) Fallback to Express server /api/admin/apk/upload (which proxies to R2 if APK_UPLOAD_SECRET is configured)
       const res = await fetch(`/api/admin/apk/upload?version=${safeVer}`, {
         method: 'POST',
         headers: {
@@ -82,11 +128,15 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        notify(json.error || 'APK আপলোড ব্যর্থ হয়েছে।');
+        notify(json.error || 'APK আপলোড ব্যর্থ হয়েছে। Cloudflare Worker চালু আছে কি না যাচাই করুন।');
         return;
       }
       setStatus(json.status || null);
-      notify('fruvella-client.apk সফলভাবে আপলোড হয়েছে!');
+      notify(
+        json.status?.storage === 'cloudflare-r2'
+          ? 'fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!'
+          : 'fruvella-client.apk সফলভাবে আপলোড হয়েছে!'
+      );
     } catch {
       notify('APK আপলোড করার সময় নেটওয়ার্ক সমস্যা হয়েছে।');
     } finally {
@@ -97,6 +147,23 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
   async function handleRemove() {
     if (!status?.available) return;
     try {
+      const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
+      if (status.storage === 'cloudflare-r2' && firebaseIdToken) {
+        const r2Del = await fetch('/api/apk/r2', {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${firebaseIdToken}` },
+        }).catch(() => null);
+        if (r2Del && (r2Del.headers.get('content-type') || '').includes('application/json')) {
+          if (r2Del.ok) {
+            await loadStatus();
+            notify('Cloudflare R2 থেকে APK সরানো হয়েছে।');
+            return;
+          }
+          const errJson = await r2Del.json().catch(() => ({}));
+          notify(errJson.error || 'Cloudflare R2 থেকে APK সরানো যায়নি।');
+          return;
+        }
+      }
       const token = getAdminToken();
       const res = await fetch('/api/admin/apk', {
         method: 'DELETE',
@@ -122,10 +189,10 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
           </div>
           <div>
             <h3 className="font-bold text-sm text-slate-900">
-              FRUVELLA Android APK ডাউনলোড সিস্টেম
+              FRUVELLA Android APK ডাউনলোড সিস্টেম (Cloudflare R2)
             </h3>
             <p className="text-xs text-slate-600">
-              সদস্যদের দেওয়ার জন্য সরাসরি ডাউনলোড লিংক (ডাউনলোড শেষে Install/Update অপশন আসবে)।
+              Firebase Spark Free রেখে Cloudflare Worker + R2 দিয়ে সরাসরি ডাউনলোড ও Install/Update চালু হবে।
             </p>
           </div>
         </div>
@@ -136,7 +203,11 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
               : 'bg-amber-100 text-amber-800 border border-amber-200'
           }`}
         >
-          {status?.available ? 'চালু আছে' : 'APK আপলোড বাকি'}
+          {status?.available
+            ? status.storage === 'cloudflare-r2'
+              ? 'R2 চালু আছে'
+              : 'চালু আছে'
+            : 'APK আপলোড বাকি'}
         </span>
       </div>
 
@@ -207,7 +278,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
           }`}
         >
           <Upload className="w-4 h-4" />
-          {uploading ? 'আপলোড হচ্ছে…' : 'সাইন করা .apk আপলোড করুন'}
+          {uploading ? 'R2-তে আপলোড হচ্ছে…' : 'সাইন করা .apk আপলোড করুন'}
           <input
             type="file"
             accept=".apk,application/vnd.android.package-archive"
@@ -219,7 +290,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
         {status?.available && (
           <>
             <a
-              href="/download/client/fruvella-client.apk"
+              href={DIRECT_APK_URL}
               download="fruvella-client.apk"
               className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-bold"
             >
@@ -240,3 +311,4 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
     </div>
   );
 }
+

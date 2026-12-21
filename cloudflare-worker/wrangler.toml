@@ -1,0 +1,24 @@
+name = "fruvella-apk-proxy"
+main = "fruvella-apk-worker.js"
+compatibility_date = "2025-01-01"
+
+# Exact routes on fruvella.xyz (Cloudflare Proxy DNS must be Orange Cloud / Proxied)
+routes = [
+  { pattern = "fruvella.xyz/download/client/fruvella-client.apk", zone_name = "fruvella.xyz" },
+  { pattern = "fruvella.xyz/api/apk/*", zone_name = "fruvella.xyz" }
+]
+
+# R2 bucket binding storing client/fruvella-client.apk and client/metadata.json
+[[r2_buckets]]
+binding = "FRUVELLA_APK_BUCKET"
+bucket_name = "fruvella-apk"
+
+[vars]
+FIREBASE_PROJECT_ID = "gen-lang-client-0446430662"
+FIRESTORE_DB_ID = "ai-studio-fruvella-c80407a2-0568-4978-8049-51f7e86340bb"
+
+# Set secrets via Cloudflare Dashboard or CLI (NEVER commit real values here):
+#   npx wrangler secret put APK_UPLOAD_SECRET
+# Optional explicit primary admin restrictions:
+#   npx wrangler secret put ADMIN_UID
+#   npx wrangler secret put ADMIN_EMAIL

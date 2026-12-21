@@ -2195,13 +2195,15 @@ export async function handleFirebaseApiRequest(
 
   // 20. Support Media Upload
   if (cleanPath === '/api/support/media' && method === 'POST') {
+    const targetTicketId = typeof body?.ticketId === 'string' ? body.ticketId.trim() : undefined;
     if (body?.dataUrl) {
-      const uploaded = await uploadMediaDataUrlToFirestore(body.dataUrl, body.fileName, body.mimeType);
+      const uploaded = await uploadMediaDataUrlToFirestore(body.dataUrl, body.fileName, body.mimeType, targetTicketId);
       return uploaded;
     }
     const file = body instanceof FormData ? (body.get('file') as File) : null;
     if (file) {
-      const uploaded = await uploadMediaToFirestore(file);
+      const formTicketId = body instanceof FormData ? String(body.get('ticketId') || '').trim() || undefined : targetTicketId;
+      const uploaded = await uploadMediaToFirestore(file, undefined, formTicketId);
       return uploaded;
     }
     return { mediaUrl: body?.mediaUrl || '', mediaType: body?.mediaType || 'image', mediaName: body?.mediaName || 'Media' };

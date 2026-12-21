@@ -362,6 +362,12 @@ export function SupportCenter({
       } | null = null;
       let lastUploadErr: any = null;
 
+      const activeGuestId = isGuest ? getGuestSupportId() : null;
+      const activeTicketId =
+        isGuest && activeGuestId && /^[a-zA-Z0-9_-]{8,64}$/.test(activeGuestId)
+          ? `tkt_guest_${activeGuestId}`
+          : undefined;
+
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           if (attempt > 0) {
@@ -380,6 +386,7 @@ export function SupportCenter({
                 dataUrl,
                 fileName: file.name,
                 mimeType: finalMime,
+                ...(activeTicketId ? { ticketId: activeTicketId } : {}),
               }),
             },
             isGuest ? null : undefined
@@ -392,7 +399,7 @@ export function SupportCenter({
 
       if (!uploaded?.mediaUrl) {
         try {
-          uploaded = await uploadMediaDataUrlToFirestore(dataUrl, file.name, finalMime);
+          uploaded = await uploadMediaDataUrlToFirestore(dataUrl, file.name, finalMime, activeTicketId);
         } catch {
           throw lastUploadErr || new Error(SERVER_BUSY_BN);
         }

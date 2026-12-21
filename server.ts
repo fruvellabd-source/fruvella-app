@@ -8563,22 +8563,44 @@ async function startServer() {
     };
   }
 
-  app.get('/api/apk/status', (_req, res) => {
+  const R2_APK_WORKER_BASE = String(process.env.R2_APK_WORKER_URL || 'https://fruvella.xyz').replace(/\/+$/, '');
+  const R2_APK_UPLOAD_SECRET = String(process.env.APK_UPLOAD_SECRET || '').trim();
+  const isR2Configured = Boolean(R2_APK_UPLOAD_SECRET);
+
+  async function fetchR2ApkStatus(): Promise<any | null> {
+    if (!isR2Configured) return null;
+    try {
+      const resp = await fetch(`${R2_APK_WORKER_BASE}/api/apk/r2/status`, {
+        headers: { Accept: 'application/json' },
+      });
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok || !ct.includes('application/json')) return null;
+      return await resp.json();
+    } catch {
+      return null;
+    }
+  }
+
+  app.get('/api/apk/status', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.json(getApkStatusPayload());
+    const r2Status = await fetchR2ApkStatus();
+    if (r2Status) return res.json(r2Status);
+    return res.json({ ...getApkStatusPayload(), storage: 'local-server' });
   });
 
-  app.get('/api/admin/apk/status', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/admin/apk/status', requireAuth, requireAdmin, async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.json(getApkStatusPayload());
+    const r2Status = await fetchR2ApkStatus();
+    if (r2Status) return res.json(r2Status);
+    return res.json({ ...getApkStatusPayload(), storage: 'local-server' });
   });
 
   app.post(
     '/api/admin/apk/upload',
     requireAuth,
     requireAdmin,
-    express.raw({ type: '*/*', limit: '150mb' }),
-    (req: AuthenticatedRequest, res) => {
+    express.raw({ type: '*/*', limit: '100mb' }),
+    async (req: AuthenticatedRequest, res) => {
       try {
         const rawBuf = req.body;
         if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 1024) {
@@ -8590,13 +8612,41 @@ async function startServer() {
         if (!isZipMagic) {
           return res.status(400).json({ error: 'অবৈধ APK ফাইল। শুধু আসল সাইন করা Android .apk ফাইল আপলোড করুন।' });
         }
+        const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+        const versionLabel = String(req.query.version || '1.0.0').trim().slice(0, 32) || '1.0.0';
+
+        // Prefer Cloudflare R2 via Worker when configured
+        if (isR2Configured) {
+          const uploadRes = await fetch(
+            `${R2_APK_WORKER_BASE}/api/apk/r2/upload?version=${encodeURIComponent(versionLabel)}`,
+            {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${R2_APK_UPLOAD_SECRET}`,
+                'Content-Type': 'application/vnd.android.package-archive',
+              },
+              body: new Uint8Array(rawBuf),
+            }
+          );
+          const uploadJson: any = await uploadRes.json().catch(() => ({}));
+          if (!uploadRes.ok) {
+            return res.status(uploadRes.status >= 400 ? uploadRes.status : 502).json({
+              error: uploadJson?.error || 'Cloudflare R2-তে APK আপলোড ব্যর্থ হয়েছে।',
+            });
+          }
+          logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_UPLOAD_R2', 'apk', 'fruvella-client.apk', {
+            versionLabel,
+            sizeBytes: rawBuf.length,
+            sha256: sha256.slice(0, 16),
+          });
+          return res.json({ ok: true, status: uploadJson.status });
+        }
+
         fs.mkdirSync(APK_STORAGE_DIR, { recursive: true });
         const tmpPath = path.join(APK_STORAGE_DIR, `fruvella-client.${Date.now()}.tmp`);
         fs.writeFileSync(tmpPath, rawBuf);
         fs.renameSync(tmpPath, APK_UPLOADED_FILE);
 
-        const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
-        const versionLabel = String(req.query.version || '1.0.0').trim().slice(0, 32) || '1.0.0';
         const updatedAt = new Date().toISOString();
         fs.writeFileSync(
           APK_META_FILE,
@@ -8608,19 +8658,33 @@ async function startServer() {
           sizeBytes: rawBuf.length,
           sha256: sha256.slice(0, 16),
         });
-        return res.json({ ok: true, status: getApkStatusPayload() });
+        return res.json({ ok: true, status: { ...getApkStatusPayload(), storage: 'local-server' } });
       } catch (err: any) {
         return res.status(500).json({ error: err?.message || 'APK আপলোড ব্যর্থ হয়েছে।' });
       }
     }
   );
 
-  app.delete('/api/admin/apk', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/admin/apk', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
+      if (isR2Configured) {
+        const delRes = await fetch(`${R2_APK_WORKER_BASE}/api/apk/r2`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${R2_APK_UPLOAD_SECRET}` },
+        });
+        const delJson: any = await delRes.json().catch(() => ({}));
+        if (!delRes.ok) {
+          return res.status(delRes.status >= 400 ? delRes.status : 502).json({
+            error: delJson?.error || 'Cloudflare R2 থেকে APK মুছতে সমস্যা হয়েছে।',
+          });
+        }
+        logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_DELETE_R2', 'apk', 'fruvella-client.apk', {});
+        return res.json({ ok: true, status: delJson.status });
+      }
       if (fs.existsSync(APK_UPLOADED_FILE)) fs.unlinkSync(APK_UPLOADED_FILE);
       if (fs.existsSync(APK_META_FILE)) fs.unlinkSync(APK_META_FILE);
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_DELETE', 'apk', 'fruvella-client.apk', {});
-      return res.json({ ok: true, status: getApkStatusPayload() });
+      return res.json({ ok: true, status: { ...getApkStatusPayload(), storage: 'local-server' } });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'APK মুছতে সমস্যা হয়েছে।' });
     }

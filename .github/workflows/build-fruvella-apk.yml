@@ -113,3 +113,31 @@ jobs:
           path: apk-output/fruvella-client.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload signed APK to Cloudflare R2 via Worker
+        env:
+          APK_UPLOAD_SECRET: ${{ secrets.APK_UPLOAD_SECRET }}
+          R2_APK_WORKER_URL: ${{ secrets.R2_APK_WORKER_URL }}
+          APK_VERSION: ${{ github.event.inputs.version_name }}
+        run: |
+          if [ -z "$APK_UPLOAD_SECRET" ]; then
+            echo "WARNING: APK_UPLOAD_SECRET secret is not set in GitHub Secrets. Skipping automatic R2 upload (APK is still saved as a GitHub Actions Artifact)."
+            exit 0
+          fi
+          TARGET_BASE="${R2_APK_WORKER_URL:-https://fruvella.xyz}"
+          VERSION="${APK_VERSION:-1.0.0}"
+          echo "Uploading fruvella-client.apk (version ${VERSION}) to ${TARGET_BASE}/api/apk/r2/upload ..."
+          HTTP_CODE=$(curl -sS -o /tmp/r2_upload_resp.json -w "%{http_code}" \
+            -X PUT \
+            -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@apk-output/fruvella-client.apk" \
+            "${TARGET_BASE%/}/api/apk/r2/upload?version=${VERSION}")
+          cat /tmp/r2_upload_resp.json
+          echo ""
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "ERROR: R2 upload failed with HTTP ${HTTP_CODE}"
+            exit 1
+          fi
+          echo "SUCCESS: Live APK updated at https://fruvella.xyz/download/client/fruvella-client.apk"
+

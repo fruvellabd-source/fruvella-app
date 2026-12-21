@@ -1307,7 +1307,12 @@ export function AdminPortal({
         '/api/support/media',
         {
           method: 'POST',
-          body: JSON.stringify({ dataUrl, fileName: file.name, mimeType: file.type }),
+          body: JSON.stringify({
+            dataUrl,
+            fileName: file.name,
+            mimeType: file.type,
+            ticketId: selectedTicket?.id ? String(selectedTicket.id) : undefined,
+          }),
         },
         getAdminToken() || undefined
       );

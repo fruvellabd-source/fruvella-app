@@ -447,19 +447,22 @@
     },
     "SupportMedia": {
       "title": "SupportMedia",
-      "description": "Media metadata for chat images and chunked videos without paid Firebase Storage.",
+      "description": "Ticket-scoped media metadata for guest/member/admin support chat images and chunked videos.",
       "type": "object",
       "properties": {
+        "mediaId": { "type": "string", "maxLength": 120 },
+        "uid": { "type": ["string", "null"] },
+        "ticketId": { "type": "string", "maxLength": 120 },
         "mediaType": { "type": "string", "enum": ["image", "video"] },
-        "mimeType": { "type": "string" },
-        "fileName": { "type": "string" },
-        "fileSize": { "type": "number" },
+        "mimeType": { "type": "string", "maxLength": 80 },
+        "fileName": { "type": "string", "maxLength": 120 },
+        "dataUrl": { "type": "string", "maxLength": 750000 },
+        "totalBytes": { "type": "number" },
         "chunkCount": { "type": "number" },
         "imageHash": { "type": "string", "maxLength": 128 },
-        "directDataUrl": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["mediaType", "mimeType", "fileName", "chunkCount", "createdAt"]
+      "required": ["mediaId", "uid", "ticketId", "mediaType", "mimeType", "fileName", "createdAt"]
     },
     "SupportMessage": {
       "title": "SupportMessage",
