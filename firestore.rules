@@ -1155,7 +1155,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && incoming().uid == request.auth.uid;
+      allow create: if isValidId(reqNum) && isSignedIn() && !isUidDeleted(request.auth.uid) && incoming().uid == request.auth.uid;
       allow update: if isAdmin();
       allow delete: if isAdmin();
     }
@@ -1257,7 +1257,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && incoming().uid == request.auth.uid;
+      allow create: if isValidId(claimId) && isSignedIn() && !isUidDeleted(request.auth.uid) && incoming().uid == request.auth.uid;
       allow update: if isAdmin();
       allow delete: if isAdmin();
     }
@@ -1337,23 +1337,59 @@ service cloud.firestore {
       }
     }
 
-    // --- Collection: /support_media/{mediaId} ---
+    // --- Collection: /support_media/{mediaId} (Signed-in Owner + Admin only; Guest access blocked) ---
     match /support_media/{mediaId} {
-      allow get, list: if isValidId(mediaId);
-      allow create: if isValidId(mediaId);
+      allow get: if isValidId(mediaId) && isSignedIn() && (
+        isAdmin() ||
+        (resource != null && 'uid' in resource.data && resource.data.uid == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(mediaId) &&
+        isSignedIn() &&
+        !isUidDeleted(request.auth.uid) &&
+        incoming().uid == request.auth.uid &&
+        incoming().mediaId == mediaId &&
+        incoming().mediaType in ['image', 'video'] &&
+        incoming().keys().hasAll(['mediaId', 'uid', 'mediaType', 'mimeType', 'fileName', 'createdAt']) &&
+        incoming().keys().hasOnly(['mediaId', 'uid', 'mediaType', 'mimeType', 'fileName', 'dataUrl', 'imageHash', 'chunkCount', 'totalBytes', 'createdAt']) &&
+        incoming().fileName is string && incoming().fileName.size() <= 120 &&
+        incoming().mimeType is string && incoming().mimeType.size() <= 80 &&
+        (!('dataUrl' in incoming()) || (incoming().dataUrl is string && incoming().dataUrl.size() <= 750000)) &&
+        (!('imageHash' in incoming()) || (incoming().imageHash is string && incoming().imageHash.size() <= 128)) &&
+        (!('chunkCount' in incoming()) || (incoming().chunkCount is number && incoming().chunkCount >= 1 && incoming().chunkCount <= 100)) &&
+        (!('totalBytes' in incoming()) || (incoming().totalBytes is number && incoming().totalBytes >= 1 && incoming().totalBytes <= 21000000)) &&
+        incoming().createdAt == request.time;
       allow update, delete: if isAdmin();
 
-      // Subcollection: /support_media/{mediaId}/chunks/{chunkIdx}
+      // Subcollection: /support_media/{mediaId}/chunks/{chunkIdx} (Master Gate)
       match /chunks/{chunkIdx} {
-        allow get, list: if isValidId(mediaId);
-        allow create: if isValidId(mediaId);
+        allow get: if isValidId(mediaId) && isValidId(chunkIdx) && isSignedIn() && (
+          isAdmin() ||
+          (exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
+            get(/databases/$(database)/documents/support_media/$(mediaId)).data.uid == request.auth.uid)
+        );
+        allow list: if isValidId(mediaId) && isSignedIn() && (
+          isAdmin() ||
+          (exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
+            get(/databases/$(database)/documents/support_media/$(mediaId)).data.uid == request.auth.uid)
+        );
+        allow create: if isValidId(mediaId) && isValidId(chunkIdx) && isSignedIn() &&
+          !isUidDeleted(request.auth.uid) &&
+          incoming().uid == request.auth.uid &&
+          incoming().keys().hasAll(['uid', 'chunkIdx', 'chunkData']) &&
+          incoming().keys().hasOnly(['uid', 'chunkIdx', 'chunkData']) &&
+          incoming().chunkIdx is number && incoming().chunkIdx >= 0 && incoming().chunkIdx <= 100 &&
+          incoming().chunkData is string && incoming().chunkData.size() <= 500000 &&
+          exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
+          get(/databases/$(database)/documents/support_media/$(mediaId)).data.uid == request.auth.uid;
         allow update, delete: if isAdmin();
       }
     }
 
     // --- Sub-Admins, Agents, Audit Logs, Error Logs, Config Snapshots, Legacy Migrations, Counters ---
     match /agents/{uid} {
-      allow get, list: if isSignedIn();
+      allow get: if isValidId(uid) && isSignedIn() && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
       allow write: if isAdmin();
     }
 

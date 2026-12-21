@@ -9,7 +9,7 @@ import {
   serverTimestamp,
   setDoc,
 } from 'firebase/firestore';
-import { db } from '../firebase.ts';
+import { auth, db } from '../firebase.ts';
 import { resolveApiUrl } from '../api.ts';
 import { sha256Hex } from './scryptVerifier.ts';
 
@@ -45,11 +45,17 @@ export async function uploadMediaDataUrlToFirestore(
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const cleanName = String(fileName || mediaType).slice(0, 80);
 
+  const currentUid = auth.currentUser?.uid || '';
+  if (!currentUid) {
+    throw new Error('ছবি বা ফাইল আপলোড করতে অনুগ্রহ করে লগইন করুন।');
+  }
+
   if (!isVideo) {
     const imageHash = await sha256Hex(dataUrl);
     const mediaRef = doc(db, 'support_media', mediaId);
     await setDoc(mediaRef, {
       mediaId,
+      uid: currentUid,
       mediaType: 'image',
       mimeType,
       fileName: cleanName,
@@ -125,6 +131,11 @@ export async function uploadMediaToFirestore(
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const cleanName = file.name.slice(0, 80);
 
+  const currentUid = auth.currentUser?.uid || '';
+  if (!currentUid) {
+    throw new Error('ছবি বা ফাইল আপলোড করতে অনুগ্রহ করে লগইন করুন।');
+  }
+
   if (!isVideo) {
     onProgress?.(25);
     const { dataUrl, mimeType } = await compressImageToDataUrl(file);
@@ -134,6 +145,7 @@ export async function uploadMediaToFirestore(
     const mediaRef = doc(db, 'support_media', mediaId);
     await setDoc(mediaRef, {
       mediaId,
+      uid: currentUid,
       mediaType: 'image',
       mimeType,
       fileName: cleanName,
@@ -168,6 +180,7 @@ export async function uploadMediaToFirestore(
   const mediaRef = doc(db, 'support_media', mediaId);
   await setDoc(mediaRef, {
     mediaId,
+    uid: currentUid,
     mediaType: 'video',
     mimeType: file.type || 'video/mp4',
     fileName: cleanName,
@@ -187,6 +200,7 @@ export async function uploadMediaToFirestore(
 
     const chunkRef = doc(db, 'support_media', mediaId, 'chunks', String(i));
     await setDoc(chunkRef, {
+      uid: currentUid,
       chunkIdx: i,
       chunkData: chunkBase64,
     });
