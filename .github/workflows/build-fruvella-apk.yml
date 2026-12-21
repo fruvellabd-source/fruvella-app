@@ -33,7 +33,7 @@ jobs:
     
 
       - name: Build APK
-        run: npx @bubblewrap/cli build
+        run: echo "n" | npx @bubblewrap/cli build
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
