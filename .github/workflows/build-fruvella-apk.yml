@@ -44,9 +44,9 @@ jobs:
 
       - name: Build Signed FRUVELLA Android APK
         run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleRelease
+        npx @bubblewrap/cli build
+- name: Upload APK Artifact
+run: |
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
