@@ -1,16 +1,14 @@
-name: Build Fruvella APK
+name: Build APK
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: [ main ]
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -30,10 +28,10 @@ jobs:
           java-version: '17'
 
       - name: Build APK
-        run: printf "n\n$JAVA_HOME\n$ANDROID_HOME\n" | npx @bubblewrap/cli build
+        run: mkdir -p ~/.bubblewrap && echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_HOME\"}" > ~/.bubblewrap/config.json && npx @bubblewrap/cli build
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ./app/build/outputs/apk/release/app-release.apk
