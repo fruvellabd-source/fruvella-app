@@ -1,4 +1,4 @@
-name: Build Signed FRUVELLA Android APK
+name: build-apk
 
 on:
   workflow_dispatch:
@@ -30,6 +30,17 @@ jobs:
 
       - name: Install Dependencies
         run: npm install
+
+      - name: Install Bubblewrap CLI
+        run: npm install -g @bubblewrap/cli
+
+      - name: Generate TWA manifest
+        run: npx bubblewrap init --manifest https://fruvellabd-source.github.io/fruvella-app/manifest.json || true
+
+      - name: Initialize TWA project
+        run: |
+          ls -la
+          cat twa-manifest.json || true
 
       - name: Build Signed FRUVELLA Android APK
         run: |
