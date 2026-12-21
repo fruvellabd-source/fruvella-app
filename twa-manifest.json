@@ -1,0 +1,18 @@
+{
+  "packageId": "xyz.fruvella.app",
+  "host": "fruvella.xyz",
+  "name": "Fruvella",
+  "launcherName": "Fruvella",
+  "display": "standalone",
+  "themeColor": "#ffffff",
+  "navigationColor": "#ffffff",
+  "backgroundColor": "#ffffff",
+  "enableNotifications": false,
+  "startUrl": "/",
+  "iconUrl": "https://fruvella.xyz/icon-512.png",
+  "maskableIconUrl": "https://fruvella.xyz/icon-512.png",
+  "manifestUrl": "https://fruvella.xyz/manifest.json",
+  "splashScreenFadeOutDuration": 300,
+  "shortcuts": [],
+  "generatorApp": "bubblewrap-cli"
+}
