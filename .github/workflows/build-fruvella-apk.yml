@@ -15,10 +15,10 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '20'
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Build web app
         run: npm run build
@@ -27,16 +27,13 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
-
-      
-    
+          java-version: '17'
 
       - name: Build APK
-      run: yes y | npx @bubblewrap/cli build
+        run: yes y | npx @bubblewrap/cli build
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
-          path: app/build/outputs/bundle/release/app-release.aab
+          path: app/build/outputs/apk/debug/*.apk
