@@ -2,125 +2,48 @@ name: Build Signed FRUVELLA Android APK
 
 on:
   workflow_dispatch:
-    inputs:
-      version_name:
-        description: 'APK Version Name (e.g. 1.0.0)'
-        required: false
-        default: '1.0.0'
-      version_code:
-        description: 'APK Version Code (integer, increment for updates)'
-        required: false
-        default: '1'
 
 jobs:
-  build-apk:
+  build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+
     steps:
-      - name: Checkout repository
+      - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Node.js 22
+      - name: Setup Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          ls $ANDROID_HOME/build-tools || true
+
+      - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '20'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Dependencies
+        run: npm install
 
-      - name: Install Bubblewrap CLI
-        run: npm install -g @bubblewrap/cli
-
-      - name: Generate TWA manifest & keystore (if secret not provided)
+      - name: Build Signed FRUVELLA Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
         env:
-          KEYSTORE_BASE64: ${{ secrets.FRUVELLA_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.FRUVELLA_KEYSTORE_PASS }}
-          KEY_ALIAS: ${{ secrets.FRUVELLA_KEY_ALIAS }}
-        run: |
-          mkdir -p android-build
-          cd android-build
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > fruvella.keystore
-            PASS="${KEYSTORE_PASS}"
-            ALIAS="${KEY_ALIAS:-fruvella}"
-          else
-            PASS="fruvella2026"
-            ALIAS="fruvella"
-            keytool -genkeypair -v \
-              -keystore fruvella.keystore \
-              -alias "$ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$PASS" \
-              -keypass "$PASS" \
-              -dname "CN=FRUVELLA, OU=Client, O=FRUVELLA, L=Dhaka, S=Dhaka, C=BD"
-          fi
-          cat > twa-manifest.json <<EOF
-          {
-            "packageId": "xyz.fruvella.client",
-            "host": "fruvella.xyz",
-            "name": "FRUVELLA",
-            "launcherName": "FRUVELLA",
-            "display": "standalone",
-            "themeColor": "#C8102E",
-            "navigationColor": "#C8102E",
-            "backgroundColor": "#FFFFFF",
-            "enableNotifications": true,
-            "startUrl": "/",
-            "iconUrl": "https://fruvella.xyz/pwa-512x512.png",
-            "maskableIconUrl": "https://fruvella.xyz/pwa-maskable-512x512.png",
-            "splashScreenFadeOutDuration": 300,
-            "signingKey": {
-              "path": "./fruvella.keystore",
-              "alias": "$ALIAS"
-            },
-            "appVersionName": "${{ github.event.inputs.version_name }}",
-            "appVersionCode": ${{ github.event.inputs.version_code }},
-            "shortcuts": [],
-            "generatorApp": "fruvella-builder",
-            "webManifestUrl": "https://fruvella.xyz/manifest.webmanifest",
-            "fallbackType": "customtabs",
-            "orientation": "portrait"
-          }
-          EOF
-          echo "BUBBLEWRAP_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
-          echo "BUBBLEWRAP_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
-      - name: Update & Build Signed APK
-        run: |
-          cd android-build
-          yes | bubblewrap update || true
-          yes | bubblewrap build --skipPwaValidation
-          mkdir -p ../apk-output
-          if [ ! -s app-release-signed.apk ]; then
-            echo "ERROR: app-release-signed.apk was not created or is empty!"
-            exit 1
-          fi
-          cp app-release-signed.apk ../apk-output/fruvella-client.apk
-          ls -lh ../apk-output/fruvella-client.apk
-          sha256sum ../apk-output/fruvella-client.apk
-
-      - name: Upload fruvella-client.apk Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: fruvella-client-apk
-          path: apk-output/fruvella-client.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish APK to GitHub Release (No R2 / No Card)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ github.event.inputs.version_name }}
-          name: FRUVELLA v${{ github.event.inputs.version_name }}
-          body: FRUVELLA Android APK v${{ github.event.inputs.version_name }} - Download from Releases.
-          files: apk-output/fruvella-client.apk
-          fail_on_unmatched_files: true
+          name: fruvella-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
