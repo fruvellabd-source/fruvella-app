@@ -629,9 +629,10 @@ service cloud.firestore {
     match /public_config/payment_channels {
       allow get: if true;
       allow list: if false;
-      allow create: if isValidPaymentChannelsConfig(incoming()) &&
-        incoming().updatedAt == request.time &&
-        (isAdmin() || !exists(/databases/$(database)/documents/public_config/payment_channels));
+      allow create: if isSignedIn() &&
+        isAdmin() &&
+        isValidPaymentChannelsConfig(incoming()) &&
+        incoming().updatedAt == request.time;
       allow update: if isSignedIn() &&
         isAdmin() &&
         isValidPaymentChannelsConfig(incoming()) &&
@@ -643,9 +644,10 @@ service cloud.firestore {
     match /public_config/maintenance {
       allow get: if true;
       allow list: if false;
-      allow create: if isValidMaintenanceConfig(incoming()) &&
-        incoming().updatedAt == request.time &&
-        (isAdmin() || !exists(/databases/$(database)/documents/public_config/maintenance));
+      allow create: if isSignedIn() &&
+        isAdmin() &&
+        isValidMaintenanceConfig(incoming()) &&
+        incoming().updatedAt == request.time;
       allow update: if isSignedIn() &&
         isAdmin() &&
         isValidMaintenanceConfig(incoming()) &&
@@ -657,9 +659,10 @@ service cloud.firestore {
     match /public_config/app_settings {
       allow get: if true;
       allow list: if false;
-      allow create: if isValidAppSettingsConfig(incoming()) &&
-        incoming().updatedAt == request.time &&
-        (isAdmin() || !exists(/databases/$(database)/documents/public_config/app_settings));
+      allow create: if isSignedIn() &&
+        isAdmin() &&
+        isValidAppSettingsConfig(incoming()) &&
+        incoming().updatedAt == request.time;
       allow update: if isSignedIn() &&
         isAdmin() &&
         isValidAppSettingsConfig(incoming()) &&
@@ -671,9 +674,10 @@ service cloud.firestore {
     match /products/{productSlug} {
       allow get, list: if true;
       allow create: if isValidId(productSlug) &&
+        isSignedIn() &&
+        isAdmin() &&
         isValidProductDoc(incoming(), productSlug) &&
-        incoming().updatedAt == request.time &&
-        (isAdmin() || !exists(/databases/$(database)/documents/products/$(productSlug)));
+        incoming().updatedAt == request.time;
       allow update: if isValidId(productSlug) &&
         isSignedIn() &&
         isAdmin() &&
@@ -723,17 +727,16 @@ service cloud.firestore {
     match /legacy_accounts/{phoneId} {
       allow get: if isValidPhone(phoneId);
       allow list: if isAdmin();
-      allow create: if isAdmin() || (
-        isValidPhone(phoneId) &&
-        incoming().phone == phoneId &&
-        !exists(/databases/$(database)/documents/legacy_accounts/$(phoneId))
-      );
+      allow create: if isValidPhone(phoneId) && isAdmin();
       allow update: if isValidPhone(phoneId) && (
         isAdmin() ||
         (
           isSignedIn() &&
+          (!('is_migrated' in existing()) || existing().is_migrated != true) &&
           incoming().migrated_uid == request.auth.uid &&
-          incoming().is_migrated == true
+          incoming().is_migrated == true &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['is_migrated', 'migrated_uid', 'updatedAt'])
         )
       );
       allow delete: if isAdmin();
@@ -811,6 +814,7 @@ service cloud.firestore {
           (
             isOwner(uid) &&
             (existing().status != 'suspended' || incoming().status == 'suspended') &&
+            incoming().topup_wallet_balance <= existing().topup_wallet_balance &&
             (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || incoming().referral_bonus_awarded == true) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name',
@@ -932,12 +936,14 @@ service cloud.firestore {
       );
       allow create: if isValidId(reqNum) &&
         isSignedIn() &&
+        !isUidDeleted(request.auth.uid) &&
         incoming().uid == request.auth.uid &&
+        incoming().request_number == reqNum &&
         incoming().status == 'pending' &&
-        incoming().amount is number && incoming().amount >= 200 &&
+        incoming().amount is number && incoming().amount >= 200 && incoming().amount <= 10000000 &&
         incoming().method in ['bkash', 'nagad'] &&
         isValidPhone(incoming().account_number) &&
-        incoming().createdAt is timestamp;
+        incoming().createdAt == request.time;
       // Double processing prevented: ONLY transitions from 'pending' to 'approved' or 'rejected'
       allow update: if isValidId(reqNum) &&
         isSignedIn() &&
@@ -962,6 +968,7 @@ service cloud.firestore {
       );
       allow create: if isValidId(reqNum) &&
         isSignedIn() &&
+        !isUidDeleted(request.auth.uid) &&
         !exists(/databases/$(database)/documents/topup_requests/$(reqNum)) &&
         incoming().uid == request.auth.uid &&
         incoming().request_number == reqNum &&
@@ -1013,6 +1020,9 @@ service cloud.firestore {
             incoming().uid == existing().uid &&
             incoming().amount == existing().amount &&
             incoming().request_number == existing().request_number &&
+            incoming().method == existing().method &&
+            incoming().trx_id == existing().trx_id &&
+            incoming().screenshot_url == existing().screenshot_url &&
             (!('verified_by' in incoming()) || incoming().verified_by == 'ADMIN')
           ) ||
           (
@@ -1022,6 +1032,9 @@ service cloud.firestore {
             incoming().uid == existing().uid &&
             incoming().amount == existing().amount &&
             incoming().request_number == existing().request_number &&
+            incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
+            (!('sender_number' in incoming()) || incoming().sender_number == null || (incoming().sender_number is string && incoming().sender_number.size() <= 24)) &&
+            incoming().updatedAt == request.time &&
             incoming().diff(existing()).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
           )
         );
@@ -1056,11 +1069,17 @@ service cloud.firestore {
         ))
       );
       allow list: if isAdmin();
-      allow create: if isValidId(otpId) && isSignedIn() && (
-        isAdmin() ||
-        ('uid' in incoming() && incoming().uid == request.auth.uid) ||
-        ('userId' in incoming() && incoming().userId == request.auth.uid)
-      );
+      allow create: if isValidId(otpId) && isSignedIn() &&
+        incoming().keys().hasOnly(['otpId', 'uid', 'userId', 'phone', 'purpose', 'code_hash', 'used_at', 'failed_attempts', 'revoked_at', 'expires_at', 'createdAt']) &&
+        (!('code_hash' in incoming()) || (incoming().code_hash is string && incoming().code_hash.size() <= 128)) &&
+        (!('purpose' in incoming()) || (incoming().purpose is string && incoming().purpose.size() <= 64)) &&
+        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 20)) &&
+        (!('used_at' in incoming()) || incoming().used_at == null) &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          ('uid' in incoming() && incoming().uid == request.auth.uid) ||
+          ('userId' in incoming() && incoming().userId == request.auth.uid)
+        );
       allow update: if isValidId(otpId) && isSignedIn() && (
         isAdmin() ||
         (
@@ -1068,6 +1087,7 @@ service cloud.firestore {
            ('userId' in existing() && existing().userId == request.auth.uid)) &&
           existing().used_at == null &&
           existing().revoked_at == null &&
+          (!('failed_attempts' in incoming()) || (incoming().failed_attempts is number && incoming().failed_attempts >= 0 && incoming().failed_attempts <= 20)) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
         )
       );
@@ -1084,11 +1104,15 @@ service cloud.firestore {
         ))
       );
       allow list: if isAdmin();
-      allow create: if isValidId(tokenId) && isSignedIn() && (
-        isAdmin() ||
-        ('uid' in incoming() && incoming().uid == request.auth.uid) ||
-        ('userId' in incoming() && incoming().userId == request.auth.uid)
-      );
+      allow create: if isValidId(tokenId) && isSignedIn() &&
+        incoming().keys().hasOnly(['tokenId', 'uid', 'userId', 'phone', 'used_at', 'createdAt']) &&
+        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 20)) &&
+        (!('used_at' in incoming()) || incoming().used_at == null) &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          ('uid' in incoming() && incoming().uid == request.auth.uid) ||
+          ('userId' in incoming() && incoming().userId == request.auth.uid)
+        );
       allow update: if isValidId(tokenId) && isSignedIn() && (
         isAdmin() ||
         (
@@ -1340,7 +1364,10 @@ service cloud.firestore {
 
     match /audit_logs/{logId} {
       allow get, list: if isAdmin();
-      allow create: if isSignedIn();
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        isAdmin() &&
+        incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
