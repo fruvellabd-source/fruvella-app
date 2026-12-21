@@ -70,10 +70,12 @@ import { auth } from '../firebase.ts';
 import { handleFirebaseApiRequest } from '../lib/firebaseBackend.ts';
 import {
   checkAdminLockInFirestore,
+  creditMemberInFirestoreByAdmin,
   deleteMemberFromFirestoreByAdmin,
   deleteProductFromFirestore,
   fetchAdminPrimaryFromFirestore,
   fetchAllMembersFromFirestoreByAdmin,
+  fetchAllTopupsFromFirestoreByAdmin,
   fetchPaymentChannelsFromFirestore,
   invalidateAdminMembersCache,
   isFirebaseAdminSessionEmail,
@@ -86,9 +88,13 @@ import {
   syncAllProductsToFirestore,
   syncAppSettingsToFirestore,
   syncFirebaseAdminPassword,
-  syncMemberToFirestoreByAdmin,
+  syncOrderMutationToFirestoreByAdmin,
   syncPaymentChannelsToFirestore,
   syncProductToFirestore,
+  syncTopupVerificationToFirestoreByAdmin,
+  syncWithdrawVerificationToFirestoreByAdmin,
+  updateMemberFieldsInFirestoreByAdmin,
+  updateMemberStatusInFirestoreByAdmin,
   type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
 import {
@@ -208,6 +214,7 @@ export function AdminPortal({
     requestNumber: string;
     memberName?: string;
     amount: number;
+    firestoreOnly?: boolean;
   } | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
   const [previewTopupModal, setPreviewTopupModal] = useState<TopupRequest | null>(null);
@@ -439,26 +446,93 @@ export function AdminPortal({
         apiFetch<{ tickets: SupportTicket[] }>('/api/support-desk/tickets', {}, token || undefined),
       ]);
 
-      // In Express mode, merge Firestore-only members once on initial load or explicit refresh (cached 60s)
+      // In Express mode, merge Firestore authoritative members & topups so nothing created/approved in Firestore disappears
       if (
         !isFirebaseDirectMode() &&
         auth.currentUser &&
         isFirebaseAdminSessionEmail(auth.currentUser.email) &&
-        (!initialFsMembersLoadedRef.current || forceRefresh)
+        (!initialFsMembersLoadedRef.current || forceRefresh || tabRef.current === 'payments_otp')
       ) {
         initialFsMembersLoadedRef.current = true;
-        const fsMembers = await fetchAllMembersFromFirestoreByAdmin(forceRefresh).catch(() => []);
+        const [fsMembers, fsTopups] = await Promise.all([
+          fetchAllMembersFromFirestoreByAdmin(forceRefresh).catch(() => []),
+          fetchAllTopupsFromFirestoreByAdmin().catch(() => []),
+        ]);
+
         if (fsMembers.length > 0) {
+          const fsByUid = new Map<string, UserProfile>();
+          const fsByPhone = new Map<string, UserProfile>();
+          for (const fm of fsMembers) {
+            if (fm.firebase_uid) fsByUid.set(fm.firebase_uid, fm);
+            if (fm.phone) fsByPhone.set(fm.phone, fm);
+          }
+
           const existingList: UserProfile[] = Array.isArray(ov.members) ? ov.members : [];
-          const seenUids = new Set(existingList.map((m) => String(m.firebase_uid || '')).filter(Boolean));
-          const seenPhones = new Set(existingList.map((m) => String(m.phone || '')).filter(Boolean));
+          const overlaid = existingList.map((m) => {
+            const match = (m.firebase_uid && fsByUid.get(m.firebase_uid)) || (m.phone && fsByPhone.get(m.phone));
+            if (!match) return m;
+            return {
+              ...m,
+              firebase_uid: m.firebase_uid || match.firebase_uid,
+              wallet_balance: Number(match.wallet_balance ?? m.wallet_balance),
+              topup_wallet_balance: Number(match.topup_wallet_balance ?? m.topup_wallet_balance),
+              pending_amount: Number(match.pending_amount ?? m.pending_amount),
+              received_amount: Number(match.received_amount ?? m.received_amount),
+              referral_bonus_total: Number(match.referral_bonus_total ?? m.referral_bonus_total),
+              product_bonus_total: Number(match.product_bonus_total ?? m.product_bonus_total),
+              status: match.status || m.status,
+              suspension_reason: match.suspension_reason ?? m.suspension_reason,
+            };
+          });
+
+          const seenUids = new Set(overlaid.map((m) => String(m.firebase_uid || '')).filter(Boolean));
+          const seenPhones = new Set(overlaid.map((m) => String(m.phone || '')).filter(Boolean));
           const extra = fsMembers.filter(
             (fm) =>
               (!fm.firebase_uid || !seenUids.has(fm.firebase_uid)) &&
               (!fm.phone || !seenPhones.has(fm.phone))
           );
-          if (extra.length > 0) {
-            ov.members = [...existingList, ...extra];
+          ov.members = [...overlaid, ...extra];
+        }
+
+        if (fsTopups.length > 0) {
+          const existingTopups: TopupRequest[] = Array.isArray(ov.topups) ? ov.topups : [];
+          const fsByReq = new Map<string, TopupRequest>();
+          for (const ft of fsTopups) {
+            if (ft.request_number) fsByReq.set(ft.request_number, ft);
+          }
+          const seenReqs = new Set<string>();
+          const mergedTopups: TopupRequest[] = existingTopups.map((t) => {
+            const reqNo = String(t.request_number || '');
+            seenReqs.add(reqNo);
+            const ft = fsByReq.get(reqNo);
+            if (!ft) return t;
+            const preferFs = ft.status !== 'pending' && t.status === 'pending';
+            return {
+              ...t,
+              firebase_uid: t.firebase_uid || ft.firebase_uid,
+              screenshot_url: t.screenshot_url || ft.screenshot_url || null,
+              trx_id: t.trx_id || ft.trx_id,
+              status: preferFs ? ft.status : t.status,
+              verified_by: preferFs ? ft.verified_by : t.verified_by,
+              verified_at: preferFs ? ft.verified_at : t.verified_at,
+              admin_note: preferFs ? ft.admin_note : t.admin_note,
+            };
+          });
+          for (const ft of fsTopups) {
+            if (ft.request_number && !seenReqs.has(ft.request_number)) {
+              mergedTopups.push(ft);
+            }
+          }
+          mergedTopups.sort((a, b) => getIsoTimeMs(b.created_at) - getIsoTimeMs(a.created_at));
+          ov.topups = mergedTopups;
+          if (ov.stats) {
+            ov.stats.totalPayments = mergedTopups.length;
+            ov.stats.pendingPayments = mergedTopups.filter((x) => x.status === 'pending').length;
+            ov.stats.verifiedPayments = mergedTopups.filter((x) => x.status === 'approved').length;
+            ov.stats.totalTopupApproved = mergedTopups
+              .filter((x) => x.status === 'approved')
+              .reduce((acc, x) => acc + Number(x.amount || 0), 0);
           }
         }
       }
@@ -902,33 +976,53 @@ export function AdminPortal({
     }
   }
 
-  async function adminAction(url: string, method = 'POST', body?: any, successMsg = 'সম্পন্ন হয়েছে।') {
+  async function adminAction(
+    url: string,
+    method = 'POST',
+    body?: any,
+    successMsg = 'সম্পন্ন হয়েছে।',
+    options?: { firestoreOnly?: boolean }
+  ) {
     if (adminActionLockRef.current) return null;
     adminActionLockRef.current = true;
     const token = getAdminToken();
     setBusy(true);
     try {
       let res: any;
-      try {
-        res = await apiFetch<any>(
-          url,
-          { method, body: body ? JSON.stringify(body) : undefined },
-          token || undefined
-        );
-      } catch (primaryErr: any) {
-        if (
-          !isFirebaseDirectMode() &&
-          primaryErr?.status === 404 &&
-          (url.startsWith('/api/admin/members/') || url.startsWith('/api/admin/deleted-members')) &&
-          auth.currentUser &&
-          isFirebaseAdminSessionEmail(auth.currentUser.email)
-        ) {
-          res = await handleFirebaseApiRequest(url, {
-            method,
-            body: body ? JSON.stringify(body) : undefined,
-          });
-        } else {
-          throw primaryErr;
+      let ranViaFirebaseFallback = false;
+      if (options?.firestoreOnly && auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+        res = await handleFirebaseApiRequest(url, {
+          method,
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        ranViaFirebaseFallback = true;
+      } else {
+        try {
+          res = await apiFetch<any>(
+            url,
+            { method, body: body ? JSON.stringify(body) : undefined },
+            token || undefined
+          );
+        } catch (primaryErr: any) {
+          if (
+            !isFirebaseDirectMode() &&
+            primaryErr?.status === 404 &&
+            (url.startsWith('/api/admin/members/') ||
+              url.startsWith('/api/admin/deleted-members') ||
+              url.startsWith('/api/admin/topups/') ||
+              url.startsWith('/api/admin/withdrawals/') ||
+              url.startsWith('/api/admin/orders/')) &&
+            auth.currentUser &&
+            isFirebaseAdminSessionEmail(auth.currentUser.email)
+          ) {
+            res = await handleFirebaseApiRequest(url, {
+              method,
+              body: body ? JSON.stringify(body) : undefined,
+            });
+            ranViaFirebaseFallback = true;
+          } else {
+            throw primaryErr;
+          }
         }
       }
 
@@ -979,6 +1073,71 @@ export function AdminPortal({
         }
       }
 
+      // Targeted, non-wiping Firestore syncs when Express processed a financial/member/order mutation
+      if (!isFirebaseDirectMode() && !ranViaFirebaseFallback) {
+        if (url.startsWith('/api/admin/topups/') && url.endsWith('/verify') && res?.topup && res?.member) {
+          const topupSync = await syncTopupVerificationToFirestoreByAdmin({
+            member: res.member,
+            topup: res.topup,
+            transaction: res.transaction,
+            notification: res.notification,
+          });
+          if (!topupSync.ok && topupSync.error) syncErrors.push(topupSync.error);
+        } else if (url.startsWith('/api/admin/withdrawals/') && url.endsWith('/verify') && res?.withdrawal && res?.member) {
+          const wdSync = await syncWithdrawVerificationToFirestoreByAdmin({
+            firebaseUid: res.member.firebase_uid,
+            withdrawal: res.withdrawal,
+            notification: res.notification,
+          });
+          if (!wdSync.ok && wdSync.error) syncErrors.push(wdSync.error);
+        } else if (url.startsWith('/api/admin/members/') && url.endsWith('/credit') && res?.member) {
+          const crSync = await creditMemberInFirestoreByAdmin({
+            firebaseUid: res.member.firebase_uid,
+            walletType: body?.walletType === 'topup_wallet_balance' ? 'topup_wallet_balance' : 'wallet_balance',
+            amount: Number(body?.amount || 0),
+            transaction: res.transaction,
+            notification: res.notification,
+          });
+          if (!crSync.ok && crSync.error) syncErrors.push(crSync.error);
+        } else if (
+          url.startsWith('/api/admin/members/') &&
+          (url.endsWith('/status') || url.endsWith('/unlock-login')) &&
+          res?.member
+        ) {
+          const stSync = await updateMemberStatusInFirestoreByAdmin({
+            firebaseUid: res.member.firebase_uid,
+            status: res.member.status === 'suspended' ? 'suspended' : 'active',
+            reason: res.member.suspension_reason,
+          });
+          if (!stSync.ok && stSync.error) syncErrors.push(stSync.error);
+        } else if (url.startsWith('/api/admin/members/') && method === 'PATCH' && res?.member) {
+          const pfSync = await updateMemberFieldsInFirestoreByAdmin({
+            firebaseUid: res.member.firebase_uid,
+            name: body?.name,
+            phone: body?.phone,
+            wallet_balance: body?.wallet_balance !== undefined ? Number(body.wallet_balance) : undefined,
+            topup_wallet_balance:
+              body?.topup_wallet_balance !== undefined ? Number(body.topup_wallet_balance) : undefined,
+          });
+          if (!pfSync.ok && pfSync.error) syncErrors.push(pfSync.error);
+        } else if (url.startsWith('/api/admin/orders/') && res?.order) {
+          const ordSync = await syncOrderMutationToFirestoreByAdmin({
+            firebaseUid: res.member?.firebase_uid,
+            orderNumber: res.order.order_number,
+            orderFields: res.order,
+            memberBalances:
+              url.includes('/cancel-refund') && res.member
+                ? {
+                    wallet_balance: res.member.wallet_balance,
+                    pending_amount: res.member.pending_amount,
+                    product_bonus_total: res.member.product_bonus_total,
+                  }
+                : null,
+          });
+          if (!ordSync.ok && ordSync.error) syncErrors.push(ordSync.error);
+        }
+      }
+
       if (syncErrors.length > 0) {
         const msg = syncErrors[0];
         setFirestoreSyncError(msg);
@@ -988,38 +1147,7 @@ export function AdminPortal({
         notify(successMsg);
       }
 
-      const freshOv = await loadData();
-      if (
-        freshOv?.members &&
-        !url.endsWith('/delete') &&
-        (url.startsWith('/api/admin/members/') ||
-          url.startsWith('/api/admin/topups/') ||
-          url.startsWith('/api/admin/withdrawals/'))
-      ) {
-        const memMatch = url.match(/\/api\/admin\/members\/([^/]+)/);
-        const topupMatch = url.match(/\/api\/admin\/topups\/(\d+)/);
-        const withdrawMatch = url.match(/\/api\/admin\/withdrawals\/(\d+)/);
-        let targetMemberKey = memMatch ? decodeURIComponent(memMatch[1]) : '';
-        if (!targetMemberKey && topupMatch) {
-          const tRow = (freshOv.topups || []).find((x: any) => Number(x.id) === Number(topupMatch[1]));
-          if (tRow) targetMemberKey = String(tRow.user_id);
-        }
-        if (!targetMemberKey && withdrawMatch) {
-          const wRow = (freshOv.withdrawals || []).find((x: any) => Number(x.id) === Number(withdrawMatch[1]));
-          if (wRow) targetMemberKey = String(wRow.user_id);
-        }
-        if (targetMemberKey) {
-          const targetMember = (freshOv.members || []).find(
-            (m: any) =>
-              String(m.id) === targetMemberKey ||
-              String(m.firebase_uid || '') === targetMemberKey ||
-              String(m.phone || '') === targetMemberKey
-          );
-          if (targetMember?.firebase_uid) {
-            syncMemberToFirestoreByAdmin(targetMember).catch(() => {});
-          }
-        }
-      }
+      await loadData(true);
       return res;
     } catch (err: any) {
       notify(err.message);
@@ -3818,7 +3946,8 @@ export function AdminPortal({
                 ) : (
                   <div className="divide-y divide-slate-100 text-sm">
                     {topups.map((t) => {
-                      const verifyTargetId = isFirebaseDirectMode() ? t.request_number || t.id : t.id;
+                      const useFirestoreTopup = isFirebaseDirectMode() || Boolean(t._firestoreOnly);
+                      const verifyTargetId = useFirestoreTopup ? t.request_number || t.id : t.id;
                       return (
                         <div
                           key={t.request_number || t.id}
@@ -3876,7 +4005,9 @@ export function AdminPortal({
                                     'POST',
                                     {
                                       decision: 'approved',
-                                    }
+                                    },
+                                    'টপ-আপ অনুমোদন ও ব্যালেন্স যোগ সম্পন্ন হয়েছে।',
+                                    { firestoreOnly: useFirestoreTopup }
                                   )
                                 }
                                 className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
@@ -3893,6 +4024,7 @@ export function AdminPortal({
                                     requestNumber: t.request_number,
                                     memberName: t.member_name,
                                     amount: t.amount,
+                                    firestoreOnly: useFirestoreTopup,
                                   });
                                   setRejectionReason('');
                                 }}
@@ -4050,7 +4182,8 @@ export function AdminPortal({
                             disabled={busy}
                             onClick={() => {
                               const target = previewTopupModal;
-                              const verifyTargetId = isFirebaseDirectMode()
+                              const useFirestoreTopup = isFirebaseDirectMode() || Boolean(target._firestoreOnly);
+                              const verifyTargetId = useFirestoreTopup
                                 ? target.request_number || target.id
                                 : target.id;
                               setPreviewTopupModal(null);
@@ -4060,6 +4193,7 @@ export function AdminPortal({
                                 requestNumber: target.request_number,
                                 memberName: target.member_name,
                                 amount: target.amount,
+                                firestoreOnly: useFirestoreTopup,
                               });
                               setRejectionReason('');
                             }}
@@ -4072,14 +4206,17 @@ export function AdminPortal({
                             disabled={busy}
                             onClick={() => {
                               const target = previewTopupModal;
-                              const verifyTargetId = isFirebaseDirectMode()
+                              const useFirestoreTopup = isFirebaseDirectMode() || Boolean(target._firestoreOnly);
+                              const verifyTargetId = useFirestoreTopup
                                 ? target.request_number || target.id
                                 : target.id;
                               setPreviewTopupModal(null);
                               adminAction(
                                 `/api/admin/topups/${encodeURIComponent(String(verifyTargetId))}/verify`,
                                 'POST',
-                                { decision: 'approved' }
+                                { decision: 'approved' },
+                                'টপ-আপ অনুমোদন ও ব্যালেন্স যোগ সম্পন্ন হয়েছে।',
+                                { firestoreOnly: useFirestoreTopup }
                               );
                             }}
                             className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1"
@@ -4141,7 +4278,8 @@ export function AdminPortal({
                             },
                             rejectionModal.type === 'topup'
                               ? 'রিচার্জ অনুরোধ বাতিল করা হয়েছে।'
-                              : 'উইথড্র বাতিল করে অর্থ ওয়ালেটে ফেরত দেওয়া হয়েছে।'
+                              : 'উইথড্র বাতিল করে অর্থ ওয়ালেটে ফেরত দেওয়া হয়েছে।',
+                            { firestoreOnly: Boolean(rejectionModal.firestoreOnly) }
                           );
                           setRejectionModal(null);
                         }}

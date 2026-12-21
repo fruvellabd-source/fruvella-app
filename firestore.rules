@@ -398,6 +398,9 @@ service cloud.firestore {
           'tier_b_bonus',
           'tier_c_bonus',
           'tier_d_bonus',
+          'b_bonus',
+          'c_bonus',
+          'd_bonus',
           'logo_badge',
           'stock_qty',
           'availability_status',
@@ -427,6 +430,9 @@ service cloud.firestore {
         (!('tier_b_bonus' in data) || data.tier_b_bonus == null || (data.tier_b_bonus is number && data.tier_b_bonus >= 0 && data.tier_b_bonus <= 1000000)) &&
         (!('tier_c_bonus' in data) || data.tier_c_bonus == null || (data.tier_c_bonus is number && data.tier_c_bonus >= 0 && data.tier_c_bonus <= 1000000)) &&
         (!('tier_d_bonus' in data) || data.tier_d_bonus == null || (data.tier_d_bonus is number && data.tier_d_bonus >= 0 && data.tier_d_bonus <= 1000000)) &&
+        (!('b_bonus' in data) || data.b_bonus == null || (data.b_bonus is number && data.b_bonus >= 0 && data.b_bonus <= 1000000)) &&
+        (!('c_bonus' in data) || data.c_bonus == null || (data.c_bonus is number && data.c_bonus >= 0 && data.c_bonus <= 1000000)) &&
+        (!('d_bonus' in data) || data.d_bonus == null || (data.d_bonus is number && data.d_bonus >= 0 && data.d_bonus <= 1000000)) &&
         (!('logo_badge' in data) || (data.logo_badge is string && data.logo_badge.size() <= 80)) &&
         data.stock_qty is number && data.stock_qty >= 0 && data.stock_qty <= 1000000 &&
         data.availability_status in ['available', 'limited', 'out_of_stock'] &&
@@ -1000,10 +1006,22 @@ service cloud.firestore {
         ]);
       allow update: if isValidId(reqNum) &&
         isSignedIn() && (
-          (isAdmin() && incoming().status in ['approved', 'rejected']) ||
+          (
+            isAdmin() &&
+            existing().status == 'pending' &&
+            incoming().status in ['approved', 'rejected'] &&
+            incoming().uid == existing().uid &&
+            incoming().amount == existing().amount &&
+            incoming().request_number == existing().request_number &&
+            (!('verified_by' in incoming()) || incoming().verified_by == 'ADMIN')
+          ) ||
           (
             existing().uid == request.auth.uid &&
             existing().status == 'pending' &&
+            incoming().status == 'pending' &&
+            incoming().uid == existing().uid &&
+            incoming().amount == existing().amount &&
+            incoming().request_number == existing().request_number &&
             incoming().diff(existing()).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
           )
         );
@@ -1030,22 +1048,24 @@ service cloud.firestore {
 
     // --- Collection: /otps/{otpId} ---
     match /otps/{otpId} {
-      allow get: if isValidId(otpId) && (
+      allow get: if isValidId(otpId) && isSignedIn() && (
         isAdmin() ||
-        (isSignedIn() && resource != null && (
+        (resource != null && (
           ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
           ('userId' in resource.data && resource.data.userId == request.auth.uid)
         ))
       );
       allow list: if isAdmin();
-      allow create: if isValidId(otpId) && (
+      allow create: if isValidId(otpId) && isSignedIn() && (
         isAdmin() ||
-        isSignedIn() ||
-        incoming().purpose == 'admin_password_reset'
+        ('uid' in incoming() && incoming().uid == request.auth.uid) ||
+        ('userId' in incoming() && incoming().userId == request.auth.uid)
       );
-      allow update: if isValidId(otpId) && (
+      allow update: if isValidId(otpId) && isSignedIn() && (
         isAdmin() ||
         (
+          (('uid' in existing() && existing().uid == request.auth.uid) ||
+           ('userId' in existing() && existing().userId == request.auth.uid)) &&
           existing().used_at == null &&
           existing().revoked_at == null &&
           incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
@@ -1056,18 +1076,27 @@ service cloud.firestore {
 
     // --- Collection: /password_reset_tokens/{tokenId} ---
     match /password_reset_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && (
+      allow get: if isValidId(tokenId) && isSignedIn() && (
         isAdmin() ||
-        (isSignedIn() && resource != null && (
+        (resource != null && (
           ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
           ('userId' in resource.data && resource.data.userId == request.auth.uid)
         ))
       );
       allow list: if isAdmin();
-      allow create: if isValidId(tokenId);
-      allow update: if isValidId(tokenId) && (
+      allow create: if isValidId(tokenId) && isSignedIn() && (
         isAdmin() ||
-        (existing().used_at == null && incoming().diff(existing()).affectedKeys().hasOnly(['used_at']))
+        ('uid' in incoming() && incoming().uid == request.auth.uid) ||
+        ('userId' in incoming() && incoming().userId == request.auth.uid)
+      );
+      allow update: if isValidId(tokenId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          (('uid' in existing() && existing().uid == request.auth.uid) ||
+           ('userId' in existing() && existing().userId == request.auth.uid)) &&
+          existing().used_at == null &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['used_at'])
+        )
       );
       allow delete: if isAdmin();
     }
@@ -1368,9 +1397,9 @@ service cloud.firestore {
     }
 
     match /counters/{counterId} {
-      allow get: if true;
-      allow list: if isSignedIn();
-      allow write: if isAdmin();
+      allow get: if isValidId(counterId) && isAdmin();
+      allow list: if isAdmin();
+      allow write: if isValidId(counterId) && isAdmin();
     }
 
     // --- Collection: /test/connection (Startup connectivity probe) ---

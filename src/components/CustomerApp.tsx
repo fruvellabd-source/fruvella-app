@@ -33,11 +33,22 @@ import { apiFetch, formatBdt, isFirebaseDirectMode, setCustomerToken } from '../
 import { auth } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
+  fetchMemberPaymentAccountsFromFirestore,
+  fetchMemberTopupsFromFirestore,
+  fetchMemberTransactionsFromFirestore,
+  fetchMemberWithdrawalsFromFirestore,
+  fetchOrdersFromFirestore,
   isDeletedMemberInFirestore,
   subscribeMemberFromFirestore,
+  syncCustomerBonusCreditToFirestore,
+  syncCustomerOrderClaimToFirestore,
+  syncCustomerOrderToFirestore,
+  syncCustomerWithdrawToFirestore,
   syncFirebasePassword,
+  syncMemberPaymentAccountToFirestore,
   syncMemberSnapshotToFirestore,
   syncMemberTopupToFirestore,
+  updateMemberPendingTopupTrxInFirestore,
 } from '../lib/firebaseMemberSync.ts';
 import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
 import {
@@ -225,6 +236,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const lastConfigVersionRef = useRef<string>('');
   const firestoreProductsMapRef = useRef<Record<string, Product>>({});
   const firestoreHasSettingsRef = useRef(false);
+  const lastReconcileAtRef = useRef<number>(0);
 
   const loadActiveTopupNumbers = useCallback(async (rotate = false) => {
     try {
@@ -334,14 +346,182 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const loadMe = useCallback(async () => {
     try {
       const data = await apiFetch<any>('/api/me');
-      setUser(data.user);
-      setPaymentAccounts(data.paymentAccounts || []);
+      let effectiveUser: UserProfile = data.user;
+      let effectiveOrders: OrderRecord[] = data.orders || [];
+      let effectiveTopups: TopupRequest[] = data.topups || [];
+      let effectiveWithdrawals: WithdrawRequest[] = data.withdrawals || [];
+      let effectiveTransactions: TransactionRecord[] = data.transactions || [];
+      let effectivePayAccounts: PaymentAccount[] = data.paymentAccounts || [];
+
+      if (data.user && data.user.role === 'member' && auth.currentUser) {
+        const fbUser = auth.currentUser;
+        const fbUid = fbUser.uid;
+        const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone).catch(() => false);
+        if (isDel) {
+          onLogoutRef.current();
+          return;
+        }
+
+        if (!isFirebaseDirectMode()) {
+          const [fsProfile, fsTopups, fsOrders, fsTransactions, fsWithdrawals, fsPayAccounts] =
+            await Promise.all([
+              fetchMemberFromFirestore(fbUid).catch(() => null),
+              fetchMemberTopupsFromFirestore(fbUid).catch(() => []),
+              fetchOrdersFromFirestore(fbUid).catch(() => []),
+              fetchMemberTransactionsFromFirestore(fbUid).catch(() => []),
+              fetchMemberWithdrawalsFromFirestore(fbUid).catch(() => []),
+              fetchMemberPaymentAccountsFromFirestore(fbUid).catch(() => []),
+            ]);
+
+          if (!fsProfile) {
+            // Initialize missing Firestore doc once without pushing stale SQLite orders
+            syncMemberSnapshotToFirestore(fbUid, data.user).catch(() => {});
+          } else {
+            effectiveUser = {
+              ...data.user,
+              name: fsProfile.name || data.user.name,
+              status: fsProfile.status,
+              suspension_reason: fsProfile.suspension_reason ?? data.user.suspension_reason,
+              wallet_balance: fsProfile.wallet_balance,
+              topup_wallet_balance: fsProfile.topup_wallet_balance,
+              pending_amount: fsProfile.pending_amount,
+              received_amount: fsProfile.received_amount,
+              referral_bonus_total: fsProfile.referral_bonus_total,
+              product_bonus_total: fsProfile.product_bonus_total,
+              login_bonus_awarded: fsProfile.login_bonus_awarded ? 1 : 0,
+            };
+
+            if (fsTopups.length > 0) {
+              const fsTopMap = new Map(fsTopups.map((t) => [t.request_number, t]));
+              const seenTop = new Set<string>();
+              const mergedTopups: TopupRequest[] = effectiveTopups.map((st) => {
+                seenTop.add(st.request_number);
+                const ft = fsTopMap.get(st.request_number);
+                if (!ft) return st;
+                const preferFsStatus = st.status === 'pending' && ft.status !== 'pending';
+                return {
+                  ...st,
+                  status: preferFsStatus ? ft.status : st.status,
+                  verified_by: preferFsStatus ? ft.verified_by ?? st.verified_by : st.verified_by,
+                  admin_note: preferFsStatus ? ft.admin_note ?? st.admin_note : st.admin_note,
+                  verified_at: preferFsStatus ? ft.verified_at ?? st.verified_at : st.verified_at,
+                  screenshot_url: st.screenshot_url || ft.screenshot_url || null,
+                };
+              });
+              for (const ft of fsTopups) {
+                if (!seenTop.has(ft.request_number)) {
+                  mergedTopups.push(ft);
+                }
+              }
+              mergedTopups.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+              effectiveTopups = mergedTopups;
+            }
+
+            if (fsOrders.length > 0) {
+              const fsOrdMap = new Map(fsOrders.map((o) => [o.order_number, o]));
+              const seenOrd = new Set<string>();
+              const mergedOrders: OrderRecord[] = effectiveOrders.map((so) => {
+                seenOrd.add(so.order_number);
+                const fo = fsOrdMap.get(so.order_number);
+                if (!fo) return so;
+                const useFsTerminal = ['completed', 'cancelled', 'refunded'].includes(String(fo.status)) && fo.status !== so.status;
+                const maxDays = Math.max(Number(so.days_claimed || 0), Number(fo.days_claimed || 0));
+                return {
+                  ...so,
+                  days_claimed: maxDays,
+                  status: useFsTerminal ? fo.status : so.status,
+                };
+              });
+              for (const fo of fsOrders) {
+                if (!seenOrd.has(fo.order_number)) {
+                  mergedOrders.push(fo);
+                }
+              }
+              mergedOrders.sort((a, b) => (a.ordered_at < b.ordered_at ? 1 : -1));
+              effectiveOrders = mergedOrders;
+            }
+
+            if (fsWithdrawals.length > 0) {
+              const fsWdMap = new Map(fsWithdrawals.map((w) => [w.request_number, w]));
+              const seenWd = new Set<string>();
+              const mergedWd: WithdrawRequest[] = effectiveWithdrawals.map((sw) => {
+                seenWd.add(sw.request_number);
+                const fw = fsWdMap.get(sw.request_number);
+                if (!fw) return sw;
+                const preferFsStatus = sw.status === 'pending' && fw.status !== 'pending';
+                return {
+                  ...sw,
+                  status: preferFsStatus ? fw.status : sw.status,
+                  admin_note: preferFsStatus ? fw.admin_note ?? sw.admin_note : sw.admin_note,
+                  processed_at: preferFsStatus ? fw.processed_at ?? sw.processed_at : sw.processed_at,
+                };
+              });
+              for (const fw of fsWithdrawals) {
+                if (!seenWd.has(fw.request_number)) {
+                  mergedWd.push(fw);
+                }
+              }
+              mergedWd.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+              effectiveWithdrawals = mergedWd;
+            }
+
+            if (fsTransactions.length > 0) {
+              const seenTx = new Set(effectiveTransactions.map((tx) => tx.tx_number));
+              const extraTx = fsTransactions.filter((tx) => !seenTx.has(tx.tx_number));
+              if (extraTx.length > 0) {
+                effectiveTransactions = [...effectiveTransactions, ...extraTx].sort((a, b) =>
+                  a.created_at < b.created_at ? 1 : -1
+                );
+              }
+            }
+
+            if (effectivePayAccounts.length === 0 && fsPayAccounts.length > 0) {
+              effectivePayAccounts = fsPayAccounts;
+            }
+
+            // Reconcile local SQLite cache FROM authoritative Firestore when SQLite is behind
+            const sqliteBehind =
+              Math.abs(Number(data.user.topup_wallet_balance || 0) - Number(fsProfile.topup_wallet_balance || 0)) > 0.01 ||
+              Math.abs(Number(data.user.wallet_balance || 0) - Number(fsProfile.wallet_balance || 0)) > 0.01 ||
+              fsTopups.some((ft) => {
+                const st = (data.topups || []).find((x: TopupRequest) => x.request_number === ft.request_number);
+                return !st || (st.status === 'pending' && ft.status !== 'pending');
+              });
+
+            if (sqliteBehind && Date.now() - lastReconcileAtRef.current > 15000) {
+              lastReconcileAtRef.current = Date.now();
+              fbUser
+                .getIdToken()
+                .then((firebaseIdToken) =>
+                  apiFetch(
+                    '/api/auth/firebase-session',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        firebaseIdToken,
+                        firestoreProfile: fsProfile,
+                        firestoreOrders: fsOrders,
+                        firestoreTopups: fsTopups,
+                        firestorePaymentAccounts: fsPayAccounts,
+                      }),
+                    },
+                    null
+                  )
+                )
+                .catch(() => {});
+            }
+          }
+        }
+      }
+
+      setUser(effectiveUser);
+      setPaymentAccounts(effectivePayAccounts);
       setPaymentChangeRequests(data.paymentChangeRequests || []);
-      setOrders(data.orders || []);
+      setOrders(effectiveOrders);
       setDailyLedgers(data.dailyLedgers || []);
-      setTransactions(data.transactions || []);
-      setTopups(data.topups || []);
-      setWithdrawals(data.withdrawals || []);
+      setTransactions(effectiveTransactions);
+      setTopups(effectiveTopups);
+      setWithdrawals(effectiveWithdrawals);
       setReferrals(data.referrals || []);
       if (data.teamTiers) {
         setTeamTiers(data.teamTiers);
@@ -354,25 +534,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
       setProductPurchaseCounts(data.productPurchaseCounts || {});
       setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
-
-      if (data.user && data.user.role === 'member' && auth.currentUser) {
-        const fbUid = auth.currentUser.uid;
-        const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone).catch(() => false);
-        if (isDel) {
-          onLogoutRef.current();
-          return;
-        }
-        if (!isFirebaseDirectMode()) {
-          syncMemberSnapshotToFirestore(fbUid, data.user, data.orders || []).catch(() => {});
-        }
-        fetchMemberFromFirestore(fbUid)
-          .then((fbDoc) => {
-            if (fbDoc && fbDoc.status === 'suspended' && data.user.status !== 'suspended') {
-              setUser((prev) => ({ ...prev, status: 'suspended' }));
-            }
-          })
-          .catch(() => {});
-      }
     } catch (err: any) {
       if (err && err.status === 401) {
         onLogoutRef.current();
@@ -574,10 +735,30 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const res = await apiFetch<{ message: string }>('/api/orders', {
+      const res = await apiFetch<{
+        message: string;
+        order?: OrderRecord;
+        productSlug?: string;
+        totalCost?: number;
+        totalPendingForOrder?: number;
+        productBonusAmount?: number;
+        isFirstProductOrder?: boolean;
+        inviteBonusAmount?: number;
+      }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify({ productId: orderModalProduct.id, quantity: orderQty, clientRequestId }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.order) {
+        await syncCustomerOrderToFirestore(auth.currentUser.uid, {
+          order: res.order,
+          productSlug: res.productSlug || orderModalProduct.slug,
+          totalCost: Number(res.totalCost ?? res.order.total_amount ?? 0),
+          totalPendingForOrder: Number(res.totalPendingForOrder ?? res.order.daily_payout_amount * res.order.total_days),
+          productBonusAmount: Number(res.productBonusAmount ?? res.order.product_bonus_amount ?? 0),
+          isFirstProductOrder: res.isFirstProductOrder,
+          inviteBonusAmount: res.inviteBonusAmount,
+        });
+      }
       showToast('ok', res.message);
       setOrderModalProduct(null);
       setOrderQty(1);
@@ -598,10 +779,22 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `clm_${orderId}_${new Date().toISOString().slice(0, 10)}`;
-      const res = await apiFetch<{ message: string }>(`/api/orders/${orderId}/claim`, {
+      const res = await apiFetch<{
+        message: string;
+        order?: OrderRecord;
+        payoutAmt?: number;
+        claimedDay?: number;
+      }>(`/api/orders/${orderId}/claim`, {
         method: 'POST',
         body: JSON.stringify({ clientRequestId }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.order) {
+        await syncCustomerOrderClaimToFirestore(auth.currentUser.uid, {
+          order: res.order,
+          payoutAmt: Number(res.payoutAmt ?? res.order.daily_payout_amount ?? 0),
+          claimedDay: Number(res.claimedDay ?? res.order.days_claimed ?? 1),
+        });
+      }
       showToast('ok', res.message);
       await loadMe();
     } catch (err: any) {
@@ -618,10 +811,26 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `wsl_${tierCount}_${Date.now()}`;
-      const res = await apiFetch<{ message: string }>('/api/weekly-salary/claim', {
+      const res = await apiFetch<{
+        message: string;
+        rewardAmount?: number;
+        weekKey?: string;
+        tierCount?: number;
+      }>('/api/weekly-salary/claim', {
         method: 'POST',
         body: JSON.stringify({ tierCount, clientRequestId }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.rewardAmount && res.weekKey) {
+        const tCount = Number(res.tierCount || tierCount);
+        await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
+          lockTxId: `WSL_${auth.currentUser.uid}_${res.weekKey}_T${tCount}`,
+          type: 'referral_bonus',
+          amount: Number(res.rewardAmount),
+          referenceId: `${res.weekKey}-T${tCount}`,
+          descriptionBn: `সাপ্তাহিক বেতন বোনাস (${tCount} জন আমন্ত্রণ পূর্ণ)`,
+          weeklyClaim: { weekKey: res.weekKey, tierCount: tCount },
+        });
+      }
       showToast('ok', res.message);
       await loadMe();
     } catch (err: any) {
@@ -637,10 +846,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     inFlightActionRef.current = true;
     setBusy(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/target/claim', {
+      const res = await apiFetch<{
+        message: string;
+        rewardAmount?: number;
+        cycleIndex?: number;
+      }>('/api/target/claim', {
         method: 'POST',
         body: JSON.stringify({ cycleIndex }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.rewardAmount && res.cycleIndex) {
+        const cIdx = Math.max(1, Number(res.cycleIndex));
+        await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
+          lockTxId: `TRG_${auth.currentUser.uid}_C${cIdx}`,
+          type: 'target_bonus',
+          amount: Number(res.rewardAmount),
+          referenceId: `target_cycle_${cIdx - 1}`,
+          descriptionBn: `টার্গেট বোনাস (${cIdx}ম সাইকেল)`,
+          targetClaimCycle: cIdx,
+        });
+      }
       showToast('ok', res.message);
       await loadTargetStatus();
       await loadMe();
@@ -660,10 +884,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `tbc_${code}_${Date.now()}`;
-      const res = await apiFetch<{ message: string }>('/api/bonus-codes/claim', {
+      const res = await apiFetch<{ message: string; amount?: number; code?: string }>('/api/bonus-codes/claim', {
         method: 'POST',
         body: JSON.stringify({ code, clientRequestId }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.amount) {
+        const usedCode = String(res.code || code);
+        await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
+          lockTxId: `BNC_${usedCode}_${auth.currentUser.uid}`,
+          type: 'product_bonus',
+          amount: Number(res.amount),
+          referenceId: usedCode,
+          descriptionBn: `দৈনিক বোনাস কোড (${usedCode})`,
+        });
+      }
       showToast('ok', res.message);
       setTimedBonusCodeInput('');
       await Promise.all([loadMe(), loadTimedBonusStatus()]);
@@ -703,7 +937,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         screenshot_url: res.topup?.screenshot_url || screenshotDataUrl,
       };
       if (!isFirebaseDirectMode() && auth.currentUser) {
-        void syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup);
+        await syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup);
       }
       setActivePendingTopup(savedTopup);
       setEditTrxInput(savedTopup.trx_id);
@@ -731,6 +965,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           body: JSON.stringify({ trxId: editTrxInput.trim() }),
         }
       );
+      if (!isFirebaseDirectMode() && auth.currentUser && activePendingTopup.request_number) {
+        await updateMemberPendingTopupTrxInFirestore(
+          auth.currentUser.uid,
+          activePendingTopup.request_number,
+          editTrxInput.trim()
+        );
+      }
       setActivePendingTopup(res.topup);
       showToast('ok', 'ট্রানজ্যাকশন আইডি সংশোধন করা হয়েছে।');
       await loadMe();
@@ -756,7 +997,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `wdr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const res = await apiFetch<{ message: string }>('/api/withdrawals', {
+      const res = await apiFetch<{ message: string; withdrawal?: WithdrawRequest }>('/api/withdrawals', {
         method: 'POST',
         body: JSON.stringify({
           amount: Number(withdrawAmount),
@@ -764,6 +1005,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           clientRequestId,
         }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.withdrawal) {
+        await syncCustomerWithdrawToFirestore(auth.currentUser.uid, res.withdrawal);
+      }
       showToast('ok', res.message);
       setWithdrawAmount('');
       setSubPage('withdraw_history');
@@ -780,7 +1024,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     e.preventDefault();
     setBusy(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/payment-accounts', {
+      const res = await apiFetch<{
+        message: string;
+        paymentAccount?: {
+          method: string;
+          account_holder: string;
+          account_number: string;
+          is_primary?: number | boolean;
+          updated_at?: string;
+        };
+      }>('/api/payment-accounts', {
         method: 'POST',
         body: JSON.stringify({
           method: payMethod,
@@ -789,6 +1042,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           otpCode: payOtpCode.trim(),
         }),
       });
+      if (!isFirebaseDirectMode() && auth.currentUser && res.paymentAccount) {
+        await syncMemberPaymentAccountToFirestore(auth.currentUser.uid, res.paymentAccount);
+      }
       showToast('ok', res.message);
       setPayOtpCode('');
       setSubPage(null);

@@ -13,6 +13,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -26,6 +27,7 @@ import type {
   TopupRequest,
   TransactionRecord,
   UserProfile,
+  WithdrawRequest,
 } from '../types.ts';
 
 export function normalizeBdPhoneClient(raw: string): string | null {
@@ -49,7 +51,8 @@ export function toFreshMemberAuthEmail(phone: string): string {
 
 export async function isDeletedMemberInFirestore(
   uid?: string | null,
-  phone?: string | null
+  phone?: string | null,
+  createdAtIso?: string | null
 ): Promise<boolean> {
   try {
     const cleanUid = typeof uid === 'string' ? uid.trim() : '';
@@ -63,12 +66,30 @@ export async function isDeletedMemberInFirestore(
       const phoneDelSnap = await getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null);
       if (phoneDelSnap?.exists()) {
         if (!cleanUid) return true;
-        const delUid = String(phoneDelSnap.data()?.uid || '').trim();
+        const delData = phoneDelSnap.data() || {};
+        const delUid = String(delData.uid || '').trim();
         if (delUid && delUid === cleanUid) return true;
-        const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
-        if (!pIdxSnap?.exists() || String(pIdxSnap.data()?.uid || '') !== cleanUid) {
+
+        // Block any pre-deletion snapshot timestamp even if uid wasn't previously recorded
+        const delMs = delData.deleted_at ? Date.parse(String(delData.deleted_at)) : NaN;
+        const createdMs = createdAtIso ? Date.parse(String(createdAtIso)) : NaN;
+        if (Number.isFinite(delMs) && Number.isFinite(createdMs) && createdMs < delMs) {
           return true;
         }
+
+        // If a brand-new UID re-registered this phone AFTER deletion (delUid !== cleanUid), allow it cleanly!
+        if (delUid && delUid !== cleanUid) {
+          return false;
+        }
+        // Fallback when legacy tombstone had no uid: allow if createdAtIso is strictly after deletion or phone_index matches cleanUid
+        if (!delUid && Number.isFinite(delMs) && Number.isFinite(createdMs) && createdMs >= delMs) {
+          return false;
+        }
+        const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+        if (pIdxSnap?.exists() && String(pIdxSnap.data()?.uid || '') === cleanUid) {
+          return false;
+        }
+        return !createdAtIso;
       }
     }
   } catch {
@@ -417,7 +438,7 @@ export async function syncMemberSnapshotToFirestore(
   if (!payload) return;
 
   // CRITICAL: Never restore or sync a deleted account (uid or deleted phone tombstone) back to Firestore!
-  const deletedInList = await isDeletedMemberInFirestore(uid, payload.phone);
+  const deletedInList = await isDeletedMemberInFirestore(uid, payload.phone, user.created_at);
   if (deletedInList) {
     lastMemberFingerprintMap.delete(uid);
     for (const k of Array.from(lastOrderFingerprintMap.keys())) {
@@ -516,77 +537,9 @@ export async function syncMemberSnapshotToFirestore(
     console.warn(`Firestore referral index mirror skipped (${payload.referral_code}):`, err?.message || err);
   }
 
-  if (Array.isArray(orders) && orders.length > 0) {
-    for (const ord of orders.slice(0, 20)) {
-      const orderNum = String(ord.order_number || '')
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9_\-]/g, '')
-        .slice(0, 48);
-      if (!orderNum || !VALID_CODE_RE.test(orderNum) || orderNum.length < 3) continue;
-
-      const ordFp = `${ord.days_claimed}|${ord.status}`;
-      const cacheKey = `${uid}:${orderNum}`;
-      if (lastOrderFingerprintMap.get(cacheKey) === ordFp) continue;
-
-      const ordRef = doc(db, 'members', uid, 'orders', orderNum);
-      try {
-        const ordSnap = await getDoc(ordRef);
-        const rawIncomingStatus = String(ord.status || 'waiting_24h');
-        const safeCreateStatus = ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(rawIncomingStatus)
-          ? rawIncomingStatus
-          : 'pending';
-        if (!ordSnap.exists()) {
-          if (['cancelled', 'refunded', 'missed_window'].includes(rawIncomingStatus)) {
-            continue;
-          }
-          await setDoc(ordRef, {
-            uid,
-            order_number: orderNum,
-            product_id: Number(ord.product_id || 0),
-            product_name_bn: String(ord.product_name_bn || 'FRUVELLA Product').slice(0, 160),
-            product_price: Math.max(0, Number(ord.product_price || 0)),
-            quantity: Math.max(1, Number(ord.quantity || 1)),
-            total_amount: Math.max(0, Number(ord.total_amount || 0)),
-            daily_payout_amount: Math.max(0, Number(ord.daily_payout_amount || 0)),
-            total_days: Math.max(1, Number(ord.total_days || 1)),
-            days_claimed: Math.max(0, Number(ord.days_claimed || 0)),
-            status: safeCreateStatus,
-            ordered_at: String(ord.ordered_at || new Date().toISOString()).slice(0, 64),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          const prevData = ordSnap.data() || {};
-          const prevStatus = String(prevData.status || 'waiting_24h');
-          const prevDays = Math.max(0, Number(prevData.days_claimed || 0));
-          const nextDays = Math.max(prevDays, Math.max(0, Number(ord.days_claimed || 0)));
-          const statusRank: Record<string, number> = {
-            pending: 1,
-            waiting_24h: 2,
-            claim_window_open: 3,
-            claim_pending_payout: 4,
-            completed: 5,
-          };
-          const canAdvanceStatus =
-            !['completed', 'cancelled', 'refunded', 'paused', 'missed_window'].includes(prevStatus) &&
-            !['cancelled', 'refunded', 'paused', 'missed_window'].includes(rawIncomingStatus) &&
-            (statusRank[rawIncomingStatus] || 0) >= (statusRank[prevStatus] || 0);
-
-          if (canAdvanceStatus && (rawIncomingStatus !== prevStatus || nextDays > prevDays)) {
-            await updateDoc(ordRef, {
-              days_claimed: nextDays,
-              status: rawIncomingStatus,
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-        lastOrderFingerprintMap.set(cacheKey, ordFp);
-      } catch (err: any) {
-        console.warn(`Firestore order mirror skipped (members/${uid}/orders/${orderNum}):`, err?.message || err);
-      }
-    }
-  }
+  // Orders are synchronized strictly atomically via syncCustomerOrderToFirestore / syncCustomerOrderClaimToFirestore.
+  // Never push stale local order arrays inside syncMemberSnapshotToFirestore.
+  void orders;
 }
 
 export async function syncMemberPaymentAccountToFirestore(
@@ -805,3 +758,499 @@ export async function fetchMemberTransactionsFromFirestore(uid: string): Promise
     return [];
   }
 }
+
+export async function fetchMemberWithdrawalsFromFirestore(uid: string): Promise<WithdrawRequest[]> {
+  if (!uid || !auth.currentUser) return [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'withdraw_requests'), where('uid', '==', uid), limit(150))
+    );
+    return snap.docs
+      .map((d, i) => {
+        const wd = d.data() as Record<string, any>;
+        const createdIso =
+          typeof wd.createdAt?.toDate === 'function'
+            ? wd.createdAt.toDate().toISOString()
+            : String(wd.created_at || new Date().toISOString());
+        return {
+          id: i + 1,
+          request_number: String(wd.request_number || d.id),
+          user_id: 1,
+          amount: Number(wd.amount || 0),
+          fee_amount: Number(wd.fee_amount || 0),
+          net_amount: Number(wd.net_amount || 0),
+          method: String(wd.method || 'bkash'),
+          account_number: String(wd.account_number || ''),
+          account_holder: String(wd.account_holder || ''),
+          status: (wd.status as WithdrawRequest['status']) || 'pending',
+          admin_note: wd.admin_note ? String(wd.admin_note) : null,
+          processed_at: wd.processed_at ? String(wd.processed_at) : (wd.verified_at ? String(wd.verified_at) : null),
+          created_at: createdIso,
+        } as WithdrawRequest;
+      })
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  } catch {
+    return [];
+  }
+}
+
+export async function updateMemberPendingTopupTrxInFirestore(
+  uid: string,
+  requestNumber: string,
+  trxId: string
+): Promise<void> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const reqNum = String(requestNumber || '').trim();
+  const cleanTrx = String(trxId || '').trim().slice(0, 80);
+  if (!reqNum || !VALID_ID_RE.test(reqNum) || cleanTrx.length < 4) return;
+  try {
+    const ref = doc(db, 'topup_requests', reqNum);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data() as Record<string, any>;
+    if (String(data.uid || '') !== uid || data.status !== 'pending') return;
+    await updateDoc(ref, {
+      trx_id: cleanTrx,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err: any) {
+    console.warn(`Firestore pending topup TrxID update skipped (${reqNum}):`, err?.message || err);
+  }
+}
+
+export async function syncCustomerOrderToFirestore(
+  uid: string,
+  opts: {
+    order: OrderRecord;
+    productSlug?: string;
+    totalCost: number;
+    totalPendingForOrder: number;
+    productBonusAmount: number;
+    isFirstProductOrder?: boolean;
+    inviteBonusAmount?: number;
+  }
+): Promise<void> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const ord = opts.order;
+  const orderNum = String(ord?.order_number || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_\-]/g, '')
+    .slice(0, 48);
+  if (!orderNum || !VALID_CODE_RE.test(orderNum) || orderNum.length < 3) return;
+  if (await isDeletedMemberInFirestore(uid, null).catch(() => false)) return;
+
+  const totalCost = Math.max(0, Number(opts.totalCost || ord.total_amount || 0));
+  const totalPendingForOrder = Math.max(0, Number(opts.totalPendingForOrder || 0));
+  const uploadBonusAmt = Math.max(0, Number(opts.productBonusAmount || ord.product_bonus_amount || 0));
+  const orderedAtIso = String(ord.ordered_at || new Date().toISOString()).slice(0, 64);
+
+  let buyerNameForRef = 'সদস্য';
+  let buyerRefCode = '';
+  let buyerAlreadyAwardedRef = false;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const ordRef = doc(db, 'members', uid, 'orders', orderNum);
+      const globalOrdRef = doc(db, 'orders', orderNum);
+      const memRef = doc(db, 'members', uid);
+      const [existingOrd, mSnap] = await Promise.all([tx.get(ordRef), tx.get(memRef)]);
+      if (existingOrd.exists() || !mSnap.exists()) return;
+
+      const mData = mSnap.data() as Record<string, any>;
+      buyerNameForRef = String(mData.name || 'সদস্য').trim();
+      buyerRefCode = String(mData.referred_by_code || '').trim().toUpperCase();
+      buyerAlreadyAwardedRef = Boolean(mData.referral_bonus_awarded);
+
+      let curTopup = Math.max(0, Number(mData.topup_wallet_balance || 0));
+      let curWallet = Math.max(0, Number(mData.wallet_balance || 0));
+      let remaining = totalCost;
+
+      if (curTopup >= remaining) {
+        curTopup = Math.round((curTopup - remaining) * 100) / 100;
+        remaining = 0;
+      } else {
+        remaining = Math.round((remaining - curTopup) * 100) / 100;
+        curTopup = 0;
+        curWallet = Math.max(0, Math.round((curWallet - remaining) * 100) / 100);
+      }
+
+      const finalWallet = Math.round((curWallet + uploadBonusAmt) * 100) / 100;
+      const nextProdBonusTotal = Math.round((Number(mData.product_bonus_total || 0) + uploadBonusAmt) * 100) / 100;
+      const nextPending = Math.round((Number(mData.pending_amount || 0) + totalPendingForOrder) * 100) / 100;
+
+      tx.update(memRef, {
+        topup_wallet_balance: curTopup,
+        wallet_balance: finalWallet,
+        product_bonus_total: nextProdBonusTotal,
+        pending_amount: nextPending,
+        updatedAt: serverTimestamp(),
+      });
+
+      const orderPayload: Record<string, any> = {
+        uid,
+        order_number: orderNum,
+        product_id: Number(ord.product_id || 1),
+        product_name_bn: String(ord.product_name_bn || 'FRUVELLA Product').slice(0, 160),
+        product_name_en: String(ord.product_name_en || ord.product_name_bn || 'Product').slice(0, 160),
+        product_price: Math.max(0, Number(ord.product_price || 0)),
+        quantity: Math.max(1, Number(ord.quantity || 1)),
+        total_amount: Math.max(0, Number(ord.total_amount || totalCost)),
+        daily_payout_amount: Math.max(0, Number(ord.daily_payout_amount || 0)),
+        total_days: Math.max(1, Number(ord.total_days || 1)),
+        days_claimed: Math.max(0, Number(ord.days_claimed || 0)),
+        product_bonus_amount: uploadBonusAmt,
+        bonus_eligible: uploadBonusAmt > 0 ? 1 : 0,
+        status: ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(String(ord.status))
+          ? String(ord.status)
+          : 'waiting_24h',
+        ordered_at: orderedAtIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (opts.productSlug) {
+        orderPayload.product_slug = String(opts.productSlug).slice(0, 128);
+      }
+      if (ord.first_24h_ends_at) {
+        orderPayload.first_24h_ends_at = String(ord.first_24h_ends_at).slice(0, 64);
+      }
+      if (ord.second_24h_ends_at) {
+        orderPayload.second_24h_ends_at = String(ord.second_24h_ends_at).slice(0, 64);
+      }
+
+      tx.set(ordRef, orderPayload);
+      tx.set(globalOrdRef, orderPayload);
+
+      const txPurchaseNum = `TXP_${orderNum}`;
+      tx.set(doc(db, 'transactions', txPurchaseNum), {
+        tx_number: txPurchaseNum,
+        uid,
+        type: 'order_purchase',
+        amount: -totalCost,
+        balance_after: curWallet,
+        status: 'completed',
+        reference_id: orderNum,
+        description_bn: `${orderPayload.product_name_bn} (${orderPayload.quantity}টি) পণ্য সংগ্রহ`,
+        created_at: orderedAtIso,
+        createdAt: serverTimestamp(),
+      });
+
+      if (uploadBonusAmt > 0) {
+        const txBonusNum = `PBN_${orderNum}`;
+        tx.set(doc(db, 'transactions', txBonusNum), {
+          tx_number: txBonusNum,
+          uid,
+          type: 'product_bonus',
+          amount: uploadBonusAmt,
+          balance_after: finalWallet,
+          status: 'completed',
+          reference_id: orderNum,
+          description_bn: `${orderPayload.product_name_bn} আপগ্রেড/আপলোড বোনাস যুক্ত (#${orderNum})`,
+          created_at: orderedAtIso,
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+
+    const oneTimeInviteAmt = Math.max(0, Number(opts.inviteBonusAmount || 0));
+    if (
+      opts.isFirstProductOrder &&
+      !buyerAlreadyAwardedRef &&
+      buyerRefCode &&
+      oneTimeInviteAmt > 0 &&
+      oneTimeInviteAmt <= 100000
+    ) {
+      const claimRef = doc(db, 'invite_bonus_claims', uid);
+      const [claimSnap, refIdxSnap] = await Promise.all([
+        getDoc(claimRef).catch(() => null),
+        getDoc(doc(db, 'member_referral_index', buyerRefCode)).catch(() => null),
+      ]);
+      if (claimSnap && !claimSnap.exists() && refIdxSnap?.exists()) {
+        const refUid = String(refIdxSnap.data()?.uid || '').trim();
+        if (refUid && refUid !== uid) {
+          const refSnap = await getDoc(doc(db, 'members', refUid)).catch(() => null);
+          if (refSnap?.exists()) {
+            const refBal = Number(refSnap.data()?.wallet_balance || 0);
+            const refTotal = Number(refSnap.data()?.referral_bonus_total || 0);
+            const refBatch = writeBatch(db);
+            refBatch.set(claimRef, {
+              buyer_uid: uid,
+              referrer_uid: refUid,
+              order_number: orderNum,
+              product_id: Number(ord.product_id || 1),
+              amount: oneTimeInviteAmt,
+              createdAt: serverTimestamp(),
+            });
+            refBatch.update(doc(db, 'members', uid), {
+              referral_bonus_awarded: true,
+              updatedAt: serverTimestamp(),
+            });
+            refBatch.update(doc(db, 'members', refUid), {
+              wallet_balance: Math.round((refBal + oneTimeInviteAmt) * 100) / 100,
+              referral_bonus_total: Math.round((refTotal + oneTimeInviteAmt) * 100) / 100,
+              updatedAt: serverTimestamp(),
+            });
+            const txRefNum = `RFB_FIRST_${uid}`;
+            refBatch.set(doc(db, 'transactions', txRefNum), {
+              tx_number: txRefNum,
+              uid: refUid,
+              type: 'referral_bonus',
+              amount: oneTimeInviteAmt,
+              balance_after: Math.round((refBal + oneTimeInviteAmt) * 100) / 100,
+              status: 'completed',
+              reference_id: orderNum,
+              description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
+              created_at: orderedAtIso,
+              createdAt: serverTimestamp(),
+            });
+            const notifRefId = `notif_rfb_first_${uid}`;
+            refBatch.set(doc(db, 'notifications', notifRefId), {
+              uid: refUid,
+              title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+              body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য সংগ্রহ করায় এককালীন ৳${oneTimeInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
+              category: 'notice',
+              created_at: orderedAtIso,
+              createdAt: serverTimestamp(),
+            });
+            await refBatch.commit().catch(() => {});
+          }
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn(`Firestore customer order mirror skipped (${orderNum}):`, err?.message || err);
+  }
+}
+
+export async function syncCustomerOrderClaimToFirestore(
+  uid: string,
+  opts: {
+    order: OrderRecord;
+    payoutAmt: number;
+    claimedDay: number;
+  }
+): Promise<void> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const ord = opts.order;
+  const orderNum = String(ord?.order_number || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_\-]/g, '')
+    .slice(0, 48);
+  if (!orderNum || !VALID_CODE_RE.test(orderNum)) return;
+
+  const payoutAmt = Math.max(0, Number(opts.payoutAmt || ord.daily_payout_amount || 0));
+  const claimedDay = Math.max(1, Number(opts.claimedDay || ord.days_claimed || 1));
+  const payoutTxId = `PAY_${orderNum}_D${claimedDay}`;
+  const nowIso = new Date().toISOString();
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const memRef = doc(db, 'members', uid);
+      const ordRef = doc(db, 'members', uid, 'orders', orderNum);
+      const globalOrdRef = doc(db, 'orders', orderNum);
+      const txLockRef = doc(db, 'transactions', payoutTxId);
+
+      const [mSnap, oSnap, gSnap, txLockSnap] = await Promise.all([
+        tx.get(memRef),
+        tx.get(ordRef),
+        tx.get(globalOrdRef),
+        tx.get(txLockRef),
+      ]);
+      if (txLockSnap.exists() || !mSnap.exists()) return;
+      if (oSnap.exists() && Number(oSnap.data()?.days_claimed || 0) >= claimedDay) return;
+
+      const mData = mSnap.data() as Record<string, any>;
+      const newWallet = Math.round((Number(mData.wallet_balance || 0) + payoutAmt) * 100) / 100;
+      const newPending = Math.max(0, Math.round((Number(mData.pending_amount || 0) - payoutAmt) * 100) / 100);
+      const newReceived = Math.round((Number(mData.received_amount || 0) + payoutAmt) * 100) / 100;
+
+      tx.update(memRef, {
+        wallet_balance: newWallet,
+        pending_amount: newPending,
+        received_amount: newReceived,
+        updatedAt: serverTimestamp(),
+      });
+
+      const isFinalDay = String(ord.status) === 'completed' || claimedDay >= Number(ord.total_days || 1);
+      const orderPatch: Record<string, any> = isFinalDay
+        ? {
+            days_claimed: claimedDay,
+            status: 'completed',
+            claimed_at: String(ord.claimed_at || nowIso).slice(0, 64),
+            payout_verified_at: String(ord.payout_verified_at || nowIso).slice(0, 64),
+            updatedAt: serverTimestamp(),
+          }
+        : {
+            days_claimed: claimedDay,
+            status: 'waiting_24h',
+            claimed_at: String(ord.claimed_at || nowIso).slice(0, 64),
+            ...(ord.first_24h_ends_at ? { first_24h_ends_at: String(ord.first_24h_ends_at).slice(0, 64) } : {}),
+            ...(ord.second_24h_ends_at ? { second_24h_ends_at: String(ord.second_24h_ends_at).slice(0, 64) } : {}),
+            updatedAt: serverTimestamp(),
+          };
+
+      if (oSnap.exists() && !['completed', 'cancelled', 'refunded'].includes(String(oSnap.data()?.status || ''))) {
+        tx.update(ordRef, orderPatch);
+      }
+      if (gSnap.exists() && !['completed', 'cancelled', 'refunded'].includes(String(gSnap.data()?.status || ''))) {
+        tx.update(globalOrdRef, orderPatch);
+      }
+
+      tx.set(txLockRef, {
+        tx_number: payoutTxId,
+        uid,
+        type: 'daily_payout',
+        amount: payoutAmt,
+        balance_after: newWallet,
+        status: 'completed',
+        reference_id: orderNum,
+        description_bn: `পণ্য সংগ্রহ #${orderNum} — দিন ${claimedDay}/${Number(ord.total_days || 1)} অর্থ গ্রহণ`,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+    });
+  } catch (err: any) {
+    console.warn(`Firestore customer order claim mirror skipped (${orderNum}):`, err?.message || err);
+  }
+}
+
+export async function syncCustomerWithdrawToFirestore(
+  uid: string,
+  withdrawal: WithdrawRequest
+): Promise<void> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const reqNum = String(withdrawal?.request_number || '').trim();
+  const cleanPhone = normalizeBdPhoneClient(withdrawal?.account_number || '');
+  const numAmt = Number(withdrawal?.amount || 0);
+  if (!reqNum || !VALID_ID_RE.test(reqNum) || !cleanPhone || numAmt < 200) return;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const wRef = doc(db, 'withdraw_requests', reqNum);
+      const memRef = doc(db, 'members', uid);
+      const txRef = doc(db, 'transactions', `TXW_${reqNum}`);
+      const [wSnap, mSnap] = await Promise.all([tx.get(wRef), tx.get(memRef)]);
+      if (wSnap.exists() || !mSnap.exists()) return;
+
+      const curBal = Math.max(0, Number(mSnap.data()?.wallet_balance || 0));
+      const nextBal = Math.max(0, Math.round((curBal - numAmt) * 100) / 100);
+      const method = withdrawal.method === 'nagad' ? 'nagad' : 'bkash';
+      const nowIso = String(withdrawal.created_at || new Date().toISOString()).slice(0, 64);
+
+      tx.update(memRef, {
+        wallet_balance: nextBal,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(wRef, {
+        request_number: reqNum,
+        uid,
+        amount: numAmt,
+        fee_amount: Number(withdrawal.fee_amount || 0),
+        net_amount: Number(withdrawal.net_amount || numAmt),
+        method,
+        account_number: cleanPhone,
+        account_holder: String(withdrawal.account_holder || 'সদস্য').slice(0, 120),
+        status: 'pending',
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(txRef, {
+        tx_number: `TXW_${reqNum}`,
+        uid,
+        type: 'withdraw',
+        amount: -numAmt,
+        balance_after: nextBal,
+        status: 'pending',
+        reference_id: reqNum,
+        description_bn: `প্রত্যাহার অনুরোধ (${method.toUpperCase()} - ${cleanPhone})`,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+    });
+  } catch (err: any) {
+    console.warn(`Firestore customer withdraw mirror skipped (${reqNum}):`, err?.message || err);
+  }
+}
+
+export async function syncCustomerBonusCreditToFirestore(
+  uid: string,
+  opts: {
+    lockTxId: string;
+    type: 'referral_bonus' | 'target_bonus' | 'product_bonus';
+    amount: number;
+    referenceId: string;
+    descriptionBn: string;
+    weeklyClaim?: { weekKey: string; tierCount: number };
+    targetClaimCycle?: number;
+  }
+): Promise<void> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const lockId = String(opts.lockTxId || '').replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 80);
+  const amount = Math.max(0, Number(opts.amount || 0));
+  if (!lockId || amount <= 0) return;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const txRef = doc(db, 'transactions', lockId);
+      const memRef = doc(db, 'members', uid);
+      const wscRef = opts.weeklyClaim
+        ? doc(db, 'weekly_salary_claims', `wsc_${uid}_${opts.weeklyClaim.weekKey}_${opts.weeklyClaim.tierCount}`)
+        : null;
+      const trgRef =
+        opts.targetClaimCycle && opts.targetClaimCycle >= 1
+          ? doc(db, 'members', uid, 'target_claims', `cycle_${opts.targetClaimCycle}`)
+          : null;
+
+      const [txSnap, mSnap, wscSnap, trgSnap] = await Promise.all([
+        tx.get(txRef),
+        tx.get(memRef),
+        wscRef ? tx.get(wscRef) : Promise.resolve(null),
+        trgRef ? tx.get(trgRef) : Promise.resolve(null),
+      ]);
+      if (txSnap.exists() || !mSnap.exists()) return;
+      if (wscSnap?.exists() || trgSnap?.exists()) return;
+
+      const curBal = Math.max(0, Number(mSnap.data()?.wallet_balance || 0));
+      const nextBal = Math.round((curBal + amount) * 100) / 100;
+      const nowIso = new Date().toISOString();
+
+      tx.update(memRef, {
+        wallet_balance: nextBal,
+        updatedAt: serverTimestamp(),
+      });
+      if (wscRef && opts.weeklyClaim) {
+        tx.set(wscRef, {
+          uid,
+          tierCount: Number(opts.weeklyClaim.tierCount),
+          reward: amount,
+          weekKey: String(opts.weeklyClaim.weekKey),
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (trgRef && opts.targetClaimCycle && opts.targetClaimCycle >= 1) {
+        tx.set(trgRef, {
+          cycleIndex: Number(opts.targetClaimCycle),
+          reward: amount,
+          createdAt: serverTimestamp(),
+        });
+      }
+      tx.set(txRef, {
+        tx_number: lockId,
+        uid,
+        type: opts.type,
+        amount,
+        balance_after: nextBal,
+        status: 'completed',
+        reference_id: String(opts.referenceId || lockId).slice(0, 64),
+        description_bn: String(opts.descriptionBn || 'বোনাস যুক্ত হয়েছে').slice(0, 200),
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+    });
+  } catch (err: any) {
+    console.warn(`Firestore bonus credit mirror skipped (${lockId}):`, err?.message || err);
+  }
+}
+

@@ -1094,6 +1094,7 @@ export async function handleFirebaseApiRequest(
     const resetToken = `rst_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     await setDoc(doc(db, 'password_reset_tokens', resetToken), {
       tokenId: resetToken,
+      uid: auth.currentUser?.uid || null,
       phone: cleanPhone,
       used_at: null,
       createdAt: serverTimestamp(),
@@ -2513,153 +2514,39 @@ export async function handleFirebaseApiRequest(
         const nextState = rechargeFlowOut.nextState;
         const senderNum = nextState.sender_number || '';
         const trxId = nextState.trx_id || '';
-        const txHash = nextState.tx_screenshot_hash || '';
-        const homeHash = nextState.home_screenshot_hash || '';
-        const recHash = nextState.record_screenshot_hash || '';
-        const safeTrx = trxId.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-
-        let autoCreditSuccess = false;
-        let creditedAmount = 0;
+        let queuedForAdmin = false;
+        let requestedAmount = 0;
         let failureReason = '';
 
         if (!cur) {
           failureReason = 'লগইন সেশন পাওয়া যায়নি। অনুগ্রহ করে লগইন করুন।';
         } else {
           try {
-            await runTransaction(db, async (tx) => {
-              const trxProofRef = doc(db, 'used_recharge_proofs', `trx_${safeTrx}`);
-              const trxProofSnap = await tx.get(trxProofRef);
-              if (trxProofSnap.exists()) {
-                throw new Error('TRX_ALREADY_USED');
-              }
-
-              const txProofRef = doc(db, 'used_recharge_proofs', `img_${txHash}`);
-              const homeProofRef = doc(db, 'used_recharge_proofs', `img_${homeHash}`);
-              const recProofRef = doc(db, 'used_recharge_proofs', `img_${recHash}`);
-
-              const [txSnap, homeSnap, recSnap] = await Promise.all([
-                tx.get(txProofRef),
-                tx.get(homeProofRef),
-                tx.get(recProofRef),
-              ]);
-
-              if (txSnap.exists() || homeSnap.exists() || recSnap.exists()) {
-                throw new Error('HASH_REUSED');
-              }
-
-              const topSnap = await getDocs(
-                query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(50))
-              );
-              const matchingTopupDoc = topSnap.docs.find(
-                (d) =>
-                  String(d.data().trx_id || '').trim().toLowerCase() === trxId.toLowerCase() &&
-                  d.data().status === 'pending'
-              );
-
-              if (!matchingTopupDoc) {
-                throw new Error('TOPUP_NOT_FOUND');
-              }
-
-              const topupData = matchingTopupDoc.data();
-              creditedAmount = Number(topupData.amount || 0);
-
-              tx.set(trxProofRef, {
-                proofType: 'trx',
-                trx_id: trxId,
-                uid: cur.uid,
-                topup_request_number: matchingTopupDoc.id,
-                createdAt: serverTimestamp(),
-              });
-              tx.set(txProofRef, {
-                proofType: 'screenshot',
-                image_hash: txHash,
-                uid: cur.uid,
-                topup_request_number: matchingTopupDoc.id,
-                createdAt: serverTimestamp(),
-              });
-              tx.set(homeProofRef, {
-                proofType: 'screenshot',
-                image_hash: homeHash,
-                uid: cur.uid,
-                topup_request_number: matchingTopupDoc.id,
-                createdAt: serverTimestamp(),
-              });
-              tx.set(recProofRef, {
-                proofType: 'screenshot',
-                image_hash: recHash,
-                uid: cur.uid,
-                topup_request_number: matchingTopupDoc.id,
-                createdAt: serverTimestamp(),
-              });
-
-              const verifyIso = new Date().toISOString();
-              tx.update(matchingTopupDoc.ref, {
-                status: 'approved',
-                sender_number: senderNum,
-                trx_id: trxId,
-                verified_by: 'AI',
-                admin_note: 'Success',
-                verified_at: verifyIso,
-                processed_at: verifyIso,
-                tx_screenshot_hash: txHash,
-                home_screenshot_hash: homeHash,
-                record_screenshot_hash: recHash,
-                trx_proof_id: `trx_${safeTrx}`,
-                tx_proof_id: `img_${txHash}`,
-                home_proof_id: `img_${homeHash}`,
-                record_proof_id: `img_${recHash}`,
-                updatedAt: serverTimestamp(),
-              });
-
-              const memRef = doc(db, 'members', cur.uid);
-              const curMemSnap = await tx.get(memRef);
-              if (curMemSnap.exists()) {
-                const curTopBal = Number(curMemSnap.data().topup_wallet_balance || 0);
-                const nextTopBal = Math.round((curTopBal + creditedAmount) * 100) / 100;
-                tx.update(memRef, {
-                  topup_wallet_balance: nextTopBal,
-                  updatedAt: serverTimestamp(),
-                });
-              }
-
-              const txNum = `TX-${Date.now()}`;
-              tx.set(doc(db, 'transactions', txNum), {
-                tx_number: txNum,
-                uid: cur.uid,
-                type: 'topup',
-                amount: creditedAmount,
-                status: 'approved',
-                reference_id: matchingTopupDoc.id,
-                description_bn: `AI যাচাইকৃত টপ-আপ (TrxID: ${trxId})`,
-                createdAt: serverTimestamp(),
-              });
-
-              const notifId = `notif_${Date.now()}`;
-              tx.set(doc(db, 'notifications', notifId), {
-                notif_id: notifId,
-                uid: cur.uid,
-                title_bn: 'রিচার্জ টাকা যোগ হয়েছে',
-                body_bn: `AI প্রমাণ যাচাই সম্পন্ন হওয়ায় আপনার ৳${creditedAmount} (TrxID: ${trxId}) সরাসরি ব্যালেন্সে যোগ করা হয়েছে।`,
-                category: 'payment',
-                createdAt: serverTimestamp(),
-              });
-            });
-
-            autoCreditSuccess = true;
-          } catch (err: any) {
-            const errStr = String(err?.message || '');
-            if (errStr.includes('TRX_ALREADY_USED')) {
+            const topSnap = await getDocs(
+              query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(50))
+            );
+            const matchingTopupDoc = topSnap.docs.find(
+              (d) => String(d.data().trx_id || '').trim().toLowerCase() === trxId.toLowerCase()
+            );
+            if (!matchingTopupDoc) {
               failureReason =
-                'এই ট্রানজ্যাকশন আইডি (TrxID) দিয়ে আগেই টাকা যোগ করা হয়েছে। একই TrxID দিয়ে দ্বিতীয়বার টাকা যোগ করা যাবে না।';
-            } else if (errStr.includes('HASH_REUSED')) {
-              failureReason =
-                'জমা দেওয়া স্ক্রিনশটগুলোর মধ্যে অন্তত একটি আগেও ব্যবহৃত হয়েছে। পুরোনো বা একই স্ক্রিনশট দিয়ে পুনরায় টাকা যোগ করা যাবে না।';
-            } else if (errStr.includes('TOPUP_NOT_FOUND')) {
-              failureReason =
-                'আপনার অ্যাকাউন্টে এই ট্রানজ্যাকশন আইডি (TrxID)-এর কোনো অমীমাংসিত (Pending) রিচার্জ অনুরোধ পাওয়া যায়নি। রিচার্জ পেজে সঠিক TrxID জমা দিয়ে তারপর যাচাই করুন।';
+                'আপনার অ্যাকাউন্টে এই ট্রানজ্যাকশন আইডি (TrxID)-এর কোনো রিচার্জ অনুরোধ পাওয়া যায়নি। রিচার্জ পেজে সঠিক TrxID ও স্ক্রিনশট জমা দিয়ে তারপর যাচাই করুন।';
+            } else if (matchingTopupDoc.data().status === 'approved') {
+              failureReason = 'এই রিচার্জ অনুরোধটি ইতিমধ্যে অনুমোদিত হয়েছে এবং ব্যালেন্সে টাকা যোগ করা হয়েছে।';
+            } else if (matchingTopupDoc.data().status === 'rejected') {
+              failureReason = 'এই রিচার্জ অনুরোধটি অ্যাডমিন কর্তৃক বাতিল করা হয়েছে।';
             } else {
-              failureReason = 'যাচাই প্রক্রিয়া সম্পন্ন করা যায়নি। অনুগ্রহ করে কিছুক্ষণ পর চেষ্টা করুন।';
+              requestedAmount = Number(matchingTopupDoc.data().amount || 0);
+              if (senderNum) {
+                await updateDoc(matchingTopupDoc.ref, {
+                  sender_number: senderNum,
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+              queuedForAdmin = true;
             }
+          } catch {
+            failureReason = 'তথ্য সংরক্ষণ করা যায়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।';
           }
         }
 
@@ -2672,9 +2559,9 @@ export async function handleFirebaseApiRequest(
           { merge: true }
         ).catch(() => {});
 
-        if (autoCreditSuccess) {
-          aiReplyText = `ধন্যবাদ! আপনার অ্যাকাউন্ট নাম্বার, প্রেরকের নাম্বার, TrxID (${trxId}) এবং ৩টি স্ক্রিনশট সফলভাবে যাচাই হয়েছে। আপনার ৳${creditedAmount} সরাসরি আপনার ব্যালেন্সে যোগ করা হয়েছে।`;
-          aiTopicKey = 'recharge_auto_credited';
+        if (queuedForAdmin) {
+          aiReplyText = `ধন্যবাদ! আপনার প্রেরকের নাম্বার, TrxID (${trxId}) এবং প্রমাণ অ্যাডমিন প্যানেলে পাঠানো হয়েছে। রিচার্জ অনুমোদন শুধুমাত্র অ্যাডমিন করবেন—অনুমোদন হলেই ৳${requestedAmount} ব্যালেন্সে যোগ হবে।`;
+          aiTopicKey = 'recharge_queued_for_admin';
         } else {
           aiReplyText = failureReason;
           aiTopicKey = 'recharge_verification_failed';
@@ -2711,6 +2598,7 @@ export async function handleFirebaseApiRequest(
           const otpId = `otp_${Date.now()}`;
           await setDoc(doc(db, 'otps', otpId), {
             otpId,
+            uid: cur?.uid || null,
             userId: opts.userId,
             phone: opts.phone,
             purpose: opts.purpose,
@@ -3920,9 +3808,9 @@ export async function handleFirebaseApiRequest(
       max_per_user: Number(body.max_per_user || 5),
       invite_bonus: Number(body.invite_bonus || 80),
       upload_bonus: Number(body.upload_bonus || 50),
-      tier_b_bonus: parseOptTierBonus(body.tier_b_bonus),
-      tier_c_bonus: parseOptTierBonus(body.tier_c_bonus),
-      tier_d_bonus: parseOptTierBonus(body.tier_d_bonus),
+      tier_b_bonus: parseOptTierBonus(body.tier_b_bonus !== undefined ? body.tier_b_bonus : body.b_bonus),
+      tier_c_bonus: parseOptTierBonus(body.tier_c_bonus !== undefined ? body.tier_c_bonus : body.c_bonus),
+      tier_d_bonus: parseOptTierBonus(body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus),
       stock_qty: Number(body.stock_qty ?? 20),
       is_active: body.is_active === 0 || body.is_active === false ? 0 : 1,
       sort_order: Number(body.sort_order ?? 99),
@@ -3968,9 +3856,18 @@ export async function handleFirebaseApiRequest(
       max_per_user: body.max_per_user !== undefined ? Number(body.max_per_user) : existing.max_per_user,
       invite_bonus: body.invite_bonus !== undefined ? Number(body.invite_bonus) : existing.invite_bonus,
       upload_bonus: body.upload_bonus !== undefined ? Number(body.upload_bonus) : existing.upload_bonus,
-      tier_b_bonus: body.tier_b_bonus !== undefined ? parseOptTierBonus(body.tier_b_bonus) : (existing.tier_b_bonus ?? null),
-      tier_c_bonus: body.tier_c_bonus !== undefined ? parseOptTierBonus(body.tier_c_bonus) : (existing.tier_c_bonus ?? null),
-      tier_d_bonus: body.tier_d_bonus !== undefined ? parseOptTierBonus(body.tier_d_bonus) : (existing.tier_d_bonus ?? null),
+      tier_b_bonus:
+        (body.tier_b_bonus !== undefined ? body.tier_b_bonus : body.b_bonus) !== undefined
+          ? parseOptTierBonus(body.tier_b_bonus !== undefined ? body.tier_b_bonus : body.b_bonus)
+          : (existing.tier_b_bonus ?? null),
+      tier_c_bonus:
+        (body.tier_c_bonus !== undefined ? body.tier_c_bonus : body.c_bonus) !== undefined
+          ? parseOptTierBonus(body.tier_c_bonus !== undefined ? body.tier_c_bonus : body.c_bonus)
+          : (existing.tier_c_bonus ?? null),
+      tier_d_bonus:
+        (body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus) !== undefined
+          ? parseOptTierBonus(body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus)
+          : (existing.tier_d_bonus ?? null),
       stock_qty: body.stock_qty !== undefined ? Number(body.stock_qty) : existing.stock_qty,
       is_active: body.is_active !== undefined ? (body.is_active === 0 || body.is_active === false ? 0 : 1) : existing.is_active,
       sort_order: body.sort_order !== undefined ? Number(body.sort_order) : existing.sort_order,

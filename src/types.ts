@@ -194,6 +194,8 @@ export interface TopupRequest {
   member_name?: string;
   member_phone?: string;
   member_code?: string;
+  firebase_uid?: string;
+  _firestoreOnly?: boolean;
 }
 
 export interface WithdrawRequest {

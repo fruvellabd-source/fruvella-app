@@ -1153,7 +1153,6 @@ app.post('/api/auth/register', async (req, res) => {
   } catch (err: any) {
     return res.status(400).json({ error: err?.message || 'নিবন্ধন সম্পন্ন করা যায়নি।' });
   }
-  bumpConfigVersion();
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(newUserId);
   const token = signSessionToken({ userId: newUserId, role: 'member', memberCode });
   setSessionCookie(res, 'fruvella_session', token);
@@ -1294,9 +1293,254 @@ app.post('/api/auth/login', async (req, res) => {
   });
 });
 
+// Reconcile an existing SQLite member record FROM authoritative Firestore state (never overwrites Firestore)
+function reconcileSqliteMemberFromFirestore(opts: {
+  user: any;
+  firestoreProfile?: any;
+  firestoreOrders?: any[];
+  firestoreTopups?: any[];
+  firestorePaymentAccounts?: any[];
+}): any {
+  const { user, firestoreProfile, firestoreOrders, firestoreTopups, firestorePaymentAccounts } = opts;
+  if (!user || user.role !== 'member') return user;
+  const uid = Number(user.id);
+  const fp = firestoreProfile && typeof firestoreProfile === 'object' ? firestoreProfile : null;
+  const now = new Date().toISOString();
+
+  db.transaction(() => {
+    if (fp && (!fp.uid || String(fp.uid) === String(user.firebase_uid || fp.uid))) {
+      const safeName =
+        typeof fp.name === 'string' && fp.name.trim().length >= 2 ? fp.name.trim().slice(0, 120) : user.name;
+      const safeStatus = fp.status === 'suspended' ? 'suspended' : 'active';
+      const safeReason =
+        safeStatus === 'suspended'
+          ? typeof fp.suspension_reason === 'string' && fp.suspension_reason.trim()
+            ? fp.suspension_reason.trim().slice(0, 300)
+            : user.suspension_reason
+          : null;
+
+      db.prepare(
+        `UPDATE users SET
+          name = ?,
+          status = ?,
+          suspension_reason = ?,
+          wallet_balance = ?,
+          topup_wallet_balance = ?,
+          pending_amount = ?,
+          received_amount = ?,
+          referral_bonus_total = ?,
+          product_bonus_total = ?,
+          login_bonus_awarded = ?
+         WHERE id = ?`
+      ).run(
+        safeName,
+        safeStatus,
+        safeReason,
+        Math.max(0, Number(fp.wallet_balance ?? user.wallet_balance ?? 0)),
+        Math.max(0, Number(fp.topup_wallet_balance ?? user.topup_wallet_balance ?? 0)),
+        Math.max(0, Number(fp.pending_amount ?? user.pending_amount ?? 0)),
+        Math.max(0, Number(fp.received_amount ?? user.received_amount ?? 0)),
+        Math.max(0, Number(fp.referral_bonus_total ?? user.referral_bonus_total ?? 0)),
+        Math.max(0, Number(fp.product_bonus_total ?? user.product_bonus_total ?? 0)),
+        fp.login_bonus_awarded !== undefined ? (fp.login_bonus_awarded ? 1 : 0) : Number(user.login_bonus_awarded || 0),
+        uid
+      );
+    }
+
+    if (Array.isArray(firestoreTopups)) {
+      for (const ft of firestoreTopups.slice(0, 100)) {
+        const reqNum = String(ft?.request_number || '').trim().slice(0, 48);
+        if (!reqNum || !ft.trx_id) continue;
+        const fsStatus = ['approved', 'rejected', 'pending'].includes(String(ft.status))
+          ? String(ft.status)
+          : 'pending';
+        const existingTop = db
+          .prepare(`SELECT id, status, screenshot_url FROM topup_requests WHERE request_number = ?`)
+          .get(reqNum) as any;
+        if (existingTop) {
+          if (existingTop.status === 'pending' && (fsStatus === 'approved' || fsStatus === 'rejected')) {
+            const verifyTs = ft.verified_at ? String(ft.verified_at).slice(0, 64) : now;
+            db.prepare(
+              `UPDATE topup_requests
+               SET status = ?, verified_by = COALESCE(?, verified_by, 'ADMIN'), admin_note = COALESCE(?, admin_note), verified_at = COALESCE(?, verified_at)
+               WHERE id = ? AND status = 'pending'`
+            ).run(
+              fsStatus,
+              ft.verified_by ? String(ft.verified_by).slice(0, 40) : 'ADMIN',
+              ft.admin_note ? String(ft.admin_note).slice(0, 200) : fsStatus === 'approved' ? 'Success' : null,
+              verifyTs,
+              existingTop.id
+            );
+            if (fsStatus === 'approved') {
+              const hasTopupTx = db
+                .prepare(`SELECT id FROM transactions WHERE reference_id = ? AND type = 'topup' AND status = 'approved'`)
+                .get(reqNum);
+              if (!hasTopupTx) {
+                const topBal = Math.max(0, Number(fp?.topup_wallet_balance ?? user.topup_wallet_balance ?? 0));
+                db.prepare(
+                  `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+                   VALUES (?, ?, 'topup', ?, ?, 'approved', ?, ?, ?)`
+                ).run(
+                  generateUniqueCode('TXR'),
+                  uid,
+                  Math.max(0, Number(ft.amount || 0)),
+                  topBal,
+                  reqNum,
+                  `টপ-আপ অনুমোদন (Firestore সিঙ্ক: TrxID ${String(ft.trx_id || '')})`,
+                  verifyTs
+                );
+              }
+            }
+          }
+        } else {
+          const verifyTs = ft.verified_at ? String(ft.verified_at).slice(0, 64) : null;
+          db.prepare(
+            `INSERT OR IGNORE INTO topup_requests (
+              request_number, user_id, amount, channel, wallet_number, sender_number, trx_id,
+              screenshot_url, status, verified_by, admin_note, verified_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            reqNum,
+            uid,
+            Math.max(0, Number(ft.amount || 0)),
+            ft.channel === 'nagad' || ft.method === 'nagad' ? 'nagad' : 'bkash',
+            String(ft.wallet_number || ft.target_number || '').slice(0, 24),
+            ft.sender_number ? String(ft.sender_number).slice(0, 24) : null,
+            String(ft.trx_id).slice(0, 80),
+            typeof ft.screenshot_url === 'string' && ft.screenshot_url ? ft.screenshot_url : null,
+            fsStatus,
+            ft.verified_by ? String(ft.verified_by).slice(0, 40) : fsStatus !== 'pending' ? 'ADMIN' : null,
+            ft.admin_note ? String(ft.admin_note).slice(0, 200) : null,
+            verifyTs,
+            typeof ft.created_at === 'string' && ft.created_at ? ft.created_at.slice(0, 64) : now
+          );
+          if (fsStatus === 'approved') {
+            const hasTopupTx = db
+              .prepare(`SELECT id FROM transactions WHERE reference_id = ? AND type = 'topup' AND status = 'approved'`)
+              .get(reqNum);
+            if (!hasTopupTx) {
+              const topBal = Math.max(0, Number(fp?.topup_wallet_balance ?? user.topup_wallet_balance ?? 0));
+              db.prepare(
+                `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+                 VALUES (?, ?, 'topup', ?, ?, 'approved', ?, ?, ?)`
+              ).run(
+                generateUniqueCode('TXR'),
+                uid,
+                Math.max(0, Number(ft.amount || 0)),
+                topBal,
+                reqNum,
+                `টপ-আপ অনুমোদন (Firestore সিঙ্ক: TrxID ${String(ft.trx_id || '')})`,
+                verifyTs || now
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(firestoreOrders)) {
+      for (const ord of firestoreOrders.slice(0, 100)) {
+        const orderNum = String(ord?.order_number || '').trim().slice(0, 48);
+        if (!orderNum || !ord?.product_name_bn) continue;
+        const existingOrd = db.prepare(`SELECT id, status, days_claimed FROM orders WHERE order_number = ?`).get(orderNum) as any;
+        if (existingOrd) {
+          const fsDays = Math.max(0, Number(ord.days_claimed || 0));
+          const sqlDays = Math.max(0, Number(existingOrd.days_claimed || 0));
+          const fsStatus = String(ord.status || existingOrd.status);
+          const nextDays = Math.max(sqlDays, fsDays);
+          // Only advance forward / adopt terminal status set by admin or Firestore
+          if (
+            nextDays > sqlDays ||
+            (['completed', 'cancelled', 'refunded'].includes(fsStatus) && existingOrd.status !== fsStatus)
+          ) {
+            db.prepare(`UPDATE orders SET days_claimed = ?, status = ? WHERE id = ?`).run(
+              nextDays,
+              ['completed', 'cancelled', 'refunded'].includes(fsStatus) ? fsStatus : existingOrd.status,
+              existingOrd.id
+            );
+          }
+        } else {
+          const prodRow = db
+            .prepare(`SELECT id FROM products WHERE id = ? OR slug = ?`)
+            .get(Number(ord.product_id || 0), String(ord.product_slug || '')) as { id: number } | undefined;
+          if (!prodRow) continue;
+          const orderedAt = typeof ord.ordered_at === 'string' ? ord.ordered_at : now;
+          const orderedMs = Number.isFinite(Date.parse(orderedAt)) ? Date.parse(orderedAt) : Date.now();
+          const first24 =
+            typeof ord.first_24h_ends_at === 'string' && ord.first_24h_ends_at
+              ? ord.first_24h_ends_at
+              : new Date(orderedMs + 24 * 3600 * 1000).toISOString();
+          const second24 =
+            typeof ord.second_24h_ends_at === 'string' && ord.second_24h_ends_at
+              ? ord.second_24h_ends_at
+              : new Date(orderedMs + 48 * 3600 * 1000).toISOString();
+          db.prepare(
+            `INSERT OR IGNORE INTO orders (
+              order_number, user_id, product_id, product_name_bn, product_name_en,
+              product_price, quantity, total_amount, daily_payout_amount, total_days, days_claimed,
+              product_bonus_amount, status, ordered_at, first_24h_ends_at, second_24h_ends_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            orderNum,
+            uid,
+            prodRow.id,
+            String(ord.product_name_bn).slice(0, 160),
+            String(ord.product_name_en || ord.product_name_bn).slice(0, 160),
+            Math.max(0, Number(ord.product_price || 0)),
+            Math.max(1, Number(ord.quantity || 1)),
+            Math.max(0, Number(ord.total_amount || 0)),
+            Math.max(0, Number(ord.daily_payout_amount || 0)),
+            Math.max(1, Number(ord.total_days || 1)),
+            Math.max(0, Number(ord.days_claimed || 0)),
+            Math.max(0, Number(ord.product_bonus_amount || 0)),
+            String(ord.status || 'waiting_24h'),
+            orderedAt,
+            first24,
+            second24
+          );
+        }
+      }
+    }
+
+    if (Array.isArray(firestorePaymentAccounts)) {
+      for (const pa of firestorePaymentAccounts.slice(0, 20)) {
+        const cleanNum = normalizeBdPhone(pa?.account_number);
+        const method = pa?.method === 'nagad' ? 'nagad' : 'bkash';
+        if (!cleanNum) continue;
+        const exPa = db.prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`).get(uid, method) as
+          | { id: number }
+          | undefined;
+        if (!exPa) {
+          db.prepare(
+            `INSERT INTO payment_accounts (
+              user_id, method, account_holder, account_number, is_primary, approval_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'approved', ?, ?)`
+          ).run(
+            uid,
+            method,
+            String(pa.account_holder || user.name || 'সদস্য').slice(0, 120),
+            cleanNum,
+            pa.is_primary ? 1 : 0,
+            now,
+            String(pa.updated_at || now)
+          );
+        }
+      }
+    }
+  })();
+
+  return db.prepare(`SELECT * FROM users WHERE id = ?`).get(uid);
+}
+
 // Restore or link persistent member session using verified Firebase Auth ID token
 app.post('/api/auth/firebase-session', async (req, res) => {
-  const { firebaseIdToken, firestoreProfile, firestoreOrders } = req.body || {};
+  const {
+    firebaseIdToken,
+    firestoreProfile,
+    firestoreOrders,
+    firestoreTopups,
+    firestorePaymentAccounts,
+  } = req.body || {};
   const decoded = await verifyFirebaseIdToken(String(firebaseIdToken || ''));
   if (!decoded) {
     return res.status(401).json({ error: 'Firebase সেশন যাচাই করা যায়নি।' });
@@ -1343,6 +1587,16 @@ app.post('/api/auth/firebase-session', async (req, res) => {
 
   if (!user || user.role !== 'member') {
     return res.status(404).json({ error: 'Firebase-এর সাথে যুক্ত সদস্য পাওয়া যায়নি।' });
+  }
+
+  if (firestoreProfile || Array.isArray(firestoreTopups) || Array.isArray(firestoreOrders) || Array.isArray(firestorePaymentAccounts)) {
+    user = reconcileSqliteMemberFromFirestore({
+      user,
+      firestoreProfile,
+      firestoreOrders,
+      firestoreTopups,
+      firestorePaymentAccounts,
+    });
   }
 
   const token = signSessionToken({
@@ -1403,7 +1657,6 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
   if (!otpResult.ok) {
     return res.status(otpResult.status).json({ error: otpResult.error });
   }
-  bumpConfigVersion();
   res.json({ ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে।' });
 });
 
@@ -1822,7 +2075,15 @@ app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: Aut
   });
 
   trx();
-  const respPayload = { ok: true, message: `অভিনন্দন! সাপ্তাহিক বেতন ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
+  const updatedWeeklyUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
+  const respPayload = {
+    ok: true,
+    rewardAmount,
+    weekKey,
+    tierCount,
+    user: sanitizeUser(updatedWeeklyUser),
+    message: `অভিনন্দন! সাপ্তাহিক বেতন ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+  };
   saveIdempotencyResponse('/api/weekly-salary/claim', req.authUser!.id, idemKey, 200, respPayload);
   res.json(respPayload);
 });
@@ -2048,9 +2309,13 @@ app.post('/api/target/claim', requireAuth, requireActiveMember, (req: Authentica
     );
   });
   claimTrx();
+  const updatedTargetUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
 
   return res.json({
     ok: true,
+    rewardAmount: targetBonus,
+    cycleIndex: cycleIndex + 1,
+    user: sanitizeUser(updatedTargetUser),
     message: `অভিনন্দন! ৳${targetBonus.toLocaleString()} টার্গেট বোনাস সফলভাবে গ্রহণ করা হয়েছে।`,
   });
 });
@@ -2263,10 +2528,13 @@ app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, (req: Authe
     return res.status(400).json({ error: 'এই কোডের ৫০,০০০ সীমা ইতিমধ্যে পূর্ণ হয়েছে। পরবর্তী কোডের জন্য অপেক্ষা করুন।' });
   }
 
+  const updatedBonusUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id);
   const respPayload = {
     ok: true,
+    code: targetRow.code,
     amount: rewardAmount,
     walletBalance: claimedBalance,
+    user: sanitizeUser(updatedBonusUser),
     message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
   };
   saveIdempotencyResponse('/api/bonus-codes/claim', req.authUser!.id, idemKey, 200, respPayload);
@@ -2332,11 +2600,17 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
     return res.status(otpResult.status).json({ error: otpResult.error });
   }
 
-  bumpConfigVersion();
   const autoCode = generateUniqueCode('ACC');
   res.json({
     ok: true,
     autoCode,
+    paymentAccount: {
+      method,
+      account_holder: cleanHolder,
+      account_number: normalizedNum,
+      is_primary: 1,
+      updated_at: now,
+    },
     message: `বিকাশ/নগদ নম্বর OTP যাচাইসহ সাথে সাথে সক্রিয় হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
   });
 });
@@ -2562,7 +2836,14 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   }
 
   const now = new Date().toISOString();
-  const reqNumber = generateUniqueCode('TOP');
+  const cleanClientReqId = String(req.body?.clientRequestId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 36);
+  let reqNumber = cleanClientReqId ? `TOP_${cleanClientReqId}` : generateUniqueCode('TOP');
+  if (db.prepare(`SELECT id FROM topup_requests WHERE request_number = ?`).get(reqNumber)) {
+    reqNumber = generateUniqueCode('TOP');
+  }
 
   const info = db
     .prepare(
@@ -2571,7 +2852,6 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
     )
     .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, cleanScreenshot, now);
 
-  bumpConfigVersion();
   const payload = {
     ok: true,
     topup: db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(info.lastInsertRowid),
@@ -2722,10 +3002,13 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
     });
     throw err;
   }
-  bumpConfigVersion();
   const withdrawTimeLabel = getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা');
+  const createdWithdraw = db.prepare(`SELECT * FROM withdraw_requests WHERE request_number = ?`).get(reqNum);
+  const updatedWithdrawUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
   const payload = {
     ok: true,
+    withdrawal: createdWithdraw,
+    user: sanitizeUser(updatedWithdrawUser),
     message: `প্রত্যাহার অনুরোধ সফলভাবে জমা হয়েছে (${feePercent}% ফি)। ${withdrawTimeLabel}-এর মধ্যে প্রেরণ করা হবে।`,
   };
   saveIdempotencyResponse('withdraw_create', req.authUser!.id, idemKey, 200, payload);
@@ -3035,10 +3318,17 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
     });
     throw err;
   }
-  bumpConfigVersion();
+  const updatedOrderUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
   const payload = {
     ok: true,
     order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId),
+    user: sanitizeUser(updatedOrderUser),
+    productSlug: String(product.slug || ''),
+    totalCost,
+    totalPendingForOrder,
+    productBonusAmount,
+    isFirstProductOrder,
+    inviteBonusAmount,
     message:
       productBonusAmount > 0
         ? `পণ্য সংগ্রহ সম্পন্ন হয়েছে এবং ৳${productBonusAmount} আপগ্রেড বোনাস অটো যুক্ত হয়েছে! প্রতি ২৪ ঘণ্টা পর পর অর্থ গ্রহণ করতে পারবেন।`
@@ -3166,10 +3456,14 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     });
     throw err;
   }
-  bumpConfigVersion();
+  const updatedClaimUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id);
   const payload = {
     ok: true,
     order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ord.id),
+    user: sanitizeUser(updatedClaimUser),
+    payoutAmt: Number(ord.daily_payout_amount),
+    claimedDay: nextDaysClaimed,
+    payoutTx,
     message: isFinalDay
       ? `৳${ord.daily_payout_amount} সফলভাবে আপনার ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
       : `৳${ord.daily_payout_amount} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।`,
@@ -3533,108 +3827,50 @@ async function handleMemberSupportRechargeStep(params: {
     }
   }
 
-  // 5. Atomic verification lock + topup approval + wallet credit
-  let creditedAmount = Number(topup.amount);
-  try {
-    const txCommit = db.transaction(() => {
-      const freshTopup = db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(topup.id) as any;
-      if (!freshTopup || freshTopup.status !== 'pending') {
-        throw new Error('ALREADY_PROCESSED');
-      }
-      const dupTrx = db
-        .prepare(`SELECT id FROM topup_requests WHERE LOWER(trx_id) = LOWER(?) AND status = 'approved'`)
-        .get(trxId);
-      if (dupTrx) {
-        throw new Error('TRX_ALREADY_USED');
-      }
-      const dupHash = db
-        .prepare(`SELECT sha256 FROM used_screenshot_hashes WHERE sha256 IN (?, ?, ?) LIMIT 1`)
-        .get(txHash, homeHash, recordHash);
-      if (dupHash) {
-        throw new Error('HASH_REUSED');
-      }
-
-      db.prepare(
-        `INSERT INTO used_screenshot_hashes (sha256, topup_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)`
-      ).run(txHash, topup.id, user.id, 'tx', nowIso);
-      db.prepare(
-        `INSERT INTO used_screenshot_hashes (sha256, topup_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)`
-      ).run(homeHash, topup.id, user.id, 'home', nowIso);
-      db.prepare(
-        `INSERT INTO used_screenshot_hashes (sha256, topup_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)`
-      ).run(recordHash, topup.id, user.id, 'record', nowIso);
-
-      db.prepare(
-        `UPDATE topup_requests
-         SET status = 'approved', sender_number = ?, verified_by = 'AI', admin_note = 'Success', verified_at = ?
-         WHERE id = ? AND status = 'pending'`
-      ).run(senderNumber, nowIso, topup.id);
-
-      const freshUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
-      const newTopupBal =
-        Math.round((Number(freshUser.topup_wallet_balance || 0) + Number(freshTopup.amount)) * 100) / 100;
-      creditedAmount = Number(freshTopup.amount);
-
-      db.prepare(`UPDATE users SET topup_wallet_balance = ? WHERE id = ?`).run(newTopupBal, user.id);
-
-      db.prepare(
-        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
-         VALUES (?, ?, 'topup', ?, ?, 'approved', ?, ?, ?)`
-      ).run(
-        generateUniqueCode('TOP'),
-        user.id,
-        creditedAmount,
-        newTopupBal,
-        freshTopup.request_number,
-        `AI যাচাইকৃত টপ-আপ (${String(freshTopup.channel || 'bkash').toUpperCase()} TrxID: ${freshTopup.trx_id})`,
-        nowIso
-      );
-
-      db.prepare(
-        `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
-      ).run(
-        user.id,
-        'রিচার্জ টাকা যোগ হয়েছে',
-        `AI প্রমাণ যাচাই সম্পন্ন হওয়ায় আপনার ৳${creditedAmount} (TrxID: ${freshTopup.trx_id}) সরাসরি ব্যালেন্সে যোগ করা হয়েছে।`,
-        nowIso
-      );
-
-      resetSession();
-    });
-    txCommit();
-  } catch (err: any) {
+  // 5. Proof validated without AI self-approval — ONLY Admin can approve or reject topups!
+  if (topup.status === 'approved') {
     resetSession();
-    const code = String(err?.message || '');
-    if (code === 'HASH_REUSED') {
-      return {
-        handled: true,
-        replyBn: 'এই স্ক্রিনশট আগেই ব্যবহৃত হয়েছে। নতুন ও আসল প্রমাণ ছাড়া টাকা যোগ করা যাবে না।',
-        topicKey: 'recharge_screenshot_reused',
-        canAnswer: true,
-        needsAgent: false,
-      };
-    }
     return {
       handled: true,
-      replyBn: 'এই রিচার্জের টাকা আগেই যোগ করা হয়েছে। দ্বিতীয়বার যোগ করা সম্ভব নয়।',
+      replyBn: 'এই রিচার্জ অনুরোধটি ইতিমধ্যে অনুমোদিত হয়েছে এবং টাকা যোগ করা হয়েছে।',
       topicKey: 'recharge_already_credited',
       canAnswer: true,
       needsAgent: false,
     };
   }
 
-  bumpConfigVersion();
-  logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_TOPUP_AUTO_APPROVED', 'topup', topup.request_number, {
+  try {
+    db.prepare(
+      `UPDATE topup_requests
+       SET sender_number = COALESCE(NULLIF(?, ''), sender_number),
+           admin_note = COALESCE(admin_note, 'সদস্য প্রমাণ জমা দিয়েছেন (অ্যাডমিন অনুমোদনের অপেক্ষায়)')
+       WHERE id = ? AND status = 'pending'`
+    ).run(senderNumber, topup.id);
+
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+    ).run(
+      user.id,
+      'রিচার্জ প্রমাণ জমা হয়েছে',
+      `আপনার ৳${Number(topup.amount || 0)} রিচার্জের তথ্য (TrxID: ${trxId}) অ্যাডমিনের যাচাইয়ের জন্য পাঠানো হয়েছে। অ্যাডমিন অনুমোদন করলে টাকা যোগ হবে।`,
+      nowIso
+    );
+    resetSession();
+  } catch {
+    resetSession();
+  }
+
+  logAdminAudit(0, 'FRUVELLA সাপোর্ট', 'TOPUP_PROOF_QUEUED_FOR_ADMIN', 'topup', topup.request_number, {
     userId: user.id,
-    amount: creditedAmount,
+    amount: Number(topup.amount || 0),
     trxId,
     senderNumber,
   });
 
   return {
     handled: true,
-    replyBn: `ধন্যবাদ! আপনার অ্যাকাউন্ট নাম্বার, প্রেরকের নাম্বার, TrxID (${trxId}) এবং ৩টি স্ক্রিনশট সফলভাবে যাচাই হয়েছে। আপনার ৳${creditedAmount} সরাসরি আপনার ব্যালেন্সে যোগ করা হয়েছে।`,
-    topicKey: 'recharge_auto_credited',
+    replyBn: `ধন্যবাদ! আপনার প্রেরকের নাম্বার, TrxID (${trxId}) এবং স্ক্রিনশট প্রমাণ অ্যাডমিন প্যানেলে পাঠানো হয়েছে। রিচার্জ অনুমোদন শুধুমাত্র অ্যাডমিন করবেন—অনুমোদন হলেই ৳${Number(topup.amount || 0)} আপনার ব্যালেন্সে যোগ হবে।`,
+    topicKey: 'recharge_queued_for_admin',
     canAnswer: true,
     needsAgent: false,
   };
@@ -3858,7 +4094,6 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
               expiryMinutes: issued.expiryMinutes,
               ticketNumber: ticket.ticket_number,
             });
-            bumpConfigVersion();
             return issued;
           },
         });
@@ -4061,7 +4296,6 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
               expiryMinutes: issued.expiryMinutes,
               ticketNumber: ticket.ticket_number,
             });
-            bumpConfigVersion();
             return issued;
           },
         },
@@ -4412,7 +4646,6 @@ app.post('/api/support/guest/message', async (req, res) => {
           expiryMinutes: issued.expiryMinutes,
           ticketNumber: ticket.ticket_number,
         });
-        bumpConfigVersion();
         return issued;
       },
     });
@@ -4620,7 +4853,6 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
             expiryMinutes: issued.expiryMinutes,
             ticketNumber: ticket.ticket_number,
           });
-          bumpConfigVersion();
           return issued;
         },
       },
@@ -5034,9 +5266,9 @@ app.post('/api/admin/login', async (req, res) => {
               Math.max(1, Number(fp.max_per_user || 5)),
               Math.max(0, Number(fp.invite_bonus || 0)),
               Math.max(0, Number(fp.upload_bonus || 0)),
-              parseOptionalProductBonus(fp.tier_b_bonus),
-              parseOptionalProductBonus(fp.tier_c_bonus),
-              parseOptionalProductBonus(fp.tier_d_bonus),
+              parseOptionalProductBonus(fp.tier_b_bonus ?? fp.b_bonus),
+              parseOptionalProductBonus(fp.tier_c_bonus ?? fp.c_bonus),
+              parseOptionalProductBonus(fp.tier_d_bonus ?? fp.d_bonus),
               String(fp.logo_badge || fp.name_bn || ''),
               Math.max(0, Number(fp.stock_qty ?? 10)),
               String(fp.availability_status || 'available'),
@@ -5049,7 +5281,11 @@ app.post('/api/admin/login', async (req, res) => {
             );
           }
         }
-        bumpConfigVersion();
+        if (firestoreAppSettings?.config_version !== undefined && firestoreAppSettings?.config_version !== null) {
+          setSetting('config_version', String(firestoreAppSettings.config_version));
+        } else {
+          bumpConfigVersion();
+        }
       })();
       status = isAdminConfigured();
     }
@@ -6037,14 +6273,14 @@ app.patch('/api/admin/members/:id', requireAuth, requireAdmin, requireAdminPermi
     `UPDATE users SET name = ?, phone = ?, wallet_balance = ?, topup_wallet_balance = ? WHERE id = ?`
   ).run(name ? String(name).trim() : user.name, phone, newWallet, newTopup, userId);
 
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'MEMBER_INFO_EDIT', 'user', user.member_code, {
     name,
     phone,
     wallet_balance: newWallet,
     topup_wallet_balance: newTopup,
   });
-  res.json({ ok: true });
+  const updatedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId);
+  res.json({ ok: true, member: updatedUser ? sanitizeUser(updatedUser) : null });
 });
 
 app.get('/api/admin/members/:id/details', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -6112,6 +6348,10 @@ app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdmi
   const nextVal = Math.max(0, Math.round((currentVal + creditAmt) * 100) / 100);
   const now = new Date().toISOString();
   const cleanNote = String(note || '').trim() || (creditAmt > 0 ? 'অ্যাডমিন কর্তৃক সরাসরি টাকা যোগ' : 'অ্যাডমিন কর্তৃক ব্যালেন্স সমন্বয়');
+  const txNumber = generateUniqueCode('ADM');
+  const descBn = `${cleanNote} (${walletType === 'topup_wallet_balance' ? 'টপ-আপ ওয়ালেট' : 'মূল ওয়ালেট'})`;
+  const notifTitle = creditAmt > 0 ? 'অ্যাকাউন্টে টাকা যুক্ত হয়েছে' : 'ব্যালেন্স সমন্বয় হয়েছে';
+  const notifBody = `অ্যাডমিন আপনার ${walletType === 'topup_wallet_balance' ? 'টপ-আপ ওয়ালেটে' : 'মূল ওয়ালেটে'} ৳${Math.abs(creditAmt)} ${creditAmt > 0 ? 'যোগ' : 'সমন্বয়'} করেছেন। (${cleanNote})`;
 
   const trx = db.transaction(() => {
     db.prepare(`UPDATE users SET ${walletType} = ? WHERE id = ?`).run(nextVal, userId);
@@ -6120,27 +6360,21 @@ app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdmi
       `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
        VALUES (?, ?, 'admin_adjustment', ?, ?, 'completed', ?, ?, ?)`
     ).run(
-      generateUniqueCode('ADM'),
+      txNumber,
       userId,
       creditAmt,
       nextVal,
       req.authUser!.member_code || 'ADMIN',
-      `${cleanNote} (${walletType === 'topup_wallet_balance' ? 'টপ-আপ ওয়ালেট' : 'মূল ওয়ালেট'})`,
+      descBn,
       now
     );
 
     db.prepare(
       `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
-    ).run(
-      userId,
-      creditAmt > 0 ? 'অ্যাকাউন্টে টাকা যুক্ত হয়েছে' : 'ব্যালেন্স সমন্বয় হয়েছে',
-      `অ্যাডমিন আপনার ${walletType === 'topup_wallet_balance' ? 'টপ-আপ ওয়ালেটে' : 'মূল ওয়ালেটে'} ৳${Math.abs(creditAmt)} ${creditAmt > 0 ? 'যোগ' : 'সমন্বয়'} করেছেন। (${cleanNote})`,
-      now
-    );
+    ).run(userId, notifTitle, notifBody, now);
   });
 
   trx();
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'MEMBER_DIRECT_CREDIT', 'user', user.member_code, {
     walletType,
     amount: creditAmt,
@@ -6148,7 +6382,25 @@ app.post('/api/admin/members/:id/credit', requireAuth, requireAdmin, requireAdmi
     note: cleanNote,
   });
 
-  const payload = { ok: true, balanceAfter: nextVal };
+  const updatedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId);
+  const payload = {
+    ok: true,
+    balanceAfter: nextVal,
+    member: updatedUser ? sanitizeUser(updatedUser) : null,
+    transaction: {
+      tx_number: txNumber,
+      type: 'admin_adjustment',
+      amount: creditAmt,
+      balance_after: nextVal,
+      reference_id: req.authUser!.member_code || 'ADMIN',
+      description_bn: descBn,
+      created_at: now,
+    },
+    notification: {
+      title_bn: notifTitle,
+      body_bn: notifBody,
+    },
+  };
   saveIdempotencyResponse(`admin_credit_${req.params.id}`, req.authUser!.id, idemKey, 200, payload);
   res.json(payload);
 });
@@ -6176,14 +6428,14 @@ app.post('/api/admin/members/:id/status', requireAuth, requireAdmin, requireAdmi
      VALUES (?, ?, ?, ?, ?, ?)`
   ).run(userId, user.status, status, String(reason).trim(), req.authUser!.id, now);
 
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'MEMBER_STATUS_CHANGE', 'user', user.member_code, {
     from: user.status,
     to: status,
     reason: String(reason).trim(),
   });
 
-  res.json({ ok: true });
+  const updatedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId);
+  res.json({ ok: true, member: updatedUser ? sanitizeUser(updatedUser) : null });
 });
 
 app.post('/api/admin/members/:id/unlock-login', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
@@ -6194,9 +6446,9 @@ app.post('/api/admin/members/:id/unlock-login', requireAuth, requireAdmin, requi
   db.prepare(
     `UPDATE users SET status = 'active', suspension_reason = NULL, failed_login_attempts = 0, login_cooldown_until = NULL WHERE id = ?`
   ).run(userId);
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'UNLOCK_RECOVER_ACCOUNT', 'user', user.member_code, {});
-  res.json({ ok: true });
+  const updatedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId);
+  res.json({ ok: true, member: updatedUser ? sanitizeUser(updatedUser) : null });
 });
 
 // Admin Permanent Member Deletion with Phone Confirmation (Hard delete: user, balances, orders, transactions completely removed)
@@ -6294,7 +6546,6 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
     { phone: mPhone, id: uid }
   );
 
-  bumpConfigVersion();
   return res.json({
     ok: true,
     deletedMember: {
@@ -6372,7 +6623,6 @@ app.post('/api/admin/payment-changes/:id/decide', requireAuth, requireAdmin, req
     `UPDATE payment_change_requests SET status = ?, admin_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?`
   ).run(decision, adminNote || null, req.authUser!.id, now, id);
 
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_CHANGE_DECIDE', 'payment_change', row.request_number, {
     decision,
   });
@@ -6398,6 +6648,9 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
     tier_b_bonus,
     tier_c_bonus,
     tier_d_bonus,
+    b_bonus,
+    c_bonus,
+    d_bonus,
     logo_badge,
     image_key,
     stock_qty,
@@ -6440,9 +6693,9 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
   const maxUserNum = Math.max(1, Number(max_per_user || 5));
   const invBonusNum = Math.max(0, Number(invite_bonus ?? getSetting('referral_bonus_amount', '120')));
   const upBonusNum = Math.max(0, Number(upload_bonus ?? getSetting('product_bonus_amount', '80')));
-  const tierBBonusNum = parseOptionalProductBonus(tier_b_bonus);
-  const tierCBonusNum = parseOptionalProductBonus(tier_c_bonus);
-  const tierDBonusNum = parseOptionalProductBonus(tier_d_bonus);
+  const tierBBonusNum = parseOptionalProductBonus(tier_b_bonus !== undefined ? tier_b_bonus : b_bonus);
+  const tierCBonusNum = parseOptionalProductBonus(tier_c_bonus !== undefined ? tier_c_bonus : c_bonus);
+  const tierDBonusNum = parseOptionalProductBonus(tier_d_bonus !== undefined ? tier_d_bonus : d_bonus);
 
   const info = db
     .prepare(
@@ -6535,9 +6788,12 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
       ? Math.round(nextDaily * nextDays * 100) / 100
       : Number(prod.total_return || nextDaily * nextDays);
 
-  const nextTierB = b.tier_b_bonus !== undefined ? parseOptionalProductBonus(b.tier_b_bonus) : parseOptionalProductBonus(prod.tier_b_bonus);
-  const nextTierC = b.tier_c_bonus !== undefined ? parseOptionalProductBonus(b.tier_c_bonus) : parseOptionalProductBonus(prod.tier_c_bonus);
-  const nextTierD = b.tier_d_bonus !== undefined ? parseOptionalProductBonus(b.tier_d_bonus) : parseOptionalProductBonus(prod.tier_d_bonus);
+  const rawTierB = b.tier_b_bonus !== undefined ? b.tier_b_bonus : b.b_bonus;
+  const rawTierC = b.tier_c_bonus !== undefined ? b.tier_c_bonus : b.c_bonus;
+  const rawTierD = b.tier_d_bonus !== undefined ? b.tier_d_bonus : b.d_bonus;
+  const nextTierB = rawTierB !== undefined ? parseOptionalProductBonus(rawTierB) : parseOptionalProductBonus(prod.tier_b_bonus);
+  const nextTierC = rawTierC !== undefined ? parseOptionalProductBonus(rawTierC) : parseOptionalProductBonus(prod.tier_c_bonus);
+  const nextTierD = rawTierD !== undefined ? parseOptionalProductBonus(rawTierD) : parseOptionalProductBonus(prod.tier_d_bonus);
 
   db.prepare(
     `UPDATE products SET
@@ -6632,7 +6888,21 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
 
   const now = new Date().toISOString();
   let alreadyProcessed = false;
+  let createdTx: any = null;
+  let createdNotif: any = null;
+  let updatedMember: any = null;
   const trx = db.transaction(() => {
+    const existingTx =
+      decision === 'approved'
+        ? db
+            .prepare(`SELECT id FROM transactions WHERE reference_id = ? AND type = 'topup' AND status = 'approved'`)
+            .get(topup.request_number)
+        : null;
+    if (existingTx) {
+      alreadyProcessed = true;
+      return;
+    }
+
     const upd = db
       .prepare(
         `UPDATE topup_requests SET status = ?, verified_by = 'ADMIN', admin_note = ?, verified_at = ? WHERE id = ? AND status = 'pending'`
@@ -6650,36 +6920,47 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
         Math.round((Number(user.topup_wallet_balance) + Number(topup.amount)) * 100) / 100;
       db.prepare(`UPDATE users SET topup_wallet_balance = ? WHERE id = ?`).run(newTopupBal, user.id);
 
+      const txNum = generateUniqueCode('TOP');
+      const descBn = `টপ-আপ অনুমোদিত (${String(topup.channel || 'bkash').toUpperCase()} TrxID: ${topup.trx_id})`;
       db.prepare(
         `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
          VALUES (?, ?, 'topup', ?, ?, 'approved', ?, ?, ?)`
       ).run(
-        generateUniqueCode('TOP'),
+        txNum,
         user.id,
         topup.amount,
         newTopupBal,
         topup.request_number,
-        `টপ-আপ অনুমোদিত (${topup.channel.toUpperCase()} TrxID: ${topup.trx_id})`,
+        descBn,
         now
       );
 
+      createdTx = {
+        tx_number: txNum,
+        type: 'topup',
+        amount: Number(topup.amount),
+        balance_after: newTopupBal,
+        status: 'approved',
+        reference_id: topup.request_number,
+        description_bn: descBn,
+        created_at: now,
+      };
+
+      const notifTitle = 'টপ-আপ অনুমোদিত হয়েছে';
+      const notifBody = `আপনার ৳${topup.amount} টপ-আপ (TrxID: ${topup.trx_id}) সফলভাবে অনুমোদিত ও ব্যালেন্সে যুক্ত হয়েছে।`;
       db.prepare(
         `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
-      ).run(
-        user.id,
-        'টপ-আপ অনুমোদিত হয়েছে',
-        `আপনার ৳${topup.amount} টপ-আপ (TrxID: ${topup.trx_id}) সফলভাবে অনুমোদিত ও ব্যালেন্সে যুক্ত হয়েছে।`,
-        now
-      );
+      ).run(user.id, notifTitle, notifBody, now);
+      createdNotif = { title_bn: notifTitle, body_bn: notifBody };
+      updatedMember = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
     } else {
+      const notifTitle = 'টপ-আপ বাতিল হয়েছে';
+      const notifBody = `আপনার ৳${topup.amount} টপ-আপ অনুরোধটি বাতিল হয়েছে। কারণ: ${adminNote || 'তথ্য অসামঞ্জস্যপূর্ণ'}`;
       db.prepare(
         `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
-      ).run(
-        topup.user_id,
-        'টপ-আপ বাতিল হয়েছে',
-        `আপনার ৳${topup.amount} টপ-আপ অনুরোধটি বাতিল হয়েছে। কারণ: ${adminNote || 'তথ্য অসামঞ্জস্যপূর্ণ'}`,
-        now
-      );
+      ).run(topup.user_id, notifTitle, notifBody, now);
+      createdNotif = { title_bn: notifTitle, body_bn: notifBody };
+      updatedMember = db.prepare(`SELECT * FROM users WHERE id = ?`).get(topup.user_id);
     }
   });
 
@@ -6697,12 +6978,18 @@ app.post('/api/admin/topups/:id/verify', requireAuth, requireAdmin, requireAdmin
   if (alreadyProcessed) {
     return res.status(400).json({ error: 'টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।' });
   }
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'TOPUP_VERIFY', 'topup', topup.request_number, {
     decision,
     adminNote,
   });
-  res.json({ ok: true });
+  const updatedTopup = db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(id);
+  res.json({
+    ok: true,
+    topup: updatedTopup,
+    member: updatedMember ? sanitizeUser(updatedMember) : null,
+    transaction: createdTx,
+    notification: createdNotif,
+  });
 });
 
 app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, requireAdminPermission('payments'), (req: AuthenticatedRequest, res) => {
@@ -6715,6 +7002,8 @@ app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, require
   const now = new Date().toISOString();
   let processedRow: any = null;
   let alreadyProcessed = false;
+  let refundTx: any = null;
+  let createdNotif: any = null;
 
   const trx = db.transaction(() => {
     const w = db.prepare(`SELECT * FROM withdraw_requests WHERE id = ?`).get(id) as any;
@@ -6746,36 +7035,49 @@ app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, require
     // IMPORTANT: When Admin APPROVES a withdrawal, wallet was already deducted on submit — NEVER add back!
     // Only when Admin REJECTS a pending withdrawal once, refund the deducted amount to wallet_balance.
     if (decision === 'rejected') {
-      db.prepare(`UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2) WHERE id = ?`).run(
-        Number(w.amount),
-        w.user_id
-      );
-      const userAfter = db.prepare(`SELECT wallet_balance FROM users WHERE id = ?`).get(w.user_id) as { wallet_balance: number };
-
-      db.prepare(
-        `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
-         VALUES (?, ?, 'withdraw_refund', ?, ?, 'completed', ?, ?, ?)`
-      ).run(
-        generateUniqueCode('RFD'),
-        w.user_id,
-        w.amount,
-        userAfter.wallet_balance,
-        w.request_number,
-        `প্রত্যাহার ফেরত (${w.request_number})`,
-        now
-      );
+      const existingRefundTx = db
+        .prepare(`SELECT id FROM transactions WHERE reference_id = ? AND type = 'withdraw_refund'`)
+        .get(w.request_number);
+      if (!existingRefundTx) {
+        db.prepare(`UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2) WHERE id = ?`).run(
+          Number(w.amount),
+          w.user_id
+        );
+        const userAfter = db.prepare(`SELECT wallet_balance FROM users WHERE id = ?`).get(w.user_id) as { wallet_balance: number };
+        const rfdTxNum = generateUniqueCode('RFD');
+        const rfdDesc = `প্রত্যাহার ফেরত (${w.request_number})`;
+        db.prepare(
+          `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
+           VALUES (?, ?, 'withdraw_refund', ?, ?, 'completed', ?, ?, ?)`
+        ).run(
+          rfdTxNum,
+          w.user_id,
+          w.amount,
+          userAfter.wallet_balance,
+          w.request_number,
+          rfdDesc,
+          now
+        );
+        refundTx = {
+          tx_number: rfdTxNum,
+          amount: Number(w.amount),
+          balance_after: userAfter.wallet_balance,
+          reference_id: w.request_number,
+          description_bn: rfdDesc,
+          created_at: now,
+        };
+      }
     }
 
-    db.prepare(
-      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
-    ).run(
-      w.user_id,
-      decision === 'approved' ? 'প্রত্যাহার অনুমোদিত' : 'প্রত্যাহার ফেরত হয়েছে',
+    const notifTitle = decision === 'approved' ? 'প্রত্যাহার অনুমোদিত' : 'প্রত্যাহার ফেরত হয়েছে';
+    const notifBody =
       decision === 'approved'
         ? `আপনার ৳${w.net_amount} প্রত্যাহার অনুরোধটি অনুমোদিত ও প্রেরিত হয়েছে।`
-        : `আপনার ৳${w.amount} প্রত্যাহার অনুরোধ বাতিল হওয়ায় অর্থ ওয়ালেটে ফেরত এসেছে।`,
-      now
-    );
+        : `আপনার ৳${w.amount} প্রত্যাহার অনুরোধ বাতিল হওয়ায় অর্থ ওয়ালেটে ফেরত এসেছে।`;
+    db.prepare(
+      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'payment', ?)`
+    ).run(w.user_id, notifTitle, notifBody, now);
+    createdNotif = { title_bn: notifTitle, body_bn: notifBody };
   });
 
   try {
@@ -6799,12 +7101,19 @@ app.post('/api/admin/withdrawals/:id/verify', requireAuth, requireAdmin, require
     return res.status(404).json({ error: 'প্রত্যাহার অনুরোধটি পাওয়া যায়নি।' });
   }
 
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'WITHDRAW_VERIFY', 'withdraw', processedRow.request_number, {
     decision,
     adminNote,
   });
-  res.json({ ok: true });
+  const updatedWithdraw = db.prepare(`SELECT * FROM withdraw_requests WHERE id = ?`).get(id);
+  const updatedMember = db.prepare(`SELECT * FROM users WHERE id = ?`).get(processedRow.user_id);
+  res.json({
+    ok: true,
+    withdrawal: updatedWithdraw,
+    member: updatedMember ? sanitizeUser(updatedMember) : null,
+    refundTransaction: refundTx,
+    notification: createdNotif,
+  });
 });
 
 app.post('/api/admin/orders/:id/cancel-refund', requireAuth, requireAdmin, requireAdminPermission('orders'), (req: AuthenticatedRequest, res) => {
@@ -6858,11 +7167,16 @@ app.post('/api/admin/orders/:id/cancel-refund', requireAuth, requireAdmin, requi
   });
 
   trx();
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_REFUND_ADJUST', 'order', ord.order_number, {
     reason,
   });
-  res.json({ ok: true });
+  const updatedOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId);
+  const updatedMember = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ord.user_id);
+  res.json({
+    ok: true,
+    order: updatedOrder,
+    member: updatedMember ? sanitizeUser(updatedMember) : null,
+  });
 });
 
 app.post('/api/admin/orders/:id/advance-window', requireAuth, requireAdmin, requireAdminPermission('orders'), (req: AuthenticatedRequest, res) => {
@@ -6880,9 +7194,9 @@ app.post('/api/admin/orders/:id/advance-window', requireAuth, requireAdmin, requ
   );
   evaluateOrderWindows(ord.user_id);
 
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_WINDOW_ADVANCE', 'order', ord.order_number, {});
-  res.json({ ok: true });
+  const updatedOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId);
+  res.json({ ok: true, order: updatedOrder });
 });
 
 app.patch('/api/admin/orders/:id', requireAuth, requireAdmin, requireAdminPermission('orders'), (req: AuthenticatedRequest, res) => {
@@ -6912,14 +7226,19 @@ app.patch('/api/admin/orders/:id', requireAuth, requireAdmin, requireAdminPermis
     `UPDATE orders SET status = ?, daily_payout_amount = ?, total_days = ?, notes = ? WHERE id = ?`
   ).run(nextStatus, nextDaily, nextDays, nextNotes, ordId);
 
-  bumpConfigVersion();
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_ADMIN_EDIT', 'order', ord.order_number, {
     status: nextStatus,
     daily_payout_amount: nextDaily,
     total_days: nextDays,
     notes: nextNotes,
   });
-  res.json({ ok: true, order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId) });
+  const updatedOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId);
+  const updatedMember = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ord.user_id);
+  res.json({
+    ok: true,
+    order: updatedOrder,
+    member: updatedMember ? sanitizeUser(updatedMember) : null,
+  });
 });
 
 app.post(
@@ -8135,9 +8454,9 @@ async function startServer() {
             Math.max(1, Number(fp.max_per_user || 5)),
             Math.max(0, Number(fp.invite_bonus || 0)),
             Math.max(0, Number(fp.upload_bonus || 0)),
-            parseOptionalProductBonus(fp.tier_b_bonus),
-            parseOptionalProductBonus(fp.tier_c_bonus),
-            parseOptionalProductBonus(fp.tier_d_bonus),
+            parseOptionalProductBonus(fp.tier_b_bonus ?? fp.b_bonus),
+            parseOptionalProductBonus(fp.tier_c_bonus ?? fp.c_bonus),
+            parseOptionalProductBonus(fp.tier_d_bonus ?? fp.d_bonus),
             String(fp.logo_badge || fp.name_bn || ''),
             Math.max(0, Number(fp.stock_qty ?? 10)),
             String(fp.availability_status || 'available'),
@@ -8152,7 +8471,11 @@ async function startServer() {
         }
         recomputeProductSortOrders();
       }
-      bumpConfigVersion();
+      if (firestoreAppSettings?.config_version !== undefined && firestoreAppSettings?.config_version !== null) {
+        setSetting('config_version', String(firestoreAppSettings.config_version));
+      } else {
+        bumpConfigVersion();
+      }
     })();
 
     logAdminAudit(req.authUser!.id, req.authUser!.name, 'HYDRATE_FROM_FIRESTORE', 'system', 'catalog', {

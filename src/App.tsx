@@ -114,26 +114,64 @@ export default function App() {
             if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
               let effectiveUser = res.user;
               if (fbUser) {
-                const deletedByUidOrPhone = await isDeletedMemberInFirestore(fbUser.uid, res.user.phone).catch(() => false);
+                const deletedByUidOrPhone = await isDeletedMemberInFirestore(
+                  fbUser.uid,
+                  res.user.phone,
+                  res.user.created_at
+                ).catch(() => false);
                 if (deletedByUidOrPhone) {
                   setCustomerToken(null);
                   await signOutFirebaseMember();
                   return;
                 }
-                const fsProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
+                const [fsProfile, fsOrders, fsTopups, fsPaymentAccounts] = await Promise.all([
+                  fetchMemberFromFirestore(fbUser.uid).catch(() => null),
+                  fetchOrdersFromFirestore(fbUser.uid).catch(() => []),
+                  fetchMemberTopupsFromFirestore(fbUser.uid).catch(() => []),
+                  fetchMemberPaymentAccountsFromFirestore(fbUser.uid).catch(() => []),
+                ]);
                 if (fsProfile) {
-                  // Never let a stale container reset drop verified Firestore balances
                   effectiveUser = {
                     ...res.user,
+                    name: fsProfile.name || res.user.name,
                     status: fsProfile.status,
-                    wallet_balance: Math.max(Number(res.user.wallet_balance || 0), Number(fsProfile.wallet_balance || 0)),
-                    topup_wallet_balance: Math.max(
-                      Number(res.user.topup_wallet_balance || 0),
-                      Number(fsProfile.topup_wallet_balance || 0)
-                    ),
+                    suspension_reason: fsProfile.suspension_reason ?? res.user.suspension_reason,
+                    wallet_balance: Math.max(0, Number(fsProfile.wallet_balance || 0)),
+                    topup_wallet_balance: Math.max(0, Number(fsProfile.topup_wallet_balance || 0)),
+                    pending_amount: Math.max(0, Number(fsProfile.pending_amount || 0)),
+                    received_amount: Math.max(0, Number(fsProfile.received_amount || 0)),
+                    referral_bonus_total: Math.max(0, Number(fsProfile.referral_bonus_total || 0)),
+                    product_bonus_total: Math.max(0, Number(fsProfile.product_bonus_total || 0)),
                   };
+                  const needsReconcile =
+                    Math.abs(Number(res.user.wallet_balance || 0) - Number(fsProfile.wallet_balance || 0)) > 0.01 ||
+                    Math.abs(Number(res.user.topup_wallet_balance || 0) - Number(fsProfile.topup_wallet_balance || 0)) > 0.01 ||
+                    String(res.user.status) !== String(fsProfile.status) ||
+                    fsTopups.some((t) => t.status !== 'pending');
+                  if (needsReconcile) {
+                    fbUser
+                      .getIdToken()
+                      .then((firebaseIdToken) =>
+                        apiFetch(
+                          '/api/auth/firebase-session',
+                          {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              firebaseIdToken,
+                              firestoreProfile: fsProfile,
+                              firestoreOrders: fsOrders,
+                              firestoreTopups: fsTopups,
+                              firestorePaymentAccounts: fsPaymentAccounts,
+                            }),
+                          },
+                          null
+                        )
+                      )
+                      .catch(() => {});
+                  }
+                } else {
+                  syncMemberSnapshotToFirestore(fbUser.uid, effectiveUser).catch(() => {});
                 }
-                syncMemberSnapshotToFirestore(fbUser.uid, effectiveUser, res.orders).catch(() => {});
               }
               setCustomerUser(effectiveUser);
               return;
@@ -157,7 +195,11 @@ export default function App() {
         // If Firebase Auth holds a persisted member session, restore or rehydrate SQLite seamlessly (unless deleted)
         if (fbUser) {
           const firestoreProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
-          const deletedCheck = await isDeletedMemberInFirestore(fbUser.uid, firestoreProfile?.phone).catch(() => false);
+          const deletedCheck = await isDeletedMemberInFirestore(
+            fbUser.uid,
+            firestoreProfile?.phone,
+            firestoreProfile?.created_at
+          ).catch(() => false);
           if (deletedCheck) {
             setCustomerToken(null);
             await signOutFirebaseMember();
@@ -195,7 +237,9 @@ export default function App() {
             if (mounted && restored.user && restored.user.role === 'member') {
               setCustomerToken(restored.token);
               setCustomerUser(restored.user);
-              syncMemberSnapshotToFirestore(fbUser.uid, restored.user).catch(() => {});
+              if (!firestoreProfile) {
+                syncMemberSnapshotToFirestore(fbUser.uid, restored.user).catch(() => {});
+              }
               return;
             }
           } catch (sessErr: any) {

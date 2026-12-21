@@ -26,7 +26,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase.ts';
-import type { ConfigSnapshot, MerchantEntry, Product, UserProfile } from '../types.ts';
+import type { ConfigSnapshot, MerchantEntry, Product, TopupRequest, UserProfile } from '../types.ts';
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
 
 export interface FirestoreSyncResult {
@@ -375,9 +375,12 @@ function sanitizeProductDocPayload(product: Product, uid: string): Record<string
     if (!Number.isFinite(n) || n < 0) return null;
     return Math.round(Math.min(1000000, n) * 100) / 100;
   };
-  docData.tier_b_bonus = parseOptBonus(product.tier_b_bonus);
-  docData.tier_c_bonus = parseOptBonus(product.tier_c_bonus);
-  docData.tier_d_bonus = parseOptBonus(product.tier_d_bonus);
+  docData.tier_b_bonus = parseOptBonus(product.tier_b_bonus ?? (product as any).b_bonus);
+  docData.tier_c_bonus = parseOptBonus(product.tier_c_bonus ?? (product as any).c_bonus);
+  docData.tier_d_bonus = parseOptBonus(product.tier_d_bonus ?? (product as any).d_bonus);
+  docData.b_bonus = docData.tier_b_bonus;
+  docData.c_bonus = docData.tier_c_bonus;
+  docData.d_bonus = docData.tier_d_bonus;
 
   if (product.description_bn !== undefined && product.description_bn !== null) {
     docData.description_bn = String(product.description_bn).slice(0, 600);
@@ -640,12 +643,6 @@ export async function syncMemberToFirestoreByAdmin(member: {
   name?: string;
   status?: 'active' | 'suspended';
   suspension_reason?: string | null;
-  wallet_balance?: number;
-  topup_wallet_balance?: number;
-  pending_amount?: number;
-  received_amount?: number;
-  referral_bonus_total?: number;
-  product_bonus_total?: number;
 }): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const adminUser = auth.currentUser;
@@ -659,25 +656,168 @@ export async function syncMemberToFirestoreByAdmin(member: {
     if (!snap.exists()) return { ok: true };
     const updates: Record<string, any> = {
       status: member.status === 'suspended' ? 'suspended' : 'active',
-      wallet_balance: Math.max(0, Number(member.wallet_balance || 0)),
-      topup_wallet_balance: Math.max(0, Number(member.topup_wallet_balance || 0)),
-      pending_amount: Math.max(0, Number(member.pending_amount || 0)),
-      received_amount: Math.max(0, Number(member.received_amount || 0)),
-      referral_bonus_total: Math.max(0, Number(member.referral_bonus_total || 0)),
-      product_bonus_total: Math.max(0, Number(member.product_bonus_total || 0)),
+      suspension_reason:
+        member.status === 'suspended' && member.suspension_reason && String(member.suspension_reason).trim()
+          ? String(member.suspension_reason).trim().slice(0, 300)
+          : deleteField(),
       updatedAt: serverTimestamp(),
     };
     if (member.name && String(member.name).trim().length >= 2) {
       updates.name = String(member.name).trim().slice(0, 120);
-    }
-    if (member.suspension_reason && String(member.suspension_reason).trim()) {
-      updates.suspension_reason = String(member.suspension_reason).trim().slice(0, 300);
     }
     await updateDoc(ref, updates);
     return { ok: true };
   } catch (err: any) {
     console.warn(`Firestore admin member mirror skipped (members/${uid}):`, err?.message || err);
     return { ok: false, error: err?.message || 'Firebase সদস্য তথ্য আপডেট ব্যর্থ হয়েছে।' };
+  }
+}
+
+export async function updateMemberFieldsInFirestoreByAdmin(params: {
+  firebaseUid?: string | null;
+  name?: string;
+  phone?: string;
+  wallet_balance?: number;
+  topup_wallet_balance?: number;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(params.firebaseUid || '').trim();
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid) {
+    return { ok: true };
+  }
+  try {
+    const ref = doc(db, 'members', uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return { ok: true };
+    const updates: Record<string, any> = { updatedAt: serverTimestamp() };
+    if (params.name !== undefined && String(params.name).trim().length >= 2) {
+      updates.name = String(params.name).trim().slice(0, 120);
+    }
+    if (params.phone !== undefined) {
+      const cleanPhone = normalizeBdPhoneClient(params.phone);
+      if (cleanPhone) updates.phone = cleanPhone;
+    }
+    if (params.wallet_balance !== undefined && Number.isFinite(Number(params.wallet_balance)) && Number(params.wallet_balance) >= 0) {
+      updates.wallet_balance = Math.round(Number(params.wallet_balance) * 100) / 100;
+    }
+    if (
+      params.topup_wallet_balance !== undefined &&
+      Number.isFinite(Number(params.topup_wallet_balance)) &&
+      Number(params.topup_wallet_balance) >= 0
+    ) {
+      updates.topup_wallet_balance = Math.round(Number(params.topup_wallet_balance) * 100) / 100;
+    }
+    await updateDoc(ref, updates);
+    invalidateAdminMembersCache();
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firebase সদস্য তথ্য আপডেট ব্যর্থ হয়েছে।' };
+  }
+}
+
+export async function updateMemberStatusInFirestoreByAdmin(params: {
+  firebaseUid?: string | null;
+  status: 'active' | 'suspended';
+  reason?: string | null;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(params.firebaseUid || '').trim();
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid) {
+    return { ok: true };
+  }
+  try {
+    const ref = doc(db, 'members', uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return { ok: true };
+    await updateDoc(ref, {
+      status: params.status === 'suspended' ? 'suspended' : 'active',
+      suspension_reason:
+        params.status === 'suspended' && params.reason && String(params.reason).trim()
+          ? String(params.reason).trim().slice(0, 300)
+          : deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+    invalidateAdminMembersCache();
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firebase স্ট্যাটাস আপডেট ব্যর্থ হয়েছে।' };
+  }
+}
+
+export async function creditMemberInFirestoreByAdmin(params: {
+  firebaseUid?: string | null;
+  walletType: 'wallet_balance' | 'topup_wallet_balance';
+  amount: number;
+  transaction?: {
+    tx_number: string;
+    reference_id?: string | null;
+    description_bn: string;
+    created_at?: string;
+  } | null;
+  notification?: {
+    title_bn: string;
+    body_bn: string;
+  } | null;
+}): Promise<FirestoreSyncResult & { balanceAfter?: number }> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(params.firebaseUid || '').trim();
+  const creditAmt = Number(params.amount);
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid || !Number.isFinite(creditAmt) || creditAmt === 0) {
+    return { ok: true };
+  }
+  try {
+    const memRef = doc(db, 'members', uid);
+    const txNum = String(params.transaction?.tx_number || `ADM_${Date.now()}`).trim();
+    const txRef = doc(db, 'transactions', txNum);
+    const notifRef = doc(db, 'notifications', `notif_${txNum}`);
+    let computedAfter = 0;
+
+    await runTransaction(db, async (tx) => {
+      const mSnap = await tx.get(memRef);
+      const txSnap = await tx.get(txRef);
+      if (!mSnap.exists() || txSnap.exists()) {
+        if (mSnap.exists()) {
+          computedAfter = Number(mSnap.data()?.[params.walletType] || 0);
+        }
+        return;
+      }
+      const curBal = Number(mSnap.data()?.[params.walletType] || 0);
+      computedAfter = Math.max(0, Math.round((curBal + creditAmt) * 100) / 100);
+      tx.update(memRef, {
+        [params.walletType]: computedAfter,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(txRef, {
+        tx_number: txNum,
+        uid,
+        type: 'admin_adjustment',
+        amount: creditAmt,
+        balance_after: computedAfter,
+        status: 'completed',
+        reference_id: params.transaction?.reference_id || 'ADMIN',
+        description_bn: params.transaction?.description_bn || 'অ্যাডমিন কর্তৃক ব্যালেন্স সমন্বয়',
+        created_at: params.transaction?.created_at || new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      if (params.notification) {
+        tx.set(notifRef, {
+          notif_id: `notif_${txNum}`,
+          uid,
+          title_bn: params.notification.title_bn,
+          body_bn: params.notification.body_bn,
+          category: 'payment',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+    invalidateAdminMembersCache();
+    return { ok: true, balanceAfter: computedAfter };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firebase ব্যালেন্স সমন্বয় ব্যর্থ হয়েছে।' };
   }
 }
 
@@ -708,7 +848,7 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
     title_bn: string;
     body_bn: string;
   } | null;
-}): Promise<FirestoreSyncResult> {
+}): Promise<FirestoreSyncResult & { alreadyProcessed?: boolean; newTopupBalance?: number }> {
   await authPersistenceReady;
   const adminUser = auth.currentUser;
   const uid = String(params.member?.firebase_uid || '').trim();
@@ -726,25 +866,56 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
   try {
     const memRef = doc(db, 'members', uid);
     const topRef = doc(db, 'topup_requests', reqNum);
-    const txNum = params.transaction?.tx_number ? String(params.transaction.tx_number).trim() : '';
-    const txRef = txNum ? doc(db, 'transactions', txNum) : null;
+    const deterministicTxId = `TOP_${reqNum}`;
+    const detTxRef = doc(db, 'transactions', deterministicTxId);
+    const extraTxNum = params.transaction?.tx_number ? String(params.transaction.tx_number).trim() : '';
+    const extraTxRef = extraTxNum && extraTxNum !== deterministicTxId ? doc(db, 'transactions', extraTxNum) : null;
     const notifId = `notif_t_${reqNum}`;
     const notifRef = doc(db, 'notifications', notifId);
+    let alreadyProcessed = false;
+    let newTopupBalanceAfter = 0;
 
     await runTransaction(db, async (tx) => {
       const mSnap = await tx.get(memRef);
       const topSnap = await tx.get(topRef);
-      const txSnap = txRef ? await tx.get(txRef) : null;
+      const detTxSnap = await tx.get(detTxRef);
+      const extraTxSnap = extraTxRef ? await tx.get(extraTxRef) : null;
 
-      if (params.topup.status === 'approved' && mSnap.exists()) {
-        const authoritativeTopupBal = Math.max(0, Number(params.member.topup_wallet_balance || 0));
-        tx.update(memRef, {
-          topup_wallet_balance: authoritativeTopupBal,
-          updatedAt: serverTimestamp(),
-        });
+      // Strict double-credit / stale-replay guard:
+      // 1) If topup_requests doc already left 'pending', never process again.
+      // 2) If approved transaction doc already exists, never credit again.
+      if (topSnap.exists() && topSnap.data()?.status !== 'pending') {
+        alreadyProcessed = true;
+        if (mSnap.exists()) {
+          newTopupBalanceAfter = Number(mSnap.data()?.topup_wallet_balance || 0);
+        }
+        return;
+      }
+      if (params.topup.status === 'approved' && (detTxSnap.exists() || (extraTxSnap && extraTxSnap.exists()))) {
+        alreadyProcessed = true;
+        if (mSnap.exists()) {
+          newTopupBalanceAfter = Number(mSnap.data()?.topup_wallet_balance || 0);
+        }
+        return;
       }
 
-      if (topSnap.exists() && topSnap.data()?.status === 'pending') {
+      const creditAmount = topSnap.exists()
+        ? Number(topSnap.data()?.amount || params.topup.amount || 0)
+        : Number(params.topup.amount || 0);
+
+      if (params.topup.status === 'approved' && mSnap.exists() && creditAmount > 0) {
+        // Atomic increment on Firestore's authoritative balance — NEVER overwrite with stale SQLite!
+        const currentFirestoreBal = Number(mSnap.data()?.topup_wallet_balance || 0);
+        newTopupBalanceAfter = Math.max(0, Math.round((currentFirestoreBal + creditAmount) * 100) / 100);
+        tx.update(memRef, {
+          topup_wallet_balance: newTopupBalanceAfter,
+          updatedAt: serverTimestamp(),
+        });
+      } else if (mSnap.exists()) {
+        newTopupBalanceAfter = Number(mSnap.data()?.topup_wallet_balance || 0);
+      }
+
+      if (topSnap.exists()) {
         tx.update(topRef, {
           status: params.topup.status,
           verified_by: 'ADMIN',
@@ -754,23 +925,19 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
         });
       }
 
-      if (
-        params.topup.status === 'approved' &&
-        params.transaction &&
-        txRef &&
-        txSnap &&
-        !txSnap.exists()
-      ) {
-        tx.set(txRef, {
-          tx_number: params.transaction.tx_number,
+      if (params.topup.status === 'approved' && !detTxSnap.exists()) {
+        tx.set(detTxRef, {
+          tx_number: extraTxNum || deterministicTxId,
           uid,
           type: 'topup',
-          amount: Number(params.transaction.amount),
-          balance_after: Number(params.transaction.balance_after),
+          amount: creditAmount,
+          balance_after: newTopupBalanceAfter,
           status: 'approved',
-          reference_id: params.transaction.reference_id || reqNum,
-          description_bn: params.transaction.description_bn,
-          created_at: params.transaction.created_at || new Date().toISOString(),
+          reference_id: params.transaction?.reference_id || reqNum,
+          description_bn:
+            params.transaction?.description_bn ||
+            `টপ-আপ অনুমোদিত (${String(params.topup.channel || 'bkash').toUpperCase()} TrxID: ${params.topup.trx_id || ''})`,
+          created_at: params.transaction?.created_at || new Date().toISOString(),
           createdAt: serverTimestamp(),
         });
       }
@@ -788,24 +955,226 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
       }
     });
 
-    // Read-back confirmation
-    if (params.topup.status === 'approved') {
-      const verifySnap = await getDoc(memRef);
-      if (
-        verifySnap.exists() &&
-        Number(verifySnap.data()?.topup_wallet_balance || 0) < Number(params.member.topup_wallet_balance || 0)
-      ) {
-        return { ok: false, error: 'Firestore-এ ব্যালেন্স আপডেট যাচাই ব্যর্থ হয়েছে।' };
-      }
+    if (alreadyProcessed) {
+      invalidateAdminMembersCache();
+      return { ok: true, alreadyProcessed: true, newTopupBalance: newTopupBalanceAfter };
     }
 
-    return { ok: true };
+    // Read-back confirmation that topup_requests (if present) or deterministic tx persisted
+    const [topAfter, detTxAfter] = await Promise.all([getDoc(topRef), getDoc(detTxRef)]);
+    if (topAfter.exists() && topAfter.data()?.status !== params.topup.status) {
+      return { ok: false, error: 'Firestore-এ টপ-আপ স্ট্যাটাস যাচাই ব্যর্থ হয়েছে।' };
+    }
+    if (params.topup.status === 'approved' && !detTxAfter.exists()) {
+      return { ok: false, error: 'Firestore-এ টপ-আপ লেনদেন সংরক্ষণ যাচাই ব্যর্থ হয়েছে।' };
+    }
+
+    invalidateAdminMembersCache();
+    return { ok: true, newTopupBalance: newTopupBalanceAfter };
   } catch (err: any) {
     console.warn(`Firestore admin topup sync failed (${reqNum}):`, err?.message || err);
     return {
       ok: false,
       error: err?.message || 'Firebase Firestore-এ টপ-আপ অনুমোদন সংরক্ষণ করা যায়নি।',
     };
+  }
+}
+
+export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
+  firebaseUid?: string | null;
+  withdrawal: {
+    request_number: string;
+    amount: number;
+    net_amount?: number;
+    status: 'approved' | 'rejected';
+    admin_note?: string | null;
+    processed_at?: string | null;
+  };
+  notification?: {
+    title_bn: string;
+    body_bn: string;
+  } | null;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(params.firebaseUid || '').trim();
+  const reqNum = String(params.withdrawal?.request_number || '').trim();
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid || !reqNum) {
+    return { ok: true };
+  }
+  try {
+    const wRef = doc(db, 'withdraw_requests', reqNum);
+    const memRef = doc(db, 'members', uid);
+    const wdTxRef = doc(db, 'transactions', `WD_${reqNum}`);
+    const rfdTxRef = doc(db, 'transactions', `RFD_${reqNum}`);
+    const notifId = `notif_w_${reqNum}`;
+    const notifRef = doc(db, 'notifications', notifId);
+
+    await runTransaction(db, async (tx) => {
+      const [wSnap, mSnap, wdTxSnap, rfdTxSnap] = await Promise.all([
+        tx.get(wRef),
+        tx.get(memRef),
+        tx.get(wdTxRef),
+        tx.get(rfdTxRef),
+      ]);
+      if (wSnap.exists() && wSnap.data()?.status !== 'pending') {
+        return;
+      }
+      if (wSnap.exists()) {
+        tx.update(wRef, {
+          status: params.withdrawal.status,
+          admin_note: params.withdrawal.admin_note || '',
+          processed_at: params.withdrawal.processed_at || new Date().toISOString(),
+        });
+      }
+      if (wdTxSnap.exists()) {
+        tx.update(wdTxRef, {
+          status: params.withdrawal.status === 'approved' ? 'completed' : 'rejected',
+        });
+      }
+      if (params.withdrawal.status === 'rejected' && mSnap.exists() && !rfdTxSnap.exists()) {
+        const refundAmt = wSnap.exists() ? Number(wSnap.data()?.amount || params.withdrawal.amount) : Number(params.withdrawal.amount);
+        const curWallet = Number(mSnap.data()?.wallet_balance || 0);
+        const nextWallet = Math.round((curWallet + refundAmt) * 100) / 100;
+        tx.update(memRef, {
+          wallet_balance: nextWallet,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(rfdTxRef, {
+          tx_number: `RFD_${reqNum}`,
+          uid,
+          type: 'withdraw_refund',
+          amount: refundAmt,
+          balance_after: nextWallet,
+          status: 'completed',
+          reference_id: reqNum,
+          description_bn: `প্রত্যাহার ফেরত (${reqNum})`,
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (params.notification) {
+        tx.set(notifRef, {
+          notif_id: notifId,
+          uid,
+          title_bn: params.notification.title_bn,
+          body_bn: params.notification.body_bn,
+          category: 'payment',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+    invalidateAdminMembersCache();
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firebase প্রত্যাহার সিঙ্ক ব্যর্থ হয়েছে।' };
+  }
+}
+
+export async function syncOrderMutationToFirestoreByAdmin(params: {
+  firebaseUid?: string | null;
+  orderNumber: string;
+  orderFields: Record<string, any>;
+  memberBalances?: {
+    wallet_balance?: number;
+    pending_amount?: number;
+    product_bonus_total?: number;
+  } | null;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  const uid = String(params.firebaseUid || '').trim();
+  const orderNum = String(params.orderNumber || '').trim();
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email) || !uid || !orderNum) {
+    return { ok: true };
+  }
+  try {
+    const globalOrdRef = doc(db, 'orders', orderNum);
+    const subOrdRef = doc(db, 'members', uid, 'orders', orderNum);
+    const memRef = doc(db, 'members', uid);
+    const [gSnap, sSnap, mSnap] = await Promise.all([
+      getDoc(globalOrdRef),
+      getDoc(subOrdRef),
+      params.memberBalances ? getDoc(memRef) : Promise.resolve(null),
+    ]);
+    const batch = writeBatch(db);
+    let wrote = false;
+    const cleanUpdates: Record<string, any> = { updatedAt: serverTimestamp() };
+    const allowedOrderKeys = ['status', 'daily_payout_amount', 'total_days', 'first_24h_ends_at', 'second_24h_ends_at'];
+    for (const k of allowedOrderKeys) {
+      if (params.orderFields[k] !== undefined) {
+        cleanUpdates[k] = params.orderFields[k];
+      }
+    }
+    if (gSnap.exists()) {
+      batch.update(globalOrdRef, cleanUpdates);
+      wrote = true;
+    }
+    if (sSnap.exists()) {
+      batch.update(subOrdRef, cleanUpdates);
+      wrote = true;
+    }
+    if (params.memberBalances && mSnap?.exists()) {
+      const mUpd: Record<string, any> = { updatedAt: serverTimestamp() };
+      if (params.memberBalances.wallet_balance !== undefined) mUpd.wallet_balance = Math.max(0, Number(params.memberBalances.wallet_balance));
+      if (params.memberBalances.pending_amount !== undefined) mUpd.pending_amount = Math.max(0, Number(params.memberBalances.pending_amount));
+      if (params.memberBalances.product_bonus_total !== undefined) mUpd.product_bonus_total = Math.max(0, Number(params.memberBalances.product_bonus_total));
+      batch.update(memRef, mUpd);
+      wrote = true;
+    }
+    if (wrote) await batch.commit();
+    invalidateAdminMembersCache();
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firebase অর্ডার সিঙ্ক ব্যর্থ হয়েছে।' };
+  }
+}
+
+export async function fetchAllTopupsFromFirestoreByAdmin(): Promise<TopupRequest[]> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) return [];
+  try {
+    const [topSnap, membersList] = await Promise.all([
+      getDocs(query(collection(db, 'topup_requests'), orderBy('createdAt', 'desc'), limit(100))),
+      fetchAllMembersFromFirestoreByAdmin().catch(() => [] as UserProfile[]),
+    ]);
+    const memberByUid = new Map<string, UserProfile>();
+    for (const m of membersList) {
+      if (m.firebase_uid) memberByUid.set(m.firebase_uid, m);
+    }
+    return topSnap.docs.map((d, idx) => {
+      const data = d.data() as Record<string, any>;
+      const uid = String(data.uid || '');
+      const mem = memberByUid.get(uid);
+      return {
+        id: idx + 1,
+        request_number: String(data.request_number || d.id),
+        user_id: mem?.id || 0,
+        firebase_uid: uid,
+        member_name: mem?.name || String(data.member_code || 'সদস্য'),
+        member_phone: mem?.phone || String(data.sender_number || ''),
+        member_code: mem?.member_code || String(data.member_code || ''),
+        channel: (data.channel === 'nagad' ? 'nagad' : 'bkash') as 'bkash' | 'nagad',
+        amount: Number(data.amount || 0),
+        trx_id: String(data.trx_id || ''),
+        sender_number: data.sender_number ? String(data.sender_number) : undefined,
+        receiver_number: data.receiver_number ? String(data.receiver_number) : (data.target_number ? String(data.target_number) : undefined),
+        screenshot_url: data.screenshot_url ? String(data.screenshot_url) : undefined,
+        status: (data.status === 'approved' || data.status === 'rejected' ? data.status : 'pending') as TopupRequest['status'],
+        admin_note: data.admin_note ? String(data.admin_note) : undefined,
+        verified_by: data.verified_by ? String(data.verified_by) : undefined,
+        verified_at: data.verified_at ? String(data.verified_at) : undefined,
+        created_at:
+          typeof data.createdAt?.toDate === 'function'
+            ? data.createdAt.toDate().toISOString()
+            : String(data.created_at || new Date().toISOString()),
+        _firestoreOnly: true,
+      };
+    });
+  } catch {
+    return [];
   }
 }
 

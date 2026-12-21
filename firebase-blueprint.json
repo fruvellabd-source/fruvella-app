@@ -226,6 +226,9 @@
         "tier_b_bonus": { "type": "number" },
         "tier_c_bonus": { "type": "number" },
         "tier_d_bonus": { "type": "number" },
+        "b_bonus": { "type": "number" },
+        "c_bonus": { "type": "number" },
+        "d_bonus": { "type": "number" },
         "logo_badge": { "type": "string", "maxLength": 80 },
         "stock_qty": { "type": "number" },
         "availability_status": { "type": "string", "enum": ["available", "limited", "out_of_stock"] },
@@ -372,7 +375,7 @@
         "trx_id": { "type": "string", "maxLength": 80 },
         "screenshot_url": { "type": "string", "maxLength": 700000 },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
-        "verified_by": { "type": "string", "enum": ["ADMIN", "AI"] },
+        "verified_by": { "type": "string", "enum": ["ADMIN"] },
         "admin_note": { "type": "string" },
         "tx_screenshot_hash": { "type": "string" },
         "home_screenshot_hash": { "type": "string" },
@@ -596,7 +599,7 @@
     },
     "/topup_requests/{reqNum}": {
       "schema": { "$ref": "#/entities/TopupRequest" },
-      "description": "Top-up requests with unique TrxID and admin or AI screenshot verification."
+      "description": "Top-up requests with unique TrxID approved or rejected strictly by Admin."
     },
     "/used_recharge_proofs/{proofId}": {
       "schema": { "$ref": "#/entities/UsedRechargeProof" },
