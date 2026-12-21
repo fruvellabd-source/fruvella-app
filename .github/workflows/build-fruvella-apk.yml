@@ -98,13 +98,18 @@ jobs:
           yes | bubblewrap update || true
           yes | bubblewrap build --skipPwaValidation
           mkdir -p ../apk-output
-          if [ -f app-release-signed.apk ]; then
-            cp app-release-signed.apk ../apk-output/fruvella-client.apk
+          if [ ! -s app-release-signed.apk ]; then
+            echo "ERROR: app-release-signed.apk was not created or is empty!"
+            exit 1
           fi
-          ls -lh ../apk-output/
+          cp app-release-signed.apk ../apk-output/fruvella-client.apk
+          ls -lh ../apk-output/fruvella-client.apk
+          sha256sum ../apk-output/fruvella-client.apk
 
       - name: Upload fruvella-client.apk Artifact
         uses: actions/upload-artifact@v4
         with:
           name: fruvella-client-apk
           path: apk-output/fruvella-client.apk
+          if-no-files-found: error
+          retention-days: 30

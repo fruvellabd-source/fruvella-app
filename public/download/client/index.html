@@ -227,18 +227,55 @@
           return mb >= 1 ? mb.toFixed(2) + ' MB' : Math.round(bytes / 1024) + ' KB';
         }
 
+        var apkPath = '/download/client/fruvella-client.apk';
+
+        function showStatus(msg) {
+          if (!statusNote) return;
+          statusNote.style.display = 'block';
+          statusNote.textContent = msg;
+        }
+
+        function checkDirectApk() {
+          return fetch(apkPath, { method: 'HEAD', cache: 'no-store' })
+            .then(function (r) {
+              if (r.status === 200 || r.status === 206) {
+                var ct = (r.headers.get('content-type') || '').toLowerCase();
+                var len = Number(r.headers.get('content-length') || 0);
+                if (ct.indexOf('text/html') !== -1) {
+                  showStatus('সাইন করা fruvella-client.apk ফাইলটি এখনো হোস্টিংয়ে আপলোড করা হয়নি।');
+                  return;
+                }
+                if (len > 0) sizeEl.textContent = formatBytes(len);
+                return;
+              }
+              if (r.status === 412) {
+                showStatus('বর্তমান হোস্টিং প্ল্যান (Firebase Spark) সরাসরি .apk ফাইল ডাউনলোড ব্লক করছে (HTTP 412: Precondition Failed)। আসল APK ডাউনলোড চালু করতে Firebase Blaze প্ল্যান অথবা Cloudflare Worker/এক্সটার্নাল স্টোরেজ সংযোগ প্রয়োজন।');
+                return;
+              }
+              if (r.status === 404) {
+                showStatus('সাইন করা fruvella-client.apk ফাইলটি এখনো আপলোড করা হয়নি। অ্যাডমিন প্যানেল থেকে আপলোড করার পরই সরাসরি ডাউনলোড ও ইনস্টল শুরু হবে।');
+              }
+            })
+            .catch(function () {});
+        }
+
         fetch('/api/apk/status', { cache: 'no-store' })
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (data) {
-            if (!data) return;
-            if (data.versionLabel) versionEl.textContent = data.versionLabel;
-            if (data.sizeBytes) sizeEl.textContent = formatBytes(data.sizeBytes);
-            if (!data.available) {
-              statusNote.style.display = 'block';
-              statusNote.textContent = 'অ্যাডমিন প্যানেল থেকে সাইন করা fruvella-client.apk ফাইলটি আপলোড করার পরই সরাসরি ডাউনলোড ও ইনস্টল শুরু হবে।';
-            }
+          .then(function (r) {
+            var ct = (r.headers.get('content-type') || '').toLowerCase();
+            if (!r.ok || ct.indexOf('application/json') === -1) return null;
+            return r.json();
           })
-          .catch(function () {});
+          .then(function (data) {
+            if (data) {
+              if (data.versionLabel) versionEl.textContent = data.versionLabel;
+              if (data.sizeBytes) sizeEl.textContent = formatBytes(data.sizeBytes);
+              if (data.available) return;
+            }
+            return checkDirectApk();
+          })
+          .catch(function () {
+            return checkDirectApk();
+          });
       })();
     </script>
   </body>
