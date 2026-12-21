@@ -20,6 +20,14 @@
         "destination": "/admin.html"
       },
       {
+        "source": "/download/client",
+        "destination": "/download/client/index.html"
+      },
+      {
+        "source": "/download/client/",
+        "destination": "/download/client/index.html"
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }
@@ -142,6 +150,36 @@
           {
             "key": "Cache-Control",
             "value": "public, max-age=31536000, immutable"
+          }
+        ]
+      },
+      {
+        "source": "/download/client/fruvella-client.apk",
+        "headers": [
+          {
+            "key": "Content-Type",
+            "value": "application/vnd.android.package-archive"
+          },
+          {
+            "key": "Content-Disposition",
+            "value": "attachment; filename=\"fruvella-client.apk\""
+          },
+          {
+            "key": "X-Content-Type-Options",
+            "value": "nosniff"
+          },
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "/download/client/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-store, no-cache, must-revalidate"
           }
         ]
       }

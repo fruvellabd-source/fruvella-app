@@ -18,3 +18,12 @@
 
 /src/assets/*
   Cache-Control: public, max-age=31536000, immutable
+
+/download/client/fruvella-client.apk
+  Content-Type: application/vnd.android.package-archive
+  Content-Disposition: attachment; filename="fruvella-client.apk"
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-cache, must-revalidate
+
+/download/client/index.html
+  Cache-Control: no-store, no-cache, must-revalidate

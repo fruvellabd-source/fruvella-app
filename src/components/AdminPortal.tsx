@@ -97,6 +97,7 @@ import {
   updateMemberStatusInFirestoreByAdmin,
   type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
+import { FruvellaApkManager } from './FruvellaApkManager.tsx';
 import {
   fetchAppSettingsFromFirestore,
   fetchAppSettingsWithMetaFromFirestore,
@@ -5948,6 +5949,8 @@ export function AdminPortal({
                     <option value="false">বন্ধ</option>
                   </select>
                 </div>
+
+                <FruvellaApkManager notify={notify} />
 
                 {/* Full bKash & Nagad Multi-Number Control Manager */}
                 <div

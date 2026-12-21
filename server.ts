@@ -8511,13 +8511,195 @@ async function startServer() {
     });
   });
 
+  const serverBootVersion = process.env.VITE_APP_VERSION || String(Date.now());
+  const serverBootIso = new Date().toISOString();
+
+  // --- FRUVELLA Android APK Direct Download System (https://fruvella.xyz/download/client/fruvella-client.apk) ---
+  const APK_STORAGE_DIR = path.resolve(process.cwd(), 'data', 'apk');
+  const APK_UPLOADED_FILE = path.join(APK_STORAGE_DIR, 'fruvella-client.apk');
+  const APK_STATIC_FILE = path.resolve(process.cwd(), 'public', 'download', 'client', 'fruvella-client.apk');
+  const APK_META_FILE = path.join(APK_STORAGE_DIR, 'metadata.json');
+  const APK_DOWNLOAD_URL = 'https://fruvella.xyz/download/client/fruvella-client.apk';
+  const APK_PAGE_URL = 'https://fruvella.xyz/download/client';
+
+  function resolveActiveApkFile(): string | null {
+    if (fs.existsSync(APK_UPLOADED_FILE)) return APK_UPLOADED_FILE;
+    if (fs.existsSync(APK_STATIC_FILE)) return APK_STATIC_FILE;
+    return null;
+  }
+
+  function getApkStatusPayload() {
+    const activePath = resolveActiveApkFile();
+    if (!activePath) {
+      return {
+        available: false,
+        url: APK_DOWNLOAD_URL,
+        downloadPageUrl: APK_PAGE_URL,
+        fileName: 'fruvella-client.apk',
+        versionLabel: null,
+        sizeBytes: 0,
+        sha256: null,
+        updatedAt: null,
+      };
+    }
+    const stat = fs.statSync(activePath);
+    let meta: { versionLabel?: string; sha256?: string; updatedAt?: string } = {};
+    if (fs.existsSync(APK_META_FILE)) {
+      try {
+        meta = JSON.parse(fs.readFileSync(APK_META_FILE, 'utf8'));
+      } catch {
+        meta = {};
+      }
+    }
+    return {
+      available: true,
+      url: APK_DOWNLOAD_URL,
+      downloadPageUrl: APK_PAGE_URL,
+      fileName: 'fruvella-client.apk',
+      versionLabel: meta.versionLabel || '1.0.0',
+      sizeBytes: stat.size,
+      sha256: meta.sha256 || null,
+      updatedAt: meta.updatedAt || stat.mtime.toISOString(),
+    };
+  }
+
+  app.get('/api/apk/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(getApkStatusPayload());
+  });
+
+  app.get('/api/admin/apk/status', requireAuth, requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(getApkStatusPayload());
+  });
+
+  app.post(
+    '/api/admin/apk/upload',
+    requireAuth,
+    requireAdmin,
+    express.raw({ type: '*/*', limit: '150mb' }),
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const rawBuf = req.body;
+        if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 1024) {
+          return res.status(400).json({ error: 'সঠিক ও পূর্ণাঙ্গ সাইন করা .apk ফাইল নির্বাচন করুন।' });
+        }
+        // Validate real ZIP/APK magic header (PK\x03\x04) so broken/fake files are rejected
+        const isZipMagic =
+          rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04;
+        if (!isZipMagic) {
+          return res.status(400).json({ error: 'অবৈধ APK ফাইল। শুধু আসল সাইন করা Android .apk ফাইল আপলোড করুন।' });
+        }
+        fs.mkdirSync(APK_STORAGE_DIR, { recursive: true });
+        const tmpPath = path.join(APK_STORAGE_DIR, `fruvella-client.${Date.now()}.tmp`);
+        fs.writeFileSync(tmpPath, rawBuf);
+        fs.renameSync(tmpPath, APK_UPLOADED_FILE);
+
+        const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+        const versionLabel = String(req.query.version || '1.0.0').trim().slice(0, 32) || '1.0.0';
+        const updatedAt = new Date().toISOString();
+        fs.writeFileSync(
+          APK_META_FILE,
+          JSON.stringify({ versionLabel, sha256, sizeBytes: rawBuf.length, updatedAt }, null, 2),
+          'utf8'
+        );
+        logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_UPLOAD', 'apk', 'fruvella-client.apk', {
+          versionLabel,
+          sizeBytes: rawBuf.length,
+          sha256: sha256.slice(0, 16),
+        });
+        return res.json({ ok: true, status: getApkStatusPayload() });
+      } catch (err: any) {
+        return res.status(500).json({ error: err?.message || 'APK আপলোড ব্যর্থ হয়েছে।' });
+      }
+    }
+  );
+
+  app.delete('/api/admin/apk', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      if (fs.existsSync(APK_UPLOADED_FILE)) fs.unlinkSync(APK_UPLOADED_FILE);
+      if (fs.existsSync(APK_META_FILE)) fs.unlinkSync(APK_META_FILE);
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_DELETE', 'apk', 'fruvella-client.apk', {});
+      return res.json({ ok: true, status: getApkStatusPayload() });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'APK মুছতে সমস্যা হয়েছে।' });
+    }
+  });
+
+  app.get(['/download/client', '/download/client/'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const landingCandidates = [
+      path.resolve(process.cwd(), 'public', 'download', 'client', 'index.html'),
+      path.resolve(process.cwd(), 'dist', 'download', 'client', 'index.html'),
+    ];
+    for (const candidate of landingCandidates) {
+      if (fs.existsSync(candidate)) {
+        return res.sendFile(candidate);
+      }
+    }
+    return res.status(404).send('FRUVELLA download page not found.');
+  });
+
+  const handleApkDownload = (req: express.Request, res: express.Response) => {
+    const activePath = resolveActiveApkFile();
+    if (!activePath) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res
+        .status(404)
+        .type('html')
+        .send(
+          '<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FRUVELLA APK — fruvella.xyz</title><style>body{font-family:system-ui,sans-serif;background:#f7faf7;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}.box{max-width:400px;background:#fff;border:1px solid #e2e8f0;border-radius:24px;padding:28px;text-align:center}.btn{display:inline-block;margin-top:16px;padding:12px 22px;border-radius:12px;background:#C8102E;color:#fff;text-decoration:none;font-weight:700}</style></head><body><div class="box"><img src="/icon.svg" alt="FRUVELLA" width="68" height="68" style="border-radius:16px"/><h2 style="color:#C8102E;margin:12px 0 6px">FRUVELLA APK</h2><p style="font-size:14px;color:#475569;line-height:1.6">সাইন করা <b>fruvella-client.apk</b> ফাইলটি এখনো আপলোড করা হয়নি। অ্যাডমিন প্যানেল থেকে আপলোড করলেই এই লিংকে সরাসরি ডাউনলোড ও Install শুরু হবে।</p><a class="btn" href="/download/client">ডাউনলোড পেজে যান</a></div></body></html>'
+        );
+      return;
+    }
+
+    const stat = fs.statSync(activePath);
+    const totalSize = stat.size;
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="fruvella-client.apk"');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', String(totalSize));
+      res.status(200).end();
+      return;
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range));
+      if (!m) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Math.min(Number(m[2]), totalSize - 1) : totalSize - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= totalSize) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(activePath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(activePath).pipe(res);
+  };
+
+  app.get('/download/client/fruvella-client.apk', handleApkDownload);
+  app.head('/download/client/fruvella-client.apk', handleApkDownload);
+
   // Never serve SPA index.html for unknown /api/* paths
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'অনুরোধকৃত API পাওয়া যায়নি।' });
   });
-
-  const serverBootVersion = process.env.VITE_APP_VERSION || String(Date.now());
-  const serverBootIso = new Date().toISOString();
 
   app.get('/version.json', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
