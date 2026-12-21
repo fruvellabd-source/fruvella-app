@@ -1,60 +1,42 @@
-name: build-apk
+name: Build Fruvella APK
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-          ls $ANDROID_HOME/build-tools || true
-
-      - name: Setup Node.js 20
+      - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: 20
 
-      - name: Install Dependencies
-        run: npm install
+      - name: Install dependencies
+        run: npm ci || npm install
 
-      - name: Install Bubblewrap CLI
-        run: npm install -g @bubblewrap/cli
+      - name: Build web app
+        run: npm run build
 
-      - name: Generate TWA manifest
-        run: npx bubblewrap init --manifest https://fruvellabd-source.github.io/fruvella-app/manifest.json || true
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
 
-      - name: Initialize TWA project
-        run: |
-          ls -la
-          cat twa-manifest.json || true
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Build Signed FRUVELLA Android APK
-        run: |
-        npx @bubblewrap/cli build
-- name: Upload APK Artifact
-run: |
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Build APK
+        run: npx @bubblewrap/cli build
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: fruvella-release-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          name: fruvella-apk
+          path: app/build/outputs/bundle/release/app-release.aab
