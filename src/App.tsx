@@ -146,6 +146,10 @@ export default function App() {
                   const needsReconcile =
                     Math.abs(Number(res.user.wallet_balance || 0) - Number(fsProfile.wallet_balance || 0)) > 0.01 ||
                     Math.abs(Number(res.user.topup_wallet_balance || 0) - Number(fsProfile.topup_wallet_balance || 0)) > 0.01 ||
+                    Math.abs(Number(res.user.pending_amount || 0) - Number(fsProfile.pending_amount || 0)) > 0.01 ||
+                    Math.abs(Number(res.user.received_amount || 0) - Number(fsProfile.received_amount || 0)) > 0.01 ||
+                    Math.abs(Number(res.user.referral_bonus_total || 0) - Number(fsProfile.referral_bonus_total || 0)) > 0.01 ||
+                    Math.abs(Number(res.user.product_bonus_total || 0) - Number(fsProfile.product_bonus_total || 0)) > 0.01 ||
                     String(res.user.status) !== String(fsProfile.status) ||
                     fsTopups.some((t) => t.status !== 'pending');
                   if (needsReconcile) {

@@ -356,7 +356,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (data.user && data.user.role === 'member' && auth.currentUser) {
         const fbUser = auth.currentUser;
         const fbUid = fbUser.uid;
-        const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone).catch(() => false);
+        const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone, data.user.created_at).catch(() => false);
         if (isDel) {
           onLogoutRef.current();
           return;
@@ -424,12 +424,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 seenOrd.add(so.order_number);
                 const fo = fsOrdMap.get(so.order_number);
                 if (!fo) return so;
-                const useFsTerminal = ['completed', 'cancelled', 'refunded'].includes(String(fo.status)) && fo.status !== so.status;
+                const useFsStatus =
+                  (['completed', 'cancelled', 'refunded', 'paused'].includes(String(fo.status)) &&
+                    !['completed', 'cancelled', 'refunded'].includes(String(so.status)) &&
+                    fo.status !== so.status) ||
+                  (String(so.status) === 'paused' && ['waiting_24h', 'claim_window_open', 'active'].includes(String(fo.status)));
                 const maxDays = Math.max(Number(so.days_claimed || 0), Number(fo.days_claimed || 0));
                 return {
                   ...so,
                   days_claimed: maxDays,
-                  status: useFsTerminal ? fo.status : so.status,
+                  status: useFsStatus ? fo.status : so.status,
                 };
               });
               for (const fo of fsOrders) {

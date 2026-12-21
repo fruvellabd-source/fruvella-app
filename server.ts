@@ -795,7 +795,14 @@ function isMemberMarkedDeleted(
         if (!profileCreatedAt) {
           return true;
         }
-        if (!byPhone.deleted_at || String(profileCreatedAt) <= String(byPhone.deleted_at)) {
+        if (!byPhone.deleted_at) {
+          return true;
+        }
+        const createdMs = Date.parse(String(profileCreatedAt));
+        const deletedMs = Date.parse(String(byPhone.deleted_at));
+        if (!Number.isFinite(createdMs) || !Number.isFinite(deletedMs)) {
+          if (String(profileCreatedAt) <= String(byPhone.deleted_at)) return true;
+        } else if (createdMs <= deletedMs) {
           return true;
         }
       }
