@@ -12,6 +12,13 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Debug SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "JAVA_HOME=$JAVA_HOME"
+          ls $ANDROID_HOME
+          ls $ANDROID_HOME/build-tools
+          ls $ANDROID_HOME/platforms
       - name: Build APK
         run: |
           npm install -g @bubblewrap/cli
