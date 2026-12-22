@@ -1,40 +1,64 @@
-name: Build APK
-
-on:
-  push:
-    branches: [ main ]
-
+name: build
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '20'
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Build web app
-        run: npm run build
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
+          node-version: 20
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-
-      
-        
-
+          java-version: 17
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install SDK packages
+        run: |
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          echo "SDK=$ANDROID_HOME"
+          ls $ANDROID_HOME
       - name: Build APK
-        run: mkdir -p ~/.bubblewrap && echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"/usr/local/lib/android/sdk\"}" > ~/.bubblewrap/config.json && cat ~/.bubblewrap/config.json && ls /usr/local/lib/android/sdk && npx @bubblewrap/cli build
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+        run: |
+          npm install -g @bubblewrap/cli
+          mkdir -p twa
+          cat > twa/twa-manifest.json <<'JSON'
+          {
+            "packageId": "xyz.fruvella.app",
+            "host": "fruvella.xyz",
+            "name": "Fruvella",
+            "launcherName": "Fruvella",
+            "display": "standalone",
+            "themeColor": "#22c55e",
+            "navigationColor": "#ffffff",
+            "backgroundColor": "#ffffff",
+            "startUrl": "/",
+            "iconUrl": "https://fruvella.xyz/icon-512.png",
+            "maskableIconUrl": "https://fruvella.xyz/icon-512.png",
+            "monochromeIconUrl": "https://fruvella.xyz/icon-512.png",
+            "splashScreenFadeOutDuration": 300,
+            "enableNotifications": false,
+            "shortcuts": [],
+            "generatorApp": "bubblewrap-cli",
+            "webManifestUrl": "https://fruvella.xyz/manifest.json",
+            "fallbackType": "customtabs",
+            "features": {},
+            "alphaDependencies": { "enabled": false },
+            "enableSiteSettingsShortcut": true,
+            "isChromeOSOnly": false,
+            "isMetaQuest": false,
+            "fullScopeUrl": "https://fruvella.xyz/",
+            "minSdkVersion": 23,
+            "targetSdkVersion": 34,
+            "jdkPath": "/usr/lib/jvm/temurin-17-jdk-amd64",
+            "androidSdkPath": "/usr/lib/android-sdk",
+            "nodePath": "/usr/bin/node",
+            "signing": { "enabled": false }
+          }
+          JSON
+          bubblewrap build --skipPwaValidation
+      - uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
-          path: ./app/build/outputs/apk/release/app-release.apk
+          path: twa/*.apk
