@@ -137,16 +137,40 @@ export async function compressImageToDataUrl(
           }
         }
         const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (!ctx) return reject(new Error('ক্যানভাস তৈরি করা যায়নি।'));
-        ctx.drawImage(img, 0, 0, width, height);
 
-        let mimeType = 'image/jpeg';
-        let dataUrl = canvas.toDataURL(mimeType, quality);
-        if (dataUrl.length > 350 * 1024) {
-          dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+        const encodeAt = (w: number, h: number, q: number): string => {
+          canvas.width = Math.max(1, Math.round(w));
+          canvas.height = Math.max(1, Math.round(h));
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          return canvas.toDataURL('image/jpeg', q);
+        };
+
+        const mimeType = 'image/jpeg';
+        let dataUrl = encodeAt(width, height, quality);
+        const maxLen = 650 * 1024;
+        const attempts: Array<[number, number]> = [
+          [1024, 0.72],
+          [880, 0.62],
+          [720, 0.55],
+          [600, 0.48],
+        ];
+        for (const [cap, q] of attempts) {
+          if (dataUrl.length <= maxLen) break;
+          let nw = img.width;
+          let nh = img.height;
+          if (nw > cap || nh > cap) {
+            if (nw > nh) {
+              nh = Math.round((nh * cap) / nw);
+              nw = cap;
+            } else {
+              nw = Math.round((nw * cap) / nh);
+              nh = cap;
+            }
+          }
+          dataUrl = encodeAt(nw, nh, q);
         }
         resolve({ dataUrl, mimeType });
       };

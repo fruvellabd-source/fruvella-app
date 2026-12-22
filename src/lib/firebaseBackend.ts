@@ -1665,10 +1665,24 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
 
+    const liveSettings = await loadMergedAppSettings();
+    if (liveSettings.maintenance_mode === 'true') {
+      throw Object.assign(
+        new Error(liveSettings.maintenance_message || 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
+        { status: 503 }
+      );
+    }
+    if (liveSettings.withdraw_enabled === 'false') {
+      throw Object.assign(new Error('বর্তমানে টাকা প্রত্যাহার সেবা সাময়িকভাবে বন্ধ রয়েছে।'), { status: 403 });
+    }
+
     const { amount, paymentAccountId, clientRequestId } = body;
     const numAmt = Number(amount);
-    if (!numAmt || numAmt < 200 || numAmt > 50000) {
-      throw Object.assign(new Error('উত্তোলন সীমা 200 - 50000 টাকা হতে হবে।'), { status: 400 });
+    const minWithdraw = Math.max(1, Number(liveSettings.min_withdraw || 200) || 200);
+    const feePercent = Math.max(0, Math.min(100, Number(liveSettings.withdraw_fee_percent ?? 9)));
+    const withdrawTimeLabel = String(liveSettings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা');
+    if (!numAmt || numAmt < minWithdraw || numAmt > 50000) {
+      throw Object.assign(new Error(`উত্তোলন সীমা ${minWithdraw} - 50000 টাকা হতে হবে।`), { status: 400 });
     }
 
     // Check if member has purchased at least 1 product (subcollection or top-level orders)
@@ -1698,16 +1712,20 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    const feeAmount = Math.round(numAmt * 0.09 * 100) / 100;
+    const feeAmount = Math.round(numAmt * (feePercent / 100) * 100) / 100;
     const netAmount = Math.round((numAmt - feeAmount) * 100) / 100;
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
     const reqNum = cleanClientReqId ? `WDR_${cleanClientReqId}` : generateUniqueId('WDR');
+    const nowIso = new Date().toISOString();
+    let updatedWalletBal: number | null = null;
+    const withdrawMethod = selectedPayAccount.method === 'nagad' ? 'nagad' : 'bkash';
 
     await runTransaction(db, async (tx) => {
       const wRef = doc(db, 'withdraw_requests', reqNum);
       const memRef = doc(db, 'members', cur.uid);
       const [existingW, mSnap] = await Promise.all([tx.get(wRef), tx.get(memRef)]);
       if (existingW.exists()) {
+        updatedWalletBal = mSnap.exists() ? Number(mSnap.data().wallet_balance || 0) : null;
         return; // Idempotent replay on reconnect retry
       }
       if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
@@ -1717,6 +1735,7 @@ export async function handleFirebaseApiRequest(
       }
 
       const nextBal = Math.round((curBal - numAmt) * 100) / 100;
+      updatedWalletBal = nextBal;
       tx.update(memRef, {
         wallet_balance: nextBal,
         updatedAt: serverTimestamp(),
@@ -1728,18 +1747,47 @@ export async function handleFirebaseApiRequest(
         amount: numAmt,
         fee_amount: feeAmount,
         net_amount: netAmount,
-        method: selectedPayAccount.method === 'nagad' ? 'nagad' : 'bkash',
+        method: withdrawMethod,
         account_number: String(selectedPayAccount.account_number),
         account_holder: String(selectedPayAccount.account_holder || 'সদস্য'),
         status: 'pending',
+        created_at: nowIso,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+
+      const txWNum = `TXW_${reqNum}`;
+      tx.set(doc(db, 'transactions', txWNum), {
+        tx_number: txWNum,
+        uid: cur.uid,
+        type: 'withdraw',
+        amount: -numAmt,
+        balance_after: nextBal,
+        status: 'pending',
+        reference_id: reqNum,
+        description_bn: `প্রত্যাহার অনুরোধ (${withdrawMethod.toUpperCase()} - ${selectedPayAccount.account_number})`,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
     });
+
+    invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
 
     return {
       ok: true,
-      message: `প্রত্যাহার অনুরোধ সফলভাবে জমা হয়েছে (৯% ফি)। ২৪ থেকে ৪৮ ঘণ্টার মধ্যে প্রেরণ করা হবে।`,
+      wallet_balance: updatedWalletBal,
+      withdrawal: {
+        request_number: reqNum,
+        amount: numAmt,
+        fee_amount: feeAmount,
+        net_amount: netAmount,
+        method: withdrawMethod,
+        account_number: String(selectedPayAccount.account_number),
+        account_holder: String(selectedPayAccount.account_holder || 'সদস্য'),
+        status: 'pending',
+        created_at: nowIso,
+      },
+      message: `প্রত্যাহার অনুরোধ সফলভাবে জমা হয়েছে (${feePercent}% ফি)। ${withdrawTimeLabel}-এর মধ্যে প্রেরণ করা হবে।`,
     };
   }
 
@@ -1793,6 +1841,7 @@ export async function handleFirebaseApiRequest(
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
+    invalidateFirebaseReadCaches({ uid: cur.uid });
 
     return {
       ok: true,
@@ -1942,7 +1991,7 @@ export async function handleFirebaseApiRequest(
           uid: cur.uid,
           type: 'order_purchase',
           amount: -totalAmount,
-          balance_after: curWallet,
+          balance_after: Math.round((curTopup + curWallet) * 100) / 100,
           status: 'completed',
           reference_id: orderNum,
           description_bn: `${prod.name_bn} (${qty}টি) পণ্য সংগ্রহ`,
@@ -2046,7 +2095,7 @@ export async function handleFirebaseApiRequest(
       }
     }
 
-    _meCache.delete(cur.uid);
+    invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
     return {
       ok: true,
       message:
@@ -2171,6 +2220,7 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।'), { status: 400 });
     }
 
+    invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
     return { ok: true, message: outcomeMsg };
   }
 
@@ -3338,6 +3388,7 @@ export async function handleFirebaseApiRequest(
       targetDocRef = matched.ref;
     }
 
+    let processedWithdrawUid = '';
     try {
       await runTransaction(db, async (tx) => {
         const wSnap = await tx.get(targetDocRef);
@@ -3349,6 +3400,7 @@ export async function handleFirebaseApiRequest(
           throw new Error('এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রসেস করা হয়েছে।');
         }
         const realReqNum = String(wData.request_number || targetDocRef.id);
+        processedWithdrawUid = String(wData.uid || '');
 
         const memRef = doc(db, 'members', wData.uid);
         const mSnap = decision === 'rejected' ? await tx.get(memRef) : null;
@@ -3404,6 +3456,7 @@ export async function handleFirebaseApiRequest(
           createdAt: serverTimestamp(),
         });
       });
+      invalidateFirebaseReadCaches({ overview: true, uid: processedWithdrawUid || 'all' });
     } catch (err: any) {
       await logErrorToFirestore({
         source: 'firebaseBackend',
@@ -4247,19 +4300,35 @@ export async function handleFirebaseApiRequest(
     const cycleStartMs = createdAtMs + cycleIndex * cycleMs;
     const cycleEndMs = cycleStartMs + cycleMs;
 
+    const parseTopupTimestampMs = (tData: Record<string, any>): number => {
+      const candidates = [
+        tData.verified_at,
+        tData.processed_at,
+        tData.createdAt,
+        tData.created_at,
+        tData.updatedAt,
+      ];
+      for (const c of candidates) {
+        if (!c) continue;
+        if (typeof c?.toMillis === 'function') {
+          const ms = c.toMillis();
+          if (Number.isFinite(ms) && ms > 0) return ms;
+        }
+        const parsed = new Date(c).getTime();
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return 0;
+    };
+
     let totalRecharge = 0;
     try {
       const topupsSnap = await getDocs(
-        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(100))
+        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(500))
       );
       for (const td of topupsSnap.docs) {
         const tData = td.data();
         if (tData.status !== 'approved') continue;
-        const tTime = tData.verified_at
-          ? new Date(tData.verified_at).getTime()
-          : tData.createdAt?.toMillis
-          ? tData.createdAt.toMillis()
-          : 0;
+        const tTime = parseTopupTimestampMs(tData);
         if (tTime >= cycleStartMs && tTime < cycleEndMs) {
           totalRecharge += Number(tData.amount || 0);
         }
@@ -4316,18 +4385,33 @@ export async function handleFirebaseApiRequest(
     const cycleMs = Math.max(1, targetDays) * 86400000;
     const cycleStartMs = createdMs + (Number(cycleIndex) - 1) * cycleMs;
     const cycleEndMs = cycleStartMs + cycleMs;
+    const parseClaimTopupMs = (tData: Record<string, any>): number => {
+      const candidates = [
+        tData.verified_at,
+        tData.processed_at,
+        tData.createdAt,
+        tData.created_at,
+        tData.updatedAt,
+      ];
+      for (const c of candidates) {
+        if (!c) continue;
+        if (typeof c?.toMillis === 'function') {
+          const ms = c.toMillis();
+          if (Number.isFinite(ms) && ms > 0) return ms;
+        }
+        const parsed = new Date(c).getTime();
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return 0;
+    };
     const topupsSnap = await getDocs(
-      query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(100))
+      query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(500))
     );
     let verifiedRecharge = 0;
     for (const td of topupsSnap.docs) {
       const tData = td.data();
       if (tData.status !== 'approved') continue;
-      const tTime = tData.verified_at
-        ? new Date(tData.verified_at).getTime()
-        : tData.createdAt?.toMillis
-        ? tData.createdAt.toMillis()
-        : 0;
+      const tTime = parseClaimTopupMs(tData);
       if (tTime >= cycleStartMs && tTime < cycleEndMs) {
         verifiedRecharge += Number(tData.amount || 0);
       }
@@ -4372,6 +4456,7 @@ export async function handleFirebaseApiRequest(
       });
     });
 
+    invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
     return { ok: true, message: `অভিনন্দন! টার্গেট বোনাস ৳${targetBonus} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
   }
 

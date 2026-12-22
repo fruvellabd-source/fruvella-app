@@ -29,6 +29,7 @@ import {
   ChevronRight,
   Target,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch, formatBdt, isFirebaseDirectMode } from '../api.ts';
 import { auth } from '../firebase.ts';
 import {
@@ -344,9 +345,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     }
   }, [loadActiveTopupNumbers]);
 
-  const loadMe = useCallback(async () => {
+  const loadMe = useCallback(async (fresh = false) => {
     try {
-      const data = await apiFetch<any>('/api/me');
+      const data = await apiFetch<any>(fresh ? '/api/me?fresh=1' : '/api/me');
       let effectiveUser: UserProfile = data.user;
       let effectiveOrders: OrderRecord[] = data.orders || [];
       let effectiveTopups: TopupRequest[] = data.topups || [];
@@ -600,10 +601,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     const unsubFbProducts = subscribeProductsFromFirestore((fsProducts) => {
       applyFirestoreProducts(fsProducts);
     });
-    const activeFbUid = auth.currentUser?.uid || '';
-    const unsubFbMember = activeFbUid
-      ? subscribeMemberFromFirestore(
-          activeFbUid,
+    let unsubFbMember: () => void = () => {};
+    let currentSubscribedUid = '';
+    const unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
+      const nextUid = fbUser?.uid || '';
+      if (nextUid === currentSubscribedUid) return;
+      unsubFbMember();
+      currentSubscribedUid = nextUid;
+      if (nextUid) {
+        unsubFbMember = subscribeMemberFromFirestore(
+          nextUid,
           (fbMember) => {
             setUser((prev) => ({
               ...prev,
@@ -622,8 +629,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           () => {
             onLogoutRef.current();
           }
-        )
-      : () => {};
+        );
+      } else {
+        unsubFbMember = () => {};
+      }
+    });
     loadLiveConfig();
     loadMe();
     const refreshAll = () => {
@@ -659,6 +669,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       unsubFbSettings();
       unsubFbChannels();
       unsubFbProducts();
+      unsubAuthState();
       unsubFbMember();
       clearInterval(poll);
       window.removeEventListener('focus', onFocus);
@@ -775,7 +786,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       showToast('ok', res.message);
       setOrderModalProduct(null);
       setOrderQty(1);
-      await loadMe();
+      await loadMe(true);
       await loadLiveConfig();
       setSubPage('my_products');
     } catch (err: any) {
@@ -809,7 +820,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         });
       }
       showToast('ok', res.message);
-      await loadMe();
+      await loadMe(true);
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
@@ -880,7 +891,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
       showToast('ok', res.message);
       await loadTargetStatus();
-      await loadMe();
+      await loadMe(true);
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
@@ -913,7 +924,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
       showToast('ok', res.message);
       setTimedBonusCodeInput('');
-      await Promise.all([loadMe(), loadTimedBonusStatus()]);
+      await Promise.all([loadMe(true), loadTimedBonusStatus()]);
     } catch (err: any) {
       showToast('err', err.message);
     } finally {
@@ -956,7 +967,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       setEditTrxInput(savedTopup.trx_id);
       setTopupTrxId('');
       setSubPage('topup_pending');
-      await loadMe();
+      await loadMe(true);
       await loadActiveTopupNumbers(false);
     } catch (err: any) {
       showToast('err', err.message);
@@ -1010,7 +1021,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `wdr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const res = await apiFetch<{ message: string; withdrawal?: WithdrawRequest }>('/api/withdrawals', {
+      const res = await apiFetch<{
+        message: string;
+        withdrawal?: WithdrawRequest;
+        wallet_balance?: number | null;
+      }>('/api/withdrawals', {
         method: 'POST',
         body: JSON.stringify({
           amount: Number(withdrawAmount),
@@ -1018,13 +1033,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           clientRequestId,
         }),
       });
+      if (typeof res.wallet_balance === 'number' && Number.isFinite(res.wallet_balance)) {
+        setUser((prev) => ({ ...prev, wallet_balance: res.wallet_balance! }));
+      }
       if (!isFirebaseDirectMode() && auth.currentUser && res.withdrawal) {
         await syncCustomerWithdrawToFirestore(auth.currentUser.uid, res.withdrawal);
       }
       showToast('ok', res.message);
       setWithdrawAmount('');
       setSubPage('withdraw_history');
-      await loadMe();
+      await loadMe(true);
     } catch (err: any) {
       showToast('err', err.message);
     } finally {

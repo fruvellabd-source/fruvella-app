@@ -11,6 +11,8 @@ import {
   ShieldCheck,
   Lock,
   Paperclip,
+  ImagePlus,
+  Loader2,
   X,
 } from 'lucide-react';
 import {
@@ -18,6 +20,7 @@ import {
   apiStreamFetch,
   formatDateTimeBn,
   getGuestSupportId,
+  isFirebaseDirectMode,
   resolveApiUrl,
   SERVER_BUSY_BN,
   setGuestSupportId,
@@ -309,17 +312,23 @@ export function SupportCenter({
     e.target.value = '';
     if (!file) return;
     setError('');
-    const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.type);
-    const isVideo = /^video\/(mp4|webm|quicktime)$/i.test(file.type);
+    const mime = String(file.type || '').toLowerCase();
+    const lowerName = String(file.name || '').toLowerCase();
+    const isImage =
+      mime.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i.test(lowerName);
+    const isVideo =
+      mime.startsWith('video/') ||
+      /\.(mp4|webm|mov|m4v|3gp)$/i.test(lowerName);
     if (!isImage && !isVideo) {
-      setError('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।');
+      setError('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF, HEIC ছবি অথবা MP4, WEBM, MOV ভিডিও।');
       return;
     }
-    const maxBytes = isImage ? 10 * 1024 * 1024 : 20 * 1024 * 1024;
+    const maxBytes = isImage ? 15 * 1024 * 1024 : 20 * 1024 * 1024;
     if (file.size > maxBytes) {
       setError(
         isImage
-          ? 'ছবির আকার সর্বোচ্চ ১০ মেগাবাইট হতে পারবে।'
+          ? 'ছবির আকার সর্বোচ্চ ১৫ মেগাবাইট হতে পারবে।'
           : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
       );
       return;
@@ -328,8 +337,8 @@ export function SupportCenter({
     setUploadingMedia(true);
     try {
       let dataUrl = '';
-      let finalMime = file.type;
-      if (isImage && !/gif$/i.test(file.type)) {
+      let finalMime = mime || (isVideo ? 'video/mp4' : 'image/jpeg');
+      if (isImage && !/gif$/i.test(finalMime)) {
         try {
           const compressed = await compressImageToDataUrl(file, 1280, 0.78);
           dataUrl = compressed.dataUrl;
@@ -351,7 +360,16 @@ export function SupportCenter({
         });
       }
 
-      if (isImage && dataUrl.length > 6.5 * 1024 * 1024) {
+      if (isImage && dataUrl.length > 740 * 1024) {
+        try {
+          const recompressed = await compressImageToDataUrl(file, 800, 0.55);
+          dataUrl = recompressed.dataUrl;
+          finalMime = recompressed.mimeType;
+        } catch {
+          throw new Error('ছবির আকার অনেক বড়। অনুগ্রহ করে তুলনামূলক ছোট ছবি দিন।');
+        }
+      }
+      if (isImage && dataUrl.length > 740 * 1024) {
         throw new Error('ছবির আকার অনেক বড়। অনুগ্রহ করে তুলনামূলক ছোট ছবি দিন।');
       }
 
@@ -368,11 +386,15 @@ export function SupportCenter({
           ? `tkt_guest_${activeGuestId}`
           : undefined;
 
-      for (let attempt = 0; attempt < 2; attempt++) {
+      if (isFirebaseDirectMode()) {
+        uploaded = await uploadMediaDataUrlToFirestore(
+          dataUrl,
+          file.name || (isVideo ? 'video.mp4' : 'photo.jpg'),
+          finalMime,
+          activeTicketId
+        );
+      } else {
         try {
-          if (attempt > 0) {
-            await new Promise((r) => setTimeout(r, 900));
-          }
           uploaded = await apiFetch<{
             ok: boolean;
             mediaUrl: string;
@@ -384,24 +406,28 @@ export function SupportCenter({
               method: 'POST',
               body: JSON.stringify({
                 dataUrl,
-                fileName: file.name,
+                fileName: file.name || (isVideo ? 'video.mp4' : 'photo.jpg'),
                 mimeType: finalMime,
                 ...(activeTicketId ? { ticketId: activeTicketId } : {}),
               }),
             },
             isGuest ? null : undefined
           );
-          if (uploaded?.mediaUrl) break;
         } catch (attemptErr: any) {
           lastUploadErr = attemptErr;
         }
-      }
 
-      if (!uploaded?.mediaUrl) {
-        try {
-          uploaded = await uploadMediaDataUrlToFirestore(dataUrl, file.name, finalMime, activeTicketId);
-        } catch {
-          throw lastUploadErr || new Error(SERVER_BUSY_BN);
+        if (!uploaded?.mediaUrl) {
+          try {
+            uploaded = await uploadMediaDataUrlToFirestore(
+              dataUrl,
+              file.name || (isVideo ? 'video.mp4' : 'photo.jpg'),
+              finalMime,
+              activeTicketId
+            );
+          } catch {
+            throw lastUploadErr || new Error(SERVER_BUSY_BN);
+          }
         }
       }
 
@@ -1106,24 +1132,31 @@ export function SupportCenter({
           )}
 
           <div className="p-3 sm:p-4 bg-white border-t border-slate-100">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
-              onChange={handleSelectMediaFile}
-              className="hidden"
-            />
             <form onSubmit={handleSend} className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={uploadingMedia || sending}
-                onClick={() => fileInputRef.current?.click()}
-                className="px-3 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold inline-flex items-center gap-1 min-h-[46px] shrink-0"
+              <label
                 title="ছবি বা ভিডিও যুক্ত করুন"
+                aria-label="ছবি বা ভিডিও যুক্ত করুন"
+                className={`relative px-3 py-3 rounded-2xl bg-slate-100 hover:bg-emerald-50 active:bg-emerald-100 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 min-h-[46px] min-w-[46px] shrink-0 cursor-pointer select-none transition-colors ${
+                  uploadingMedia || sending ? 'opacity-60 pointer-events-none' : ''
+                }`}
               >
-                <Paperclip className="w-4 h-4" />
-                <span className="hidden sm:inline">{uploadingMedia ? 'আপলোড...' : 'ছবি/ভিডিও'}</span>
-              </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,video/*"
+                  onChange={handleSelectMediaFile}
+                  disabled={uploadingMedia || sending}
+                  className="sr-only"
+                />
+                {uploadingMedia ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+                ) : (
+                  <ImagePlus className="w-4 h-4 text-emerald-700" />
+                )}
+                <span className="text-[11px] font-bold">
+                  {uploadingMedia ? 'আপলোড...' : 'ছবি'}
+                </span>
+              </label>
               <input
                 type="text"
                 value={input}
