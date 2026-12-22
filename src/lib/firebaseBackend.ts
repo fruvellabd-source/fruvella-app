@@ -2666,18 +2666,36 @@ export async function handleFirebaseApiRequest(
         }
       }
     } else {
-      const priorMsgs = await loadSortedSupportMessages(ticketId, false).catch(() => []);
+      const priorMsgs = (await loadSortedSupportMessages(ticketId, false).catch(() => [])).filter(
+        (m) => m.doc_id !== userMsgId && (!clientId || m.client_id !== String(clientId))
+      );
+      let activeOrdersCount = 0;
+      let claimableOrdersCount = 0;
+      if (!isGuest && cur) {
+        try {
+          const ordSnap = await getDocs(
+            query(collection(db, 'orders'), where('uid', '==', cur.uid), limit(100))
+          );
+          for (const d of ordSnap.docs) {
+            const st = String(d.data()?.status || '');
+            if (st === 'waiting_24h' || st === 'claim_window_open') activeOrdersCount++;
+            if (st === 'claim_window_open') claimableOrdersCount++;
+          }
+        } catch {
+          // ignore read error; keep 0
+        }
+      }
       const aiRes = await generateClientSupportReply({
         isGuest,
-        verifiedMemberId: cur ? 1 : null,
-        verifiedMemberPhone: memberProfile?.phone || cleanGuestPhone || null,
-        memberName: memberProfile?.name || senderName,
-        memberCode: memberProfile?.member_code || (isGuest ? 'GUEST' : 'FRV-200201'),
-        walletBalance: memberProfile?.wallet_balance ?? 0,
-        pendingAmount: memberProfile?.pending_amount ?? 0,
-        receivedAmount: memberProfile?.received_amount ?? 0,
-        activeOrdersCount: 0,
-        claimableOrdersCount: 0,
+        verifiedMemberId: isGuest ? null : cur ? 1 : null,
+        verifiedMemberPhone: isGuest ? null : memberProfile?.phone || null,
+        memberName: isGuest ? 'লগইন-পূর্ব গ্রাহক' : memberProfile?.name || senderName,
+        memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
+        walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
+        pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
+        receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
+        activeOrdersCount,
+        claimableOrdersCount,
         productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
         referralBonusAmount: '120',
         productBonusAmount: '80',
@@ -2688,8 +2706,9 @@ export async function handleFirebaseApiRequest(
           content: m.content,
         })),
         userMessage: content || '',
-        aiReferralShareEnabled: true,
-        activeAdminReferralCode: 'ADM-620935',
+        aiReferralShareEnabled: isGuest ? true : false,
+        activeAdminReferralCode: isGuest ? 'ADM-620935' : null,
+        verifiedGuestPhone: isGuest ? cleanGuestPhone : null,
         onIssueOtp: async (opts) => {
           const otpCode = String(Math.floor(100000 + Math.random() * 900000));
           const otpHash = await sha256Hex(otpCode);

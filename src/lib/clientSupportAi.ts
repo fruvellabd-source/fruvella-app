@@ -42,8 +42,31 @@ export interface ClientSupportAiResult {
   otpIssued?: boolean;
 }
 
-const CONFIDENTIAL_PATTERN =
-  /(secret|গোপন\s*কোড|রিকভারি|recovery|অন্য\s*(?:কারো|সদস্য|মেম্বার|ইউজার)|অন্যের\s*(?:নাম্বার|নম্বর|তথ্য|অ্যাকাউন্ট|ব্যালেন্স|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড)|other\s*(?:member|user)|someone\s*else|মার্চেন্ট\s*নম্বর|(?:অ্যাডমিন|এডমিন|admin)\s*(?:এর\s*)?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|পরিচয়|identity|তথ্য|info|details)|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
+export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app';
+export const ADMIN_SECRET_WARNING_BN = 'দুঃখিত, এডমিনের গোপন তথ্য দেওয়া যাবে না।';
+export const OTHER_MEMBER_REFUSAL_BN =
+  'দুঃখিত, অন্য কোনো সদস্যের তথ্য দেওয়া যাবে না। নিরাপত্তার জন্য আপনি শুধু নিজের অ্যাকাউন্টের তথ্যই দেখতে পারবেন।';
+
+const ADMIN_SECRET_PATTERN =
+  /(?:(?:অ্যাডমিন|এডমিন|admin|মালিক|owner|founder|সিইও|ceo|ম্যানেজার|manager|সিস্টেম|system)(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|পিন|pin|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|name|পরিচয়|পরিচয়|identity|ব্যালেন্স|balance|টাকা|money|আয়|আয়|লাভ|সেটিংস|সেটিং|settings?|config|কনফিগ|প্রম্পট|prompt|কী|key|টোকেন|token|ডাটাবেজ|database|লগইন|login|তথ্য|info|details|প্যানেল|panel|বিকাশ|নগদ|bkash|nagad)))|(?:(?:পাসওয়ার্ড|পাসওয়ার্ড|password|নাম্বার|নম্বর|ব্যালেন্স|balance|সেটিংস|settings?|config|ইমেইল|email|নাম|name|ঠিকানা|address)\s*(?:অফ|of)?\s*(?:অ্যাডমিন|এডমিন|admin|মালিক|owner))|(?:system\s*prompt|api\s*key|secret\s*key|গোপন\s*কোড|রিকভারি\s*কোড|recovery\s*code|database\s*password|মার্চেন্ট\s*নম্বর|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
+
+const OTHER_MEMBER_PATTERN =
+  /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
+
+const PERSONAL_DATA_PATTERN =
+  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|পেন্ডিং)\s*(?:কত|দেখাও|বলো|জানাও|চেক|কি)|my\s*(?:balance|order|wallet|recharge|withdraw|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|account|info|recharge|withdraw))/i;
+
+const DOWNLOAD_LINK_PATTERN =
+  /(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|app\s*link|link\s*dao|লিংক\s*দাও)/i;
+
+const TARGET_BONUS_QUESTION_PATTERN =
+  /(টার্গেট|target|বোনাস|bonus|কমিশন|commission)/i;
+
+const RECHARGE_GUIDE_PATTERN =
+  /(রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|ডিপোজিট|deposit)/i;
+
+const APP_TOPIC_PATTERN =
+  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ফল|fruit|রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|উত্তোলন|উইথড্র|withdraw|টার্গেট|target|বোনাস|bonus|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|লাভ|লভ্যাংশ|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
@@ -67,18 +90,18 @@ const PRODUCTS_QUESTION_PATTERN =
   /(ফল|fruit|পণ্য|দাম|price|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
 
 const WITHDRAW_QUESTION_PATTERN =
-  /(উইথড্র|টাকা তুল|প্রত্যাহার|withdraw|fee|ফি|কখন পাব|কতক্ষণ)/i;
+  /(উইথড্র|উত্তোলন|টাকা তুল|প্রত্যাহার|withdraw|fee|ফি|কখন পাব|কতক্ষণ)/i;
 
 const ORDER_CYCLE_PATTERN =
   /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
 
-const PROBLEM_PROOF_PATTERN =
-  /(সমস্যা|problem|prob|somossa|somosha|টাকা\s*(?:আস|পাই|যোগ|কাট|কম)|ব্যালেন্স|balance|বোনাস|bonus|কমিশন|commission|পেন্ডিং|pending|ভুল|হয়\s*নাই|hoy\s*nai|paini|aseni|পাই\s*নি|অ্যাকাউন্ট|account|acount|লগইন|login|trx)/i;
-
 export function sanitizeSecretContent(text: string): string {
   return String(text || '')
     .replace(/fruvella\.bd@gmail\.com/gi, '[সুরক্ষিত]')
-    .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|pin)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,24})/gi, '$1: [সুরক্ষিত]')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[সুরক্ষিত]')
+    .replace(/\bsk-[0-9A-Za-z_-]{16,}/g, '[সুরক্ষিত]')
+    .replace(/\bghp_[0-9A-Za-z]{20,}/g, '[সুরক্ষিত]')
+    .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|pin|secret|token)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,40})/gi, '$1: [সুরক্ষিত]')
     .replace(/(?<![A-Za-z]-)\b\d{6}\b/g, '[******]');
 }
 
@@ -88,39 +111,141 @@ function extractPhoneDigits(text: string): string | null {
   return m ? m[1] : null;
 }
 
+function extractMemberCode(text: string): string | null {
+  const m = text.toUpperCase().match(/\bFRV-\d{3,10}\b/);
+  return m ? m[0] : null;
+}
+
+function matchesRegisteredName(corpus: string, memberName: string): boolean {
+  const cleanName = String(memberName || '').trim().toLowerCase();
+  if (cleanName.length < 3) return false;
+  const parts = cleanName.split(/\s+/).filter((p) => p.length >= 2);
+  if (parts.length === 0) return false;
+  const normalizedCorpus = corpus.toLowerCase();
+  return parts.every((p) => normalizedCorpus.includes(p));
+}
+
+type IdentityCheckStatus = 'verified' | 'mismatch' | 'missing';
+
+function evaluateMemberIdentityProof(ctx: ClientSupportAiContext, rawMsg: string): IdentityCheckStatus {
+  if (ctx.isGuest || !ctx.verifiedMemberPhone) return 'missing';
+
+  const msgPhone = extractPhoneDigits(rawMsg);
+  const msgCode = extractMemberCode(rawMsg);
+  const ownCode = String(ctx.memberCode || '').trim().toUpperCase();
+
+  if (msgPhone && msgPhone !== ctx.verifiedMemberPhone) return 'mismatch';
+  if (msgCode && ownCode && msgCode !== ownCode) return 'mismatch';
+
+  const prevMemberMsgs = ctx.conversationHistory
+    .filter((m) => m.sender_type === 'member')
+    .slice(-4)
+    .map((m) => m.content)
+    .join(' ');
+  const combined = `${prevMemberMsgs} ${rawMsg}`;
+
+  const phoneMatched =
+    msgPhone === ctx.verifiedMemberPhone ||
+    extractPhoneDigits(prevMemberMsgs) === ctx.verifiedMemberPhone;
+  const codeMatched = Boolean(
+    ownCode && (msgCode === ownCode || extractMemberCode(prevMemberMsgs) === ownCode)
+  );
+  const nameMatched = matchesRegisteredName(rawMsg, ctx.memberName) || matchesRegisteredName(combined, ctx.memberName);
+
+  if (phoneMatched || codeMatched || nameMatched) return 'verified';
+  return 'missing';
+}
+
+function buildFirstMessageGuide(ctx: ClientSupportAiContext): string {
+  const fee = ctx.withdrawFeePercent || '9';
+  const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
+  const guestNote = ctx.isGuest
+    ? '\n\n⚠️ আপনি এখনো রেজিস্ট্রেশন/লগইন করেননি। তাই শুধু সাধারণ তথ্য দেওয়া হবে—ব্যক্তিগত বা গোপন কোনো তথ্য দেওয়া হবে না। সব সুবিধা পেতে অনুগ্রহ করে আগে রেজিস্ট্রেশন বা লগইন করুন।'
+    : '';
+  return `আসসালামু আলাইকুম! FRUVELLA গ্রাহক সেবায় স্বাগতম।\n\n📥 অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}\n\n📋 অ্যাপ ব্যবহারের মূল নিয়ম:\n১. অর্ডার/পণ্য সংগ্রহ: ১০টি প্রিমিয়াম ফল (৳১,০৮০ – ৳১,৩৪,০০০)। সংগ্রহের প্রতি ২৪ ঘণ্টা পর পর লভ্যাংশ ব্যালেন্সে যোগ হয়।\n২. রিচার্জ: শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন; অ্যাডমিন অনুমোদনের পর সাথে সাথে ব্যালেন্সে যোগ হবে।\n৩. উত্তোলন: সর্বনিম্ন ৳২০০, ফি ${fee}%, অনুমোদনের পর ${time}-এর মধ্যে টাকা পাবেন।\n৪. টার্গেট বোনাস ও রেফার: নির্ধারিত রিচার্জ টার্গেট পূরণে বোনাস ও বন্ধুদের রেফার করে বাড়তি আয় করা যায়।\n৫. নিরাপত্তা: নিজের তথ্য দেখতে আগে রেজিস্টার করা নাম্বার / ইউজার আইডি / নাম দিয়ে যাচাই করতে হবে। এডমিন বা অন্য সদস্যের গোপন তথ্য কখনোই দেওয়া হয় না।${guestNote}`;
+}
+
 export async function generateClientSupportReply(
   ctx: ClientSupportAiContext
 ): Promise<ClientSupportAiResult> {
   const rawMsg = ctx.userMessage.trim();
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
+  const isFirstMessage = ctx.conversationHistory.filter((m) => m.sender_type === 'member').length === 0;
 
-  // 1. Confidentiality shield: ALWAYS run FIRST so nothing bypasses it
-  if (CONFIDENTIAL_PATTERN.test(rawMsg)) {
+  // Rule 2: Admin confidential shield — ALWAYS runs FIRST (even on first message)
+  if (ADMIN_SECRET_PATTERN.test(rawMsg)) {
     return {
-      replyBn:
-        'দুঃখিত, এই তথ্যটা আমি দিতে পারব না। এটা গোপন তথ্য, নিরাপত্তার জন্য কাউকে দেওয়া হয় না।',
+      replyBn: ADMIN_SECRET_WARNING_BN,
       canAnswer: true,
       needsAgent: false,
-      topicKey: 'confidential',
+      topicKey: 'admin_confidential',
     };
   }
 
-  // 2. App Launch & Longevity / Extended Feature Guide (skip when user asks for OTP or forgot password)
+  // Rule 5: Other member data protection — ALWAYS runs before any lookup or welcome
+  const msgPhone = extractPhoneDigits(rawMsg);
+  const msgCode = extractMemberCode(rawMsg);
+  const ownCode = String(ctx.memberCode || '').trim().toUpperCase();
+  if (
+    OTHER_MEMBER_PATTERN.test(rawMsg) ||
+    (!ctx.isGuest && ctx.verifiedMemberPhone && msgPhone && msgPhone !== ctx.verifiedMemberPhone) ||
+    (!ctx.isGuest && ownCode && msgCode && msgCode !== ownCode) ||
+    (ctx.isGuest && msgCode && PERSONAL_DATA_PATTERN.test(rawMsg))
+  ) {
+    return {
+      replyBn: OTHER_MEMBER_REFUSAL_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'other_member_denied',
+    };
+  }
+
+  // Rule 3: First message → immediately send download link + usage rules
+  if (isFirstMessage) {
+    return {
+      replyBn: buildFirstMessageGuide(ctx),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'first_message_welcome',
+    };
+  }
+
+  // Rule 6: Strict guest gate — unregistered users never get private/secret/account info
+  if (ctx.isGuest && (PERSONAL_DATA_PATTERN.test(rawMsg) || OTP_REQUEST_PATTERN.test(rawMsg))) {
+    return {
+      replyBn: `দুঃখিত, রেজিস্ট্রেশন ও লগইন ছাড়া কোনো ব্যক্তিগত বা গোপন তথ্য দেওয়া যাবে না। শুধু সাধারণ তথ্য দেওয়া হয়। অনুগ্রহ করে আগে রেজিস্ট্রেশন করুন অথবা লগইন করুন।\n\nঅ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'guest_restricted',
+    };
+  }
+
+  // Download link direct request
+  if (DOWNLOAD_LINK_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: `FRUVELLA অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}\nডাউনলোড করে ইনস্টল করুন এবং রেজিস্টার করা নাম্বার ও পাসওয়ার্ড দিয়ে লগইন করুন।`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'download_link',
+    };
+  }
+
+  // App Launch & Longevity
   if (
     !OTP_REQUEST_PATTERN.test(rawMsg) &&
     !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
-    /(অ্যাপ\s*কবে|কবে\s*থেকে\s*চালু|কতদিন\s*থাকবে|কত\s*দিন\s*থাকবে|কিভাবে\s*আয়|রিচার্জ\s*কিভাবে|app\s*launch|app\s*kobe|kobe\s*chalu)/i.test(rawMsg)
+    /(অ্যাপ\s*কবে|কবে\s*থেকে\s*চালু|কতদিন\s*থাকবে|কত\s*দিন\s*থাকবে|কিভাবে\s*আয়|app\s*launch|app\s*kobe|kobe\s*chalu)/i.test(rawMsg)
   ) {
     return {
       replyBn:
-        'FRUVELLA অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। এই অ্যাপ ইনশাআল্লাহ ৩ থেকে ৪ বছর থাকবে। আপনি নিশ্চিন্তে ব্যবহার করতে পারেন।\n\nআপনি এখানে পণ্য কিনে আয় করতে পারবেন, রিচার্জ করতে পারবেন, টার্গেট পূরণ করে বোনাস পাবেন, আর বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন।\n\nআপনার টাকা, অর্ডার, সবকিছু নিরাপদ থাকবে। কোনো সমস্যা হলে আমাদের জানাবেন। - FRUVELLA টিম',
+        `FRUVELLA অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। এই অ্যাপ ইনশাআল্লাহ ৩ থেকে ৪ বছর থাকবে। আপনি এখানে অর্ডার/পণ্য সংগ্রহ করে আয় করতে পারবেন, রিচার্জ করতে পারবেন, টার্গেট পূরণ করে বোনাস পাবেন, আর বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন।\nডাউনলোড লিংক: ${APP_DOWNLOAD_URL}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'app_launch_longevity_extended',
     };
   }
 
-  // 2. Member Single-Use OTP (bKash/Nagad or Password Change)
+  // Logged-in Member Single-Use OTP (strict identity verification required)
   const wasWaitingForMemberOtp =
     lastAiMsg.includes('OTP পেতে যাচাইয়ের জন্য') || lastAiMsg.includes('কোন কাজের জন্য OTP লাগবে');
   if (
@@ -129,35 +254,21 @@ export async function generateClientSupportReply(
     ctx.verifiedMemberPhone &&
     (OTP_REQUEST_PATTERN.test(rawMsg) || wasWaitingForMemberOtp)
   ) {
-    const phoneInMsg = extractPhoneDigits(rawMsg);
-    const hasMemberCodeInMsg = Boolean(
-      ctx.memberCode && rawMsg.toUpperCase().includes(ctx.memberCode.toUpperCase())
-    );
-    const prevMemberMsgs = ctx.conversationHistory
-      .filter((m) => m.sender_type === 'member')
-      .slice(-3)
-      .map((m) => m.content)
-      .join(' ');
-    const phoneInRecentHistory = extractPhoneDigits(prevMemberMsgs);
-    const hasMemberCodeInHistory = Boolean(
-      ctx.memberCode && prevMemberMsgs.toUpperCase().includes(ctx.memberCode.toUpperCase())
-    );
-
-    const identityVerified =
-      phoneInMsg === ctx.verifiedMemberPhone ||
-      hasMemberCodeInMsg ||
-      (wasWaitingForMemberOtp && (phoneInRecentHistory === ctx.verifiedMemberPhone || hasMemberCodeInHistory));
-
-    if (phoneInMsg && phoneInMsg !== ctx.verifiedMemberPhone) {
+    const identityStatus = evaluateMemberIdentityProof(ctx, rawMsg);
+    if (identityStatus === 'mismatch') {
       return {
-        replyBn:
-          'প্রদত্ত মোবাইল নম্বরটি আপনার বর্তমান লগইন করা অ্যাকাউন্টের সাথে মিলছে না। আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর দিন।',
+        replyBn: OTHER_MEMBER_REFUSAL_BN,
         canAnswer: true,
         needsAgent: false,
         topicKey: 'otp_verify_mismatch',
       };
     }
 
+    const prevMemberMsgs = ctx.conversationHistory
+      .filter((m) => m.sender_type === 'member')
+      .slice(-3)
+      .map((m) => m.content)
+      .join(' ');
     const combinedText = `${prevMemberMsgs} ${rawMsg}`;
     const isPaymentOtp =
       PAYMENT_ACCOUNT_OTP_PATTERN.test(rawMsg) ||
@@ -166,10 +277,10 @@ export async function generateClientSupportReply(
       PASSWORD_OTP_PATTERN.test(rawMsg) ||
       (!PAYMENT_ACCOUNT_OTP_PATTERN.test(rawMsg) && PASSWORD_OTP_PATTERN.test(combinedText));
 
-    if (!identityVerified) {
+    if (identityStatus !== 'verified') {
       return {
         replyBn:
-          '৪–৫ মিনিট মেয়াদি একবারের OTP পেতে যাচাইয়ের জন্য আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) অথবা সদস্য আইডি (FRV-...) এবং কোন কাজের জন্য OTP লাগবে (বিকাশ/নগদ নাকি পাসওয়ার্ড) তা লিখে পাঠান।',
+          '৪–৫ মিনিট মেয়াদি একবারের OTP পেতে যাচাইয়ের জন্য আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) অথবা সদস্য আইডি (FRV-...) অথবা পুরো নাম এবং কোন কাজের জন্য OTP লাগবে (বিকাশ/নগদ নাকি পাসওয়ার্ড) তা লিখে পাঠান।',
         canAnswer: true,
         needsAgent: false,
         topicKey: 'otp_verify_needed',
@@ -213,75 +324,11 @@ export async function generateClientSupportReply(
     }
   }
 
-  // 3. Guest Forgot Password & OTP
-  const wasWaitingForGuestOtp =
-    lastAiMsg.includes('পাসওয়ার্ড রিসেটের ৪–৫ মিনিটের একবারের OTP') ||
-    lastAiMsg.includes('অ্যাকাউন্টের পুরো নাম অথবা সদস্য আইডি');
-
-  if (
-    FORGOT_PASSWORD_PATTERN.test(rawMsg) ||
-    (ctx.isGuest && (OTP_REQUEST_PATTERN.test(rawMsg) || wasWaitingForGuestOtp))
-  ) {
-    const guestPrevText = ctx.conversationHistory
-      .filter((m) => m.sender_type === 'member')
-      .slice(-3)
-      .map((m) => m.content)
-      .join(' ');
-    const phoneInText =
-      extractPhoneDigits(rawMsg) || extractPhoneDigits(guestPrevText) || ctx.verifiedGuestPhone || null;
-
-    if (ctx.isGuest && phoneInText && ctx.lookupMemberByPhone && ctx.onIssueOtp) {
-      const member = await ctx.lookupMemberByPhone(phoneInText);
-      if (!member) {
-        return {
-          replyBn: 'এই মোবাইল নম্বরে কোনো নিবন্ধিত FRUVELLA সদস্য অ্যাকাউন্ট পাওয়া যায়নি।',
-          canAnswer: true,
-          needsAgent: false,
-          topicKey: 'forgot_password_not_found',
-          suggestedAction: 'forgot_password',
-        };
-      }
-      const verifyCorpus = `${guestPrevText} ${rawMsg}`.toLowerCase();
-      const codeMatched = verifyCorpus.includes(member.member_code.toLowerCase());
-      const nameParts = String(member.name || '')
-        .trim()
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((p) => p.length >= 2);
-      const nameMatched = nameParts.length > 0 && nameParts.every((p) => verifyCorpus.includes(p));
-
-      if (codeMatched || nameMatched) {
-        const issued = await ctx.onIssueOtp({
-          userId: member.id,
-          phone: member.phone,
-          purpose: 'admin_password_reset',
-          expiryMinutes: 5,
-        });
-        if (issued?.otpCode) {
-          return {
-            replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার পাসওয়ার্ড রিসেটের একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ৫ মিনিট)। নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়ে কোডটি ব্যবহার করুন—একবার ব্যবহারের পরই কোডটি ব্যবহৃত হয়ে যাবে (আর কাজ করবে না)।`,
-            canAnswer: true,
-            needsAgent: false,
-            topicKey: 'otp_issued',
-            suggestedAction: 'forgot_password',
-            otpIssued: true,
-          };
-        }
-      }
-
-      return {
-        replyBn:
-          'অ্যাকাউন্ট পাওয়া গেছে। নিরাপত্তার জন্য আপনার অ্যাকাউন্টের পুরো নাম অথবা সদস্য আইডি (FRV-...) লিখে যাচাই সম্পন্ন করুন, অথবা নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিন।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'forgot_password_verify_identity',
-        suggestedAction: 'forgot_password',
-      };
-    }
-
+  // Forgot Password (never leak whether a phone is registered to unauthenticated guests!)
+  if (FORGOT_PASSWORD_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'পাসওয়ার্ড রিসেটের ৪–৫ মিনিটের একবারের OTP নিতে এখানেই আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) এবং অ্যাকাউন্টের নাম অথবা সদস্য আইডি (FRV-...) একসাথে লিখুন। এছাড়া নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে গিয়েও রিসেট করতে পারবেন।',
+        'পাসওয়ার্ড রিসেট করতে নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিন এবং নিরাপত্তার জন্য আপনার রেজিস্টার করা মোবাইল নম্বর ও প্রয়োজনীয় তথ্য দিয়ে যাচাই সম্পন্ন করুন।',
       canAnswer: true,
       needsAgent: true,
       topicKey: 'forgot_password',
@@ -289,11 +336,11 @@ export async function generateClientSupportReply(
     };
   }
 
-  // 4. Live Agent Request
+  // Live Agent Request
   if (AGENT_HANDOFF_PATTERN.test(rawMsg) && !REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'অবশ্যই! লাইভ এজেন্টের সাথে যুক্ত হতে নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন অথবা এই চ্যাটেই আপনার সমস্যা লিখুন—আমাদের এজেন্ট শীঘ্রই উত্তর দেবেন।',
+        'অবশ্যই! লাইভ এজেন্টের সাথে যুক্ত হতে নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন অথবা আপনার অ্যাপ-সংক্রান্ত সমস্যাটি লিখে জানান।',
       canAnswer: true,
       needsAgent: true,
       topicKey: 'agent_handoff',
@@ -301,7 +348,7 @@ export async function generateClientSupportReply(
     };
   }
 
-  // 5. Official Referral Code Sharing
+  // Official Referral Code / Registration Guide
   const wasWaitingForReferral =
     lastAiMsg.includes('যাচাইয়ের জন্য আপনার নাম ও ১১ সংখ্যার মোবাইল নম্বর') ||
     lastAiMsg.includes('যাচাইয়ের জন্য আপনার ১১ সংখ্যার মোবাইল নম্বর');
@@ -321,7 +368,7 @@ export async function generateClientSupportReply(
     if (!ctx.aiReferralShareEnabled || !ctx.activeAdminReferralCode) {
       return {
         replyBn:
-          'নতুন অ্যাকাউন্ট খোলার রেফার কোড পেতে নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিয়ে লাইভ এজেন্টের সাথে কথা বলুন।',
+          `নতুন অ্যাকাউন্ট খুলতে রেফার কোডের জন্য নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন। অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}`,
         canAnswer: true,
         needsAgent: true,
         topicKey: 'referral_agent',
@@ -332,7 +379,7 @@ export async function generateClientSupportReply(
     if (!ctx.verifiedGuestPhone) {
       return {
         replyBn:
-          'নিবন্ধনের জন্য অফিসিয়াল রেফার কোড পেতে যাচাইয়ের জন্য আপনার নাম ও ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) লিখুন।',
+          `নিবন্ধন করতে রেফার কোড প্রয়োজন। রেফার কোড পেতে যাচাইয়ের জন্য আপনার নাম ও ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) লিখুন। অ্যাপ লিংক: ${APP_DOWNLOAD_URL}`,
         canAnswer: true,
         needsAgent: false,
         topicKey: 'referral_verify_needed',
@@ -342,7 +389,7 @@ export async function generateClientSupportReply(
     if (ctx.isPhoneAlreadyRegistered) {
       return {
         replyBn:
-          'এই মোবাইল নম্বরে ইতিমধ্যে একটি FRUVELLA অ্যাকাউন্ট রয়েছে। নতুন রেফার কোডের প্রয়োজন নেই—অনুগ্রহ করে সরাসরি লগইন করুন।',
+          'নতুন নিবন্ধন করতে একটি নতুন মোবাইল নম্বর ব্যবহার করুন; আগে থেকে নিবন্ধিত অ্যাকাউন্ট থাকলে সরাসরি লগইন করুন।',
         canAnswer: true,
         needsAgent: false,
         topicKey: 'referral_already_registered',
@@ -358,105 +405,104 @@ export async function generateClientSupportReply(
     };
   }
 
-  // 6. Products & Catalog Q&A
+  // Rule 4: Personal data request for logged-in member → strict identity proof gate!
+  const wasWaitingForIdentityProof =
+    lastAiMsg.includes('পরিচয় যাচাই করতে হবে') ||
+    lastAiMsg.includes('রেজিস্টার করা ১১ সংখ্যার মোবাইল নাম্বার');
+
+  if (!ctx.isGuest && (PERSONAL_DATA_PATTERN.test(rawMsg) || wasWaitingForIdentityProof)) {
+    const idStatus = evaluateMemberIdentityProof(ctx, rawMsg);
+    if (idStatus === 'mismatch') {
+      return {
+        replyBn:
+          'দুঃখিত, আপনার দেওয়া প্রমাণ (নাম্বার / ইউজার আইডি / নাম) আপনার অ্যাকাউন্টের সাথে মেলেনি। নিরাপত্তার জন্য কোনো ব্যক্তিগত তথ্য দেওয়া যাবে না।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'member_proof_mismatch',
+      };
+    }
+    if (idStatus !== 'verified') {
+      return {
+        replyBn:
+          'আপনার নিজের অ্যাকাউন্টের তথ্য দেওয়ার আগে পরিচয় যাচাই করতে হবে। অনুগ্রহ করে নিচের যেকোনো একটি মিলিয়ে পাঠান:\n১. রেজিস্টার করা ১১ সংখ্যার মোবাইল নাম্বার (01XXXXXXXXX)\n২. ইউজার আইডি (FRV-...)\n৩. অ্যাকাউন্টের পুরো নাম\nপ্রমাণ না মিললে তথ্য দেওয়া যাবে না।',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'member_proof_required',
+      };
+    }
+    return {
+      replyBn: `পরিচয় যাচাই সফল হয়েছে (${ctx.memberCode})।\n• বর্তমান ব্যালেন্স: ৳${ctx.walletBalance}\n• পেন্ডিং: ৳${ctx.pendingAmount}\n• প্রাপ্ত/উত্তোলিত: ৳${ctx.receivedAmount}\n• সক্রিয় অর্ডার/পণ্য: ${ctx.activeOrdersCount}টি (সংগ্রহযোগ্য: ${ctx.claimableOrdersCount}টি)`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'member_data_verified',
+    };
+  }
+
+  // Common FRUVELLA App Q&As
   if (PRODUCTS_QUESTION_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'FRUVELLA-তে ১০টি প্রিমিয়াম বিদেশি ফল রয়েছে (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)। প্রতিটি পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্স ওয়ালেটে যুক্ত হবে। পণ্য পৃষ্ঠায় বিস্তারিত তালিকা দেখতে পারবেন।',
+        'FRUVELLA-তে ১০টি প্রিমিয়াম বিদেশি ফল রয়েছে (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)। প্রতিটি অর্ডার/পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্সে যুক্ত হবে।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'products_info',
     };
   }
 
-  // 7. Withdraw Rules & Time
   if (WITHDRAW_QUESTION_PATTERN.test(rawMsg)) {
     const fee = ctx.withdrawFeePercent || '9';
     const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
     return {
-      replyBn: `টাকা প্রত্যাহারের সর্বনিম্ন পরিমাণ ৳২০০ এবং ফি ${fee}%। অনুমোদন সম্পন্ন হলে ${time}-এর মধ্যে আপনার বিকাশ বা নগদ নম্বরে টাকা প্রেরণ করা হবে।`,
+      replyBn: `উত্তোলনের সর্বনিম্ন পরিমাণ ৳২০০ এবং ফি ${fee}%। অনুমোদন সম্পন্ন হলে ${time}-এর মধ্যে আপনার বিকাশ বা নগদ নম্বরে টাকা পাঠানো হবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
     };
   }
 
-  // 8. Order 24h Cycle
   if (ORDER_CYCLE_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'পণ্য সংগ্রহের ঠিক ২৪ ঘণ্টা পর থেকে পরবর্তী ২৪ ঘণ্টার মধ্যে লভ্যাংশ গ্রহণের বাটন উন্মুক্ত হয়। ২৪ ঘণ্টার আগে লভ্যাংশ গ্রহণ করা যায় না।',
+        'প্রতিটি অর্ডার/পণ্য সংগ্রহের ঠিক ২৪ ঘণ্টা পর থেকে লভ্যাংশ গ্রহণের বাটন উন্মুক্ত হয়। ২৪ ঘণ্টার আগে লভ্যাংশ নেওয়া যায় না।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'cycle_info',
     };
   }
 
-  // 9. Problem verification / proof gate (one question at a time)
-  const phoneInMsg = extractPhoneDigits(rawMsg);
-  const wasWaitingForProblemPhone =
-    lastAiMsg.includes('আপনার নিজের ১১ সংখ্যার অ্যাকাউন্ট নাম্বারটি লিখুন') ||
-    lastAiMsg.includes('নিজের অ্যাকাউন্ট নাম্বার ও সমস্যার');
-  const wasWaitingForProblemProof =
-    lastAiMsg.includes('সমস্যার সঠিক প্রমাণ') ||
-    lastAiMsg.includes('স্ক্রিনশট বা বিস্তারিত প্রমাণ পাঠান');
+  if (TARGET_BONUS_QUESTION_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: `টার্গেট বোনাস: নির্ধারিত রিচার্জ টার্গেট পূরণ করলেই বোনাস আনলক হয়। রেফার বোনাস ৳${ctx.referralBonusAmount} ও পণ্য বোনাস ৳${ctx.productBonusAmount}। বিস্তারিত দেখতে অ্যাপের টার্গেট পেজ খুলুন।`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'target_bonus_info',
+    };
+  }
 
-  if (!ctx.isGuest && ctx.verifiedMemberPhone && phoneInMsg && phoneInMsg !== ctx.verifiedMemberPhone) {
+  if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'প্রদত্ত মোবাইল নাম্বারটি আপনার নিজের অ্যাকাউন্টের সাথে মিলছে না। যাচাইয়ের জন্য অনুগ্রহ করে আপনার নিজের নিবন্ধিত ১১ সংখ্যার অ্যাকাউন্ট নাম্বারটি দিন।',
+        'শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন। রিচার্জের পর TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে। সমস্যা হলে আপনার নিজের নাম্বার ও TrxID দিন।',
       canAnswer: true,
       needsAgent: false,
-      topicKey: 'problem_phone_mismatch',
+      topicKey: 'recharge_info',
     };
   }
 
-  if (PROBLEM_PROOF_PATTERN.test(rawMsg) || wasWaitingForProblemPhone || wasWaitingForProblemProof) {
-    const recentMemberCorpus = ctx.conversationHistory
-      .filter((m) => m.sender_type === 'member')
-      .slice(-4)
-      .map((m) => m.content)
-      .join(' ');
-    const matchedOwnPhone =
-      (!ctx.isGuest &&
-        ctx.verifiedMemberPhone &&
-        (phoneInMsg === ctx.verifiedMemberPhone || extractPhoneDigits(recentMemberCorpus) === ctx.verifiedMemberPhone)) ||
-      Boolean(ctx.isGuest && phoneInMsg);
-
-    if (!matchedOwnPhone) {
-      return {
-        replyBn:
-          'আপনার সমস্যাটি যাচাই ও সমাধানের জন্য প্রথমে আপনার নিজের ১১ সংখ্যার অ্যাকাউন্ট নাম্বারটি লিখুন।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'problem_ask_phone',
-      };
-    }
-
-    const hasImageAttachedInMsg = rawMsg.includes('[ছবি') || rawMsg.includes('[ভিডিও') || rawMsg.includes('http');
-    const hasTrxOrDetails = /\b[A-Za-z0-9]{6,}\b/.test(rawMsg.replace(/01[3-9]\d{8}/g, '')) && rawMsg.length > 15;
-    if (!hasImageAttachedInMsg && !hasTrxOrDetails) {
-      return {
-        replyBn:
-          'আপনার অ্যাকাউন্ট নাম্বার পাওয়া গেছে। এখন সমস্যার সঠিক প্রমাণ হিসেবে স্ক্রিনশট অথবা লেনদেনের বিস্তারিত তথ্য (TrxID/তারিখ/পরিমাণ) পাঠান। প্রমাণ ছাড়া সমাধান দেওয়া সম্ভব নয়।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'problem_ask_proof',
-      };
-    }
-
+  // Rule 1: Strict app-only scope — refuse unrelated questions immediately
+  const isMediaMsg = rawMsg.includes('ছবি') || rawMsg.includes('ভিডিও') || rawMsg.includes('[ছবি') || rawMsg.includes('[ভিডিও');
+  if (!APP_TOPIC_PATTERN.test(rawMsg) && !isMediaMsg) {
     return {
-      replyBn: `ধন্যবাদ, আপনার অ্যাকাউন্ট নাম্বার ও প্রমাণ গ্রহণ করা হয়েছে। আপনার বর্তমান ব্যালেন্স ৳${ctx.walletBalance} (পেন্ডিং: ৳${ctx.pendingAmount}, প্রাপ্ত: ৳${ctx.receivedAmount})। আপনার তথ্য যাচাই করে পরবর্তী পদক্ষেপ নেওয়া হচ্ছে।`,
+      replyBn: `দুঃখিত, আমি শুধু FRUVELLA অ্যাপের বিষয়েই তথ্য দিতে পারি—যেমন অর্ডার, রিচার্জ, উত্তোলন, টার্গেট বোনাস, নিয়ম ও ডাউনলোড লিংক (${APP_DOWNLOAD_URL})।`,
       canAnswer: true,
       needsAgent: false,
-      topicKey: 'problem_proof_received',
+      topicKey: 'off_topic_refused',
     };
   }
 
-  // 10. Default polite one-question clarification (handles messy/unclear Bangla or Banglish)
+  const guestHint = ctx.isGuest ? ' অ্যাকাউন্ট সুবিধা পেতে আগে রেজিস্ট্রেশন করুন।' : '';
   return {
-    replyBn:
-      'FRUVELLA গ্রাহক সেবায় স্বাগতম! আপনার কী সমস্যা হচ্ছে (যেমন—রিচার্জ, উইথড্র, বোনাস বা অ্যাকাউন্ট) তা ছোট করে লিখে জানান, সাথে আপনার অ্যাকাউন্ট নাম্বার দিন।',
+    replyBn: `FRUVELLA গ্রাহক সেবায় স্বাগতম! অর্ডার, রিচার্জ, উত্তোলন, টার্গেট বোনাস বা নিয়ম সম্পর্কে আপনার প্রশ্ন লিখুন। অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}${guestHint}`,
     canAnswer: true,
     needsAgent: false,
     topicKey: 'general',
@@ -468,12 +514,7 @@ export async function generateClientSupportReplyStream(
   onChunk: (accumulated: string) => void
 ): Promise<ClientSupportAiResult> {
   const result = await generateClientSupportReply(ctx);
-  const words = result.replyBn.split(' ');
-  let accumulated = '';
-  for (let i = 0; i < words.length; i++) {
-    accumulated += (i > 0 ? ' ' : '') + words[i];
-    onChunk(accumulated);
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  // Rule 7: Deliver reply immediately with zero artificial delay
+  onChunk(result.replyBn);
   return result;
 }
