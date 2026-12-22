@@ -4061,6 +4061,9 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
     const orders = db
       .prepare(`SELECT status FROM orders WHERE user_id = ?`)
       .all(user.id) as Array<any>;
+    const ownTopupStats = db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
+      .get(user.id) as { cnt?: number; total?: number } | undefined;
 
     const aiUserPrompt = rawText
       ? media.mediaUrl
@@ -4088,6 +4091,8 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
             (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
           ).length,
           claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
+          ownRechargesCount: Number(ownTopupStats?.cnt || 0),
+          ownRechargesTotal: Math.round(Number(ownTopupStats?.total || 0) * 100) / 100,
           productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
           referralBonusAmount: getSetting('referral_bonus_amount', '120'),
           productBonusAmount: getSetting('product_bonus_amount', '80'),
@@ -4098,6 +4103,12 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
+          checkRealAccountExistsByPhone: (phone) => {
+            const clean = normalizeBdPhone(phone);
+            if (!clean) return false;
+            const row = db.prepare(`SELECT id FROM users WHERE phone = ? AND role = 'member' LIMIT 1`).get(clean);
+            return Boolean(row);
+          },
           onIssueOtp: (opts) => {
             const issued = issueSingleUseOtp({
               userId: opts.userId,
@@ -4252,6 +4263,9 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
       .all() as Array<any>;
     const orders = db.prepare(`SELECT status FROM orders WHERE user_id = ?`).all(user.id) as Array<any>;
+    const ownTopupStats = db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
+      .get(user.id) as { cnt?: number; total?: number } | undefined;
 
     const aiUserPrompt = rawText
       ? media.mediaUrl
@@ -4290,6 +4304,8 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
             (o) => o.status === 'waiting_24h' || o.status === 'claim_window_open'
           ).length,
           claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
+          ownRechargesCount: Number(ownTopupStats?.cnt || 0),
+          ownRechargesTotal: Math.round(Number(ownTopupStats?.total || 0) * 100) / 100,
           productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
           referralBonusAmount: getSetting('referral_bonus_amount', '120'),
           productBonusAmount: getSetting('product_bonus_amount', '80'),
@@ -4300,6 +4316,12 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
+          checkRealAccountExistsByPhone: (phone) => {
+            const clean = normalizeBdPhone(phone);
+            if (!clean) return false;
+            const row = db.prepare(`SELECT id FROM users WHERE phone = ? AND role = 'member' LIMIT 1`).get(clean);
+            return Boolean(row);
+          },
           onIssueOtp: (opts) => {
             const issued = issueSingleUseOtp({
               userId: opts.userId,

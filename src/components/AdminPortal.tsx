@@ -96,6 +96,7 @@ import {
   syncWithdrawVerificationToFirestoreByAdmin,
   updateMemberFieldsInFirestoreByAdmin,
   updateMemberStatusInFirestoreByAdmin,
+  backfillTeamTargetRechargesByAdmin,
   type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
 import { FruvellaApkManager } from './FruvellaApkManager.tsx';
@@ -274,6 +275,8 @@ export function AdminPortal({
 
   // Settings & Multi-number merchant inputs (bKash & Nagad Only) + Notice state
   const [settingsForm, setSettingsForm] = useState<Record<string, string>>({});
+  const [backfillRunning, setBackfillRunning] = useState(false);
+  const [backfillStatus, setBackfillStatus] = useState<string>('');
   const [newChannelNumber, setNewChannelNumber] = useState<{
     bkash: string;
     nagad: string;
@@ -6073,6 +6076,37 @@ export function AdminPortal({
                           className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-sm font-mono-num"
                         />
                       </div>
+                    </div>
+                    <div className="pt-2 border-t border-emerald-200/80 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={backfillRunning}
+                        onClick={async () => {
+                          setBackfillRunning(true);
+                          setBackfillStatus('পুরনো অনুমোদিত রিচার্জ যাচাই ও ব্যাকফিল চলছে…');
+                          try {
+                            const res = await backfillTeamTargetRechargesByAdmin();
+                            if (res.ok) {
+                              setBackfillStatus(
+                                `সম্পন্ন: ${res.scannedTopups}টি অনুমোদিত রিচার্জ স্ক্যান, ${res.written}টি নতুন যোগ, ${res.skipped}টি আগে থেকেই ছিল/বাদ${res.failed ? `, ${res.failed}টি ব্যর্থ` : ''}।`
+                              );
+                            } else {
+                              setBackfillStatus(res.error || 'ব্যাকফিল ব্যর্থ হয়েছে।');
+                            }
+                          } catch (err: any) {
+                            setBackfillStatus(err?.message || 'ব্যাকফিল ব্যর্থ হয়েছে।');
+                          } finally {
+                            setBackfillRunning(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${backfillRunning ? 'animate-spin' : ''}`} />
+                        {backfillRunning ? 'ব্যাকফিল চলছে…' : 'পুরনো রিচার্জ ব্যাকফিল করুন (B/C/D)'}
+                      </button>
+                      {backfillStatus && (
+                        <span className="text-[11px] font-semibold text-emerald-900">{backfillStatus}</span>
+                      )}
                     </div>
                   </div>
 

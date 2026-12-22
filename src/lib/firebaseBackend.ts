@@ -53,6 +53,7 @@ import {
   toMemberAuthEmail,
 } from './firebaseMemberSync.ts';
 import {
+  backfillTeamTargetRechargesByAdmin,
   deleteMemberFromFirestoreByAdmin,
   deleteProductFromFirestore,
   fetchConfigSnapshotsFromFirestore,
@@ -2671,16 +2672,27 @@ export async function handleFirebaseApiRequest(
       );
       let activeOrdersCount = 0;
       let claimableOrdersCount = 0;
+      let ownRechargesCount = 0;
+      let ownRechargesTotal = 0;
       if (!isGuest && cur) {
         try {
-          const ordSnap = await getDocs(
-            query(collection(db, 'orders'), where('uid', '==', cur.uid), limit(100))
-          );
+          const [ordSnap, topSnap] = await Promise.all([
+            getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid), limit(100))),
+            getDocs(query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(200))),
+          ]);
           for (const d of ordSnap.docs) {
             const st = String(d.data()?.status || '');
             if (st === 'waiting_24h' || st === 'claim_window_open') activeOrdersCount++;
             if (st === 'claim_window_open') claimableOrdersCount++;
           }
+          for (const td of topSnap.docs) {
+            const tData = td.data();
+            if (String(tData?.status || '') === 'approved') {
+              ownRechargesCount++;
+              ownRechargesTotal += Number(tData?.amount || 0);
+            }
+          }
+          ownRechargesTotal = Math.round(ownRechargesTotal * 100) / 100;
         } catch {
           // ignore read error; keep 0
         }
@@ -2696,6 +2708,8 @@ export async function handleFirebaseApiRequest(
         receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
         activeOrdersCount,
         claimableOrdersCount,
+        ownRechargesCount,
+        ownRechargesTotal,
         productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
         referralBonusAmount: '120',
         productBonusAmount: '80',
@@ -2706,9 +2720,26 @@ export async function handleFirebaseApiRequest(
           content: m.content,
         })),
         userMessage: content || '',
-        aiReferralShareEnabled: isGuest ? true : false,
-        activeAdminReferralCode: isGuest ? 'ADM-620935' : null,
+        aiReferralShareEnabled: false,
+        activeAdminReferralCode: null,
         verifiedGuestPhone: isGuest ? cleanGuestPhone : null,
+        checkRealAccountExistsByPhone:
+          !isGuest && cur
+            ? async (phone: string) => {
+                const clean = normalizeBdPhoneClient(phone);
+                if (!clean) return false;
+                try {
+                  const resp = await fetch(
+                    `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(clean)}`
+                  );
+                  if (!resp.ok) return false;
+                  const data = await resp.json().catch(() => null);
+                  return Boolean(data?.exists);
+                } catch {
+                  return false;
+                }
+              }
+            : undefined,
         onIssueOtp: async (opts) => {
           const otpCode = String(Math.floor(100000 + Math.random() * 900000));
           const otpHash = await sha256Hex(otpCode);
@@ -3659,6 +3690,19 @@ export async function handleFirebaseApiRequest(
       member: verifiedMemberOut,
       message: `টপ-আপ সফলভাবে ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} করা হয়েছে।`,
     };
+  }
+
+  // Admin Target Bonus Historical Backfill (idempotent, non-destructive)
+  if (cleanPath === '/api/admin/target/backfill' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const res = await backfillTeamTargetRechargesByAdmin();
+    if (!res.ok) {
+      throw Object.assign(new Error(res.error || 'ব্যাকফিল ব্যর্থ হয়েছে।'), { status: 500 });
+    }
+    return res;
   }
 
   // Admin Settings

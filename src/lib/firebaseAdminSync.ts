@@ -1049,6 +1049,133 @@ export async function propagateTeamTargetRechargeByAdmin(params: {
   }
 }
 
+export interface TargetBackfillResult {
+  ok: boolean;
+  scannedTopups: number;
+  written: number;
+  skipped: number;
+  failed: number;
+  error?: string;
+}
+
+export async function backfillTeamTargetRechargesByAdmin(): Promise<TargetBackfillResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return {
+      ok: false,
+      scannedTopups: 0,
+      written: 0,
+      skipped: 0,
+      failed: 0,
+      error: 'অ্যাডমিন Firebase সেশন সক্রিয় নয়—অনুগ্রহ করে অ্যাডমিন প্যানেলে লগইন করুন।',
+    };
+  }
+
+  let scannedTopups = 0;
+  let written = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  try {
+    const [membersSnap, topupsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(5000))),
+      getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'approved'), limit(5000))),
+    ]);
+
+    const memberByUid = new Map<string, Record<string, any>>();
+    const uidByRefCode = new Map<string, string>();
+    for (const md of membersSnap.docs) {
+      const mData = md.data() as Record<string, any>;
+      memberByUid.set(md.id, mData);
+      const code = String(mData.referral_code || mData.member_code || '').trim().toUpperCase();
+      if (code) uidByRefCode.set(code, md.id);
+    }
+
+    const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
+    for (const td of topupsSnap.docs) {
+      scannedTopups++;
+      const tData = td.data() as Record<string, any>;
+      const buyerUid = String(tData.uid || '').trim();
+      const reqNum = String(tData.request_number || td.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+      const amount = Math.round(Number(tData.amount || 0) * 100) / 100;
+      if (!buyerUid || !reqNum || !Number.isFinite(amount) || amount <= 0) {
+        skipped++;
+        continue;
+      }
+
+      // Preserve the original approval timestamp so historical cycles stay exact
+      let verifiedAtIso = '';
+      for (const candidate of [tData.verified_at, tData.processed_at, tData.createdAt, tData.created_at, tData.updatedAt]) {
+        if (!candidate) continue;
+        if (typeof candidate?.toMillis === 'function') {
+          const ms = candidate.toMillis();
+          if (Number.isFinite(ms) && ms > 0) {
+            verifiedAtIso = new Date(ms).toISOString();
+            break;
+          }
+        }
+        const parsed = new Date(candidate).getTime();
+        if (Number.isFinite(parsed) && parsed > 0) {
+          verifiedAtIso = new Date(parsed).toISOString();
+          break;
+        }
+      }
+      if (!verifiedAtIso) verifiedAtIso = new Date().toISOString();
+      verifiedAtIso = verifiedAtIso.slice(0, 64);
+
+      const visited = new Set<string>([buyerUid]);
+      let currentUid = buyerUid;
+      for (const tier of tiers) {
+        const curMem = memberByUid.get(currentUid);
+        if (!curMem) break;
+        const refCode = String(curMem.referred_by_code || '').trim().toUpperCase();
+        if (!refCode) break;
+        const uplineUid = uidByRefCode.get(refCode) || '';
+        if (!uplineUid || visited.has(uplineUid)) break;
+        visited.add(uplineUid);
+        if (!memberByUid.has(uplineUid)) {
+          currentUid = uplineUid;
+          continue;
+        }
+
+        const targetRef = doc(db, 'members', uplineUid, 'team_target_recharges', reqNum);
+        try {
+          // Non-destructive & idempotent: never overwrite or delete an existing doc
+          const existing = await getDoc(targetRef);
+          if (existing.exists()) {
+            skipped++;
+          } else {
+            await setDoc(targetRef, {
+              req_num: reqNum,
+              tier,
+              amount,
+              verified_at: verifiedAtIso,
+              createdAt: serverTimestamp(),
+            });
+            written++;
+          }
+        } catch {
+          failed++;
+        }
+        currentUid = uplineUid;
+      }
+    }
+
+    invalidateAdminMembersCache();
+    return { ok: true, scannedTopups, written, skipped, failed };
+  } catch (err: any) {
+    return {
+      ok: false,
+      scannedTopups,
+      written,
+      skipped,
+      failed,
+      error: err?.message || 'ব্যাকফিল চালানো যায়নি।',
+    };
+  }
+}
+
 export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
   firebaseUid?: string | null;
   withdrawal: {
