@@ -12,13 +12,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Debug SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "JAVA_HOME=$JAVA_HOME"
-          ls $ANDROID_HOME
-          ls $ANDROID_HOME/build-tools
-          ls $ANDROID_HOME/platforms
       - name: Build APK
         run: |
           npm install -g @bubblewrap/cli
@@ -54,11 +47,8 @@ jobs:
             "signing": { "enabled": false }
           }
           JSON
-          mkdir -p ~/.bubblewrap
-          echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_HOME\"}" > ~/.bubblewrap/config.json
-          cat ~/.bubblewrap/config.json
-          cat twa/twa-manifest.json
-          bubblewrap build --skipPwaValidation --skipSdkValidation
+          rm -rf ~/.bubblewrap
+          yes y | bubblewrap build --skipPwaValidation
       - uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
