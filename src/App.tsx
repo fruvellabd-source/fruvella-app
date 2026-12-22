@@ -17,6 +17,12 @@ import { AuthViews } from './components/AuthViews.tsx';
 import { CustomerApp } from './components/CustomerApp.tsx';
 import { AgentPortal } from './components/AgentPortal.tsx';
 import { AppUpdatePrompt } from './components/AppUpdatePrompt.tsx';
+import { ForceUpdateScreen } from './components/ForceUpdateScreen.tsx';
+import {
+  AppVersionConfig,
+  shouldForceUpdate,
+  subscribeAppVersionConfig,
+} from './lib/forceUpdate.ts';
 import { FruvellaAppleLogo, setBrandLogoUrl } from './components/FruitVisual.tsx';
 
 type PortalMode = 'customer' | 'agent';
@@ -62,6 +68,33 @@ export default function App() {
   );
   const [splashDone, setSplashDone] = useState<boolean>(getInitialPortalMode() !== 'customer');
   const [inviteCode] = useState<string>(getInitialInviteCode);
+  const [appVersionConfig, setAppVersionConfig] = useState<AppVersionConfig | null>(null);
+  const [versionCheckDone, setVersionCheckDone] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+    const safetyTimer = setTimeout(() => {
+      if (active) setVersionCheckDone(true);
+    }, 3500);
+
+    const unsubscribe = subscribeAppVersionConfig(
+      (cfg) => {
+        if (!active) return;
+        setAppVersionConfig(cfg);
+      },
+      () => {
+        if (!active) return;
+        clearTimeout(safetyTimer);
+        setVersionCheckDone(true);
+      }
+    );
+
+    return () => {
+      active = false;
+      clearTimeout(safetyTimer);
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (isLegacyAdminQuery()) {
@@ -293,11 +326,15 @@ export default function App() {
     };
   }, [portalMode]);
 
+  if (appVersionConfig && shouldForceUpdate(appVersionConfig)) {
+    return <ForceUpdateScreen config={appVersionConfig} />;
+  }
+
   if (portalMode === 'agent') {
     return <AgentPortal onBackToCustomer={() => setPortalMode('customer')} />;
   }
 
-  if (checkingSession || !splashDone) {
+  if (checkingSession || !splashDone || !versionCheckDone) {
     return (
       <div className="min-h-screen bg-gradient-to-b from-[#C8102E] via-[#9E0B22] to-[#0A0A0C] flex flex-col items-center justify-center p-6 text-white">
         <div className="flex flex-col items-center gap-4 animate-fade-in">

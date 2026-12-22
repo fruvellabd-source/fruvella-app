@@ -203,6 +203,19 @@
       },
       "required": ["maintenance_mode", "maintenance_message", "updatedByUid", "updatedAt"]
     },
+    "AppVersionConfig": {
+      "title": "AppVersionConfig",
+      "description": "Global Force Update configuration stored at /app_config/version checked on app launch.",
+      "type": "object",
+      "properties": {
+        "latestVersion": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[vV]?[0-9]+(\\.[0-9]+){0,3}$" },
+        "updateUrl": { "type": "string", "minLength": 8, "maxLength": 500, "pattern": "^https?://[^\\s]+$" },
+        "forceUpdate": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["latestVersion", "updateUrl", "forceUpdate"]
+    },
     "ProductDoc": {
       "title": "ProductDoc",
       "description": "Persisted luxury fruit catalog item synced from Admin Portal to Customer App via Cloud Firestore.",
@@ -574,6 +587,10 @@
     "/public_config/app_settings": {
       "schema": { "$ref": "#/entities/AppSettingsConfig" },
       "description": "Live Admin global app settings, logo, announcement, and toggles persisted in Cloud Firestore."
+    },
+    "/app_config/version": {
+      "schema": { "$ref": "#/entities/AppVersionConfig" },
+      "description": "Force update version configuration readable on app launch and writable only by Admin."
     },
     "/products/{productSlug}": {
       "schema": { "$ref": "#/entities/ProductDoc" },

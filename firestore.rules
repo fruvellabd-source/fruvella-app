@@ -356,6 +356,32 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAppVersionConfig(data) {
+      return data.keys().hasAll([
+          'latestVersion',
+          'updateUrl',
+          'forceUpdate'
+        ]) &&
+        data.keys().hasOnly([
+          'latestVersion',
+          'updateUrl',
+          'forceUpdate',
+          'updatedByUid',
+          'updatedAt'
+        ]) &&
+        data.latestVersion is string &&
+        data.latestVersion.size() >= 1 &&
+        data.latestVersion.size() <= 32 &&
+        data.latestVersion.matches('^[vV]?[0-9]+(\\.[0-9]+){0,3}$') &&
+        data.updateUrl is string &&
+        data.updateUrl.size() >= 8 &&
+        data.updateUrl.size() <= 500 &&
+        data.updateUrl.matches('^https?://[^\\s]+$') &&
+        data.forceUpdate is bool &&
+        (!('updatedByUid' in data) || isValidId(data.updatedByUid)) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     function isValidProductDoc(data, productSlug) {
       return data.keys().hasAll([
           'slug',
@@ -667,6 +693,16 @@ service cloud.firestore {
         isAdmin() &&
         isValidAppSettingsConfig(incoming()) &&
         incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // --- Singleton Force Update App Version Config ---
+    match /app_config/version {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+        isAdmin() &&
+        isValidAppVersionConfig(incoming());
       allow delete: if false;
     }
 
