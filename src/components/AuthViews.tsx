@@ -34,13 +34,17 @@ import { OfflineBanner } from './OfflineBanner.tsx';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
-export function readSavedMemberCreds(): { phone: string; password: string } | null {
+export function readSavedMemberCreds(): { phone: string } | null {
   try {
     const raw = localStorage.getItem(SAVED_MEMBER_CREDS_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.phone === 'string' && typeof parsed.password === 'string') {
-      return { phone: parsed.phone, password: parsed.password };
+    if (parsed && typeof parsed.phone === 'string' && parsed.phone.trim()) {
+      // Immediately purge any legacy plaintext password stored by older versions
+      if ('password' in parsed) {
+        localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone: parsed.phone }));
+      }
+      return { phone: parsed.phone };
     }
   } catch {
     // ignore storage errors
@@ -48,9 +52,9 @@ export function readSavedMemberCreds(): { phone: string; password: string } | nu
   return null;
 }
 
-export function saveMemberCreds(phone: string, password: string) {
+export function saveMemberCreds(phone: string) {
   try {
-    localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone, password }));
+    localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone }));
   } catch {
     // ignore storage errors
   }
@@ -80,11 +84,11 @@ export function AuthViews({
   const [lang, setLang] = useState<'bn' | 'en'>('bn');
   const [infoOpen, setInfoOpen] = useState(false);
 
-  // Login state — auto-prefilled from saved member credentials so Logout keeps them ready
+  // Login state — only prefill phone number; never store passwords in localStorage
   const savedInit = readSavedMemberCreds();
   const [loginPhone, setLoginPhone] = useState(savedInit?.phone || '');
-  const [loginPassword, setLoginPassword] = useState(savedInit?.password || '');
-  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone || savedInit?.password));
+  const [loginPassword, setLoginPassword] = useState('');
+  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone));
   const [captchaToken, setCaptchaToken] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
   const [captchaInput, setCaptchaInput] = useState('');
@@ -188,9 +192,8 @@ export function AuthViews({
     if (screen === 'login') {
       loadCaptcha();
       const saved = readSavedMemberCreds();
-      if (saved && !loginPhone && !loginPassword && !hasSavedCreds) {
+      if (saved && !loginPhone && !hasSavedCreds) {
         setLoginPhone(saved.phone);
-        setLoginPassword(saved.password);
         setHasSavedCreds(true);
       }
     }
@@ -280,7 +283,7 @@ export function AuthViews({
         }
       }
 
-      saveMemberCreds(res.user.phone || loginPhone, loginPassword);
+      saveMemberCreds(res.user.phone || loginPhone);
       setHasSavedCreds(true);
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
@@ -374,7 +377,7 @@ export function AuthViews({
         // ignore storage errors
       }
 
-      saveMemberCreds(res.user.phone || cleanPhone, regPassword);
+      saveMemberCreds(res.user.phone || cleanPhone);
       setHasSavedCreds(true);
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
@@ -395,8 +398,8 @@ export function AuthViews({
     setHasSavedCreds(false);
     setSuccessMsg(
       lang === 'bn'
-        ? 'সংরক্ষিত নম্বর ও পাসওয়ার্ড মুছে ফেলা হয়েছে। এখন অন্য আইডি দিয়ে লগইন করতে পারেন।'
-        : 'Saved credentials cleared. You can now log in with another ID.'
+        ? 'সংরক্ষিত নম্বর মুছে ফেলা হয়েছে। এখন অন্য আইডি দিয়ে লগইন করতে পারেন।'
+        : 'Saved phone number cleared. You can now log in with another ID.'
     );
   }
 

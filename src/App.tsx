@@ -331,8 +331,9 @@ export default function App() {
     <CustomerApp
       initialUser={customerUser}
       onLogout={() => {
+        const currentToken = getCustomerToken();
         signOutFirebaseMember().catch(() => {});
-        apiFetch('/api/auth/logout', { method: 'POST' }, null).catch(() => {});
+        apiFetch('/api/auth/logout', { method: 'POST' }, currentToken).catch(() => {});
         setCustomerToken(null);
         setCustomerUser(null);
       }}

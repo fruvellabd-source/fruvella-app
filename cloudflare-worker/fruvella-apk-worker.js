@@ -39,6 +39,8 @@ const MIN_APK_BYTES = 1024;
 const ALLOWED_ORIGINS = new Set([
   'https://fruvella.xyz',
   'https://www.fruvella.xyz',
+  'https://gen-lang-client-0446430662.web.app',
+  'https://gen-lang-client-0446430662.firebaseapp.com',
 ]);
 
 let cachedJwks = null;
@@ -46,7 +48,10 @@ let cachedJwksExpiry = 0;
 
 function corsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
-  const allowOrigin = ALLOWED_ORIGINS.has(origin) ? origin : 'https://fruvella.xyz';
+  const allowOrigin =
+    ALLOWED_ORIGINS.has(origin) || (origin.startsWith('https://') && origin.endsWith('.run.app'))
+      ? origin
+      : 'https://fruvella.xyz';
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
@@ -192,7 +197,21 @@ async function verifyAdminAuth(request, env) {
       return { ok: true, mode: 'firebase-admin-email', uid: tokenUid };
     }
 
-    // Fallback: verify against public Firestore lock_v2 primary admin document
+    // Verify directly against Firestore /admins/{uid} using the caller's own verified ID token
+    // (firestore.rules allows owners to get their own /admins/{uid} doc; lock_v2 only stores {locked, lockedAt})
+    try {
+      const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/admins/${encodeURIComponent(tokenUid)}`;
+      const adminDocRes = await fetch(adminDocUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (adminDocRes.ok) {
+        return { ok: true, mode: 'firestore-admins-uid', uid: tokenUid };
+      }
+    } catch {
+      // fall through to lock_v2 check
+    }
+
+    // Legacy fallback: check lock_v2 in case uid/email fields are present
     const lock = await fetchPrimaryAdminUidFromFirestore(projectId, dbId);
     if (lock) {
       if (lock.uid && constantTimeEqual(tokenUid, lock.uid)) {

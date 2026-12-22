@@ -6774,11 +6774,21 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
   const qtyNum = Number(stock_qty ?? 20);
   const avail = qtyNum <= 0 ? 'out_of_stock' : availability_status || 'available';
   const daysNum = Math.max(1, Number(cycle_days || 1));
-  const dailyNum = Number(daily_return || numericPrice);
+  const dailyNum = Number(daily_return ?? numericPrice);
   const totalNum =
-    total_return !== undefined && total_return !== '' && Number(total_return) > 0
+    total_return !== undefined && total_return !== ''
       ? Number(total_return)
       : Math.round(dailyNum * daysNum * 100) / 100;
+  if (
+    !Number.isFinite(qtyNum) ||
+    qtyNum < 0 ||
+    !Number.isFinite(dailyNum) ||
+    dailyNum < 0 ||
+    !Number.isFinite(totalNum) ||
+    totalNum < 0
+  ) {
+    return res.status(400).json({ error: 'রিটার্ন ও স্টকের পরিমাণ অবশ্যই সঠিক সংখ্যা (০ বা বেশি) হতে হবে।' });
+  }
   const maxUserNum = Math.max(1, Number(max_per_user || 5));
   const invBonusNum = Math.max(0, Number(invite_bonus ?? getSetting('referral_bonus_amount', '120')));
   const upBonusNum = Math.max(0, Number(upload_bonus ?? getSetting('product_bonus_amount', '80')));
@@ -6871,11 +6881,21 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
   const nextDays = b.cycle_days !== undefined ? Math.max(1, Number(b.cycle_days)) : Number(prod.cycle_days || 1);
   const nextDaily = b.daily_return !== undefined ? Number(b.daily_return) : Number(prod.daily_return);
   const nextTotal =
-    b.total_return !== undefined && b.total_return !== '' && Number(b.total_return) > 0
+    b.total_return !== undefined && b.total_return !== ''
       ? Number(b.total_return)
       : b.daily_return !== undefined || b.cycle_days !== undefined
       ? Math.round(nextDaily * nextDays * 100) / 100
       : Number(prod.total_return || nextDaily * nextDays);
+  if (
+    !Number.isFinite(nextStock) ||
+    nextStock < 0 ||
+    !Number.isFinite(nextDaily) ||
+    nextDaily < 0 ||
+    !Number.isFinite(nextTotal) ||
+    nextTotal < 0
+  ) {
+    return res.status(400).json({ error: 'রিটার্ন ও স্টকের পরিমাণ অবশ্যই সঠিক সংখ্যা (০ বা বেশি) হতে হবে।' });
+  }
 
   const rawTierB = b.tier_b_bonus !== undefined ? b.tier_b_bonus : b.b_bonus;
   const rawTierC = b.tier_c_bonus !== undefined ? b.tier_c_bonus : b.c_bonus;
@@ -8786,8 +8806,48 @@ async function startServer() {
     return res.status(404).send('FRUVELLA download page not found.');
   });
 
-  const handleApkDownload = (req: express.Request, res: express.Response) => {
+  const handleApkDownload = async (req: express.Request, res: express.Response) => {
     const activePath = resolveActiveApkFile();
+    const alreadyProxied = req.headers['x-fruvella-apk-hop'] === '1';
+    if (!activePath && !alreadyProxied && (isR2Configured || process.env.R2_APK_WORKER_URL)) {
+      try {
+        const upstreamHeaders: Record<string, string> = {
+          'X-Fruvella-Apk-Hop': '1',
+        };
+        if (req.headers.range) {
+          upstreamHeaders.Range = String(req.headers.range);
+        }
+        const upstream = await fetch(`${R2_APK_WORKER_BASE}/download/client/fruvella-client.apk`, {
+          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+          headers: upstreamHeaders,
+        });
+        if (upstream.ok || upstream.status === 206) {
+          res.status(upstream.status);
+          for (const h of [
+            'content-type',
+            'content-disposition',
+            'content-length',
+            'content-range',
+            'accept-ranges',
+            'etag',
+            'cache-control',
+          ]) {
+            const val = upstream.headers.get(h);
+            if (val) res.setHeader(h, val);
+          }
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          if (req.method === 'HEAD' || !upstream.body) {
+            res.end();
+            return;
+          }
+          const { Readable } = await import('stream');
+          Readable.fromWeb(upstream.body as any).pipe(res);
+          return;
+        }
+      } catch {
+        // fall through to 404 page
+      }
+    }
     if (!activePath) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res

@@ -1683,8 +1683,9 @@ export function AdminPortal({
           <button
             type="button"
             onClick={() => {
+              const curAdminTok = getAdminToken();
               signOutFirebaseAdmin().catch(() => {});
-              apiFetch('/api/admin/logout', { method: 'POST' }, null).catch(() => {});
+              apiFetch('/api/admin/logout', { method: 'POST' }, curAdminTok || undefined).catch(() => {});
               setAdminToken(null);
               setAuthed(false);
             }}
@@ -2875,11 +2876,6 @@ export function AdminPortal({
                                   const normalizedTyped = normalizeBdPhoneClient(rawTyped) || rawTyped;
                                   if (normalizedTyped !== memberDetails.member.phone) return;
 
-                                  const confirmed = window.confirm(
-                                    'এই সদস্যের সব তথ্য চিরতরে মুছে যাবে, ফেরত আনা যাবে না। আপনি কি নিশ্চিত?'
-                                  );
-                                  if (!confirmed) return;
-
                                   const deletedTargetId = memberDetails.member.id;
                                   const deletedTargetUid = memberDetails.member.firebase_uid || null;
                                   const deletedPhone = memberDetails.member.phone;
@@ -3172,14 +3168,15 @@ export function AdminPortal({
           {tab === 'products' && (
             <div className="space-y-5">
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
-                  adminAction(
+                  const created = await adminAction(
                     '/api/admin/products',
                     'POST',
                     newProd,
                     'নতুন পণ্য যুক্ত হয়েছে এবং লোগোর উপরে সকল তথ্য স্বয়ংক্রিয়ভাবে প্রদর্শিত হচ্ছে।'
                   );
+                  if (!created) return;
                   setNewProd({
                     name_bn: '',
                     name_en: '',
@@ -3782,8 +3779,9 @@ export function AdminPortal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          adminAction(
+                        disabled={busy}
+                        onClick={async () => {
+                          const updated = await adminAction(
                             `/api/admin/products/${editingProduct.id}`,
                             'PATCH',
                             {
@@ -3794,9 +3792,11 @@ export function AdminPortal({
                             },
                             'পণ্য তথ্য আপডেট ও গ্রাহক অ্যাপে সাথে সাথে কার্যকর হয়েছে।'
                           );
-                          setEditingProduct(null);
+                          if (updated) {
+                            setEditingProduct(null);
+                          }
                         }}
-                        className="px-4 py-2 rounded-xl bg-emerald-700 text-white text-sm font-bold"
+                        className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold"
                       >
                         সংরক্ষণ
                       </button>

@@ -29,7 +29,7 @@ import {
   ChevronRight,
   Target,
 } from 'lucide-react';
-import { apiFetch, formatBdt, isFirebaseDirectMode, setCustomerToken } from '../api.ts';
+import { apiFetch, formatBdt, isFirebaseDirectMode } from '../api.ts';
 import { auth } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
@@ -197,8 +197,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [orderModalProduct, setOrderModalProduct] = useState<Product | null>(null);
   const [orderQty, setOrderQty] = useState(1);
 
-  // Product Category Filter
+  // Product Category & Search Filter
   const [productCategory, setProductCategory] = useState('সব ফল');
+  const [productSearch, setProductSearch] = useState('');
 
   // Top-up form + auto-rotating single merchant number (bKash & Nagad Only)
   const [topupAmount, setTopupAmount] = useState('950');
@@ -733,8 +734,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setTimeout(() => setCopiedText(''), 2000);
   }
 
-  async function handleConfirmOrder() {
+  async function handleConfirmOrder(qtyOverride?: number) {
     if (!orderModalProduct || busy || inFlightActionRef.current) return;
+    const isSoldOut =
+      Number(orderModalProduct.stock_qty ?? 0) <= 0 ||
+      orderModalProduct.availability_status === 'out_of_stock';
+    if (isSoldOut) {
+      showToast('err', 'দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।');
+      return;
+    }
+    const effectiveQty = Math.max(1, Math.floor(Number(qtyOverride ?? orderQty) || 1));
     inFlightActionRef.current = true;
     setBusy(true);
     try {
@@ -750,7 +759,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         inviteBonusAmount?: number;
       }>('/api/orders', {
         method: 'POST',
-        body: JSON.stringify({ productId: orderModalProduct.id, quantity: orderQty, clientRequestId }),
+        body: JSON.stringify({ productId: orderModalProduct.id, quantity: effectiveQty, clientRequestId }),
       });
       if (!isFirebaseDirectMode() && auth.currentUser && res.order) {
         await syncCustomerOrderToFirestore(auth.currentUser.uid, {
@@ -1075,7 +1084,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       });
       const saved = readSavedMemberCreds();
       if (saved && saved.phone === user.phone) {
-        saveMemberCreds(user.phone, newPass);
+        saveMemberCreds(user.phone);
       }
       await syncFirebasePassword(newPass);
       showToast('ok', res.message);
@@ -1141,10 +1150,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     .reduce((acc, o) => acc + Math.max(1, Number(o.quantity || 1)), 0);
 
   const categories = ['সব ফল', ...Array.from(new Set(products.map((p) => p.category)))];
-  const filteredProducts =
-    productCategory === 'সব ফল'
-      ? products
-      : products.filter((p) => p.category === productCategory);
+  const effectiveCategory = categories.includes(productCategory) ? productCategory : 'সব ফল';
+  const normalizedSearch = productSearch.trim().toLowerCase();
+  const filteredProducts = products.filter((p) => {
+    const matchesCat = effectiveCategory === 'সব ফল' || p.category === effectiveCategory;
+    if (!matchesCat) return false;
+    if (!normalizedSearch) return true;
+    return (
+      String(p.name_bn || '').toLowerCase().includes(normalizedSearch) ||
+      String(p.name_en || '').toLowerCase().includes(normalizedSearch) ||
+      String(p.origin_country || '').toLowerCase().includes(normalizedSearch) ||
+      String(p.category || '').toLowerCase().includes(normalizedSearch)
+    );
+  });
 
   const isBn = lang === 'bn';
 
@@ -1217,7 +1235,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             <button
               type="button"
               onClick={() => {
-                setCustomerToken(null);
                 onLogout();
               }}
               className="w-full py-2.5 rounded-full bg-slate-100 text-slate-700 font-bold text-xs"
@@ -1829,6 +1846,26 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             {/* 2. PRODUCTS TAB ("পণ্য") */}
             {tab === 'products' && (
               <div className="space-y-4 px-4 py-4">
+                {/* Search Box */}
+                <div className="relative">
+                  <input
+                    type="search"
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    placeholder="ফল বা দেশ দিয়ে খুঁজুন…"
+                    className="w-full px-4 py-2.5 pr-16 rounded-2xl bg-white border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#C8102E]"
+                  />
+                  {productSearch.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setProductSearch('')}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-[#C8102E]"
+                    >
+                      মুছুন
+                    </button>
+                  )}
+                </div>
+
                 {/* Horizontal Category Pills */}
                 <div className="flex items-center gap-2 overflow-x-auto pb-1">
                   {categories.map((cat) => (
@@ -1837,7 +1874,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       type="button"
                       onClick={() => setProductCategory(cat)}
                       className={`px-4 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
-                        productCategory === cat
+                        effectiveCategory === cat
                           ? 'bg-[#0A0A0C] text-white shadow-sm'
                           : 'bg-white border border-slate-200 text-slate-800'
                       }`}
@@ -1846,6 +1883,22 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     </button>
                   ))}
                 </div>
+
+                {filteredProducts.length === 0 && (
+                  <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center space-y-2.5">
+                    <p className="text-sm font-bold text-slate-700">কোনো পণ্য পাওয়া যায়নি।</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProductCategory('সব ফল');
+                        setProductSearch('');
+                      }}
+                      className="px-4 py-2 rounded-full bg-[#C8102E] text-white text-xs font-bold"
+                    >
+                      সব ফল দেখুন
+                    </button>
+                  </div>
+                )}
 
                 {/* Product Cards matching 09-05-53 + live auto-written fields above logo */}
                 <div className="grid grid-cols-1 gap-4">
@@ -2149,7 +2202,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 <button
                   type="button"
                   onClick={() => {
-                    setCustomerToken(null);
                     onLogout();
                   }}
                   className="w-full py-3 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-bold text-sm inline-flex items-center justify-center gap-2 hover:bg-rose-50"
@@ -2196,7 +2248,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         const bought = Number(productPurchaseCounts[p.id] || 0);
         const maxPerUser = Number(p.max_per_user || 5);
         const remainingAllowance = Math.max(0, maxPerUser - bought);
-        const maxAllowedQty = Math.min(p.stock_qty, remainingAllowance);
+        const outOfStock =
+          Number(p.stock_qty ?? 0) <= 0 || p.availability_status === 'out_of_stock';
+        const maxAllowedQty = outOfStock ? 0 : Math.min(Number(p.stock_qty ?? 0), remainingAllowance);
+        const safeQty = Math.min(Math.max(1, orderQty), Math.max(1, maxAllowedQty));
         const totalReturnUnit = Number(p.total_return || p.daily_return * (p.cycle_days || 1));
 
         return (
@@ -2267,7 +2322,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   </div>
                 </div>
 
-                {remainingAllowance > 0 && (
+                {!outOfStock && remainingAllowance > 0 && (
                   <div className="flex items-center justify-between text-sm">
                     <span className="font-semibold text-slate-700">পরিমাণ</span>
                     <div className="flex items-center gap-3">
@@ -2278,7 +2333,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       >
                         -
                       </button>
-                      <span className="font-mono-num font-bold w-6 text-center">{orderQty}</span>
+                      <span className="font-mono-num font-bold w-6 text-center">{safeQty}</span>
                       <button
                         type="button"
                         onClick={() => setOrderQty((q) => Math.min(Math.max(1, maxAllowedQty), q + 1))}
@@ -2293,7 +2348,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs space-y-1.5">
                   <div className="flex justify-between">
                     <span>মোট মূল্য:</span>
-                    <strong className="font-mono-num text-slate-900">{formatBdt(p.price * orderQty)}</strong>
+                    <strong className="font-mono-num text-slate-900">{formatBdt(p.price * safeQty)}</strong>
                   </div>
                   <div className="flex justify-between">
                     <span>আপনার উপলব্ধ ব্যালেন্স:</span>
@@ -2304,7 +2359,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <div className="flex justify-between gap-2">
                     <span>আপগ্রেড বোনাস:</span>
                     {(() => {
-                      const eligibleBonusQty = priorValidUnits >= 1 ? orderQty : Math.max(0, orderQty - 1);
+                      const eligibleBonusQty = priorValidUnits >= 1 ? safeQty : Math.max(0, safeQty - 1);
                       return eligibleBonusQty > 0 ? (
                         <strong className="text-[#C8102E] font-mono-num">
                           +{formatBdt((p.upload_bonus || 0) * eligibleBonusQty)}
@@ -2317,7 +2372,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     })()}
                   </div>
                   {(() => {
-                    const tierModalBonus = getProductReferralTotals(p, orderQty);
+                    const tierModalBonus = getProductReferralTotals(p, safeQty);
                     return (
                       <div className="flex justify-between items-center gap-2 pt-1 border-t border-amber-200/80">
                         <span>রেফার বোনাস (মোট পাবেন):</span>
@@ -2333,11 +2388,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
                     অ্যাডমিনের নির্দেশনায় নতুন পণ্য ক্রয় সাময়িকভাবে বন্ধ রয়েছে।
                   </div>
+                ) : outOfStock ? (
+                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
+                    দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।
+                  </div>
                 ) : remainingAllowance <= 0 ? (
                   <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
                     আপনি এই পণ্যটি সর্বোচ্চ {maxPerUser}টি ইতিমধ্যে কিনেছেন।
                   </div>
-                ) : user.topup_wallet_balance + user.wallet_balance < p.price * orderQty ? (
+                ) : user.topup_wallet_balance + user.wallet_balance < p.price * safeQty ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -2353,7 +2412,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={handleConfirmOrder}
+                    onClick={() => handleConfirmOrder(safeQty)}
                     className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm min-h-[46px]"
                   >
                     {busy ? 'সংগ্রহ হচ্ছে...' : 'ক্রয় নিশ্চিত করুন'}

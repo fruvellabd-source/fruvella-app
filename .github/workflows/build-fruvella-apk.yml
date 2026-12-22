@@ -358,3 +358,38 @@ jobs:
         with:
           name: fruvella-client-apk
           path: app/build/outputs/apk/**/app-*.apk
+
+      - name: Upload signed APK to Cloudflare R2
+        env:
+          APK_UPLOAD_SECRET: ${{ secrets.APK_UPLOAD_SECRET }}
+          R2_APK_WORKER_URL: ${{ secrets.R2_APK_WORKER_URL }}
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/release -name '*.apk' -print -quit || true)"
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH="$(find app/build/outputs/apk -name '*.apk' -print -quit || true)"
+          fi
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Built APK file not found."
+            exit 1
+          fi
+          if [ -z "${APK_UPLOAD_SECRET:-}" ]; then
+            echo "NOTICE: APK_UPLOAD_SECRET secret is not set; skipping automatic Cloudflare R2 upload."
+            exit 0
+          fi
+          WORKER_BASE="${R2_APK_WORKER_URL:-https://fruvella.xyz}"
+          WORKER_BASE="${WORKER_BASE%/}"
+          RESP_HEADERS="$(mktemp)"
+          RESP_BODY="$(mktemp)"
+          HTTP_CODE="$(curl -sS -D "$RESP_HEADERS" -o "$RESP_BODY" -w "%{http_code}" \
+            -X PUT \
+            -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@${APK_PATH}" \
+            "${WORKER_BASE}/api/apk/r2/upload?version=1.4")"
+          echo "R2 Upload HTTP Status: ${HTTP_CODE}"
+          cat "$RESP_BODY"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ] || ! grep -qi "content-type:.*application/json" "$RESP_HEADERS"; then
+            echo "ERROR: Cloudflare R2 upload failed or Worker route returned non-JSON."
+            exit 1
+          fi

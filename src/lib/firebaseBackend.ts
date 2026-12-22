@@ -3828,23 +3828,38 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
     const existingList = await loadSortedProducts();
+    const cleanNameBn = String(body.name_bn || '').trim();
+    if (cleanNameBn.length < 2) {
+      throw Object.assign(new Error('পণ্যের সঠিক বাংলা নাম দিন।'), { status: 400 });
+    }
+    const nextPrice = Number(body.price);
+    if (!Number.isFinite(nextPrice) || nextPrice < 1080 || nextPrice > 134000) {
+      throw Object.assign(new Error('পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৩৪,০০০-এর মধ্যে হতে হবে।'), { status: 400 });
+    }
+    const nextDailyReturn = Number(body.daily_return ?? 0);
+    const nextTotalReturn = Number(body.total_return ?? nextDailyReturn);
+    const nextStock = Number(body.stock_qty ?? 20);
+    if (!Number.isFinite(nextDailyReturn) || nextDailyReturn < 0 || !Number.isFinite(nextTotalReturn) || nextTotalReturn < 0 || !Number.isFinite(nextStock) || nextStock < 0) {
+      throw Object.assign(new Error('রিটার্ন ও স্টকের পরিমাণ অবশ্যই সঠিক সংখ্যা (০ বা বেশি) হতে হবে।'), { status: 400 });
+    }
     const slug = String(body.slug || `fruit_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
     const newProd: Product = {
       ...STATIC_PRODUCTS[0],
       ...body,
+      name_bn: cleanNameBn,
       id: Date.now(),
       slug,
-      price: Number(body.price || 1080),
-      daily_return: Number(body.daily_return || 1180),
-      total_return: Number(body.total_return || 1180),
-      cycle_days: Number(body.cycle_days || 1),
-      max_per_user: Number(body.max_per_user || 5),
-      invite_bonus: Number(body.invite_bonus || 80),
-      upload_bonus: Number(body.upload_bonus || 50),
+      price: nextPrice,
+      daily_return: nextDailyReturn,
+      total_return: nextTotalReturn,
+      cycle_days: Math.max(1, Number(body.cycle_days || 1)),
+      max_per_user: Math.max(1, Number(body.max_per_user || 5)),
+      invite_bonus: Math.max(0, Number(body.invite_bonus || 0)),
+      upload_bonus: Math.max(0, Number(body.upload_bonus || 0)),
       tier_b_bonus: parseOptTierBonus(body.tier_b_bonus !== undefined ? body.tier_b_bonus : body.b_bonus),
       tier_c_bonus: parseOptTierBonus(body.tier_c_bonus !== undefined ? body.tier_c_bonus : body.c_bonus),
       tier_d_bonus: parseOptTierBonus(body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus),
-      stock_qty: Number(body.stock_qty ?? 20),
+      stock_qty: Math.floor(nextStock),
       is_active: body.is_active === 0 || body.is_active === false ? 0 : 1,
       sort_order: Number(body.sort_order ?? 99),
     };
@@ -3874,21 +3889,43 @@ export async function handleFirebaseApiRequest(
     if (!existing) {
       throw Object.assign(new Error('পণ্যটি পাওয়া যায়নি।'), { status: 404 });
     }
+    if (body.name_bn !== undefined && String(body.name_bn).trim().length < 2) {
+      throw Object.assign(new Error('পণ্যের সঠিক বাংলা নাম দিন।'), { status: 400 });
+    }
     const nextPrice = body.price !== undefined ? Number(body.price) : existing.price;
     if (!Number.isFinite(nextPrice) || nextPrice < 1080 || nextPrice > 134000) {
       throw Object.assign(new Error('পণ্যের মূল্য অবশ্যই ৳১,০৮০ থেকে ৳১,৩৪,০০০-এর মধ্যে হতে হবে।'), { status: 400 });
     }
+    const nextDailyReturn = body.daily_return !== undefined ? Number(body.daily_return) : Number(existing.daily_return);
+    const nextTotalReturn = body.total_return !== undefined ? Number(body.total_return) : Number(existing.total_return);
+    const nextStock = body.stock_qty !== undefined ? Number(body.stock_qty) : Number(existing.stock_qty);
+    if (
+      !Number.isFinite(nextDailyReturn) ||
+      nextDailyReturn < 0 ||
+      !Number.isFinite(nextTotalReturn) ||
+      nextTotalReturn < 0 ||
+      !Number.isFinite(nextStock) ||
+      nextStock < 0
+    ) {
+      throw Object.assign(new Error('রিটার্ন ও স্টকের পরিমাণ অবশ্যই সঠিক সংখ্যা (০ বা বেশি) হতে হবে।'), { status: 400 });
+    }
+    const nextAvailabilityStatus =
+      nextStock <= 0
+        ? 'out_of_stock'
+        : body.availability_status ||
+          (existing.availability_status === 'out_of_stock' ? 'available' : existing.availability_status);
     const updated: Product = {
       ...existing,
       ...body,
+      name_bn: body.name_bn !== undefined ? String(body.name_bn).trim() : existing.name_bn,
       slug: existing.slug,
       price: nextPrice,
-      daily_return: body.daily_return !== undefined ? Number(body.daily_return) : existing.daily_return,
-      total_return: body.total_return !== undefined ? Number(body.total_return) : existing.total_return,
-      cycle_days: body.cycle_days !== undefined ? Number(body.cycle_days) : existing.cycle_days,
-      max_per_user: body.max_per_user !== undefined ? Number(body.max_per_user) : existing.max_per_user,
-      invite_bonus: body.invite_bonus !== undefined ? Number(body.invite_bonus) : existing.invite_bonus,
-      upload_bonus: body.upload_bonus !== undefined ? Number(body.upload_bonus) : existing.upload_bonus,
+      daily_return: nextDailyReturn,
+      total_return: nextTotalReturn,
+      cycle_days: body.cycle_days !== undefined ? Math.max(1, Number(body.cycle_days)) : existing.cycle_days,
+      max_per_user: body.max_per_user !== undefined ? Math.max(1, Number(body.max_per_user)) : existing.max_per_user,
+      invite_bonus: body.invite_bonus !== undefined ? Math.max(0, Number(body.invite_bonus)) : existing.invite_bonus,
+      upload_bonus: body.upload_bonus !== undefined ? Math.max(0, Number(body.upload_bonus)) : existing.upload_bonus,
       tier_b_bonus:
         (body.tier_b_bonus !== undefined ? body.tier_b_bonus : body.b_bonus) !== undefined
           ? parseOptTierBonus(body.tier_b_bonus !== undefined ? body.tier_b_bonus : body.b_bonus)
@@ -3901,7 +3938,8 @@ export async function handleFirebaseApiRequest(
         (body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus) !== undefined
           ? parseOptTierBonus(body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus)
           : (existing.tier_d_bonus ?? null),
-      stock_qty: body.stock_qty !== undefined ? Number(body.stock_qty) : existing.stock_qty,
+      stock_qty: Math.floor(nextStock),
+      availability_status: nextAvailabilityStatus,
       is_active: body.is_active !== undefined ? (body.is_active === 0 || body.is_active === false ? 0 : 1) : existing.is_active,
       sort_order: body.sort_order !== undefined ? Number(body.sort_order) : existing.sort_order,
     };
@@ -3927,30 +3965,30 @@ export async function handleFirebaseApiRequest(
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    const targetIdOrSlug = cleanPath.replace('/api/admin/products/', '').trim();
+    const targetIdOrSlug = decodeURIComponent(cleanPath.replace('/api/admin/products/', '')).trim();
+    if (!targetIdOrSlug) {
+      throw Object.assign(new Error('সঠিক পণ্যের আইডি দিন।'), { status: 400 });
+    }
     const products = await loadSortedProducts();
     const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
+    if (!existing) {
+      throw Object.assign(new Error('পণ্যটি পাওয়া যায়নি।'), { status: 404 });
+    }
     const settings = await loadMergedAppSettings();
     settings.config_version = String(Date.now());
-    if (existing) {
-      await deleteProductFromFirestore(existing.slug);
-      const remaining = sortAndIndexProducts(products.filter((p) => p.slug !== existing.slug));
-      if (remaining.length > 0) {
-        await syncAllProductsToFirestore(remaining, true);
-      }
-      await syncAppSettingsToFirestore(settings);
-      await saveConfigSnapshotToFirestore({
-        settings,
-        products: remaining,
-        summaryBn: `পণ্য অপসারণ: ${existing.name_bn}`,
-        createdBy: cur.email || 'Admin',
-      });
-      return { ok: true, deleted: true, productSlug: existing.slug, products: remaining };
-    } else {
-      await deleteDoc(doc(db, 'products', targetIdOrSlug)).catch(() => {});
-      await syncAppSettingsToFirestore(settings);
-      return { ok: true, deleted: true, productSlug: targetIdOrSlug };
+    await deleteProductFromFirestore(existing.slug);
+    const remaining = sortAndIndexProducts(products.filter((p) => p.slug !== existing.slug));
+    if (remaining.length > 0) {
+      await syncAllProductsToFirestore(remaining, true);
     }
+    await syncAppSettingsToFirestore(settings);
+    await saveConfigSnapshotToFirestore({
+      settings,
+      products: remaining,
+      summaryBn: `পণ্য অপসারণ: ${existing.name_bn}`,
+      createdBy: cur.email || 'Admin',
+    });
+    return { ok: true, deleted: true, productSlug: existing.slug, products: remaining };
   }
 
   // Helper: Resolve Admin target member doc by Firebase UID, numeric legacy id, or phone

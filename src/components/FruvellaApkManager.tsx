@@ -16,6 +16,7 @@ interface ApkStatus {
 }
 
 const DIRECT_APK_URL = 'https://fruvella.xyz/download/client/fruvella-client.apk';
+const R2_WORKER_BASE = String((import.meta as any)?.env?.VITE_R2_APK_WORKER_URL || '').replace(/\/+$/, '');
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '—';
@@ -36,14 +37,17 @@ async function fetchJsonIfValid(url: string, init?: RequestInit): Promise<ApkSta
 
 export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }) {
   const [status, setStatus] = useState<ApkStatus | null>(null);
+  const [workerOnline, setWorkerOnline] = useState<boolean | null>(null);
   const [versionInput, setVersionInput] = useState('1.0.0');
   const [uploading, setUploading] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const loadStatus = useCallback(async () => {
-    // Prefer Cloudflare R2 Worker status on live fruvella.xyz
-    const r2Data = await fetchJsonIfValid('/api/apk/r2/status', { cache: 'no-store' });
+    // Prefer Cloudflare R2 Worker status on live fruvella.xyz (or configured VITE_R2_APK_WORKER_URL)
+    const r2Url = `${R2_WORKER_BASE}/api/apk/r2/status`;
+    const r2Data = await fetchJsonIfValid(r2Url, { cache: 'no-store' });
     if (r2Data) {
+      setWorkerOnline(true);
       setStatus(r2Data);
       if (r2Data.versionLabel) setVersionInput(r2Data.versionLabel);
       return;
@@ -54,9 +58,12 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       cache: 'no-store',
     });
     if (serverData) {
+      setWorkerOnline(serverData.storage === 'cloudflare-r2');
       setStatus(serverData);
       if (serverData.versionLabel) setVersionInput(serverData.versionLabel);
+      return;
     }
+    setWorkerOnline(false);
   }, []);
 
   useEffect(() => {
@@ -87,11 +94,12 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
     try {
       const safeVer = encodeURIComponent(versionInput.trim() || '1.0.0');
       const token = getAdminToken();
+      let r2BlockedReason = '';
 
       // 1) Try Cloudflare R2 Worker directly using logged-in Firebase Admin ID Token (works on static Spark Hosting!)
       const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
       if (firebaseIdToken) {
-        const r2Res = await fetch(`/api/apk/r2/upload?version=${safeVer}`, {
+        const r2Res = await fetch(`${R2_WORKER_BASE}/api/apk/r2/upload?version=${safeVer}`, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/vnd.android.package-archive',
@@ -103,21 +111,24 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
           const ct = (r2Res.headers.get('content-type') || '').toLowerCase();
           if (ct.includes('application/json')) {
             const r2Json = await r2Res.json().catch(() => ({}));
-            if (r2Res.ok) {
+            if (r2Res.ok && r2Json?.ok) {
+              setWorkerOnline(true);
               setStatus(r2Json.status || null);
               notify('fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!');
               return;
             }
-            // Surface explicit Worker auth/validation error instead of silently hiding it
             if (r2Res.status !== 404 && r2Res.status !== 405) {
               notify(r2Json.error || 'Cloudflare R2-তে APK আপলোড ব্যর্থ হয়েছে।');
               return;
             }
+          } else {
+            r2BlockedReason =
+              'fruvella.xyz-এ Cloudflare Worker (/api/apk/*) এখনো রাউট করা হয়নি — Cloudflare-এ Orange Cloud ও Worker Deploy প্রয়োজন।';
           }
         }
       }
 
-      // 2) Fallback to Express server /api/admin/apk/upload (which proxies to R2 if APK_UPLOAD_SECRET is configured)
+      // 2) Fallback to Express server /api/admin/apk/upload (strictly require JSON + ok:true, reject HTML SPA fallback!)
       const res = await fetch(`/api/admin/apk/upload?version=${safeVer}`, {
         method: 'POST',
         headers: {
@@ -126,8 +137,17 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
         },
         body: file,
       });
+      const resCt = (res.headers.get('content-type') || '').toLowerCase();
+      if (!resCt.includes('application/json')) {
+        setWorkerOnline(false);
+        notify(
+          r2BlockedReason ||
+            'APK আপলোড রুট পাওয়া যায়নি (HTML এসেছে)। Cloudflare Worker ডিপ্লয় ও fruvella.xyz প্রক্সি চালু করুন।'
+        );
+        return;
+      }
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || !json?.ok) {
         notify(json.error || 'APK আপলোড ব্যর্থ হয়েছে। Cloudflare Worker চালু আছে কি না যাচাই করুন।');
         return;
       }
@@ -135,7 +155,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       notify(
         json.status?.storage === 'cloudflare-r2'
           ? 'fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!'
-          : 'fruvella-client.apk সফলভাবে আপলোড হয়েছে!'
+          : 'fruvella-client.apk সফলভাবে সার্ভারে আপলোড হয়েছে!'
       );
     } catch {
       notify('APK আপলোড করার সময় নেটওয়ার্ক সমস্যা হয়েছে।');
@@ -149,18 +169,18 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
     try {
       const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
       if (status.storage === 'cloudflare-r2' && firebaseIdToken) {
-        const r2Del = await fetch('/api/apk/r2', {
+        const r2Del = await fetch(`${R2_WORKER_BASE}/api/apk/r2`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${firebaseIdToken}` },
         }).catch(() => null);
-        if (r2Del && (r2Del.headers.get('content-type') || '').includes('application/json')) {
-          if (r2Del.ok) {
+        if (r2Del && (r2Del.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+          const r2DelJson = await r2Del.json().catch(() => ({}));
+          if (r2Del.ok && r2DelJson?.ok) {
             await loadStatus();
             notify('Cloudflare R2 থেকে APK সরানো হয়েছে।');
             return;
           }
-          const errJson = await r2Del.json().catch(() => ({}));
-          notify(errJson.error || 'Cloudflare R2 থেকে APK সরানো যায়নি।');
+          notify(r2DelJson.error || 'Cloudflare R2 থেকে APK সরানো যায়নি।');
           return;
         }
       }
@@ -169,11 +189,13 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
         method: 'DELETE',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-      if (res.ok) {
+      const resCt = (res.headers.get('content-type') || '').toLowerCase();
+      const json = resCt.includes('application/json') ? await res.json().catch(() => ({})) : {};
+      if (res.ok && resCt.includes('application/json') && json?.ok) {
         await loadStatus();
         notify('আপলোডকৃত APK সরানো হয়েছে।');
       } else {
-        notify('APK সরানো যায়নি।');
+        notify(json?.error || 'APK সরানো যায়নি (Cloudflare Worker/Server সংযোগ নেই)।');
       }
     } catch {
       notify('APK সরানোর সময় সমস্যা হয়েছে।');
@@ -200,16 +222,26 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
           className={`px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 ${
             status?.available
               ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+              : workerOnline === false
+              ? 'bg-rose-100 text-rose-800 border border-rose-200'
               : 'bg-amber-100 text-amber-800 border border-amber-200'
           }`}
         >
           {status?.available
             ? status.storage === 'cloudflare-r2'
               ? 'R2 চালু আছে'
-              : 'চালু আছে'
+              : 'সার্ভার চালু আছে'
+            : workerOnline === false
+            ? 'Worker সংযুক্ত নয়'
             : 'APK আপলোড বাকি'}
         </span>
       </div>
+
+      {workerOnline === false && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
+          <strong>সতর্কতা:</strong> এই মুহূর্তে <code className="font-mono">fruvella.xyz/api/apk/*</code> রুটটি Cloudflare Worker-এ যাচ্ছে না (সরাসরি Firebase Hosting-এ হিট হচ্ছে, তাই <code className="font-mono">.apk</code> HTTP 412 দেখাচ্ছে)। Cloudflare DNS-এ Orange Cloud চালু করে <code className="font-mono">cloudflare-worker/</code> ডিপ্লয় করলে সরাসরি R2 আপলোড ও ডাউনলোড চালু হবে।
+        </div>
+      )}
 
       <div className="p-3 rounded-xl bg-white border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <code className="text-xs font-mono text-[#C8102E] break-all">{DIRECT_APK_URL}</code>

@@ -388,6 +388,10 @@ export function FruitVisual({
   const [imgFailed, setImgFailed] = useState(false);
   const src = customImageUrl || IMAGE_MAP[imageKey] || '';
 
+  useEffect(() => {
+    setImgFailed(false);
+  }, [customImageUrl, imageKey]);
+
   return (
     <div
       className={`overflow-hidden shrink-0 border border-emerald-100 bg-amber-50/40 ${className}`}
