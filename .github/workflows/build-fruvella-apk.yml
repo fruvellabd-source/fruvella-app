@@ -12,18 +12,11 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      
-        
-      - name: Install SDK packages
-        run: |
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          echo "SDK=$ANDROID_HOME"
-          ls $ANDROID_HOME
       - name: Build APK
         run: |
           npm install -g @bubblewrap/cli
           mkdir -p twa
-          cat > twa/twa-manifest.json <<'JSON'
+          cat > twa/twa-manifest.json <<JSON
           {
             "packageId": "xyz.fruvella.app",
             "host": "fruvella.xyz",
@@ -51,9 +44,8 @@ jobs:
             "fullScopeUrl": "https://fruvella.xyz/",
             "minSdkVersion": 23,
             "targetSdkVersion": 34,
-            "jdkPath": "/usr/lib/jvm/temurin-17-jdk-amd64",
-            "androidSdkPath": "/usr/lib/android-sdk",
-            "nodePath": "/usr/bin/node",
+            "jdkPath": "$JAVA_HOME",
+            "androidSdkPath": "$ANDROID_HOME",
             "signing": { "enabled": false }
           }
           JSON
