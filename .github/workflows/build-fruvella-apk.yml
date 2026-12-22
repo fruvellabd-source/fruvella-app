@@ -51,13 +51,13 @@ jobs:
             "fullScopeUrl": "https://fruvella.xyz/",
             "minSdkVersion": 23,
             "targetSdkVersion": 34,
-            "jdkPath": "$JAVA_HOME",
-            "androidSdkPath": "$ANDROID_HOME",
             "signing": { "enabled": false }
           }
           JSON
           mkdir -p ~/.bubblewrap
           echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_HOME\"}" > ~/.bubblewrap/config.json
+          cat ~/.bubblewrap/config.json
+          cat twa/twa-manifest.json
           bubblewrap build --skipPwaValidation --skipSdkValidation
       - uses: actions/upload-artifact@v4
         with:
