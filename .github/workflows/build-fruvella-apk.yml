@@ -47,8 +47,12 @@ jobs:
             "signing": { "enabled": false }
           }
           JSON
-          rm -rf ~/.bubblewrap
-          yes n | bubblewrap build --skipPwaValidation
+          mkdir -p ~/.bubblewrap
+          echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_HOME\"}" > ~/.bubblewrap/config.json
+          cat ~/.bubblewrap/config.json
+          export ANDROID_HOME=$ANDROID_HOME
+          export ANDROID_SDK_ROOT=$ANDROID_HOME
+          bubblewrap build --skipPwaValidation --skipSdkValidation
       - uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
