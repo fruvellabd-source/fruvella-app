@@ -6,7 +6,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,7 +61,7 @@ jobs:
           EOF
 
           cat > build.gradle <<'EOF'
-          // Root build.gradle খালি রাখা হইছে, যাতে Plugin ডাবল Error না আসে
+          // Root build file - plugins are defined in app/build.gradle with versions
           EOF
 
           cat > app/build.gradle <<'EOF'
@@ -112,7 +111,6 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CAMERA" />
@@ -122,7 +120,6 @@ jobs:
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
               <application
                   android:allowBackup="true"
                   android:icon="@mipmap/ic_launcher"
@@ -131,7 +128,6 @@ jobs:
                   android:supportsRtl="true"
                   android:theme="@style/Theme.AppCompat.NoActionBar"
                   android:usesCleartextTraffic="false">
-
                   <activity
                       android:name=".MainActivity"
                       android:configChanges="orientation|screenSize|keyboardHidden"
@@ -142,13 +138,11 @@ jobs:
                       </intent-filter>
                   </activity>
               </application>
-
           </manifest>
           EOF
 
           cat > app/src/main/java/com/fruvella/app/MainActivity.kt <<'EOF'
           package com.fruvella.app
-
           import android.annotation.SuppressLint
           import android.app.Activity
           import android.app.DownloadManager
@@ -159,52 +153,31 @@ jobs:
           import android.os.Environment
           import android.view.Window
           import android.view.WindowManager
-          import android.webkit.CookieManager
-          import android.webkit.GeolocationPermissions
-          import android.webkit.URLUtil
-          import android.webkit.ValueCallback
-          import android.webkit.WebChromeClient
-          import android.webkit.WebResourceRequest
-          import android.webkit.WebView
-          import android.webkit.WebViewClient
+          import android.webkit.*
           import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
-
           class MainActivity : AppCompatActivity() {
               private lateinit var webView: WebView
               private var filePathCallback: ValueCallback<Array<Uri>>? = null
-
-              private val fileChooserLauncher = registerForActivityResult(
-                  ActivityResultContracts.StartActivityForResult()
-              ) { result ->
+              private val fileChooserLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                   val results: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK && result.data != null) {
                       val data = result.data!!
                       val clipData = data.clipData
-                      if (clipData != null && clipData.itemCount > 0) {
-                          Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
-                      } else {
-                          data.data?.let { arrayOf(it) }
-                      }
-                  } else {
-                      null
-                  }
+                      if (clipData != null && clipData.itemCount > 0) { Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri } }
+                      else { data.data?.let { arrayOf(it) } }
+                  } else { null }
                   filePathCallback?.onReceiveValue(results)
                   filePathCallback = null
               }
-
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
                   @Suppress("DEPRECATION")
-                  window.setFlags(
-                      WindowManager.LayoutParams.FLAG_FULLSCREEN,
-                      WindowManager.LayoutParams.FLAG_FULLSCREEN
-                  )
+                  window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
                   supportActionBar?.hide()
-
                   webView = WebView(this)
                   webView.settings.apply {
                       javaScriptEnabled = true
@@ -215,62 +188,25 @@ jobs:
                       loadWithOverviewMode = true
                       useWideViewPort = true
                   }
-
                   webView.webViewClient = object : WebViewClient() {
-                      override fun shouldOverrideUrlLoading(
-                          view: WebView?,
-                          request: WebResourceRequest?
-                      ): Boolean {
+                      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                           val uri = request?.url ?: return false
                           val scheme = uri.scheme?.lowercase() ?: ""
                           if (scheme == "tel" || scheme == "mailto" || scheme == "whatsapp") {
-                              return try {
-                                  startActivity(Intent(Intent.ACTION_VIEW, uri))
-                                  true
-                              } catch (_: Exception) {
-                                  Toast.makeText(
-                                      this@MainActivity,
-                                      "No app found to open this link",
-                                      Toast.LENGTH_SHORT
-                                  ).show()
-                                  true
-                              }
+                              return try { startActivity(Intent(Intent.ACTION_VIEW, uri)); true } catch (_: Exception) { true }
                           }
                           return false
                       }
                   }
-
                   webView.webChromeClient = object : WebChromeClient() {
-                      override fun onShowFileChooser(
-                          webView: WebView?,
-                          callback: ValueCallback<Array<Uri>>?,
-                          fileChooserParams: FileChooserParams?
-                      ): Boolean {
+                      override fun onShowFileChooser(webView: WebView?, callback: ValueCallback<Array<Uri>>?, fileChooserParams: FileChooserParams?): Boolean {
                           filePathCallback?.onReceiveValue(null)
                           filePathCallback = callback
-                          val intent = fileChooserParams?.createIntent()
-                              ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                                  addCategory(Intent.CATEGORY_OPENABLE)
-                                  type = "*/*"
-                              }
-                          return try {
-                              fileChooserLauncher.launch(intent)
-                              true
-                          } catch (_: Exception) {
-                              filePathCallback?.onReceiveValue(null)
-                              filePathCallback = null
-                              false
-                          }
+                          val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+                          return try { fileChooserLauncher.launch(intent); true } catch (_: Exception) { filePathCallback?.onReceiveValue(null); filePathCallback = null; false }
                       }
-
-                      override fun onGeolocationPermissionsShowPrompt(
-                          origin: String?,
-                          callback: GeolocationPermissions.Callback?
-                      ) {
-                          callback?.invoke(origin, true, false)
-                      }
+                      override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) { callback?.invoke(origin, true, false) }
                   }
-
                   webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                       if (url.isNullOrBlank()) return@setDownloadListener
                       if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -279,111 +215,55 @@ jobs:
                               val request = DownloadManager.Request(Uri.parse(url)).apply {
                                   setMimeType(mimetype)
                                   val cookies = CookieManager.getInstance().getCookie(url)
-                                  if (!cookies.isNullOrEmpty()) {
-                                      addRequestHeader("cookie", cookies)
-                                  }
-                                  if (!userAgent.isNullOrEmpty()) {
-                                      addRequestHeader("User-Agent", userAgent)
-                                  }
-                                  setDescription("Downloading $fileName")
-                                  setTitle(fileName)
-                                  setNotificationVisibility(
-                                      DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                                  )
-                                  setDestinationInExternalPublicDir(
-                                      Environment.DIRECTORY_DOWNLOADS,
-                                      fileName
-                                  )
+                                  if (!cookies.isNullOrEmpty()) { addRequestHeader("cookie", cookies) }
+                                  if (!userAgent.isNullOrEmpty()) { addRequestHeader("User-Agent", userAgent) }
+                                  setDescription("Downloading $fileName"); setTitle(fileName)
+                                  setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                  setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                               }
                               val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                               dm.enqueue(request)
-                              Toast.makeText(
-                                  this@MainActivity,
-                                  "Downloading $fileName",
-                                  Toast.LENGTH_SHORT
-                              ).show()
-                          } catch (_: Exception) {
-                              Toast.makeText(
-                                  this@MainActivity,
-                                  "Download failed",
-                                  Toast.LENGTH_SHORT
-                              ).show()
-                          }
-                      } else {
-                          try {
-                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                          } catch (_: Exception) {
-                              Toast.makeText(
-                                  this@MainActivity,
-                                  "Cannot download this link",
-                                  Toast.LENGTH_SHORT
-                              ).show()
-                          }
+                              Toast.makeText(this@MainActivity, "Downloading $fileName", Toast.LENGTH_SHORT).show()
+                          } catch (_: Exception) { Toast.makeText(this@MainActivity, "Download failed", Toast.LENGTH_SHORT).show() }
                       }
                   }
-
                   setContentView(webView)
                   webView.loadUrl("https://fruvella.xyz")
-
                   onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                       override fun handleOnBackPressed() {
-                          if (webView.canGoBack()) {
-                              webView.goBack()
-                          } else {
-                              isEnabled = false
-                              onBackPressedDispatcher.onBackPressed()
-                          }
+                          if (webView.canGoBack()) { webView.goBack() } else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
                       }
                   })
               }
           }
           EOF
 
-      - name: Generate PNG launcher icons with Pillow
+      - name: Use Your Real Logo
         run: |
           python3 - <<'EOF'
           import os
-          from PIL import Image, ImageDraw
-
-          BG = (22, 163, 74, 255)
-          WHITE = (255, 255, 255, 255)
-
-          SIZES = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
-
-          def draw_f(draw, size):
-              x1 = int(size * 0.30)
-              stem_x2 = int(size * 0.45)
-              top_y1 = int(size * 0.20)
-              top_y2 = int(size * 0.33)
-              mid_y1 = int(size * 0.45)
-              mid_y2 = int(size * 0.57)
-              bot_y2 = int(size * 0.80)
-              top_x2 = int(size * 0.73)
-              mid_x2 = int(size * 0.66)
-
-              draw.rectangle([x1, top_y1, stem_x2, bot_y2], fill=WHITE)
-              draw.rectangle([x1, top_y1, top_x2, top_y2], fill=WHITE)
-              draw.rectangle([x1, mid_y1, mid_x2, mid_y2], fill=WHITE)
-
+          from PIL import Image
+          # logo.png ফাইলটা তুমি Repo তে আপলোড করেছো, ওইটা থেকে সব সাইজ বানাবে
+          src = "logo.png"
+          if not os.path.exists(src):
+              raise SystemExit("logo.png পাওয়া যায়নি! Repo তে logo.png নামে আপলোড করো")
+          base = Image.open(src).convert("RGBA")
+          SIZES = {"mipmap-mdpi":48, "mipmap-hdpi":72, "mipmap-xhdpi":96, "mipmap-xxhdpi":144, "mipmap-xxxhdpi":192}
           for folder, size in SIZES.items():
               out_dir = os.path.join("app/src/main/res", folder)
               os.makedirs(out_dir, exist_ok=True)
-
-              sq = Image.new("RGBA", (size, size), BG)
-              draw_f(ImageDraw.Draw(sq), size)
+              # Square icon
+              sq = base.resize((size, size), Image.LANCZOS)
               sq.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
-
-              rd = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-              rd_draw = ImageDraw.Draw(rd)
-              rd_draw.ellipse([0, 0, size - 1, size - 1], fill=BG)
-              draw_f(rd_draw, size)
+              # Round icon - গোল করে কাটা
+              mask = Image.new("L", (size, size), 0)
+              from PIL import ImageDraw
+              d = ImageDraw.Draw(mask)
+              d.ellipse([0, 0, size-1, size-1], fill=255)
+              rd = Image.new("RGBA", (size, size), (0,0,0,0))
+              rd.paste(sq, (0,0), mask)
               rd.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+          print("Real Logo Done")
           EOF
 
       - name: Generate Gradle Wrapper 8.2
