@@ -48,7 +48,7 @@ jobs:
           }
           JSON
           rm -rf ~/.bubblewrap
-          yes y | bubblewrap build --skipPwaValidation
+          yes n | bubblewrap build --skipPwaValidation
       - uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
