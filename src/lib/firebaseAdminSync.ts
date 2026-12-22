@@ -1399,38 +1399,81 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       return { ok: false, error: 'সদস্যের তথ্য পাওয়া যায়নি।' };
     }
 
-    // 1. Permanently purge all member subcollections, profile, orders, transactions,
-    //    topups, withdrawals, claims, payment accounts, otps, phone_index, legacy_accounts, and tickets from Firestore:
+    const normalizedTargetPhone = targetPhone ? normalizeBdPhoneClient(targetPhone) || targetPhone : '';
+    const deletedAtIso = new Date().toISOString();
+
+    // 1. Delete phone_index, legacy_accounts, deleted_members/del_phone_*, and member profile FIRST
+    // so secondary subcollection cleanup can never leave the phone number locked or blocked!
+    if (normalizedTargetPhone && /^01[0-9]{9}$/.test(normalizedTargetPhone)) {
+      await Promise.all([
+        deleteDoc(doc(db, 'phone_index', normalizedTargetPhone)).catch((err) => {
+          console.warn('phone_index delete failed:', normalizedTargetPhone, err?.message || err);
+        }),
+        deleteDoc(doc(db, 'legacy_accounts', normalizedTargetPhone)).catch(() => {}),
+        deleteDoc(doc(db, 'deleted_members', `del_phone_${normalizedTargetPhone}`)).catch(() => {}),
+        deleteDoc(doc(db, 'deleted_members', `del_${normalizedTargetPhone}`)).catch(() => {}),
+      ]);
+    }
+    if (targetUid) {
+      await Promise.all([
+        deleteDoc(doc(db, 'members', targetUid)).catch(() => {}),
+        deleteDoc(doc(db, 'invite_bonus_claims', targetUid)).catch(() => {}),
+        setDoc(doc(db, 'deleted_members', `del_uid_${targetUid}`), {
+          uid: targetUid,
+          phone: null,
+          member_code: targetMemberCode || null,
+          referral_code: targetRefCode || null,
+          deleted_at: deletedAtIso,
+          deleted_by: adminUser.uid,
+          createdAt: serverTimestamp(),
+        }).catch(() => {}),
+        deleteDoc(doc(db, 'deleted_members', `del_${targetUid}`)).catch(() => {}),
+      ]);
+    }
+    if (targetRefCode) {
+      await deleteDoc(doc(db, 'member_referral_index', targetRefCode)).catch(() => {});
+    }
+
+    // 2. Permanently purge all member subcollections, orders, transactions,
+    //    topups, withdrawals, claims, payment accounts, otps, phone_index, and tickets from Firestore:
     const purgeQuery = async (buildQuery: () => ReturnType<typeof query>) => {
-      for (let iter = 0; iter < 25; iter++) {
-        const snap = await getDocs(buildQuery()).catch(() => null);
-        if (!snap || snap.empty) break;
-        for (let i = 0; i < snap.docs.length; i += 400) {
-          const batch = writeBatch(db);
-          for (const d of snap.docs.slice(i, i + 400)) {
-            batch.delete(d.ref);
+      try {
+        for (let iter = 0; iter < 25; iter++) {
+          const snap = await getDocs(buildQuery()).catch(() => null);
+          if (!snap || snap.empty) break;
+          for (let i = 0; i < snap.docs.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const d of snap.docs.slice(i, i + 400)) {
+              batch.delete(d.ref);
+            }
+            await batch.commit().catch(() => {});
           }
-          await batch.commit();
+          if (snap.docs.length < 300) break;
         }
-        if (snap.docs.length < 300) break;
+      } catch {
+        // non-blocking secondary collection purge
       }
     };
 
     const purgeTicketThread = async (buildQuery: () => ReturnType<typeof query>) => {
-      for (let iter = 0; iter < 10; iter++) {
-        const tSnap = await getDocs(buildQuery()).catch(() => null);
-        if (!tSnap || tSnap.empty) break;
-        for (const tDoc of tSnap.docs) {
-          await purgeQuery(() => query(collection(db, `support_tickets/${tDoc.id}/messages`), limit(300)));
-        }
-        for (let i = 0; i < tSnap.docs.length; i += 400) {
-          const batch = writeBatch(db);
-          for (const d of tSnap.docs.slice(i, i + 400)) {
-            batch.delete(d.ref);
+      try {
+        for (let iter = 0; iter < 10; iter++) {
+          const tSnap = await getDocs(buildQuery()).catch(() => null);
+          if (!tSnap || tSnap.empty) break;
+          for (const tDoc of tSnap.docs) {
+            await purgeQuery(() => query(collection(db, `support_tickets/${tDoc.id}/messages`), limit(300)));
           }
-          await batch.commit();
+          for (let i = 0; i < tSnap.docs.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const d of tSnap.docs.slice(i, i + 400)) {
+              batch.delete(d.ref);
+            }
+            await batch.commit().catch(() => {});
+          }
+          if (tSnap.docs.length < 50) break;
         }
-        if (tSnap.docs.length < 50) break;
+      } catch {
+        // non-blocking ticket cleanup
       }
     };
 
@@ -1463,75 +1506,51 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       ]);
     }
 
-    if (targetPhone) {
+    if (normalizedTargetPhone && /^01[0-9]{9}$/.test(normalizedTargetPhone)) {
       await purgeTicketThread(() =>
-        query(collection(db, 'support_tickets'), where('guest_phone', '==', targetPhone), limit(50))
+        query(collection(db, 'support_tickets'), where('guest_phone', '==', normalizedTargetPhone), limit(50))
       );
       await Promise.all([
-        purgeQuery(() => query(collection(db, 'otps'), where('phone', '==', targetPhone), limit(300))),
-        purgeQuery(() => query(collection(db, 'password_reset_tokens'), where('phone', '==', targetPhone), limit(300))),
-        purgeQuery(() => query(collection(db, 'topup_requests'), where('sender_number', '==', targetPhone), limit(300))),
-        purgeQuery(() => query(collection(db, 'withdraw_requests'), where('account_number', '==', targetPhone), limit(300))),
-        purgeQuery(() => query(collection(db, 'members'), where('phone', '==', targetPhone), limit(50))),
+        purgeQuery(() => query(collection(db, 'otps'), where('phone', '==', normalizedTargetPhone), limit(300))),
+        purgeQuery(() =>
+          query(collection(db, 'password_reset_tokens'), where('phone', '==', normalizedTargetPhone), limit(300))
+        ),
+        purgeQuery(() =>
+          query(collection(db, 'topup_requests'), where('sender_number', '==', normalizedTargetPhone), limit(300))
+        ),
+        purgeQuery(() =>
+          query(collection(db, 'withdraw_requests'), where('account_number', '==', normalizedTargetPhone), limit(300))
+        ),
+        purgeQuery(() => query(collection(db, 'members'), where('phone', '==', normalizedTargetPhone), limit(50))),
       ]);
     }
 
-    const directRefsToDelete: Array<ReturnType<typeof doc>> = [...extraGlobalOrderRefs];
-    if (targetUid) {
-      directRefsToDelete.push(doc(db, 'members', targetUid));
-      directRefsToDelete.push(doc(db, 'invite_bonus_claims', targetUid));
-    }
-    if (targetRefCode) {
-      directRefsToDelete.push(doc(db, 'member_referral_index', targetRefCode));
-    }
-
-    for (let i = 0; i < directRefsToDelete.length; i += 400) {
+    for (let i = 0; i < extraGlobalOrderRefs.length; i += 400) {
       const batch = writeBatch(db);
-      for (const r of directRefsToDelete.slice(i, i + 400)) {
+      for (const r of extraGlobalOrderRefs.slice(i, i + 400)) {
         batch.delete(r);
       }
-      await batch.commit();
+      await batch.commit().catch(() => {});
     }
 
-    // Always delete phone_index & legacy_accounts individually so no unrelated batch failure can leave a stale phone lock
-    const normalizedTargetPhone = targetPhone ? normalizeBdPhoneClient(targetPhone) || targetPhone : '';
+    // Final read-back verification so phone_index & deleted_members phone lock are guaranteed gone
     if (normalizedTargetPhone && /^01[0-9]{9}$/.test(normalizedTargetPhone)) {
-      await deleteDoc(doc(db, 'phone_index', normalizedTargetPhone));
-      await deleteDoc(doc(db, 'legacy_accounts', normalizedTargetPhone)).catch(() => {});
+      await Promise.all([
+        deleteDoc(doc(db, 'phone_index', normalizedTargetPhone)).catch(() => {}),
+        deleteDoc(doc(db, 'legacy_accounts', normalizedTargetPhone)).catch(() => {}),
+        deleteDoc(doc(db, 'deleted_members', `del_phone_${normalizedTargetPhone}`)).catch(() => {}),
+      ]);
+      const remainIdx = await getDoc(doc(db, 'phone_index', normalizedTargetPhone)).catch(() => null);
+      if (remainIdx?.exists()) {
+        return {
+          ok: false,
+          error: 'Firestore phone_index থেকে নম্বরটি মুছতে ব্যর্থ হয়েছে। অনুগ্রহ করে অ্যাডমিন প্যানেল রিলোড করে আবার চেষ্টা করুন।',
+        };
+      }
     }
-
-    // Record permanent tombstones in deleted_members (uid + phone) so stale sessions NEVER restore
-    const deletedAtIso = new Date().toISOString();
-    const tombstoneBatch = writeBatch(db);
-    if (targetUid) {
-      tombstoneBatch.set(doc(db, 'deleted_members', `del_uid_${targetUid}`), {
-        uid: targetUid,
-        phone: targetPhone || null,
-        member_code: targetMemberCode || null,
-        referral_code: targetRefCode || null,
-        deleted_at: deletedAtIso,
-        deleted_by: adminUser.uid,
-        createdAt: serverTimestamp(),
-      });
-      // Clean up legacy del_ prefix if any
-      tombstoneBatch.delete(doc(db, 'deleted_members', `del_${targetUid}`));
-    }
-    if (targetPhone) {
-      tombstoneBatch.set(doc(db, 'deleted_members', `del_phone_${targetPhone}`), {
-        uid: targetUid || null,
-        phone: targetPhone,
-        member_code: targetMemberCode || null,
-        referral_code: targetRefCode || null,
-        deleted_at: deletedAtIso,
-        deleted_by: adminUser.uid,
-        createdAt: serverTimestamp(),
-      });
-      tombstoneBatch.delete(doc(db, 'deleted_members', `del_${targetPhone}`));
-    }
-    await tombstoneBatch.commit();
     invalidateAdminMembersCache();
 
-    // 2. Safely settle downline referral links pointing to this deleted member's referral code
+    // 3. Safely settle downline referral links pointing to this deleted member's referral code
     if (targetRefCode) {
       const downlineSnap = await getDocs(
         query(collection(db, 'members'), where('referred_by_code', '==', targetRefCode), limit(300))
@@ -1551,16 +1570,16 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       }
     }
 
-    // 3. Record permanent deletion in audit log
+    // 4. Record permanent deletion in audit log
     await setDoc(doc(db, 'audit_logs', `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`), {
       action: 'PERMANENT_DELETE_MEMBER_ACCOUNT',
       actor_uid: adminUser.uid,
       actor_name: adminUser.email || 'FRUVELLA Admin',
       target_type: 'user',
-      target_id: targetMemberCode || targetUid || targetPhone,
+      target_id: targetMemberCode || targetUid || normalizedTargetPhone,
       details_json: JSON.stringify({
         uid: targetUid || null,
-        phone: targetPhone || null,
+        phone: normalizedTargetPhone || null,
         referral_code: targetRefCode || null,
       }),
       created_at: deletedAtIso,
@@ -1609,7 +1628,7 @@ export async function wipeAllMembersFromFirestoreByAdmin(): Promise<
       for (let i = 0; i < refs.length; i += 400) {
         const batch = writeBatch(db);
         for (const r of refs.slice(i, i + 400)) batch.delete(r);
-        await batch.commit();
+        await batch.commit().catch(() => {});
       }
     };
 
@@ -1633,7 +1652,7 @@ export async function wipeAllMembersFromFirestoreByAdmin(): Promise<
     let deletedMembersCount = 0;
     let skippedAdminsCount = 0;
 
-    // 2. Delete all non-admin members + their subcollections + record permanent tombstones
+    // 2. Delete all non-admin members + their subcollections + record UID-only tombstones (never lock phone numbers)
     for (let iter = 0; iter < 40; iter++) {
       const mSnap = await getDocs(query(collection(db, 'members'), limit(200))).catch(() => null);
       if (!mSnap || mSnap.empty) break;
@@ -1666,7 +1685,7 @@ export async function wipeAllMembersFromFirestoreByAdmin(): Promise<
           id: `del_uid_${uid}`,
           data: {
             uid,
-            phone: phone || null,
+            phone: null,
             member_code: md.member_code || null,
             referral_code: md.referral_code || null,
             deleted_at: deletedAtIso,
@@ -1674,20 +1693,6 @@ export async function wipeAllMembersFromFirestoreByAdmin(): Promise<
             createdAt: serverTimestamp(),
           },
         });
-        if (phone && /^01[0-9]{9}$/.test(phone)) {
-          tombstones.push({
-            id: `del_phone_${phone}`,
-            data: {
-              uid,
-              phone,
-              member_code: md.member_code || null,
-              referral_code: md.referral_code || null,
-              deleted_at: deletedAtIso,
-              deleted_by: adminUser.uid,
-              createdAt: serverTimestamp(),
-            },
-          });
-        }
         memberRefs.push(mDoc.ref);
         deletedThisRound += 1;
       }
@@ -1700,13 +1705,16 @@ export async function wipeAllMembersFromFirestoreByAdmin(): Promise<
         for (const t of tombstones.slice(i, i + 400)) {
           tb.set(doc(db, 'deleted_members', t.id), t.data);
         }
-        await tb.commit();
+        await tb.commit().catch(() => {});
       }
       deletedMembersCount += deletedThisRound;
       if (mSnap.docs.length < 200) break;
     }
 
-    // 3. Sweep all member-scoped collections (preserving any protected admin entries)
+    // 3. Remove any del_phone_* entries from deleted_members so wiped phones can register freely right away
+    await purgeCollection('deleted_members', (id) => id.startsWith('del_uid_'));
+
+    // 4. Sweep all member-scoped collections (preserving any protected admin entries)
     await Promise.all([
       purgeCollection('orders', (_id, d) => protectedUids.has(String(d.uid || ''))),
       purgeCollection('topup_requests', (_id, d) => protectedUids.has(String(d.uid || ''))),

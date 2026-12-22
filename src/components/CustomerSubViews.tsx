@@ -22,8 +22,16 @@ import {
   Loader2,
   Upload,
   ImagePlus,
+  Download,
+  RefreshCw,
 } from 'lucide-react';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
+import {
+  fetchRemoteApkStatus,
+  getLocalInstalledApkInfo,
+  RemoteApkStatus,
+  triggerApkUpdateInstall,
+} from '../lib/appUpdateChecker.ts';
 import {
   DailyLedgerEntry,
   NotificationItem,
@@ -74,9 +82,42 @@ export function SubPageHeader({
 }
 
 /* ============================================================================
- * 1. APP DOWNLOAD VIEW — NOTIFICATION OF APP SUSPENSION ("দুঃখিত" বার্তা)
+ * 1. APP DOWNLOAD & IN-PLACE UPDATE VIEW
  * ========================================================================== */
 export function AppDownloadView({ onBack }: { onBack: () => void }) {
+  const [apkStatus, setApkStatus] = useState<RemoteApkStatus | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(true);
+  const [startedMsg, setStartedMsg] = useState('');
+  const localInfo = getLocalInstalledApkInfo();
+
+  useEffect(() => {
+    let active = true;
+    fetchRemoteApkStatus()
+      .then((res) => {
+        if (active) setApkStatus(res);
+      })
+      .finally(() => {
+        if (active) setLoadingStatus(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function handleDownloadOrUpdate() {
+    if (!apkStatus) return;
+    const mode = triggerApkUpdateInstall(apkStatus);
+    if (mode === 'native-installer') {
+      setStartedMsg(
+        'আপডেট ফাইল ডাউনলোড শুরু হয়েছে। ডাউনলোড শেষ হলেই পুরনো অ্যাপ ডিলিট না করে সরাসরি Install স্ক্রিন আসবে।'
+      );
+    } else {
+      setStartedMsg(
+        'fruvella-client.apk ডাউনলোড শুরু হয়েছে। ডাউনলোড শেষ হলে ফাইলে ট্যাপ করে Install / Update করুন।'
+      );
+    }
+  }
+
   return (
     <div className="min-h-[82vh] bg-white flex flex-col">
       <div className="px-4 pt-3">
@@ -90,37 +131,83 @@ export function AppDownloadView({ onBack }: { onBack: () => void }) {
         </button>
       </div>
       <div className="flex-1 flex items-center justify-center p-6 sm:p-10">
-        <div className="w-full max-w-sm rounded-3xl bg-[#F7FAF7] border border-slate-200 p-7 text-center space-y-5 shadow-sm">
-          <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center shadow-sm">
-            <Smartphone className="w-8 h-8" />
+        {loadingStatus ? (
+          <div className="w-full max-w-sm rounded-3xl bg-[#F7FAF7] border border-slate-200 p-8 text-center space-y-3 shadow-sm">
+            <Loader2 className="w-8 h-8 text-[#C8102E] animate-spin mx-auto" />
+            <p className="text-xs font-semibold text-slate-600">সর্বশেষ অ্যাপ ভার্সন যাচাই করা হচ্ছে…</p>
           </div>
-          <div className="space-y-2">
-            <h2 className="text-xl font-extrabold text-slate-900">দুঃখিত</h2>
-            <p className="text-sm font-bold text-amber-900">
-              মোবাইল অ্যাপ সেবাটি বর্তমানে স্থগিত রয়েছে
-            </p>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              আমাদের কোনো পৃথক ইনস্টলযোগ্য অ্যাপ (APK বা PWA) বর্তমানে চালু নেই। আপনি সরাসরি <span className="font-bold text-[#C8102E]">fruvella.xyz</span> ওয়েবসাইটের মাধ্যমেই একাউন্ট, পণ্য ক্রয়, ব্যালেন্স, রিচার্জ, উত্তোলন ও লাইভ গ্রাহক সেবাসহ সমস্ত কার্যক্রম নিরবচ্ছিন্নভাবে ব্যবহার করতে পারবেন।
-            </p>
-          </div>
+        ) : apkStatus?.available ? (
+          <div className="w-full max-w-sm rounded-3xl bg-[#F7FAF7] border border-rose-200 p-7 text-center space-y-5 shadow-sm">
+            <div className="w-16 h-16 rounded-2xl bg-[#C8102E] text-white mx-auto flex items-center justify-center shadow-sm">
+              <Smartphone className="w-8 h-8" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-xl font-extrabold text-slate-900">FRUVELLA Android অ্যাপ</h2>
+              <p className="text-xs font-bold text-emerald-700">
+                ভার্সন {apkStatus.versionLabel || 'Latest'}
+                {apkStatus.versionCode ? ` (Build ${apkStatus.versionCode})` : ''} ·{' '}
+                {apkStatus.sizeBytes >= 1024 * 1024
+                  ? `${(apkStatus.sizeBytes / (1024 * 1024)).toFixed(2)} MB`
+                  : `${Math.round(apkStatus.sizeBytes / 1024)} KB`}
+              </p>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                নতুন ভার্সন ডাউনলোড করলে পুরনো অ্যাপ ডিলিট করার প্রয়োজন নেই — সরাসরি আপডেট হয়ে ইনস্টল হবে।
+              </p>
+              {localInfo.versionLabel && (
+                <p className="text-[11px] font-semibold text-slate-500">
+                  বর্তমান ইনস্টলকৃত ভার্সন: v{localInfo.versionLabel}
+                  {localInfo.versionCode ? ` (Build ${localInfo.versionCode})` : ''}
+                </p>
+              )}
+            </div>
 
-          <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-left text-xs text-emerald-900 space-y-1">
-            <p className="font-extrabold">ওয়েবসাইটে উপলব্ধ সুবিধাসমূহ:</p>
-            <ul className="list-disc pl-4 space-y-0.5">
-              <li>নিরাপদ ওয়ালেট, রিচার্জ ও উত্তোলন</li>
-              <li>দৈনিক হিসাব ও রিয়েল-টাইম ব্যালেন্স আপডেট</li>
-              <li>২৪/৭ এআই ও অনুমোদিত লাইভ এজেন্ট সহায়তা</li>
-            </ul>
-          </div>
+            {startedMsg && (
+              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 text-left leading-relaxed">
+                {startedMsg}
+              </div>
+            )}
 
-          <button
-            type="button"
-            onClick={onBack}
-            className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-all shadow-sm"
-          >
-            ওয়েবসাইটে ফিরে যান
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={handleDownloadOrUpdate}
+              className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-all shadow-sm flex items-center justify-center gap-2"
+            >
+              {startedMsg ? <RefreshCw className="w-4 h-4" /> : <Download className="w-4 h-4" />}
+              {localInfo.insideAndroidApp ? 'অ্যাপ আপডেট ও ইনস্টল করুন' : 'অফিশিয়াল APK ডাউনলোড করুন'}
+            </button>
+
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-full py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs transition-all"
+            >
+              ওয়েবসাইটে ফিরে যান
+            </button>
+          </div>
+        ) : (
+          <div className="w-full max-w-sm rounded-3xl bg-[#F7FAF7] border border-slate-200 p-7 text-center space-y-5 shadow-sm">
+            <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center shadow-sm">
+              <Smartphone className="w-8 h-8" />
+            </div>
+            <div className="space-y-2">
+              <h2 className="text-xl font-extrabold text-slate-900">দুঃখিত</h2>
+              <p className="text-sm font-bold text-amber-900">
+                মোবাইল অ্যাপ ফাইলটি এখনো আপলোড হয়নি
+              </p>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                আপনি সরাসরি <span className="font-bold text-[#C8102E]">fruvella.xyz</span> ওয়েবসাইটের মাধ্যমেই একাউন্ট, পণ্য ক্রয়, ব্যালেন্স, রিচার্জ, উত্তোলন ও লাইভ গ্রাহক সেবাসহ সমস্ত কার্যক্রম নিরবচ্ছিন্নভাবে ব্যবহার করতে পারবেন।
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-all shadow-sm"
+            >
+              ওয়েবসাইটে ফিরে যান
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

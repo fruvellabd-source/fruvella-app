@@ -16,6 +16,7 @@ import { UserProfile } from './types.ts';
 import { AuthViews } from './components/AuthViews.tsx';
 import { CustomerApp } from './components/CustomerApp.tsx';
 import { AgentPortal } from './components/AgentPortal.tsx';
+import { AppUpdatePrompt } from './components/AppUpdatePrompt.tsx';
 import { FruvellaAppleLogo, setBrandLogoUrl } from './components/FruitVisual.tsx';
 
 type PortalMode = 'customer' | 'agent';
@@ -317,26 +318,32 @@ export default function App() {
 
   if (!customerUser) {
     return (
-      <AuthViews
-        initialInviteCode={inviteCode}
-        onAuthenticated={(user, token) => {
-          setCustomerToken(token);
-          setCustomerUser(user);
-        }}
-      />
+      <>
+        <AppUpdatePrompt />
+        <AuthViews
+          initialInviteCode={inviteCode}
+          onAuthenticated={(user, token) => {
+            setCustomerToken(token);
+            setCustomerUser(user);
+          }}
+        />
+      </>
     );
   }
 
   return (
-    <CustomerApp
-      initialUser={customerUser}
-      onLogout={() => {
-        const currentToken = getCustomerToken();
-        signOutFirebaseMember().catch(() => {});
-        apiFetch('/api/auth/logout', { method: 'POST' }, currentToken).catch(() => {});
-        setCustomerToken(null);
-        setCustomerUser(null);
-      }}
-    />
+    <>
+      <AppUpdatePrompt />
+      <CustomerApp
+        initialUser={customerUser}
+        onLogout={() => {
+          const currentToken = getCustomerToken();
+          signOutFirebaseMember().catch(() => {});
+          apiFetch('/api/auth/logout', { method: 'POST' }, currentToken).catch(() => {});
+          setCustomerToken(null);
+          setCustomerUser(null);
+        }}
+      />
+    </>
   );
 }

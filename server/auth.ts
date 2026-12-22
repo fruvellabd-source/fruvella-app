@@ -48,6 +48,51 @@ export async function verifyFirebaseIdToken(
   }
 }
 
+export async function deleteFirebaseAuthUsers(opts: {
+  uid?: string | null;
+  phone?: string | null;
+  extraEmail?: string | null;
+}): Promise<{ attempted: boolean; deletedUids: string[]; errors: string[] }> {
+  const adminAuth = getFirebaseAdminAuth();
+  if (!adminAuth) {
+    return { attempted: false, deletedUids: [], errors: ['firebase-admin not initialized'] };
+  }
+  const deletedUids: string[] = [];
+  const errors: string[] = [];
+  const tryDeleteUid = async (u: string) => {
+    const clean = u.trim();
+    if (!clean) return;
+    try {
+      await adminAuth.deleteUser(clean);
+      if (!deletedUids.includes(clean)) deletedUids.push(clean);
+    } catch (err: any) {
+      if (err?.code !== 'auth/user-not-found') {
+        errors.push(String(err?.message || err?.code || 'deleteUser failed'));
+      }
+    }
+  };
+  const tryDeleteEmail = async (email: string) => {
+    const clean = email.trim().toLowerCase();
+    if (!clean || !clean.includes('@')) return;
+    try {
+      const rec = await adminAuth.getUserByEmail(clean);
+      if (rec?.uid) await tryDeleteUid(rec.uid);
+    } catch (err: any) {
+      if (err?.code !== 'auth/user-not-found') {
+        errors.push(String(err?.message || err?.code || 'getUserByEmail failed'));
+      }
+    }
+  };
+
+  if (opts.uid) await tryDeleteUid(opts.uid);
+  if (opts.extraEmail) await tryDeleteEmail(opts.extraEmail);
+  const normPhone = opts.phone ? normalizeBdPhone(opts.phone) : null;
+  if (normPhone) {
+    await tryDeleteEmail(`member.${normPhone}@auth.fruvella.app`);
+  }
+  return { attempted: true, deletedUids, errors };
+}
+
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getSessionSecret(): string {

@@ -708,16 +708,29 @@ service cloud.firestore {
       allow update: if isValidPhone(phoneId) &&
         isSignedIn() &&
         isValidPhoneIndex(incoming(), phoneId) &&
-        incoming().uid == existing().uid &&
         incoming().phone == existing().phone &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
+          (
+            isAdmin() &&
+            incoming().uid == existing().uid &&
+            incoming().createdAt == existing().createdAt
+          ) ||
           (
             existing().uid == request.auth.uid &&
+            incoming().uid == existing().uid &&
+            incoming().createdAt == existing().createdAt &&
             existing().status == 'active' &&
             incoming().status == existing().status &&
             incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'auth_email', 'updatedAt'])
+          ) ||
+          (
+            // Safe reclaim ONLY when previous member profile was already permanently deleted
+            !isUidDeleted(request.auth.uid) &&
+            !isDeletedPhoneSameUid(phoneId, request.auth.uid) &&
+            !exists(/databases/$(database)/documents/members/$(existing().uid)) &&
+            incoming().uid == request.auth.uid &&
+            incoming().status == 'active' &&
+            incoming().createdAt == request.time
           )
         );
       allow delete: if isValidPhone(phoneId) && isAdmin();

@@ -694,8 +694,10 @@ export async function handleFirebaseApiRequest(
       const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
       if (pSnap?.exists()) {
         const idxUid = String(pSnap.data()?.uid || '').trim();
+        const idxStatus = String(pSnap.data()?.status || '').trim().toLowerCase();
         const isStaleDeletedIndex =
-          Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid));
+          idxStatus === 'deleted' ||
+          (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
         if (!isStaleDeletedIndex) return { valid: true, exists: true };
         return { valid: true, exists: false };
       }
@@ -747,18 +749,14 @@ export async function handleFirebaseApiRequest(
     ]);
     if (pSnap?.exists()) {
       const idxUid = String(pSnap.data()?.uid || '').trim();
+      const idxStatus = String(pSnap.data()?.status || '').trim().toLowerCase();
       const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
       const isStaleDeletedIndex =
-        Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid));
-      if (isStaleDeletedIndex) {
-        throw Object.assign(
-          new Error(
-            'এই নম্বরটি আগে ডিলিট করা হয়েছিল, কিন্তু Firestore-এর phone_index এ এখনো পুরনো এন্ট্রি রয়ে গেছে। অ্যাডমিন প্যানেল থেকে একবার ডিলিট/ওয়াইপ সম্পন্ন করুন।'
-          ),
-          { status: 409 }
-        );
+        idxStatus === 'deleted' ||
+        (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
+      if (!isStaleDeletedIndex) {
+        throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
       }
-      throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
     }
 
     const rawInvite = String(inviteCode || '').trim().toUpperCase().slice(0, 32);
@@ -789,16 +787,32 @@ export async function handleFirebaseApiRequest(
     }
 
     let userCred: { user: import('firebase/auth').User; uid: string; idToken: string; authEmail: string };
-    try {
-      userCred = await registerFirebaseMember(cleanPhone, password);
-    } catch (err: any) {
-      if (err?.code === 'fruvella/stale-deleted-phone') {
-        throw Object.assign(new Error(err.message), { status: 409 });
+    const preCreatedFbUser = auth.currentUser;
+    const preCreatedEmail = String(preCreatedFbUser?.email || body?.firebaseAuthEmail || '').trim().toLowerCase();
+    const preCreatedMatchesPhone =
+      Boolean(preCreatedFbUser) &&
+      (preCreatedEmail === `member.${cleanPhone}@auth.fruvella.app` ||
+        preCreatedEmail.startsWith(`member.${cleanPhone}.r`));
+
+    if (preCreatedFbUser && preCreatedMatchesPhone && body?.firebaseIdToken) {
+      userCred = {
+        user: preCreatedFbUser,
+        uid: preCreatedFbUser.uid,
+        idToken: await preCreatedFbUser.getIdToken(),
+        authEmail: preCreatedEmail,
+      };
+    } else {
+      try {
+        userCred = await registerFirebaseMember(cleanPhone, password);
+      } catch (err: any) {
+        if (err?.code === 'fruvella/stale-deleted-phone') {
+          throw Object.assign(new Error(err.message), { status: 409 });
+        }
+        if (err?.code === 'fruvella/phone-in-use' || err?.code === 'auth/email-already-in-use') {
+          throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
+        }
+        throw Object.assign(new Error(err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
       }
-      if (err?.code === 'fruvella/phone-in-use') {
-        throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
-      }
-      throw Object.assign(new Error(err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
     }
 
     const uid = userCred.uid;
@@ -4133,15 +4147,54 @@ export async function handleFirebaseApiRequest(
     const memberId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/delete', '').trim());
     const { confirmPhone } = body || {};
     const mSnap = await resolveAdminMemberDoc(memberId);
+    const cleanConfirm = normalizeBdPhoneClient(confirmPhone) || String(confirmPhone || '').trim();
+
     if (!mSnap || !mSnap.exists()) {
-      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+      const targetPhoneOrphan = /^01[0-9]{9}$/.test(cleanConfirm)
+        ? cleanConfirm
+        : normalizeBdPhoneClient(memberId) || '';
+      if (!targetPhoneOrphan) {
+        throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+      }
+      const [pOrphan, legOrphan, delOrphan] = await Promise.all([
+        getDoc(doc(db, 'phone_index', targetPhoneOrphan)).catch(() => null),
+        getDoc(doc(db, 'legacy_accounts', targetPhoneOrphan)).catch(() => null),
+        getDoc(doc(db, 'deleted_members', `del_phone_${targetPhoneOrphan}`)).catch(() => null),
+      ]);
+      const orphanUid =
+        (pOrphan?.exists() ? String(pOrphan.data()?.uid || '') : '') ||
+        (delOrphan?.exists() ? String(delOrphan.data()?.uid || '') : '') ||
+        null;
+      if (!pOrphan?.exists() && !legOrphan?.exists() && !delOrphan?.exists() && !orphanUid) {
+        throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+      }
+      const orphanDelRes = await deleteMemberFromFirestoreByAdmin({
+        firebaseUid: orphanUid,
+        phone: targetPhoneOrphan,
+      });
+      if (!orphanDelRes.ok) {
+        throw Object.assign(
+          new Error(orphanDelRes.error || 'Firebase Firestore থেকে নম্বরটি পরিষ্কার করা যায়নি।'),
+          { status: 403 }
+        );
+      }
+      return {
+        ok: true,
+        deletedMember: {
+          id: orphanUid || targetPhoneOrphan,
+          firebase_uid: orphanUid,
+          phone: targetPhoneOrphan,
+          referral_code: null,
+        },
+        message: `নম্বর ${targetPhoneOrphan}-এর অবশিষ্ট সমস্ত ডাটা (phone_index/legacy_accounts/deleted_members) ডিলিট করা হয়েছে।`,
+      };
     }
+
     const mData = mSnap.data();
     const mPhone = String(mData.phone || '').trim();
     const mRefCode = String(mData.referral_code || '').trim();
     const actualUid = mSnap.id;
 
-    const cleanConfirm = normalizeBdPhoneClient(confirmPhone) || String(confirmPhone || '').trim();
     if (!cleanConfirm || cleanConfirm !== mPhone) {
       throw Object.assign(new Error('সদস্যের সঠিক মোবাইল নম্বর লিখে নিশ্চিত করতে হবে।'), { status: 400 });
     }

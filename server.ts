@@ -40,6 +40,7 @@ import {
   verifyAdminPasscode,
   verifyAdminRecoveryCode,
   verifyFirebaseIdToken,
+  deleteFirebaseAuthUsers,
   isTrustedOriginUrl,
   verifySessionToken,
   type AuthenticatedRequest,
@@ -792,6 +793,10 @@ function isMemberMarkedDeleted(
         if (cleanUid && byPhone.firebase_uid && String(byPhone.firebase_uid) === cleanUid) {
           return true;
         }
+        // If a brand-new UID is registering/logging in cleanly, allow when timestamp is strictly after deletion or UID differs & profile isn't stale
+        if (cleanUid && byPhone.firebase_uid && String(byPhone.firebase_uid) !== cleanUid && !profileCreatedAt) {
+          return false;
+        }
         if (!profileCreatedAt) {
           return true;
         }
@@ -802,7 +807,7 @@ function isMemberMarkedDeleted(
         const deletedMs = Date.parse(String(byPhone.deleted_at));
         if (!Number.isFinite(createdMs) || !Number.isFinite(deletedMs)) {
           if (String(profileCreatedAt) <= String(byPhone.deleted_at)) return true;
-        } else if (createdMs <= deletedMs) {
+        } else if (createdMs < deletedMs) {
           return true;
         }
       }
@@ -1150,6 +1155,13 @@ app.post('/api/auth/register', async (req, res) => {
       `স্বাগতম ${String(name).trim()}! আপনার স্থায়ী FRUVELLA সদস্য আইডি: ${memberCode}।`,
       now
     );
+
+    // Clear phone-level deleted_members blocks so this freshly registered account is never treated as deleted,
+    // while keeping any old firebase_uid tombstones strictly tied to the old deleted UID.
+    try {
+      db.prepare(`DELETE FROM deleted_members WHERE phone = ? AND (firebase_uid IS NULL OR firebase_uid = '')`).run(phone);
+      db.prepare(`UPDATE deleted_members SET phone = '' WHERE phone = ?`).run(phone);
+    } catch {}
 
     return newUserId;
   });
@@ -6459,9 +6471,10 @@ app.post('/api/admin/members/:id/unlock-login', requireAuth, requireAdmin, requi
 });
 
 // Admin Permanent Member Deletion with Phone Confirmation (Hard delete: user, balances, orders, transactions completely removed)
-app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdminPermission('members'), (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdminPermission('members'), async (req: AuthenticatedRequest, res) => {
   const memberId = decodeURIComponent(String(req.params.id || '')).trim();
   const { confirmPhone } = req.body || {};
+  const cleanConfirm = normalizeBdPhone(confirmPhone) || String(confirmPhone || '').trim();
   let targetUser: any = null;
   if (/^\d+$/.test(memberId)) {
     targetUser = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'member'`).get(Number(memberId));
@@ -6472,11 +6485,38 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
       .get(memberId, memberId);
   }
   if (!targetUser) {
-    return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+    const cleanTargetPhone = normalizeBdPhone(cleanConfirm) || normalizeBdPhone(memberId);
+    if (!cleanTargetPhone) {
+      return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+    }
+    const deletedRows = db.prepare(`SELECT firebase_uid FROM deleted_members WHERE phone = ?`).all(cleanTargetPhone) as Array<{ firebase_uid?: string | null }>;
+    db.prepare(`DELETE FROM deleted_members WHERE phone = ? AND (firebase_uid IS NULL OR firebase_uid = '')`).run(cleanTargetPhone);
+    db.prepare(`UPDATE deleted_members SET phone = '' WHERE phone = ?`).run(cleanTargetPhone);
+    try { db.prepare(`DELETE FROM otps WHERE phone = ?`).run(cleanTargetPhone); } catch {}
+    let fbDeleted: string[] = [];
+    for (const r of deletedRows) {
+      const fbRes = await deleteFirebaseAuthUsers({ uid: r.firebase_uid || null, phone: cleanTargetPhone }).catch(() => null);
+      if (fbRes?.deletedUids?.length) fbDeleted.push(...fbRes.deletedUids);
+    }
+    if (deletedRows.length === 0) {
+      const fbRes = await deleteFirebaseAuthUsers({ phone: cleanTargetPhone }).catch(() => null);
+      if (fbRes?.deletedUids?.length) fbDeleted.push(...fbRes.deletedUids);
+    }
+    return res.json({
+      ok: true,
+      orphanCleaned: true,
+      firebaseAuthDeleted: fbDeleted,
+      deletedMember: {
+        id: cleanTargetPhone,
+        firebase_uid: null,
+        phone: cleanTargetPhone,
+        referral_code: null,
+      },
+      message: `নম্বর ${cleanTargetPhone}-এর অবশিষ্ট ডাটা পরিষ্কার করা হয়েছে।`,
+    });
   }
 
   const mPhone = String(targetUser.phone || '').trim();
-  const cleanConfirm = normalizeBdPhone(confirmPhone) || String(confirmPhone || '').trim();
   if (!cleanConfirm || cleanConfirm !== mPhone) {
     return res.status(400).json({ error: 'সদস্যের সঠিক মোবাইল নম্বর লিখে নিশ্চিত করতে হবে।' });
   }
@@ -6484,6 +6524,8 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
   const uid = Number(targetUser.id);
   const oldRefCode = String(targetUser.referral_code || '').trim();
   const memberCode = String(targetUser.member_code || '').trim();
+  const targetFbUid = targetUser.firebase_uid ? String(targetUser.firebase_uid).trim() : null;
+  const targetFbEmail = targetUser.firebase_auth_email ? String(targetUser.firebase_auth_email).trim() : null;
 
   const deleteTrx = db.transaction(() => {
     // 1. Settle downline referral relationships pointing to this member
@@ -6532,17 +6574,26 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
     try { db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(uid); } catch {}
     try { db.prepare(`DELETE FROM account_status_history WHERE user_id = ?`).run(uid); } catch {}
 
-    // 8. Record tombstone in deleted_members so this deleted UID + pre-deletion snapshot can NEVER restore
-    const deletedAtIso = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO deleted_members (firebase_uid, phone, member_code, deleted_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(targetUser.firebase_uid ? String(targetUser.firebase_uid).trim() : null, mPhone, memberCode || null, deletedAtIso);
+    // 8. Clear old phone tombstones so same phone can re-register cleanly, while storing UID-only tombstone if UID exists
+    try { db.prepare(`DELETE FROM deleted_members WHERE phone = ?`).run(mPhone); } catch {}
+    if (targetFbUid) {
+      const deletedAtIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO deleted_members (firebase_uid, phone, member_code, deleted_at)
+         VALUES (?, '', ?, ?)`
+      ).run(targetFbUid, memberCode || null, deletedAtIso);
+    }
 
     // 9. Permanently delete the user record itself from users table!
     db.prepare(`DELETE FROM users WHERE id = ?`).run(uid);
   });
   deleteTrx();
+
+  const fbAuthDel = await deleteFirebaseAuthUsers({
+    uid: targetFbUid,
+    phone: mPhone,
+    extraEmail: targetFbEmail,
+  }).catch(() => ({ attempted: false, deletedUids: [] as string[], errors: [] as string[] }));
 
   logAdminAudit(
     req.authUser!.id,
@@ -6550,14 +6601,15 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
     'PERMANENT_DELETE_MEMBER_ACCOUNT',
     'user',
     memberCode,
-    { phone: mPhone, id: uid }
+    { phone: mPhone, id: uid, firebaseAuthDeleted: fbAuthDel.deletedUids }
   );
 
   return res.json({
     ok: true,
+    firebaseAuthDeleted: fbAuthDel.deletedUids,
     deletedMember: {
       id: targetUser.id,
-      firebase_uid: targetUser.firebase_uid || null,
+      firebase_uid: targetFbUid,
       phone: mPhone,
       referral_code: oldRefCode || null,
     },
@@ -6566,7 +6618,7 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
 });
 
 // Primary Admin Only: Permanently wipe ALL member accounts & member data EXCEPT Admin
-app.post('/api/admin/members/wipe-all', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/members/wipe-all', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
   if (req.authUser?.role !== 'admin') {
     return res.status(403).json({ error: 'শুধুমাত্র প্রধান অ্যাডমিন সব সদস্য ডিলিট করতে পারবেন।' });
   }
@@ -6578,7 +6630,7 @@ app.post('/api/admin/members/wipe-all', requireAuth, requireAdmin, (req: Authent
   const protectedPhone = getSetting('admin_phone', '').trim();
   const protectedUid = getSetting('admin_firebase_uid', '').trim();
   const allMembers = db
-    .prepare(`SELECT id, phone, member_code, firebase_uid FROM users WHERE role = 'member'`)
+    .prepare(`SELECT id, phone, member_code, firebase_uid, firebase_auth_email FROM users WHERE role = 'member'`)
     .all() as any[];
 
   const toDelete = allMembers.filter((u) => {
@@ -6620,16 +6672,29 @@ app.post('/api/admin/members/wipe-all', requireAuth, requireAdmin, (req: Authent
       try { db.prepare(`DELETE FROM user_sessions WHERE user_id = ?`).run(uid); } catch {}
       try { db.prepare(`DELETE FROM idempotency_keys WHERE user_id = ?`).run(uid); } catch {}
 
-      db.prepare(
-        `INSERT INTO deleted_members (firebase_uid, phone, member_code, deleted_at)
-         VALUES (?, ?, ?, ?)`
-      ).run(fbUid, mPhone, memberCode, deletedAtIso);
+      try { db.prepare(`DELETE FROM deleted_members WHERE phone = ?`).run(mPhone); } catch {}
+      if (fbUid) {
+        db.prepare(
+          `INSERT INTO deleted_members (firebase_uid, phone, member_code, deleted_at)
+           VALUES (?, '', ?, ?)`
+        ).run(fbUid, memberCode, deletedAtIso);
+      }
 
       db.prepare(`DELETE FROM users WHERE id = ?`).run(uid);
     }
+    try { db.prepare(`DELETE FROM deleted_members WHERE firebase_uid IS NULL OR firebase_uid = ''`).run(); } catch {}
+    try { db.prepare(`UPDATE deleted_members SET phone = ''`).run(); } catch {}
     try { db.prepare(`DELETE FROM used_screenshot_hashes`).run(); } catch {}
   });
   wipeTrx();
+
+  for (const u of toDelete.slice(0, 100)) {
+    await deleteFirebaseAuthUsers({
+      uid: u.firebase_uid || null,
+      phone: u.phone || null,
+      extraEmail: u.firebase_auth_email || null,
+    }).catch(() => {});
+  }
 
   logAdminAudit(
     req.authUser!.id,
@@ -8639,13 +8704,14 @@ async function startServer() {
         downloadPageUrl: APK_PAGE_URL,
         fileName: 'fruvella-client.apk',
         versionLabel: null,
+        versionCode: null,
         sizeBytes: 0,
         sha256: null,
         updatedAt: null,
       };
     }
     const stat = fs.statSync(activePath);
-    let meta: { versionLabel?: string; sha256?: string; updatedAt?: string } = {};
+    let meta: { versionLabel?: string; versionCode?: number | null; sha256?: string; updatedAt?: string } = {};
     if (fs.existsSync(APK_META_FILE)) {
       try {
         meta = JSON.parse(fs.readFileSync(APK_META_FILE, 'utf8'));
@@ -8659,6 +8725,7 @@ async function startServer() {
       downloadPageUrl: APK_PAGE_URL,
       fileName: 'fruvella-client.apk',
       versionLabel: meta.versionLabel || '1.0.0',
+      versionCode: Number.isFinite(Number(meta.versionCode)) ? Number(meta.versionCode) : null,
       sizeBytes: stat.size,
       sha256: meta.sha256 || null,
       updatedAt: meta.updatedAt || stat.mtime.toISOString(),
@@ -8716,11 +8783,14 @@ async function startServer() {
         }
         const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
         const versionLabel = String(req.query.version || '1.0.0').trim().slice(0, 32) || '1.0.0';
+        const rawCode = Number(req.query.versionCode || 0);
+        const versionCode = Number.isInteger(rawCode) && rawCode > 0 ? rawCode : null;
 
         // Prefer Cloudflare R2 via Worker when configured
         if (isR2Configured) {
+          const codeQuery = versionCode ? `&versionCode=${versionCode}` : '';
           const uploadRes = await fetch(
-            `${R2_APK_WORKER_BASE}/api/apk/r2/upload?version=${encodeURIComponent(versionLabel)}`,
+            `${R2_APK_WORKER_BASE}/api/apk/r2/upload?version=${encodeURIComponent(versionLabel)}${codeQuery}`,
             {
               method: 'PUT',
               headers: {
@@ -8738,6 +8808,7 @@ async function startServer() {
           }
           logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_UPLOAD_R2', 'apk', 'fruvella-client.apk', {
             versionLabel,
+            versionCode,
             sizeBytes: rawBuf.length,
             sha256: sha256.slice(0, 16),
           });
@@ -8752,11 +8823,12 @@ async function startServer() {
         const updatedAt = new Date().toISOString();
         fs.writeFileSync(
           APK_META_FILE,
-          JSON.stringify({ versionLabel, sha256, sizeBytes: rawBuf.length, updatedAt }, null, 2),
+          JSON.stringify({ versionLabel, versionCode, sha256, sizeBytes: rawBuf.length, updatedAt }, null, 2),
           'utf8'
         );
         logAdminAudit(req.authUser!.id, req.authUser!.name, 'APK_UPLOAD', 'apk', 'fruvella-client.apk', {
           versionLabel,
+          versionCode,
           sizeBytes: rawBuf.length,
           sha256: sha256.slice(0, 16),
         });

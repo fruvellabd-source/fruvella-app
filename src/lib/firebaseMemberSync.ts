@@ -194,25 +194,25 @@ export async function registerFirebaseMember(
   ]);
 
   if (phoneIdxSnap?.exists()) {
-    const idxUid = String(phoneIdxSnap.data()?.uid || '').trim();
+    const idxData = phoneIdxSnap.data() || {};
+    const idxUid = String(idxData.uid || '').trim();
+    const idxStatus = String(idxData.status || '').trim().toLowerCase();
     const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
     const isStaleDeletedIndex =
-      Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid));
-    if (isStaleDeletedIndex) {
-      throw Object.assign(
-        new Error(
-          'এই নম্বরটি আগে ডিলিট করা হয়েছিল, কিন্তু Firestore-এর phone_index এ এখনো পুরনো এন্ট্রি রয়ে গেছে। অ্যাডমিন প্যানেল থেকে একবার ডিলিট/ওয়াইপ সম্পন্ন করুন।'
-        ),
-        { code: 'fruvella/stale-deleted-phone' }
-      );
+      idxStatus === 'deleted' ||
+      (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
+    if (!isStaleDeletedIndex) {
+      throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে।'), {
+        code: 'fruvella/phone-in-use',
+      });
     }
-    throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে।'), {
-      code: 'fruvella/phone-in-use',
-    });
   }
 
-  // If this phone previously belonged to a deleted member, allocate a fresh auth email so a brand-new UID is created
-  let chosenEmail = delPhoneSnap?.exists() ? toFreshMemberAuthEmail(cleanPhone) : toMemberAuthEmail(cleanPhone);
+  // If this phone previously belonged to a deleted member (or stale deleted index), allocate a fresh auth email so a brand-new UID is created
+  let chosenEmail =
+    delPhoneSnap?.exists() || phoneIdxSnap?.exists()
+      ? toFreshMemberAuthEmail(cleanPhone)
+      : toMemberAuthEmail(cleanPhone);
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const cred = await createUserWithEmailAndPassword(auth, chosenEmail, password);
@@ -220,7 +220,7 @@ export async function registerFirebaseMember(
       return { user: cred.user, uid: cred.user.uid, idToken, authEmail: chosenEmail };
     } catch (err: any) {
       if (String(err?.code || '') === 'auth/email-already-in-use' && attempt < 2) {
-        // phone_index does NOT exist for this phone, so retry with a fresh auth email
+        // phone_index is free or stale-deleted, so retry cleanly with a fresh auth email
         chosenEmail = toFreshMemberAuthEmail(cleanPhone);
         continue;
       }

@@ -10,6 +10,7 @@ interface ApkStatus {
   downloadPageUrl: string;
   fileName: string;
   versionLabel: string | null;
+  versionCode?: number | null;
   sizeBytes: number;
   sha256: string | null;
   updatedAt: string | null;
@@ -38,7 +39,8 @@ async function fetchJsonIfValid(url: string, init?: RequestInit): Promise<ApkSta
 export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }) {
   const [status, setStatus] = useState<ApkStatus | null>(null);
   const [workerOnline, setWorkerOnline] = useState<boolean | null>(null);
-  const [versionInput, setVersionInput] = useState('1.0.0');
+  const [versionInput, setVersionInput] = useState('1.5');
+  const [versionCodeInput, setVersionCodeInput] = useState('6');
   const [uploading, setUploading] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -50,6 +52,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       setWorkerOnline(true);
       setStatus(r2Data);
       if (r2Data.versionLabel) setVersionInput(r2Data.versionLabel);
+      if (r2Data.versionCode) setVersionCodeInput(String(r2Data.versionCode));
       return;
     }
     const token = getAdminToken();
@@ -61,6 +64,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       setWorkerOnline(serverData.storage === 'cloudflare-r2');
       setStatus(serverData);
       if (serverData.versionLabel) setVersionInput(serverData.versionLabel);
+      if (serverData.versionCode) setVersionCodeInput(String(serverData.versionCode));
       return;
     }
     setWorkerOnline(false);
@@ -93,13 +97,15 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
     setUploading(true);
     try {
       const safeVer = encodeURIComponent(versionInput.trim() || '1.0.0');
+      const parsedCode = Math.max(1, Math.floor(Number(versionCodeInput) || 1));
+      const uploadQuery = `version=${safeVer}&versionCode=${parsedCode}`;
       const token = getAdminToken();
       let r2BlockedReason = '';
 
       // 1) Try Cloudflare R2 Worker directly using logged-in Firebase Admin ID Token (works on static Spark Hosting!)
       const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
       if (firebaseIdToken) {
-        const r2Res = await fetch(`${R2_WORKER_BASE}/api/apk/r2/upload?version=${safeVer}`, {
+        const r2Res = await fetch(`${R2_WORKER_BASE}/api/apk/r2/upload?${uploadQuery}`, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/vnd.android.package-archive',
@@ -129,7 +135,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       }
 
       // 2) Fallback to Express server /api/admin/apk/upload (strictly require JSON + ok:true, reject HTML SPA fallback!)
-      const res = await fetch(`/api/admin/apk/upload?version=${safeVer}`, {
+      const res = await fetch(`/api/admin/apk/upload?${uploadQuery}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/vnd.android.package-archive',
@@ -274,7 +280,10 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
           </div>
           <div>
             <span className="text-slate-500 block">ভার্সন</span>
-            <strong className="text-slate-900">{status.versionLabel || '—'}</strong>
+            <strong className="text-slate-900">
+              {status.versionLabel || '—'}
+              {status.versionCode ? ` (Build ${status.versionCode})` : ''}
+            </strong>
           </div>
           <div>
             <span className="text-slate-500 block">সাইজ</span>
@@ -290,7 +299,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
       )}
 
       <div className="flex flex-col sm:flex-row sm:items-end gap-3">
-        <div className="sm:w-40">
+        <div className="sm:w-32">
           <label className="block text-[11px] font-semibold text-slate-600 mb-1">
             ভার্সন নম্বর
           </label>
@@ -298,7 +307,20 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
             type="text"
             value={versionInput}
             onChange={(e) => setVersionInput(e.target.value)}
-            placeholder="1.0.0"
+            placeholder="1.5"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+          />
+        </div>
+        <div className="sm:w-28">
+          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+            Version Code
+          </label>
+          <input
+            type="number"
+            min={1}
+            value={versionCodeInput}
+            onChange={(e) => setVersionCodeInput(e.target.value)}
+            placeholder="6"
             className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono"
           />
         </div>

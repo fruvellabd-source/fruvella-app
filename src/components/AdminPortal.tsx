@@ -203,6 +203,7 @@ export function AdminPortal({
   const [confirmDeleteMemberStep, setConfirmDeleteMemberStep] = useState(false);
   const [wipeAllOpen, setWipeAllOpen] = useState(false);
   const [wipeAllConfirmText, setWipeAllConfirmText] = useState('');
+  const [orphanPhoneInput, setOrphanPhoneInput] = useState('');
   const [fbAdminConnected, setFbAdminConnected] = useState(false);
   const [firestoreSyncError, setFirestoreSyncError] = useState('');
   const [creditForm, setCreditForm] = useState({
@@ -2064,6 +2065,67 @@ export function AdminPortal({
                         className="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold"
                       >
                         বাতিল
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {authed && (
+                  <div className="p-3 rounded-2xl bg-amber-50/80 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="text-[11px] text-amber-950">
+                      <span className="font-bold">ডিলিট করা নম্বর পুনরায় রেজিস্ট্রেশন না হলে:</span>{' '}
+                      পুরনো অর্ফান লক (<code className="font-mono">phone_index</code> / <code className="font-mono">legacy_accounts</code> / <code className="font-mono">deleted_members</code>) এক ক্লিকে পরিষ্কার করুন।
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="tel"
+                        value={orphanPhoneInput}
+                        onChange={(e) => setOrphanPhoneInput(e.target.value)}
+                        placeholder="01XXXXXXXXX"
+                        className="px-3 py-1.5 rounded-xl border border-amber-300 bg-white text-xs font-mono w-36"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || !normalizeBdPhoneClient(orphanPhoneInput)}
+                        onClick={async () => {
+                          const cleanPhone = normalizeBdPhoneClient(orphanPhoneInput);
+                          if (!cleanPhone) {
+                            notify('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।');
+                            return;
+                          }
+                          setBusy(true);
+                          try {
+                            if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+                              const fsRes = await deleteMemberFromFirestoreByAdmin({ phone: cleanPhone });
+                              if (!fsRes.ok) {
+                                notify(fsRes.error || 'Firestore থেকে নম্বর পরিষ্কার করা যায়নি।');
+                                return;
+                              }
+                            }
+                            try {
+                              await apiFetch(
+                                `/api/admin/members/${encodeURIComponent(cleanPhone)}/delete`,
+                                {
+                                  method: 'POST',
+                                  body: JSON.stringify({ confirmPhone: cleanPhone }),
+                                },
+                                getAdminToken() || undefined
+                              );
+                            } catch {
+                              // Static Firebase Hosting fallback: Firestore cleanup above already cleared phone_index
+                            }
+                            invalidateAdminMembersCache();
+                            setOrphanPhoneInput('');
+                            notify(`${cleanPhone} নম্বরটি সব তালিকা থেকে পরিষ্কার করা হয়েছে। এখন নতুন রেজিস্ট্রেশন করা যাবে।`);
+                            await loadData(true);
+                          } catch (err: any) {
+                            notify(err?.message || 'নম্বর পরিষ্কার করা যায়নি।');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-bold"
+                      >
+                        নম্বর পরিষ্কার করুন
                       </button>
                     </div>
                   </div>

@@ -55,7 +55,7 @@ function corsHeaders(request) {
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range, X-Apk-Version, X-Apk-Version-Code',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag',
     'Vary': 'Origin',
   };
@@ -248,12 +248,14 @@ async function buildStatusPayload(bucket) {
       downloadPageUrl: DOWNLOAD_PAGE_URL,
       fileName: 'fruvella-client.apk',
       versionLabel: null,
+      versionCode: null,
       sizeBytes: 0,
       sha256: null,
       updatedAt: null,
     };
   }
   const meta = await readMetadata(bucket);
+  const rawCode = Number(meta.versionCode || (head.customMetadata && head.customMetadata.versionCode) || 0);
   return {
     available: true,
     storage: 'cloudflare-r2',
@@ -261,6 +263,7 @@ async function buildStatusPayload(bucket) {
     downloadPageUrl: DOWNLOAD_PAGE_URL,
     fileName: 'fruvella-client.apk',
     versionLabel: meta.versionLabel || (head.customMetadata && head.customMetadata.versionLabel) || '1.0.0',
+    versionCode: Number.isFinite(rawCode) && rawCode > 0 ? Math.floor(rawCode) : null,
     sizeBytes: head.size,
     sha256: meta.sha256 || (head.customMetadata && head.customMetadata.sha256) || null,
     updatedAt: meta.updatedAt || (head.uploaded ? head.uploaded.toISOString() : new Date().toISOString()),
@@ -387,6 +390,8 @@ async function handleApkUpload(request, url, env) {
   const sha256 = await toSha256Hex(rawBuf);
   const rawVer = String(url.searchParams.get('version') || request.headers.get('X-Apk-Version') || '1.0.0').trim();
   const versionLabel = rawVer.slice(0, 32) || '1.0.0';
+  const rawCodeNum = Number(url.searchParams.get('versionCode') || request.headers.get('X-Apk-Version-Code') || 0);
+  const versionCode = Number.isFinite(rawCodeNum) && rawCodeNum > 0 ? Math.floor(rawCodeNum) : null;
   const updatedAt = new Date().toISOString();
 
   await env.FRUVELLA_APK_BUCKET.put(APK_OBJECT_KEY, rawBuf, {
@@ -397,6 +402,7 @@ async function handleApkUpload(request, url, env) {
     },
     customMetadata: {
       versionLabel,
+      ...(versionCode ? { versionCode: String(versionCode) } : {}),
       sha256,
       updatedAt,
       uploadedBy: auth.mode,
@@ -405,6 +411,7 @@ async function handleApkUpload(request, url, env) {
 
   const metadata = {
     versionLabel,
+    ...(versionCode ? { versionCode } : {}),
     sha256,
     sizeBytes: rawBuf.byteLength,
     updatedAt,
