@@ -1481,10 +1481,6 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       directRefsToDelete.push(doc(db, 'members', targetUid));
       directRefsToDelete.push(doc(db, 'invite_bonus_claims', targetUid));
     }
-    if (targetPhone) {
-      directRefsToDelete.push(doc(db, 'phone_index', targetPhone));
-      directRefsToDelete.push(doc(db, 'legacy_accounts', targetPhone));
-    }
     if (targetRefCode) {
       directRefsToDelete.push(doc(db, 'member_referral_index', targetRefCode));
     }
@@ -1495,6 +1491,13 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
         batch.delete(r);
       }
       await batch.commit();
+    }
+
+    // Always delete phone_index & legacy_accounts individually so no unrelated batch failure can leave a stale phone lock
+    const normalizedTargetPhone = targetPhone ? normalizeBdPhoneClient(targetPhone) || targetPhone : '';
+    if (normalizedTargetPhone && /^01[0-9]{9}$/.test(normalizedTargetPhone)) {
+      await deleteDoc(doc(db, 'phone_index', normalizedTargetPhone));
+      await deleteDoc(doc(db, 'legacy_accounts', normalizedTargetPhone)).catch(() => {});
     }
 
     // Record permanent tombstones in deleted_members (uid + phone) so stale sessions NEVER restore

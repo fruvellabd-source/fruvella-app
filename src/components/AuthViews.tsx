@@ -336,6 +336,9 @@ export function AuthViews({
         fbAuthEmail = fbCreated.authEmail;
       } catch (fbErr: any) {
         const code = String(fbErr?.code || '');
+        if (code === 'fruvella/stale-deleted-phone') {
+          throw new Error(fbErr.message);
+        }
         if (code === 'auth/email-already-in-use' || code === 'fruvella/phone-in-use') {
           throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। অনুগ্রহ করে লগইন করুন।');
         }
@@ -771,10 +774,12 @@ export function AuthViews({
           <span className="text-[10px] text-emerald-200/60 font-mono">Version Test 14</span>
           <button
             type="button"
+            dir="rtl"
+            aria-label="المسؤول"
             onClick={() => window.location.assign('/admin')}
-            className="text-[10px] font-semibold text-white/70 hover:text-white underline underline-offset-2 transition-colors"
+            className="text-[9px] font-normal text-white/25 hover:text-white/50 transition-colors leading-none"
           >
-            Admin
+            المسؤول
           </button>
         </footer>
       </div>

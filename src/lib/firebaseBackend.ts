@@ -686,10 +686,22 @@ export async function handleFirebaseApiRequest(
     const cleanPhone = normalizeBdPhoneClient(phone);
     if (!cleanPhone) return { valid: false, exists: false };
     try {
-      const pSnap = await getDoc(doc(db, 'phone_index', cleanPhone));
-      if (pSnap.exists()) return { valid: true, exists: true };
-      const legSnap = await getDoc(doc(db, 'legacy_accounts', cleanPhone));
-      if (legSnap.exists()) return { valid: true, exists: true };
+      const [pSnap, legSnap, delPhoneSnap] = await Promise.all([
+        getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+        getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
+        getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
+      ]);
+      const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
+      if (pSnap?.exists()) {
+        const idxUid = String(pSnap.data()?.uid || '').trim();
+        const isStaleDeletedIndex =
+          Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid));
+        if (!isStaleDeletedIndex) return { valid: true, exists: true };
+        return { valid: true, exists: false };
+      }
+      if (legSnap?.exists()) {
+        if (!delPhoneSnap?.exists()) return { valid: true, exists: true };
+      }
     } catch {
       // fallback
     }
@@ -729,8 +741,23 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'), { status: 403 });
     }
 
-    const pSnap = await getDoc(doc(db, 'phone_index', cleanPhone));
-    if (pSnap.exists()) {
+    const [pSnap, delPhoneSnap] = await Promise.all([
+      getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+      getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
+    ]);
+    if (pSnap?.exists()) {
+      const idxUid = String(pSnap.data()?.uid || '').trim();
+      const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
+      const isStaleDeletedIndex =
+        Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid));
+      if (isStaleDeletedIndex) {
+        throw Object.assign(
+          new Error(
+            'এই নম্বরটি আগে ডিলিট করা হয়েছিল, কিন্তু Firestore-এর phone_index এ এখনো পুরনো এন্ট্রি রয়ে গেছে। অ্যাডমিন প্যানেল থেকে একবার ডিলিট/ওয়াইপ সম্পন্ন করুন।'
+          ),
+          { status: 409 }
+        );
+      }
       throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
     }
 
@@ -765,6 +792,9 @@ export async function handleFirebaseApiRequest(
     try {
       userCred = await registerFirebaseMember(cleanPhone, password);
     } catch (err: any) {
+      if (err?.code === 'fruvella/stale-deleted-phone') {
+        throw Object.assign(new Error(err.message), { status: 409 });
+      }
       if (err?.code === 'fruvella/phone-in-use') {
         throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
       }

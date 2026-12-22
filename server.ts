@@ -6501,11 +6501,11 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
 
     // 3. Delete support messages & tickets
     try {
-      const tickets = db.prepare(`SELECT id FROM support_tickets WHERE user_id = ?`).all(uid) as any[];
+      const tickets = db.prepare(`SELECT id FROM support_tickets WHERE user_id = ? OR guest_phone = ?`).all(uid, mPhone) as any[];
       for (const t of tickets) {
         db.prepare(`DELETE FROM support_messages WHERE ticket_id = ?`).run(t.id);
       }
-      db.prepare(`DELETE FROM support_tickets WHERE user_id = ?`).run(uid);
+      db.prepare(`DELETE FROM support_tickets WHERE user_id = ? OR guest_phone = ?`).run(uid, mPhone);
       db.prepare(`DELETE FROM support_recharge_sessions WHERE user_id = ?`).run(uid);
     } catch {}
 
@@ -6602,11 +6602,11 @@ app.post('/api/admin/members/wipe-all', requireAuth, requireAdmin, (req: Authent
       } catch {}
       try { db.prepare(`DELETE FROM legacy_migrations WHERE migrated_user_id = ?`).run(uid); } catch {}
       try {
-        const tickets = db.prepare(`SELECT id FROM support_tickets WHERE user_id = ?`).all(uid) as any[];
+        const tickets = db.prepare(`SELECT id FROM support_tickets WHERE user_id = ? OR guest_phone = ?`).all(uid, mPhone) as any[];
         for (const t of tickets) {
           db.prepare(`DELETE FROM support_messages WHERE ticket_id = ?`).run(t.id);
         }
-        db.prepare(`DELETE FROM support_tickets WHERE user_id = ?`).run(uid);
+        db.prepare(`DELETE FROM support_tickets WHERE user_id = ? OR guest_phone = ?`).run(uid, mPhone);
         db.prepare(`DELETE FROM support_recharge_sessions WHERE user_id = ?`).run(uid);
       } catch {}
       for (const tbl of [

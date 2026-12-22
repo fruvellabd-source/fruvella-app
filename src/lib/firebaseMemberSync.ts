@@ -194,6 +194,18 @@ export async function registerFirebaseMember(
   ]);
 
   if (phoneIdxSnap?.exists()) {
+    const idxUid = String(phoneIdxSnap.data()?.uid || '').trim();
+    const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
+    const isStaleDeletedIndex =
+      Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid));
+    if (isStaleDeletedIndex) {
+      throw Object.assign(
+        new Error(
+          'এই নম্বরটি আগে ডিলিট করা হয়েছিল, কিন্তু Firestore-এর phone_index এ এখনো পুরনো এন্ট্রি রয়ে গেছে। অ্যাডমিন প্যানেল থেকে একবার ডিলিট/ওয়াইপ সম্পন্ন করুন।'
+        ),
+        { code: 'fruvella/stale-deleted-phone' }
+      );
+    }
     throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে।'), {
       code: 'fruvella/phone-in-use',
     });
@@ -201,20 +213,23 @@ export async function registerFirebaseMember(
 
   // If this phone previously belonged to a deleted member, allocate a fresh auth email so a brand-new UID is created
   let chosenEmail = delPhoneSnap?.exists() ? toFreshMemberAuthEmail(cleanPhone) : toMemberAuthEmail(cleanPhone);
-  try {
-    const cred = await createUserWithEmailAndPassword(auth, chosenEmail, password);
-    const idToken = await cred.user.getIdToken();
-    return { user: cred.user, uid: cred.user.uid, idToken, authEmail: chosenEmail };
-  } catch (err: any) {
-    if (String(err?.code || '') === 'auth/email-already-in-use') {
-      // phone_index does NOT exist for this phone, so retry once with a fresh auth email
-      chosenEmail = toFreshMemberAuthEmail(cleanPhone);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
       const cred = await createUserWithEmailAndPassword(auth, chosenEmail, password);
       const idToken = await cred.user.getIdToken();
       return { user: cred.user, uid: cred.user.uid, idToken, authEmail: chosenEmail };
+    } catch (err: any) {
+      if (String(err?.code || '') === 'auth/email-already-in-use' && attempt < 2) {
+        // phone_index does NOT exist for this phone, so retry with a fresh auth email
+        chosenEmail = toFreshMemberAuthEmail(cleanPhone);
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
+  throw Object.assign(new Error('এই মোবাইল নম্বরে নতুন অ্যাকাউন্ট তৈরি করা যায়নি। আবার চেষ্টা করুন।'), {
+    code: 'auth/email-already-in-use',
+  });
 }
 
 export async function resolveMemberAuthEmail(phone: string, explicitEmail?: string | null): Promise<string> {
