@@ -317,22 +317,22 @@ export function AuthViews({
         throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
       }
 
-      // Check duplicate mobile number BEFORE provisioning Firebase Auth user
-      const phoneCheck = await apiFetch<{ valid: boolean; exists: boolean }>(
+      // Check duplicate mobile number via API BEFORE provisioning Firebase Auth user
+      const phoneCheck = await apiFetch<{ valid: boolean; exists: boolean; available?: boolean }>(
         `/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`,
         {},
         null
       );
-      if (phoneCheck.exists) {
+      if (phoneCheck.exists || phoneCheck.available === false) {
         throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
       }
 
-      // Create permanent Firebase Auth user (allocating a fresh UID if phone previously belonged to a deleted member)
+      // Create permanent Firebase Auth user (skipping redundant direct Firestore phone_index check; /api/auth/check-phone already verified)
       let fbUid = '';
       let fbToken = '';
       let fbAuthEmail = '';
       try {
-        const fbCreated = await registerFirebaseMember(cleanPhone, regPassword);
+        const fbCreated = await registerFirebaseMember(cleanPhone, regPassword, { trustedApiCheck: true });
         createdFirebaseUser = fbCreated.user;
         fbUid = fbCreated.uid;
         fbToken = fbCreated.idToken;

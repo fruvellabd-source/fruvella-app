@@ -181,38 +181,42 @@ function sanitizeMemberDocPayload(uid: string, user: UserProfile) {
 
 export async function registerFirebaseMember(
   phone: string,
-  password: string
+  password: string,
+  opts?: { trustedApiCheck?: boolean }
 ): Promise<{ user: FirebaseUser; uid: string; idToken: string; authEmail: string }> {
   await authPersistenceReady;
   const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
+  let hasStaleIndexOrDeleted = false;
 
-  const [phoneIdxSnap, delPhoneSnap] = await Promise.all([
-    VALID_PHONE_RE.test(cleanPhone) ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : null,
-    VALID_PHONE_RE.test(cleanPhone)
-      ? getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null)
-      : null,
-  ]);
+  if (!opts?.trustedApiCheck) {
+    const [phoneIdxSnap, delPhoneSnap] = await Promise.all([
+      VALID_PHONE_RE.test(cleanPhone) ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : null,
+      VALID_PHONE_RE.test(cleanPhone)
+        ? getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null)
+        : null,
+    ]);
 
-  if (phoneIdxSnap?.exists()) {
-    const idxData = phoneIdxSnap.data() || {};
-    const idxUid = String(idxData.uid || '').trim();
-    const idxStatus = String(idxData.status || '').trim().toLowerCase();
-    const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
-    const isStaleDeletedIndex =
-      idxStatus === 'deleted' ||
-      (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
-    if (!isStaleDeletedIndex) {
-      throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে।'), {
-        code: 'fruvella/phone-in-use',
-      });
+    if (phoneIdxSnap?.exists()) {
+      const idxData = phoneIdxSnap.data() || {};
+      const idxUid = String(idxData.uid || '').trim();
+      const idxStatus = String(idxData.status || '').trim().toLowerCase();
+      const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
+      const isStaleDeletedIndex =
+        idxStatus === 'deleted' ||
+        (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
+      if (!isStaleDeletedIndex) {
+        throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে।'), {
+          code: 'fruvella/phone-in-use',
+        });
+      }
     }
+    hasStaleIndexOrDeleted = Boolean(delPhoneSnap?.exists() || phoneIdxSnap?.exists());
   }
 
   // If this phone previously belonged to a deleted member (or stale deleted index), allocate a fresh auth email so a brand-new UID is created
-  let chosenEmail =
-    delPhoneSnap?.exists() || phoneIdxSnap?.exists()
-      ? toFreshMemberAuthEmail(cleanPhone)
-      : toMemberAuthEmail(cleanPhone);
+  let chosenEmail = hasStaleIndexOrDeleted
+    ? toFreshMemberAuthEmail(cleanPhone)
+    : toMemberAuthEmail(cleanPhone);
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const cred = await createUserWithEmailAndPassword(auth, chosenEmail, password);
