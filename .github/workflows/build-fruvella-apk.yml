@@ -29,6 +29,9 @@ jobs:
       APK_VERSION_CODE: ${{ github.event.inputs.version_code || '1' }}
 
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
@@ -40,14 +43,16 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Accept SDK licenses and install required components
         run: |
           set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$ANDROID_HOME" ]; then
+            export ANDROID_HOME="$HOME/Android/Sdk"
+          fi
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -74,7 +79,6 @@ jobs:
                   gradlePluginPortal()
               }
           }
-
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
@@ -82,7 +86,6 @@ jobs:
                   mavenCentral()
               }
           }
-
           rootProject.name = "Fruvella"
           include ":app"
           EOF
@@ -105,22 +108,18 @@ jobs:
           plugins {
               id 'com.android.application'
           }
-
           def verCodeRaw = System.getenv("APK_VERSION_CODE")
           def verNameRaw = System.getenv("APK_VERSION_NAME")
           def resolvedVersionCode = (verCodeRaw != null && verCodeRaw.isInteger()) ? verCodeRaw.toInteger() : 1
           def resolvedVersionName = (verNameRaw != null && !verNameRaw.trim().isEmpty()) ? verNameRaw.trim() : "1.0.0"
-
           def ksPath = System.getenv("FRUVELLA_KEYSTORE_PATH")
           def ksPass = System.getenv("FRUVELLA_KEYSTORE_PASS_EFF")
           def ksAlias = System.getenv("FRUVELLA_KEY_ALIAS_EFF")
           def ksKeyPass = System.getenv("FRUVELLA_KEY_PASS_EFF")
-
           android {
               namespace 'xyz.fruvella.app'
               compileSdk 34
               buildToolsVersion '34.0.0'
-
               defaultConfig {
                   applicationId 'xyz.fruvella.app'
                   minSdk 21
@@ -128,7 +127,6 @@ jobs:
                   versionCode resolvedVersionCode
                   versionName resolvedVersionName
               }
-
               signingConfigs {
                   release {
                       storeFile file(ksPath)
@@ -140,7 +138,6 @@ jobs:
                       enableV3Signing true
                   }
               }
-
               buildTypes {
                   release {
                       minifyEnabled false
@@ -149,18 +146,15 @@ jobs:
                       proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
                   }
               }
-
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
-
               lint {
                   abortOnError false
                   checkReleaseBuilds false
               }
           }
-
           dependencies {
               implementation 'androidx.browser:browser:1.8.0'
           }
@@ -206,9 +200,7 @@ jobs:
           cat > "$PROJECT_DIR/app/src/main/AndroidManifest.xml" << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
               <uses-permission android:name="android.permission.INTERNET" />
-
               <queries>
                   <intent>
                       <action android:name="android.support.customtabs.action.CustomTabsService" />
@@ -219,7 +211,6 @@ jobs:
                       <data android:scheme="https" />
                   </intent>
               </queries>
-
               <application
                   android:allowBackup="true"
                   android:icon="@mipmap/ic_launcher"
@@ -228,22 +219,18 @@ jobs:
                   android:supportsRtl="true"
                   android:theme="@style/Theme.Fruvella.Launcher"
                   android:usesCleartextTraffic="false">
-
                   <meta-data
                       android:name="asset_statements"
                       android:resource="@string/asset_statements" />
-
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
                       android:launchMode="singleTask"
                       android:theme="@style/Theme.Fruvella.Launcher">
-
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
-
                       <intent-filter android:autoVerify="true">
                           <action android:name="android.intent.action.VIEW" />
                           <category android:name="android.intent.category.DEFAULT" />
@@ -259,7 +246,6 @@ jobs:
 
           cat > "$PROJECT_DIR/app/src/main/java/xyz/fruvella/app/MainActivity.java" << 'EOF'
           package xyz.fruvella.app;
-
           import android.app.Activity;
           import android.content.ActivityNotFoundException;
           import android.content.Intent;
@@ -267,19 +253,15 @@ jobs:
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
-
           import androidx.browser.customtabs.CustomTabColorSchemeParams;
           import androidx.browser.customtabs.CustomTabsIntent;
           import androidx.browser.customtabs.CustomTabsService;
           import androidx.browser.customtabs.TrustedWebUtils;
-
           import java.util.List;
-
           public class MainActivity extends Activity {
               private static final String DEFAULT_URL = "https://fruvella.xyz";
               private static final String TRUSTED_HOST = "fruvella.xyz";
               private static final int TOOLBAR_COLOR = Color.parseColor("#C8102E");
-
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -288,7 +270,6 @@ jobs:
                   finish();
                   overridePendingTransition(0, 0);
               }
-
               private Uri resolveLaunchUri(Intent intent) {
                   if (intent != null && intent.getData() != null) {
                       Uri data = intent.getData();
@@ -301,7 +282,6 @@ jobs:
                   }
                   return Uri.parse(DEFAULT_URL);
               }
-
               private String findCustomTabsPackage() {
                   Intent serviceIntent = new Intent(CustomTabsService.ACTION_CUSTOM_TABS_CONNECTION);
                   List<ResolveInfo> resolved = getPackageManager().queryIntentServices(serviceIntent, 0);
@@ -315,41 +295,33 @@ jobs:
                   }
                   return resolved.get(0).serviceInfo != null ? resolved.get(0).serviceInfo.packageName : null;
               }
-
               private void openWebApp(Uri uri) {
                   CustomTabColorSchemeParams colors = new CustomTabColorSchemeParams.Builder()
                           .setToolbarColor(TOOLBAR_COLOR)
                           .setNavigationBarColor(TOOLBAR_COLOR)
                           .build();
-
                   CustomTabsIntent customTabsIntent = new CustomTabsIntent.Builder()
                           .setDefaultColorSchemeParams(colors)
                           .setShowTitle(false)
                           .setUrlBarHidingEnabled(true)
                           .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
                           .build();
-
                   customTabsIntent.intent.putExtra(TrustedWebUtils.EXTRA_LAUNCH_AS_TRUSTED_WEB_ACTIVITY, true);
                   customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
-
                   String customTabsPkg = findCustomTabsPackage();
                   if (customTabsPkg != null) {
                       customTabsIntent.intent.setPackage(customTabsPkg);
                   }
-
                   try {
                       customTabsIntent.launchUrl(this, uri);
                       return;
                   } catch (ActivityNotFoundException ignored) {
-                      // Fall back to standard Custom Tabs or system browser
                   }
-
                   try {
                       Intent fallback = new Intent(Intent.ACTION_VIEW, uri);
                       fallback.addCategory(Intent.CATEGORY_BROWSABLE);
                       startActivity(fallback);
                   } catch (ActivityNotFoundException ignored) {
-                      // No browser available on device
                   }
               }
           }
@@ -361,17 +333,14 @@ jobs:
           import os
           import struct
           import zlib
-
           def write_png(path, width, height, rgba_bytes):
               def chunk(tag, data):
                   return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
               raw = bytearray()
               stride = width * 4
               for y in range(height):
                   raw.append(0)
                   raw.extend(rgba_bytes[y * stride:(y + 1) * stride])
-
               ihdr = struct.pack("!IIBBBBB", width, height, 8, 6, 0, 0, 0)
               png = (
                   b"\x89PNG\r\n\x1a\n"
@@ -382,12 +351,10 @@ jobs:
               os.makedirs(os.path.dirname(path), exist_ok=True)
               with open(path, "wb") as f:
                   f.write(png)
-
           def inside_rounded_rect(nx, ny, radius):
               ax = max(abs(nx) - (1.0 - radius), 0.0)
               ay = max(abs(ny) - (1.0 - radius), 0.0)
               return (ax * ax + ay * ay) <= (radius * radius)
-
           def render_icon(size, is_round=False):
               buf = bytearray(size * size * 4)
               samples = 2
@@ -401,42 +368,32 @@ jobs:
                               py = (y + (sy + 0.5) / samples) / size
                               nx = px * 2.0 - 1.0
                               ny = py * 2.0 - 1.0
-
                               if is_round:
                                   inside = (nx * nx + ny * ny) <= 0.92 * 0.92
                               else:
                                   inside = inside_rounded_rect(nx / 0.92, ny / 0.92, 0.42)
-
                               if not inside:
                                   continue
-
-                              # Fruvella crimson gradient (#D91B3A -> #9B0A22)
                               t = max(0.0, min(1.0, (px * 0.45 + py * 0.55)))
                               cr = 217.0 * (1.0 - t) + 155.0 * t
                               cg = 27.0 * (1.0 - t) + 10.0 * t
                               cb = 58.0 * (1.0 - t) + 34.0 * t
-
-                              # Crisp white "F" letterform
                               in_stem = (0.31 <= px <= 0.44) and (0.24 <= py <= 0.77)
                               in_top = (0.31 <= px <= 0.72) and (0.24 <= py <= 0.36)
                               in_mid = (0.31 <= px <= 0.64) and (0.47 <= py <= 0.58)
-                              # Small emerald leaf accent on top-right
                               lx = (px - 0.69) / 0.13
                               ly = (py - 0.25) / 0.08
                               rot_x = lx * 0.78 - ly * 0.62
                               rot_y = lx * 0.62 + ly * 0.78
                               in_leaf = (rot_x * rot_x + rot_y * rot_y) <= 1.0
-
                               if in_leaf and not in_top:
                                   cr, cg, cb = 22.0, 163.0, 74.0
                               elif in_stem or in_top or in_mid:
                                   cr, cg, cb = 255.0, 255.0, 255.0
-
                               r_acc += cr
                               g_acc += cg
                               b_acc += cb
                               a_acc += 255.0
-
                       idx = (y * size + x) * 4
                       if a_acc > 0:
                           buf[idx] = int(round(r_acc / (a_acc / 255.0)))
@@ -444,7 +401,6 @@ jobs:
                           buf[idx + 2] = int(round(b_acc / (a_acc / 255.0)))
                           buf[idx + 3] = int(round(a_acc * inv))
               return bytes(buf)
-
           densities = {
               "mipmap-mdpi": 48,
               "mipmap-hdpi": 72,
@@ -452,7 +408,6 @@ jobs:
               "mipmap-xxhdpi": 144,
               "mipmap-xxxhdpi": 192,
           }
-
           base = os.path.join(os.environ["PROJECT_DIR"], "app", "src", "main", "res")
           for folder, sz in densities.items():
               sq_path = os.path.join(base, folder, "ic_launcher.png")
@@ -472,7 +427,6 @@ jobs:
           set -euo pipefail
           KS_FILE="$RUNNER_TEMP/fruvella-release.jks"
           rm -f "$KS_FILE"
-
           if [ -n "$KEYSTORE_BASE64" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
             EFF_STORE_PASS="$KEYSTORE_PASS"
@@ -492,7 +446,6 @@ jobs:
               -keypass "$EFF_KEY_PASS" \
               -dname "CN=Fruvella, OU=Mobile, O=Fruvella, L=Dhaka, S=Dhaka, C=BD"
           fi
-
           echo "FRUVELLA_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
           echo "FRUVELLA_KEYSTORE_PASS_EFF=$EFF_STORE_PASS" >> "$GITHUB_ENV"
           echo "FRUVELLA_KEY_ALIAS_EFF=$EFF_ALIAS" >> "$GITHUB_ENV"
@@ -503,23 +456,18 @@ jobs:
           set -euo pipefail
           cd "$PROJECT_DIR"
           gradle --no-daemon --stacktrace assembleRelease
-
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
           if [ ! -s "$APK_SRC" ]; then
             echo "ERROR: app-release.apk was not created or is empty!"
             exit 1
           fi
-
           mkdir -p ../apk-output
           cp "$APK_SRC" ../apk-output/fruvella-client.apk
-
-          # Verify real ZIP/APK magic header (PK\x03\x04)
           MAGIC=$(od -An -tx1 -N4 ../apk-output/fruvella-client.apk | tr -d ' \n')
           if [ "$MAGIC" != "504b0304" ]; then
             echo "ERROR: Output file is not a valid APK/ZIP archive (magic=${MAGIC})"
             exit 1
           fi
-
           ls -lh ../apk-output/fruvella-client.apk
           sha256sum ../apk-output/fruvella-client.apk
 
