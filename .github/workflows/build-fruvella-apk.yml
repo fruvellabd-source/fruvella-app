@@ -16,12 +16,20 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Pillow for Logo
+        run: pip install Pillow
+
       - name: Create Fruvella App
         run: |
           mkdir -p app/src/main/java/com/fruvella/app
           mkdir -p app/src/main/res/values
+          mkdir -p gradle/wrapper
 
-          # 1. settings.gradle
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories { gradlePluginPortal(); google(); mavenCentral() }
@@ -34,7 +42,6 @@ jobs:
           include ':app'
           EOF
 
-          # 2. build.gradle (Root)
           cat > build.gradle <<'EOF'
           buildscript {
               repositories { google(); mavenCentral() }
@@ -43,7 +50,6 @@ jobs:
           allprojects { repositories { google(); mavenCentral() } }
           EOF
 
-          # 3. app/build.gradle
           cat > app/build.gradle <<'EOF'
           apply plugin: 'com.android.application'
           android {
@@ -53,8 +59,8 @@ jobs:
                   applicationId "com.fruvella.app"
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName "1.1"
+                  versionCode 3
+                  versionName "1.2"
               }
               buildTypes { release { minifyEnabled false } }
               compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -65,7 +71,6 @@ jobs:
           }
           EOF
 
-          # 4. AndroidManifest.xml - Permission + Icon
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -95,7 +100,6 @@ jobs:
           </manifest>
           EOF
 
-          # 5. Colors & Theme
           cat > app/src/main/res/values/colors.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
@@ -104,7 +108,7 @@ jobs:
           </resources>
           EOF
 
-          # 6. আসল PNG লোগো বানানো - সব সাইজে
+          # লোগো বানানো - Pillow এখন ইন্সটল করা আছে
           python3 -c "
           from PIL import Image, ImageDraw
           import os
@@ -123,7 +127,6 @@ jobs:
           print('Icon Done')
           "
 
-          # 7. MainActivity.kt - সব বাটন কাজ করবে
           cat > app/src/main/java/com/fruvella/app/MainActivity.kt <<'EOF'
           package com.fruvella.app
           import android.annotation.SuppressLint
@@ -221,7 +224,6 @@ jobs:
           }
           EOF
 
-          # 8. gradle wrapper
           cat > gradle/wrapper/gradle-wrapper.properties <<'EOF'
           distributionBase=GRADLE_USER_HOME
           distributionPath=wrapper/dists
@@ -229,17 +231,21 @@ jobs:
           zipStoreBase=GRADLE_USER_HOME
           zipStorePath=wrapper/dists
           EOF
-          mkdir -p gradle/wrapper
 
       - name: Build APK
         run: |
-          chmod +x gradlew || echo "no gradlew"
-          # gradlew না থাকলে wrapper ডাউনলোড
-          if [ ! -f gradlew ]; then
-            wget https://raw.githubusercontent.com/gradle/gradle/master/gradle/wrapper/gradle-wrapper.jar -O gradle/wrapper/gradle-wrapper.jar || true
-            echo "gradle wrapper jar downloaded"
-          fi
-          ./gradlew assembleRelease --stacktrace || ./gradlew assembleDebug --stacktrace
+          wget https://raw.githubusercontent.com/gradle/gradle/master/gradle/wrapper/gradle-wrapper.jar -O gradle/wrapper/gradle-wrapper.jar
+          wget https://raw.githubusercontent.com/gradle/gradle/master/gradle/wrapper/gradle-wrapper.properties -O gradle/wrapper/gradle-wrapper.properties || true
+          # gradlew ফাইল বানানো
+          cat > gradlew <<'GRADLEW'
+          #!/bin/sh
+          exec gradle "$@"
+          GRADLEW
+          chmod +x gradlew
+          # Gradle ইন্সটল করে বিল্ড
+          sudo apt-get update -qq && sudo apt-get install -y -qq gradle || true
+          gradle assembleRelease --stacktrace || gradle assembleDebug --stacktrace
+          ls -lh app/build/outputs/apk/*/*.apk || ls -lh app/build/outputs/apk/**/*.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
