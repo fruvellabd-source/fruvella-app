@@ -559,17 +559,15 @@ jobs:
           print("Real Logo Done")
           EOF
 
-      - name: Generate Gradle Wrapper 8.2
-        run: |
-          gradle wrapper --gradle-version 8.2
-          chmod +x gradlew
-
-      - name: Build Release APK
+      - name: Build Release APK with Gradle 8.2
+        uses: gradle/gradle-build-action@v2
+        with:
+          gradle-version: '8.2'
+          arguments: assembleRelease --no-daemon
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
