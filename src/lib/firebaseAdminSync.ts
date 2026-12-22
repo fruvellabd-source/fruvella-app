@@ -1456,6 +1456,8 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
         purgeQuery(() => query(collection(db, 'weekly_salary_claims'), where('uid', '==', targetUid), limit(300))),
         purgeQuery(() => query(collection(db, 'notifications'), where('uid', '==', targetUid), limit(300))),
         purgeQuery(() => query(collection(db, 'otps'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'password_reset_tokens'), where('uid', '==', targetUid), limit(300))),
+        purgeQuery(() => query(collection(db, 'support_media'), where('uid', '==', targetUid), limit(100))),
         purgeQuery(() => query(collection(db, 'phone_index'), where('uid', '==', targetUid), limit(50))),
         purgeQuery(() => query(collection(db, 'member_referral_index'), where('uid', '==', targetUid), limit(50))),
       ]);
@@ -1467,6 +1469,7 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       );
       await Promise.all([
         purgeQuery(() => query(collection(db, 'otps'), where('phone', '==', targetPhone), limit(300))),
+        purgeQuery(() => query(collection(db, 'password_reset_tokens'), where('phone', '==', targetPhone), limit(300))),
         purgeQuery(() => query(collection(db, 'topup_requests'), where('sender_number', '==', targetPhone), limit(300))),
         purgeQuery(() => query(collection(db, 'withdraw_requests'), where('account_number', '==', targetPhone), limit(300))),
         purgeQuery(() => query(collection(db, 'members'), where('phone', '==', targetPhone), limit(50))),
@@ -1570,6 +1573,217 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
     };
   }
 }
+
+export async function wipeAllMembersFromFirestoreByAdmin(): Promise<
+  FirestoreSyncResult & { deletedMembersCount?: number; skippedAdminsCount?: number }
+> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return {
+      ok: false,
+      error: 'Firebase অ্যাডমিন সেশন সক্রিয় নয়—সব সদস্য ডিলিট করতে পুনরায় অ্যাডমিন লগইন করুন।',
+    };
+  }
+
+  try {
+    // 1. Protect Primary Admin strictly (auth UID + admin_registry/lock_v2 UID & phone)
+    const protectedUids = new Set<string>([adminUser.uid]);
+    const protectedPhones = new Set<string>();
+    const lockSnap = await getDoc(doc(db, 'admin_registry', 'lock_v2')).catch(() => null);
+    if (lockSnap?.exists()) {
+      const ld = lockSnap.data() as Record<string, any>;
+      for (const k of ['uid', 'admin_uid', 'adminUid', 'primary_admin_uid']) {
+        if (typeof ld[k] === 'string' && ld[k].trim()) protectedUids.add(ld[k].trim());
+      }
+      for (const k of ['phone', 'admin_phone', 'adminPhone']) {
+        const p = normalizeBdPhoneClient(String(ld[k] || '')) || String(ld[k] || '').trim();
+        if (p) protectedPhones.add(p);
+      }
+    }
+
+    const deleteDocsInBatches = async (refs: Array<ReturnType<typeof doc>>) => {
+      for (let i = 0; i < refs.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const r of refs.slice(i, i + 400)) batch.delete(r);
+        await batch.commit();
+      }
+    };
+
+    const purgeCollection = async (
+      colPath: string,
+      shouldSkip?: (docId: string, data: Record<string, any>) => boolean
+    ) => {
+      for (let iter = 0; iter < 40; iter++) {
+        const snap = await getDocs(query(collection(db, colPath), limit(300))).catch(() => null);
+        if (!snap || snap.empty) break;
+        const toDel = snap.docs
+          .filter((d) => !(shouldSkip && shouldSkip(d.id, d.data() as Record<string, any>)))
+          .map((d) => d.ref);
+        if (toDel.length === 0) break;
+        await deleteDocsInBatches(toDel);
+        if (snap.docs.length < 300) break;
+      }
+    };
+
+    const deletedAtIso = new Date().toISOString();
+    let deletedMembersCount = 0;
+    let skippedAdminsCount = 0;
+
+    // 2. Delete all non-admin members + their subcollections + record permanent tombstones
+    for (let iter = 0; iter < 40; iter++) {
+      const mSnap = await getDocs(query(collection(db, 'members'), limit(200))).catch(() => null);
+      if (!mSnap || mSnap.empty) break;
+
+      let deletedThisRound = 0;
+      const tombstones: Array<{ id: string; data: Record<string, any> }> = [];
+      const memberRefs: Array<ReturnType<typeof doc>> = [];
+
+      for (const mDoc of mSnap.docs) {
+        const md = mDoc.data() as Record<string, any>;
+        const uid = mDoc.id;
+        const phone = normalizeBdPhoneClient(String(md.phone || '')) || String(md.phone || '').trim();
+        const isProtected =
+          protectedUids.has(uid) ||
+          (phone && protectedPhones.has(phone)) ||
+          String(md.role || '').toLowerCase() === 'admin';
+
+        if (isProtected) {
+          skippedAdminsCount += 1;
+          continue;
+        }
+
+        // Delete subcollections first
+        await Promise.all([
+          purgeCollection(`members/${uid}/orders`),
+          purgeCollection(`members/${uid}/target_claims`),
+        ]);
+
+        tombstones.push({
+          id: `del_uid_${uid}`,
+          data: {
+            uid,
+            phone: phone || null,
+            member_code: md.member_code || null,
+            referral_code: md.referral_code || null,
+            deleted_at: deletedAtIso,
+            deleted_by: adminUser.uid,
+            createdAt: serverTimestamp(),
+          },
+        });
+        if (phone && /^01[0-9]{9}$/.test(phone)) {
+          tombstones.push({
+            id: `del_phone_${phone}`,
+            data: {
+              uid,
+              phone,
+              member_code: md.member_code || null,
+              referral_code: md.referral_code || null,
+              deleted_at: deletedAtIso,
+              deleted_by: adminUser.uid,
+              createdAt: serverTimestamp(),
+            },
+          });
+        }
+        memberRefs.push(mDoc.ref);
+        deletedThisRound += 1;
+      }
+
+      if (deletedThisRound === 0) break;
+
+      await deleteDocsInBatches(memberRefs);
+      for (let i = 0; i < tombstones.length; i += 400) {
+        const tb = writeBatch(db);
+        for (const t of tombstones.slice(i, i + 400)) {
+          tb.set(doc(db, 'deleted_members', t.id), t.data);
+        }
+        await tb.commit();
+      }
+      deletedMembersCount += deletedThisRound;
+      if (mSnap.docs.length < 200) break;
+    }
+
+    // 3. Sweep all member-scoped collections (preserving any protected admin entries)
+    await Promise.all([
+      purgeCollection('orders', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('topup_requests', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('withdraw_requests', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('transactions', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('payment_accounts', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('payment_change_requests', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('weekly_salary_claims', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('notifications', (_id, d) => (!d.uid && !d.user_id) || protectedUids.has(String(d.uid || ''))),
+      purgeCollection('otps', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('password_reset_tokens', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('member_referral_index', (_id, d) => protectedUids.has(String(d.uid || ''))),
+      purgeCollection('invite_bonus_claims', (id) => protectedUids.has(id)),
+      purgeCollection('phone_index', (id, d) => protectedPhones.has(id) || protectedUids.has(String(d.uid || ''))),
+      purgeCollection('legacy_accounts', (id) => protectedPhones.has(id)),
+    ]);
+
+    // 4. Purge member support tickets (and their messages) + member support media (and chunks)
+    for (let iter = 0; iter < 15; iter++) {
+      const tSnap = await getDocs(query(collection(db, 'support_tickets'), limit(80))).catch(() => null);
+      if (!tSnap || tSnap.empty) break;
+      const toDel = tSnap.docs.filter((d) => {
+        const td = d.data() as Record<string, any>;
+        return !protectedUids.has(String(td.uid || ''));
+      });
+      if (toDel.length === 0) break;
+      for (const tDoc of toDel) {
+        await purgeCollection(`support_tickets/${tDoc.id}/messages`);
+      }
+      await deleteDocsInBatches(toDel.map((d) => d.ref));
+      if (tSnap.docs.length < 80) break;
+    }
+
+    for (let iter = 0; iter < 15; iter++) {
+      const medSnap = await getDocs(query(collection(db, 'support_media'), limit(80))).catch(() => null);
+      if (!medSnap || medSnap.empty) break;
+      const toDel = medSnap.docs.filter((d) => {
+        const md = d.data() as Record<string, any>;
+        const tid = String(md.ticket_id || '');
+        if (tid.startsWith('tkt_mem_')) {
+          return !protectedUids.has(tid.slice('tkt_mem_'.length));
+        }
+        return !protectedUids.has(String(md.uid || ''));
+      });
+      if (toDel.length === 0) break;
+      for (const mDoc of toDel) {
+        await purgeCollection(`support_media/${mDoc.id}/chunks`);
+      }
+      await deleteDocsInBatches(toDel.map((d) => d.ref));
+      if (medSnap.docs.length < 80) break;
+    }
+
+    invalidateAdminMembersCache();
+
+    // 5. Log irreversible reset in audit_logs
+    await setDoc(doc(db, 'audit_logs', `wipe_${Date.now()}`), {
+      action: 'WIPE_ALL_MEMBERS_EXCEPT_ADMIN',
+      actor_uid: adminUser.uid,
+      actor_name: adminUser.email || 'FRUVELLA Admin',
+      target_type: 'all_members',
+      target_id: 'bulk_reset',
+      details_json: JSON.stringify({
+        deletedMembersCount,
+        skippedAdminsCount,
+        deleted_at: deletedAtIso,
+      }),
+      created_at: deletedAtIso,
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+
+    return { ok: true, deletedMembersCount, skippedAdminsCount };
+  } catch (err: any) {
+    console.warn('Firestore wipe-all members error:', err?.message || err);
+    return {
+      ok: false,
+      error: err?.message || 'Firebase Firestore থেকে সব সদস্য ডিলিট করা যায়নি।',
+    };
+  }
+}
+
 
 
 

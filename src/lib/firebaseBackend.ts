@@ -58,6 +58,7 @@ import {
   fetchConfigSnapshotsFromFirestore,
   isFirebaseAdminSessionEmail,
   logErrorToFirestore,
+  wipeAllMembersFromFirestoreByAdmin,
   rollbackConfigSnapshotInFirestore,
   saveConfigSnapshotToFirestore,
   syncAllProductsToFirestore,
@@ -4029,6 +4030,30 @@ export async function handleFirebaseApiRequest(
     if (body?.reason) updates.suspension_reason = String(body.reason).slice(0, 300);
     await updateDoc(mSnap.ref, updates);
     return { ok: true };
+  }
+
+  // Admin Wipe ALL Members Except Primary Admin (Requires "DELETE ALL MEMBERS")
+  if (cleanPath === '/api/admin/members/wipe-all' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    if (String(body?.confirmText || '').trim() !== 'DELETE ALL MEMBERS') {
+      throw Object.assign(new Error('নিশ্চিত করতে হুবহু "DELETE ALL MEMBERS" লিখুন।'), { status: 400 });
+    }
+    const wipeRes = await wipeAllMembersFromFirestoreByAdmin();
+    if (!wipeRes.ok) {
+      throw Object.assign(
+        new Error(wipeRes.error || 'Firebase Firestore থেকে সব সদস্য ডিলিট করা যায়নি।'),
+        { status: 403 }
+      );
+    }
+    return {
+      ok: true,
+      deletedCount: wipeRes.deletedMembersCount || 0,
+      skippedAdminsCount: wipeRes.skippedAdminsCount || 0,
+      message: `অ্যাডমিন বাদে মোট ${wipeRes.deletedMembersCount || 0} জন সদস্য ও তাদের সমস্ত ডাটা চিরতরে ডিলিট করা হয়েছে।`,
+    };
   }
 
   // Admin Member Account Complete Delete (Requires member phone confirmation)

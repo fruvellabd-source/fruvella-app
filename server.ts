@@ -6565,6 +6565,88 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
   });
 });
 
+// Primary Admin Only: Permanently wipe ALL member accounts & member data EXCEPT Admin
+app.post('/api/admin/members/wipe-all', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  if (req.authUser?.role !== 'admin') {
+    return res.status(403).json({ error: 'শুধুমাত্র প্রধান অ্যাডমিন সব সদস্য ডিলিট করতে পারবেন।' });
+  }
+  const { confirmText } = req.body || {};
+  if (String(confirmText || '').trim() !== 'DELETE ALL MEMBERS') {
+    return res.status(400).json({ error: 'নিশ্চিত করতে হুবহু "DELETE ALL MEMBERS" লিখুন।' });
+  }
+
+  const protectedPhone = getSetting('admin_phone', '').trim();
+  const protectedUid = getSetting('admin_firebase_uid', '').trim();
+  const allMembers = db
+    .prepare(`SELECT id, phone, member_code, firebase_uid FROM users WHERE role = 'member'`)
+    .all() as any[];
+
+  const toDelete = allMembers.filter((u) => {
+    const p = String(u.phone || '').trim();
+    const f = String(u.firebase_uid || '').trim();
+    if (protectedPhone && p === protectedPhone) return false;
+    if (protectedUid && f === protectedUid) return false;
+    return true;
+  });
+
+  const deletedAtIso = new Date().toISOString();
+  const wipeTrx = db.transaction(() => {
+    for (const u of toDelete) {
+      const uid = Number(u.id);
+      const mPhone = String(u.phone || '').trim();
+      const fbUid = u.firebase_uid ? String(u.firebase_uid).trim() : null;
+      const memberCode = u.member_code ? String(u.member_code).trim() : null;
+
+      try {
+        db.prepare(`UPDATE users SET referred_by_user_id = NULL, referred_by_code = NULL WHERE referred_by_user_id = ?`).run(uid);
+      } catch {}
+      try { db.prepare(`DELETE FROM legacy_migrations WHERE migrated_user_id = ?`).run(uid); } catch {}
+      try {
+        const tickets = db.prepare(`SELECT id FROM support_tickets WHERE user_id = ?`).all(uid) as any[];
+        for (const t of tickets) {
+          db.prepare(`DELETE FROM support_messages WHERE ticket_id = ?`).run(t.id);
+        }
+        db.prepare(`DELETE FROM support_tickets WHERE user_id = ?`).run(uid);
+        db.prepare(`DELETE FROM support_recharge_sessions WHERE user_id = ?`).run(uid);
+      } catch {}
+      for (const tbl of [
+        'daily_ledgers', 'orders', 'transactions', 'topup_requests', 'withdraw_requests',
+        'payment_accounts', 'payment_change_requests', 'weekly_salary_claims', 'target_claims',
+        'timed_bonus_claims', 'password_reset_requests', 'notifications', 'account_status_history',
+      ]) {
+        try { db.prepare(`DELETE FROM ${tbl} WHERE user_id = ?`).run(uid); } catch {}
+      }
+      try { db.prepare(`DELETE FROM otps WHERE user_id = ? OR phone = ?`).run(uid, mPhone); } catch {}
+      try { db.prepare(`DELETE FROM user_sessions WHERE user_id = ?`).run(uid); } catch {}
+      try { db.prepare(`DELETE FROM idempotency_keys WHERE user_id = ?`).run(uid); } catch {}
+
+      db.prepare(
+        `INSERT INTO deleted_members (firebase_uid, phone, member_code, deleted_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(fbUid, mPhone, memberCode, deletedAtIso);
+
+      db.prepare(`DELETE FROM users WHERE id = ?`).run(uid);
+    }
+    try { db.prepare(`DELETE FROM used_screenshot_hashes`).run(); } catch {}
+  });
+  wipeTrx();
+
+  logAdminAudit(
+    req.authUser!.id,
+    req.authUser!.name,
+    'WIPE_ALL_MEMBERS_EXCEPT_ADMIN',
+    'all_members',
+    'bulk_reset',
+    { deletedCount: toDelete.length, skippedProtected: allMembers.length - toDelete.length }
+  );
+
+  return res.json({
+    ok: true,
+    deletedCount: toDelete.length,
+    message: `অ্যাডমিন বাদে মোট ${toDelete.length} জন সদস্য ও তাদের সমস্ত ডাটা চিরতরে ডিলিট করা হয়েছে।`,
+  });
+});
+
 // Legacy temporary-password reset requests disabled; Admin issues one-time OTPs directly instead.
 app.post('/api/admin/password-resets/:id/decide', requireAuth, requireAdmin, (_req, res) => {
   return res.status(410).json({

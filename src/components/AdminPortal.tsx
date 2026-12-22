@@ -83,6 +83,7 @@ import {
   registerFirebaseAdmin,
   rollbackFirebaseAdminRegistration,
   signInFirebaseAdmin,
+  wipeAllMembersFromFirestoreByAdmin,
   signOutFirebaseAdmin,
   syncAdminPrimaryPhoneInFirestore,
   syncAllProductsToFirestore,
@@ -200,6 +201,8 @@ export function AdminPortal({
   const [memberDetails, setMemberDetails] = useState<any>(null);
   const [deleteMemberPhoneInput, setDeleteMemberPhoneInput] = useState('');
   const [confirmDeleteMemberStep, setConfirmDeleteMemberStep] = useState(false);
+  const [wipeAllOpen, setWipeAllOpen] = useState(false);
+  const [wipeAllConfirmText, setWipeAllConfirmText] = useState('');
   const [fbAdminConnected, setFbAdminConnected] = useState(false);
   const [firestoreSyncError, setFirestoreSyncError] = useState('');
   const [creditForm, setCreditForm] = useState({
@@ -1969,8 +1972,102 @@ export function AdminPortal({
                       <Download className="w-3.5 h-3.5" />
                       CSV এক্সপোর্ট
                     </button>
+                    {authed && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWipeAllOpen((prev) => !prev);
+                          setWipeAllConfirmText('');
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        title="প্রধান অ্যাডমিন বাদে সব সদস্য ও তাদের ডাটা চিরতরে ডিলিট করুন"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        সব সদস্য ডিলিট (অ্যাডমিন বাদে)
+                      </button>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                </div>
+                {wipeAllOpen && authed && (
+                  <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-3">
+                    <p className="text-xs font-bold text-red-900">
+                      সতর্কতা: প্রধান অ্যাডমিন বাদে সব সদস্যের অ্যাকাউন্ট, অর্ডার, টপ-আপ, উত্তোলন, লেনদেন, OTP ও চ্যাট হিস্ট্রি সার্ভার ও Firebase Firestore থেকে চিরতরে মুছে যাবে। এরপর একই নম্বরে রেজিস্ট্রেশন করলে একদম নতুন অ্যাকাউন্ট হবে।
+                    </p>
+                    <p className="text-[11px] text-red-700">
+                      নিশ্চিত করতে নিচে হুবহু লিখুন: <code className="font-mono font-bold">DELETE ALL MEMBERS</code>
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={wipeAllConfirmText}
+                        onChange={(e) => setWipeAllConfirmText(e.target.value)}
+                        placeholder="DELETE ALL MEMBERS"
+                        className="px-3 py-2 rounded-xl border border-red-300 bg-white text-xs font-mono w-56"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || wipeAllConfirmText.trim() !== 'DELETE ALL MEMBERS'}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            let fsDeleted = 0;
+                            if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+                              const fsRes = await wipeAllMembersFromFirestoreByAdmin();
+                              if (!fsRes.ok) {
+                                notify(fsRes.error || 'Firebase Firestore থেকে সব সদস্য ডিলিট করা যায়নি।');
+                                return;
+                              }
+                              fsDeleted = fsRes.deletedMembersCount || 0;
+                            } else {
+                              notify('Firestore থেকেও ডিলিট করতে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।');
+                              return;
+                            }
+                            let sqlDeleted = 0;
+                            try {
+                              const srvRes = await apiFetch<{ ok: boolean; deletedCount?: number }>(
+                                '/api/admin/members/wipe-all',
+                                {
+                                  method: 'POST',
+                                  body: JSON.stringify({ confirmText: 'DELETE ALL MEMBERS' }),
+                                },
+                                getAdminToken() || undefined
+                              );
+                              sqlDeleted = srvRes?.deletedCount || 0;
+                            } catch {
+                              // On static Firebase Hosting, Firestore wipe already succeeded
+                            }
+                            invalidateAdminMembersCache();
+                            setWipeAllOpen(false);
+                            setWipeAllConfirmText('');
+                            notify(
+                              `অ্যাডমিন বাদে সব সদস্য ডিলিট সম্পন্ন (Firestore: ${fsDeleted}, Server: ${sqlDeleted})।`
+                            );
+                            await loadData(true);
+                          } catch (err: any) {
+                            notify(err?.message || 'সব সদস্য ডিলিট করা যায়নি।');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-xs font-bold"
+                      >
+                        {busy ? 'ডিলিট হচ্ছে…' : 'চিরতরে সব সদস্য ডিলিট নিশ্চিত করুন'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setWipeAllOpen(false);
+                          setWipeAllConfirmText('');
+                        }}
+                        className="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold"
+                      >
+                        বাতিল
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2">
                     <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50">
                       <Search className="w-4 h-4 text-slate-400" />
                       <input
@@ -2023,7 +2120,6 @@ export function AdminPortal({
                       <option value="4">OTP মেয়াদ: ৪ মিনিট</option>
                       <option value="5">OTP মেয়াদ: ৫ মিনিট</option>
                     </select>
-                  </div>
                 </div>
 
                 <div className="overflow-x-auto">
