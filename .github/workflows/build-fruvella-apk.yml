@@ -1,129 +1,217 @@
-name: Build Fruvella Android APK
+name: Build Fruvella APK
+
 on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'APK Version Name'
-        required: false
+        description: 'Version name (e.g. 1.0.0)'
+        required: true
         default: '1.0.0'
+        type: string
       version_code:
-        description: 'APK Version Code'
-        required: false
+        description: 'Version code (integer, e.g. 1)'
+        required: true
         default: '1'
-permissions:
-  contents: read
+        type: string
+
 jobs:
-  build-apk:
+  build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'temurin'
           java-version: '17'
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.5
-      - name: Create Fullscreen WebView App
+          gradle-version: '8.5'
+
+      - name: Create fullscreen WebView Android project
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
         run: |
+          set -euo pipefail
+
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$VERSION_CODE" -lt 1 ]; then
+            echo "version_code must be a positive integer" >&2
+            exit 1
+          fi
+
           mkdir -p app/src/main/java/com/fruvella/app
-          cat > settings.gradle <<'EOF'
+
+          cat <<'EOF' > settings.gradle
           pluginManagement {
-            repositories {
-              google()
-              mavenCentral()
-              gradlePluginPortal()
-            }
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
           }
+
           dependencyResolutionManagement {
-            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-            repositories {
-              google()
-              mavenCentral()
-            }
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
           }
-          rootProject.name = 'fruvella'
+
+          rootProject.name = 'Fruvella'
           include ':app'
           EOF
-          cat > build.gradle <<'EOF'
+
+          cat <<'EOF' > gradle.properties
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
+
+          cat <<'EOF' > build.gradle
           plugins {
-            id 'com.android.application' version '8.2.2' apply false
-            id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
           }
           EOF
-          cat > app/build.gradle <<'EOF'
+
+          cat <<'EOF' > app/build.gradle
           plugins {
-            id 'com.android.application'
-            id 'org.jetbrains.kotlin.android'
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
           }
+
           android {
-            namespace = 'com.fruvella.app'
-            compileSdk = 34
-            defaultConfig {
-              applicationId = 'com.fruvella.app'
-              minSdk = 24
-              targetSdk = 34
-              versionCode = 1
-              versionName = '1.0.0'
-            }
-            buildTypes {
-              release {
-                minifyEnabled = false
+              namespace 'com.fruvella.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.fruvella.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode __VERSION_CODE__
+                  versionName '__VERSION_NAME__'
               }
-            }
-            compileOptions {
-              sourceCompatibility = JavaVersion.VERSION_17
-              targetCompatibility = JavaVersion.VERSION_17
-            }
-            kotlinOptions {
-              jvmTarget = '17'
-            }
+
+              buildTypes {
+                  debug {
+                      minifyEnabled false
+                  }
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
           }
+
           dependencies {
-            implementation 'androidx.core:core-ktx:1.13.1'
-            implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.activity:activity-ktx:1.9.0'
           }
           EOF
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
+
+          SAFE_VERSION_NAME="${VERSION_NAME//\'/}"
+          sed -i "s/__VERSION_CODE__/${VERSION_CODE}/g; s/__VERSION_NAME__/${SAFE_VERSION_NAME}/g" app/build.gradle
+
+          cat <<'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET" />
-            <application android:label="Fruvella" android:theme="@style/Theme.AppCompat.NoActionBar" android:usesCleartextTraffic="true">
-              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@style/Theme.AppCompat.NoActionBar">
-                <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
-              </activity>
-            </application>
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Fruvella"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.AppCompat.NoActionBar"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
           </manifest>
           EOF
-          cat > app/src/main/java/com/fruvella/app/MainActivity.kt <<'EOF'
+
+          cat <<'EOF' > app/src/main/java/com/fruvella/app/MainActivity.kt
           package com.fruvella.app
+
+          import android.annotation.SuppressLint
           import android.os.Bundle
+          import android.view.Window
           import android.view.WindowManager
+          import android.webkit.WebChromeClient
           import android.webkit.WebView
           import android.webkit.WebViewClient
+          import androidx.activity.OnBackPressedCallback
           import androidx.appcompat.app.AppCompatActivity
+
           class MainActivity : AppCompatActivity() {
-            private lateinit var webView: WebView
-            override fun onCreate(savedInstanceState: Bundle?) {
-              super.onCreate(savedInstanceState)
-              window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
-              supportActionBar?.hide()
-              webView = WebView(this)
-              setContentView(webView)
-              webView.settings.javaScriptEnabled = true
-              webView.settings.domStorageEnabled = true
-              webView.webViewClient = WebViewClient()
-              webView.loadUrl("https://fruvella.xyz")
-            }
-            override fun onBackPressed() {
-              if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
-            }
+              private lateinit var webView: WebView
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
+                  @Suppress("DEPRECATION")
+                  window.setFlags(
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN
+                  )
+                  supportActionBar?.hide()
+
+                  webView = WebView(this)
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      databaseEnabled = true
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                  }
+                  webView.webViewClient = WebViewClient()
+                  webView.webChromeClient = WebChromeClient()
+
+                  setContentView(webView)
+                  webView.loadUrl("https://fruvella.xyz")
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (webView.canGoBack()) {
+                              webView.goBack()
+                          } else {
+                              isEnabled = false
+                              onBackPressedDispatcher.onBackPressed()
+                          }
+                      }
+                  })
+              }
           }
           EOF
-      - name: Build APK
+
+      - name: Build Debug APK
         run: gradle assembleDebug
-      - name: Upload APK
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: fruvella-client-apk
