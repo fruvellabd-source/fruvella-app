@@ -39,8 +39,8 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: 34
-          build-tools: 34.0.0
+          packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
+          accept-android-sdk-licenses: true
 
       - name: Prepare optional Release Keystore
         env:
@@ -50,7 +50,7 @@ jobs:
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${GITHUB_WORKSPACE}/fruvella-release.jks"
             echo "ANDROID_KEYSTORE_PATH=${GITHUB_WORKSPACE}/fruvella-release.jks" >> "$GITHUB_ENV"
           else
-            echo "NOTICE: No release keystore, using debug keystore."
+            echo "NOTICE: No keystore secret, using debug keystore."
           fi
 
       - name: Create Android project structure
@@ -116,13 +116,17 @@ jobs:
                       def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
                       signingConfig (ksPath != null && new File(ksPath).exists()) ? signingConfigs.release : signingConfigs.debug
                   }
-                  debug { minifyEnabled false }
+                  debug {
+                      minifyEnabled false
+                  }
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
-              kotlinOptions { jvmTarget = '17' }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
           }
           dependencies {
               implementation 'androidx.core:core-ktx:1.12.0'
@@ -142,11 +146,6 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-              <uses-permission android:name="android.permission.CAMERA" />
-              <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
               <application
                   android:allowBackup="true"
@@ -191,9 +190,14 @@ jobs:
           import android.os.Bundle
           import android.os.Environment
           import android.provider.Settings
-          import android.view.Window
-          import android.view.WindowManager
-          import android.webkit.*
+          import android.webkit.CookieManager
+          import android.webkit.JavascriptInterface
+          import android.webkit.URLUtil
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
           import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
@@ -213,8 +217,7 @@ jobs:
                   val results: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK && result.data != null) {
                       val data = result.data!!
                       val clipData = data.clipData
-                      if (clipData != null && clipData.itemCount > 0) Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
-                      else data.data?.let { arrayOf(it) }
+                      if (clipData != null && clipData.itemCount > 0) Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri } else data.data?.let { arrayOf(it) }
                   } else null
                   filePathCallback?.onReceiveValue(results)
                   filePathCallback = null
@@ -222,19 +225,15 @@ jobs:
               private val unknownSourcesLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
                   val target = pendingInstallAfterPermission
                   pendingInstallAfterPermission = null
-                  if (target != null && target.exists()) {
-                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) launchApkInstaller(target)
-                      else Toast.makeText(this, "Unknown Apps অনুমতি চালু করুন", Toast.LENGTH_LONG).show()
-                  }
+                  if (target != null && target.exists() && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) launchApkInstaller(target)
               }
               private val downloadCompleteReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context?, intent: Intent?) {
                       if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
-                      val completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-                      if (completedId <= 0L || completedId != pendingApkDownloadId) return
+                      if (intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) != pendingApkDownloadId) return
                       pendingApkDownloadId = -1L
-                      val apkFile = pendingApkFile ?: return
-                      if (apkFile.exists() && apkFile.length() > 1024L) launchApkInstaller(apkFile)
+                      val f = pendingApkFile ?: return
+                      if (f.exists() && f.length() > 1024L) launchApkInstaller(f)
                   }
               }
               inner class FruvellaBridge {
@@ -259,129 +258,78 @@ jobs:
                           setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                           setDestinationUri(Uri.fromFile(outFile))
                       }
-                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                      pendingApkDownloadId = dm.enqueue(req)
-                      Toast.makeText(this, "আপডেট ডাউনলোড শুরু হয়েছে…", Toast.LENGTH_SHORT).show()
+                      pendingApkDownloadId = (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+                      Toast.makeText(this, "নতুন আপডেট ডাউনলোড শুরু হয়েছে…", Toast.LENGTH_SHORT).show()
                   } catch (ex: Exception) {
-                      Toast.makeText(this, "ডাউনলোড শুরু করা যায়নি: ${ex.message}", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "আপডেট ডাউনলোড শুরু করা যায়নি", Toast.LENGTH_LONG).show()
                   }
               }
               private fun launchApkInstaller(apkFile: File) {
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                           pendingInstallAfterPermission = apkFile
-                          val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
-                          unknownSourcesLauncher.launch(permIntent)
+                          unknownSourcesLauncher.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
                           return
                       }
                       val apkUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
-                      val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                          setDataAndType(apkUri, "application/vnd.android.package-archive")
-                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                      }
-                      startActivity(installIntent)
+                      startActivity(Intent(Intent.ACTION_VIEW).apply { setDataAndType(apkUri, "application/vnd.android.package-archive"); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
                   } catch (ex: Exception) {
-                      Toast.makeText(this, "ইনস্টলার চালু করা যায়নি: ${ex.message}", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "ইনস্টলার চালু করা যায়নি", Toast.LENGTH_LONG).show()
                   }
               }
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
-                  @Suppress("DEPRECATION") window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
-                  supportActionBar?.hide()
                   try {
-                      @Suppress("DEPRECATION") val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+                      val pkgInfo = packageManager.getPackageInfo(packageName, 0)
                       currentVersionName = pkgInfo.versionName ?: "1.0.0"
-                      @Suppress("DEPRECATION") currentVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo.longVersionCode.toInt() else pkgInfo.versionCode
+                      currentVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo.longVersionCode.toInt() else pkgInfo.versionCode
                   } catch (_: Exception) {}
                   ContextCompat.registerReceiver(this, downloadCompleteReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), ContextCompat.RECEIVER_EXPORTED)
                   webView = WebView(this)
-                  webView.settings.apply {
-                      javaScriptEnabled = true
-                      domStorageEnabled = true
-                      allowFileAccess = true
-                      databaseEnabled = true
-                      loadWithOverviewMode = true
-                      useWideViewPort = true
-                      userAgentString = "$userAgentString FruvellaApp/$currentVersionName (code:$currentVersionCode)"
-                  }
+                  webView.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; allowFileAccess = true; databaseEnabled = true; loadWithOverviewMode = true; useWideViewPort = true; userAgentString = "$userAgentString FruvellaApp/$currentVersionName (code:$currentVersionCode)" }
                   webView.addJavascriptInterface(FruvellaBridge(), "FruvellaAndroid")
                   webView.webViewClient = object : WebViewClient() {
-                      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                          val uri = request?.url ?: return false
-                          val scheme = uri.scheme?.lowercase() ?: ""
-                          if (scheme == "tel" || scheme == "mailto" || scheme == "whatsapp") {
-                              try { startActivity(Intent(Intent.ACTION_VIEW, uri)); return true } catch (_: Exception) { return true }
-                          }
-                          return false
-                      }
+                      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean { return false }
                   }
                   webView.webChromeClient = object : WebChromeClient() {
                       override fun onShowFileChooser(webView: WebView?, callback: ValueCallback<Array<Uri>>?, fileChooserParams: FileChooserParams?): Boolean {
-                          filePathCallback?.onReceiveValue(null)
-                          filePathCallback = callback
-                          val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
-                          return try { fileChooserLauncher.launch(intent); true } catch (_: Exception) { filePathCallback?.onReceiveValue(null); filePathCallback = null; false }
+                          filePathCallback?.onReceiveValue(null); filePathCallback = callback
+                          return try { fileChooserLauncher.launch(fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }); true } catch (_: Exception) { filePathCallback = null; false }
                       }
-                      override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) { callback?.invoke(origin, true, false) }
                   }
-                  webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-                      if (url.isNullOrBlank()) return@setDownloadListener
-                      if (url.endsWith(".apk", ignoreCase = true) || url.contains("/fruvella-client.apk", ignoreCase = true)) { startApkUpdateDownload(url, null); return@setDownloadListener }
-                      if (url.startsWith("http://") || url.startsWith("https://")) {
-                          try {
-                              val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
-                              val request = DownloadManager.Request(Uri.parse(url)).apply {
-                                  setMimeType(mimetype)
-                                  setTitle(fileName)
-                                  setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                                  setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                              }
-                              val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                              dm.enqueue(request)
-                          } catch (_: Exception) {}
-                      }
+                  webView.setDownloadListener { url, _, _, mimetype, _ ->
+                      if (!url.isNullOrBlank() && (url.endsWith(".apk", true) || url.contains("/fruvella-client.apk", true))) { startApkUpdateDownload(url, null); return@setDownloadListener }
                   }
                   setContentView(webView)
                   webView.loadUrl("https://fruvella.xyz/?apk_ver=${Uri.encode(currentVersionName)}&apk_code=$currentVersionCode")
-                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-                      override fun handleOnBackPressed() {
-                          if (webView.canGoBack()) webView.goBack()
-                          else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
-                      }
-                  })
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) { override fun handleOnBackPressed() { if (webView.canGoBack()) webView.goBack() else { isEnabled = false; onBackPressedDispatcher.onBackPressed() } } })
               }
-              override fun onDestroy() {
-                  try { unregisterReceiver(downloadCompleteReceiver) } catch (_: Exception) {}
-                  super.onDestroy()
-              }
+              override fun onDestroy() { try { unregisterReceiver(downloadCompleteReceiver) } catch (_: Exception) {}; super.onDestroy() }
           }
           EOF
 
-      - name: Use Logo if exists (optional)
+      - name: Use Real Fruvella Logo (optional)
         run: |
           python3 - <<'EOF'
           import os
           from PIL import Image, ImageDraw
           src = "file_00000000ad108211a152b7272009ed8c.png"
           if not os.path.exists(src):
-              print("Logo file not found, skipping logo step - build will use default icon")
-          else:
-              SIZES = {"mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96, "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192}
-              base = Image.open(src).convert("RGBA")
-              for folder, size in SIZES.items():
-                  out_dir = os.path.join("app/src/main/res", folder)
-                  os.makedirs(out_dir, exist_ok=True)
-                  sq = base.resize((size, size), Image.LANCZOS)
-                  sq.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
-                  mask = Image.new("L", (size, size), 0)
-                  ImageDraw.Draw(mask).ellipse([0, 0, size, size], fill=255)
-                  rd = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-                  rd.paste(sq, (0, 0), mask)
-                  rd.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
-              print("Logo Done")
+              print("Logo not found, skipping logo step, using default icon")
+              raise SystemExit(0)
+          base = Image.open(src).convert("RGBA")
+          for folder, size in {"mipmap-mdpi":48,"mipmap-hdpi":72,"mipmap-xhdpi":96,"mipmap-xxhdpi":144,"mipmap-xxxhdpi":192}.items():
+              out_dir = os.path.join("app/src/main/res", folder)
+              os.makedirs(out_dir, exist_ok=True)
+              sq = base.resize((size, size), Image.LANCZOS)
+              sq.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+              mask = Image.new("L", (size, size), 0)
+              ImageDraw.Draw(mask).ellipse([0, 0, size, size], fill=255)
+              rd = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              rd.paste(sq, (0, 0), mask)
+              rd.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+          print("Real Logo Done")
           EOF
 
       - name: Build Release APK with Gradle 8.2
@@ -390,8 +338,6 @@ jobs:
           gradle-version: '8.2'
           arguments: assembleRelease --no-daemon
         env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -409,12 +355,23 @@ jobs:
         run: |
           set -euo pipefail
           APK_PATH="$(find app/build/outputs/apk/release -name '*.apk' -print -quit || true)"
-          if [ -z "$APK_PATH" ]; then APK_PATH="$(find app/build/outputs/apk -name '*.apk' -print -quit || true)"; fi
-          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then echo "ERROR: APK not found"; exit 1; fi
-          if [ -z "${APK_UPLOAD_SECRET:-}" ]; then echo "NOTICE: APK_UPLOAD_SECRET not set, skipping R2 upload"; exit 0; fi
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH="$(find app/build/outputs/apk -name '*.apk' -print -quit || true)"
+          fi
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Built APK file not found."
+            exit 1
+          fi
+          if [ -z "${APK_UPLOAD_SECRET:-}" ]; then
+            echo "NOTICE: APK_UPLOAD_SECRET not set; skipping R2 upload."
+            exit 0
+          fi
           WORKER_BASE="${R2_APK_WORKER_URL:-https://fruvella.xyz}"
           WORKER_BASE="${WORKER_BASE%/}"
-          RESP_HEADERS="$(mktemp)"; RESP_BODY="$(mktemp)"
-          HTTP_CODE="$(curl -sS -D "$RESP_HEADERS" -o "$RESP_BODY" -w "%{http_code}" -X PUT -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" -H "Content-Type: application/vnd.android.package-archive" --data-binary "@${APK_PATH}" "${WORKER_BASE}/api/apk/r2/upload?version=${VERSION_NAME}&versionCode=${VERSION_CODE}")"
-          echo "R2 Upload HTTP: ${HTTP_CODE}"; cat "$RESP_BODY"
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then echo "ERROR: R2 upload failed"; exit 1; fi
+          HTTP_CODE="$(curl -sS -o /tmp/r2_body.txt -w "%{http_code}" -X PUT -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" -H "Content-Type: application/vnd.android.package-archive" --data-binary "@${APK_PATH}" "${WORKER_BASE}/api/apk/r2/upload?version=${VERSION_NAME}&versionCode=${VERSION_CODE}")"
+          echo "R2 Upload HTTP Status: ${HTTP_CODE}"
+          cat /tmp/r2_body.txt || true
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "ERROR: R2 upload failed."
+            exit 1
+          fi
