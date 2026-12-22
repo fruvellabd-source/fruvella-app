@@ -1,504 +1,78 @@
 name: Build Fruvella Android APK
-
 on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'APK Version Name (e.g. 1.0.0)'
+        description: 'APK Version Name'
         required: false
         default: '1.0.0'
       version_code:
-        description: 'APK Version Code (integer, increment for updates)'
+        description: 'APK Version Code'
         required: false
         default: '1'
-
 permissions:
   contents: read
-
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    env:
-      APP_NAME: Fruvella
-      PACKAGE_NAME: xyz.fruvella.app
-      SITE_URL: https://fruvella.xyz
-      SITE_HOST: fruvella.xyz
-      THEME_COLOR: '#C8102E'
-      PROJECT_DIR: android-twa
-      APK_VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.0' }}
-      APK_VERSION_CODE: ${{ github.event.inputs.version_code || '1' }}
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Java 17
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Setup Python 3
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Accept SDK licenses and install required components
+      - name: Create Fullscreen WebView App
         run: |
-          set -euo pipefail
-          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -z "$ANDROID_HOME" ]; then
-            export ANDROID_HOME="$HOME/Android/Sdk"
-          fi
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
-
-      - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Create minimal Android Gradle TWA / CustomTabs project
-        run: |
-          set -euo pipefail
-          rm -rf "$PROJECT_DIR"
-          mkdir -p "$PROJECT_DIR/app/src/main/java/xyz/fruvella/app"
-          mkdir -p "$PROJECT_DIR/app/src/main/res/values"
-          mkdir -p "$PROJECT_DIR/app/src/main/res/mipmap-mdpi"
-          mkdir -p "$PROJECT_DIR/app/src/main/res/mipmap-hdpi"
-          mkdir -p "$PROJECT_DIR/app/src/main/res/mipmap-xhdpi"
-          mkdir -p "$PROJECT_DIR/app/src/main/res/mipmap-xxhdpi"
-          mkdir -p "$PROJECT_DIR/app/src/main/res/mipmap-xxxhdpi"
-
-          cat > "$PROJECT_DIR/settings.gradle" << 'EOF'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "Fruvella"
-          include ":app"
+          mkdir -p app/src/main/java/com/fruvella/app
+          mkdir -p app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          rootProject.name='fruvella'
+          include ':app'
           EOF
-
-          cat > "$PROJECT_DIR/build.gradle" << 'EOF'
-          plugins {
-              id 'com.android.application' version '8.5.2' apply false
-          }
+          cat > build.gradle <<'EOF'
+          buildscript { repositories { google(); mavenCentral() } dependencies { classpath 'com.android.application:8.2.2' classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22' } }
+          allprojects { repositories { google(); mavenCentral() } }
           EOF
-
-          cat > "$PROJECT_DIR/gradle.properties" << 'EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          org.gradle.parallel=true
-          android.useAndroidX=true
-          android.enableJetifier=true
-          android.nonTransitiveRClass=true
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android { namespace 'com.fruvella.app'; compileSdk 34; defaultConfig { applicationId 'com.fruvella.app'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0.0' } buildTypes { release { minifyEnabled false } } compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 } kotlinOptions { jvmTarget='17' } }
+          dependencies { implementation 'androidx.core:core-ktx:1.12.0'; implementation 'androidx.appcompat:appcompat:1.6.1' }
           EOF
-
-          cat > "$PROJECT_DIR/app/build.gradle" << 'EOF'
-          plugins {
-              id 'com.android.application'
-          }
-          def verCodeRaw = System.getenv("APK_VERSION_CODE")
-          def verNameRaw = System.getenv("APK_VERSION_NAME")
-          def resolvedVersionCode = (verCodeRaw != null && verCodeRaw.isInteger()) ? verCodeRaw.toInteger() : 1
-          def resolvedVersionName = (verNameRaw != null && !verNameRaw.trim().isEmpty()) ? verNameRaw.trim() : "1.0.0"
-          def ksPath = System.getenv("FRUVELLA_KEYSTORE_PATH")
-          def ksPass = System.getenv("FRUVELLA_KEYSTORE_PASS_EFF")
-          def ksAlias = System.getenv("FRUVELLA_KEY_ALIAS_EFF")
-          def ksKeyPass = System.getenv("FRUVELLA_KEY_PASS_EFF")
-          android {
-              namespace 'xyz.fruvella.app'
-              compileSdk 34
-              buildToolsVersion '34.0.0'
-              defaultConfig {
-                  applicationId 'xyz.fruvella.app'
-                  minSdk 21
-                  targetSdk 34
-                  versionCode resolvedVersionCode
-                  versionName resolvedVersionName
-              }
-              signingConfigs {
-                  release {
-                      storeFile file(ksPath)
-                      storePassword ksPass
-                      keyAlias ksAlias
-                      keyPassword ksKeyPass
-                      enableV1Signing true
-                      enableV2Signing true
-                      enableV3Signing true
-                  }
-              }
-              buildTypes {
-                  release {
-                      minifyEnabled false
-                      shrinkResources false
-                      signingConfig signingConfigs.release
-                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-                  }
-              }
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-              lint {
-                  abortOnError false
-                  checkReleaseBuilds false
-              }
-          }
-          dependencies {
-              implementation 'androidx.browser:browser:1.8.0'
-          }
-          EOF
-
-          touch "$PROJECT_DIR/app/proguard-rules.pro"
-
-          cat > "$PROJECT_DIR/app/src/main/res/values/strings.xml" << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">Fruvella</string>
-              <string name="launch_url">https://fruvella.xyz</string>
-              <string name="asset_statements" translatable="false">[{
-                "relation": ["delegate_permission/common.handle_all_urls"],
-                "target": {
-                  "namespace": "web",
-                  "site": "https://fruvella.xyz"
-                }
-              }]</string>
-          </resources>
-          EOF
-
-          cat > "$PROJECT_DIR/app/src/main/res/values/colors.xml" << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <color name="fruvella_primary">#C8102E</color>
-              <color name="fruvella_primary_dark">#9B0A22</color>
-              <color name="fruvella_bg">#FFFFFF</color>
-          </resources>
-          EOF
-
-          cat > "$PROJECT_DIR/app/src/main/res/values/styles.xml" << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="Theme.Fruvella.Launcher" parent="android:Theme.Material.Light.NoActionBar">
-                  <item name="android:statusBarColor">@color/fruvella_primary_dark</item>
-                  <item name="android:navigationBarColor">@color/fruvella_primary</item>
-                  <item name="android:windowBackground">@color/fruvella_bg</item>
-              </style>
-          </resources>
-          EOF
-
-          cat > "$PROJECT_DIR/app/src/main/AndroidManifest.xml" << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
-              <queries>
-                  <intent>
-                      <action android:name="android.support.customtabs.action.CustomTabsService" />
-                  </intent>
-                  <intent>
-                      <action android:name="android.intent.action.VIEW" />
-                      <category android:name="android.intent.category.BROWSABLE" />
-                      <data android:scheme="https" />
-                  </intent>
-              </queries>
-              <application
-                  android:allowBackup="true"
-                  android:icon="@mipmap/ic_launcher"
-                  android:roundIcon="@mipmap/ic_launcher_round"
-                  android:label="@string/app_name"
-                  android:supportsRtl="true"
-                  android:theme="@style/Theme.Fruvella.Launcher"
-                  android:usesCleartextTraffic="false">
-                  <meta-data
-                      android:name="asset_statements"
-                      android:resource="@string/asset_statements" />
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true"
-                      android:launchMode="singleTask"
-                      android:theme="@style/Theme.Fruvella.Launcher">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                      <intent-filter android:autoVerify="true">
-                          <action android:name="android.intent.action.VIEW" />
-                          <category android:name="android.intent.category.DEFAULT" />
-                          <category android:name="android.intent.category.BROWSABLE" />
-                          <data
-                              android:scheme="https"
-                              android:host="fruvella.xyz" />
-                      </intent-filter>
-                  </activity>
-              </application>
+            <uses-permission android:name="android.permission.INTERNET" />
+            <application android:label="Fruvella" android:theme="@style/Theme.AppCompat.NoActionBar" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@style/Theme.AppCompat.NoActionBar">
+                <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+              </activity>
+            </application>
           </manifest>
           EOF
-
-          cat > "$PROJECT_DIR/app/src/main/java/xyz/fruvella/app/MainActivity.java" << 'EOF'
-          package xyz.fruvella.app;
-          import android.app.Activity;
-          import android.content.ActivityNotFoundException;
-          import android.content.Intent;
-          import android.content.pm.ResolveInfo;
-          import android.graphics.Color;
-          import android.net.Uri;
-          import android.os.Bundle;
-          import androidx.browser.customtabs.CustomTabColorSchemeParams;
-          import androidx.browser.customtabs.CustomTabsIntent;
-          import androidx.browser.customtabs.CustomTabsService;
-          import androidx.browser.customtabs.TrustedWebUtils;
-          import java.util.List;
-          public class MainActivity extends Activity {
-              private static final String DEFAULT_URL = "https://fruvella.xyz";
-              private static final String TRUSTED_HOST = "fruvella.xyz";
-              private static final int TOOLBAR_COLOR = Color.parseColor("#C8102E");
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  Uri launchUri = resolveLaunchUri(getIntent());
-                  openWebApp(launchUri);
-                  finish();
-                  overridePendingTransition(0, 0);
-              }
-              private Uri resolveLaunchUri(Intent intent) {
-                  if (intent != null && intent.getData() != null) {
-                      Uri data = intent.getData();
-                      String scheme = data.getScheme();
-                      String host = data.getHost();
-                      if ("https".equalsIgnoreCase(scheme) && host != null &&
-                              (TRUSTED_HOST.equalsIgnoreCase(host) || host.toLowerCase().endsWith("." + TRUSTED_HOST))) {
-                          return data;
-                      }
-                  }
-                  return Uri.parse(DEFAULT_URL);
-              }
-              private String findCustomTabsPackage() {
-                  Intent serviceIntent = new Intent(CustomTabsService.ACTION_CUSTOM_TABS_CONNECTION);
-                  List<ResolveInfo> resolved = getPackageManager().queryIntentServices(serviceIntent, 0);
-                  if (resolved == null || resolved.isEmpty()) {
-                      return null;
-                  }
-                  for (ResolveInfo info : resolved) {
-                      if (info.serviceInfo != null && "com.android.chrome".equals(info.serviceInfo.packageName)) {
-                          return "com.android.chrome";
-                      }
-                  }
-                  return resolved.get(0).serviceInfo != null ? resolved.get(0).serviceInfo.packageName : null;
-              }
-              private void openWebApp(Uri uri) {
-                  CustomTabColorSchemeParams colors = new CustomTabColorSchemeParams.Builder()
-                          .setToolbarColor(TOOLBAR_COLOR)
-                          .setNavigationBarColor(TOOLBAR_COLOR)
-                          .build();
-                  CustomTabsIntent customTabsIntent = new CustomTabsIntent.Builder()
-                          .setDefaultColorSchemeParams(colors)
-                          .setShowTitle(false)
-                          .setUrlBarHidingEnabled(true)
-                          .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-                          .build();
-                  customTabsIntent.intent.putExtra(TrustedWebUtils.EXTRA_LAUNCH_AS_TRUSTED_WEB_ACTIVITY, true);
-                  customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
-                  String customTabsPkg = findCustomTabsPackage();
-                  if (customTabsPkg != null) {
-                      customTabsIntent.intent.setPackage(customTabsPkg);
-                  }
-                  try {
-                      customTabsIntent.launchUrl(this, uri);
-                      return;
-                  } catch (ActivityNotFoundException ignored) {
-                  }
-                  try {
-                      Intent fallback = new Intent(Intent.ACTION_VIEW, uri);
-                      fallback.addCategory(Intent.CATEGORY_BROWSABLE);
-                      startActivity(fallback);
-                  } catch (ActivityNotFoundException ignored) {
-                  }
-              }
+          cat > app/src/main/java/com/fruvella/app/MainActivity.kt <<'EOF'
+          package com.fruvella.app
+          import android.os.Bundle; import android.view.WindowManager; import android.webkit.WebView; import android.webkit.WebViewClient; import androidx.appcompat.app.AppCompatActivity
+          class MainActivity : AppCompatActivity() {
+            private lateinit var webView: WebView
+            override fun onCreate(savedInstanceState: Bundle?) {
+              super.onCreate(savedInstanceState)
+              window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
+              supportActionBar?.hide()
+              webView = WebView(this)
+              setContentView(webView)
+              webView.settings.javaScriptEnabled = true
+              webView.settings.domStorageEnabled = true
+              webView.webViewClient = WebViewClient()
+              webView.loadUrl("https://fruvella.xyz")
+            }
+            override fun onBackPressed() { if (webView.canGoBack()) webView.goBack() else super.onBackPressed() }
           }
           EOF
-
-      - name: Generate launcher icons with pure Python (no remote URL)
-        run: |
-          python3 - << 'PYEOF'
-          import os
-          import struct
-          import zlib
-          def write_png(path, width, height, rgba_bytes):
-              def chunk(tag, data):
-                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-              raw = bytearray()
-              stride = width * 4
-              for y in range(height):
-                  raw.append(0)
-                  raw.extend(rgba_bytes[y * stride:(y + 1) * stride])
-              ihdr = struct.pack("!IIBBBBB", width, height, 8, 6, 0, 0, 0)
-              png = (
-                  b"\x89PNG\r\n\x1a\n"
-                  + chunk(b"IHDR", ihdr)
-                  + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-                  + chunk(b"IEND", b"")
-              )
-              os.makedirs(os.path.dirname(path), exist_ok=True)
-              with open(path, "wb") as f:
-                  f.write(png)
-          def inside_rounded_rect(nx, ny, radius):
-              ax = max(abs(nx) - (1.0 - radius), 0.0)
-              ay = max(abs(ny) - (1.0 - radius), 0.0)
-              return (ax * ax + ay * ay) <= (radius * radius)
-          def render_icon(size, is_round=False):
-              buf = bytearray(size * size * 4)
-              samples = 2
-              inv = 1.0 / (samples * samples)
-              for y in range(size):
-                  for x in range(size):
-                      r_acc = g_acc = b_acc = a_acc = 0.0
-                      for sy in range(samples):
-                          for sx in range(samples):
-                              px = (x + (sx + 0.5) / samples) / size
-                              py = (y + (sy + 0.5) / samples) / size
-                              nx = px * 2.0 - 1.0
-                              ny = py * 2.0 - 1.0
-                              if is_round:
-                                  inside = (nx * nx + ny * ny) <= 0.92 * 0.92
-                              else:
-                                  inside = inside_rounded_rect(nx / 0.92, ny / 0.92, 0.42)
-                              if not inside:
-                                  continue
-                              t = max(0.0, min(1.0, (px * 0.45 + py * 0.55)))
-                              cr = 217.0 * (1.0 - t) + 155.0 * t
-                              cg = 27.0 * (1.0 - t) + 10.0 * t
-                              cb = 58.0 * (1.0 - t) + 34.0 * t
-                              in_stem = (0.31 <= px <= 0.44) and (0.24 <= py <= 0.77)
-                              in_top = (0.31 <= px <= 0.72) and (0.24 <= py <= 0.36)
-                              in_mid = (0.31 <= px <= 0.64) and (0.47 <= py <= 0.58)
-                              lx = (px - 0.69) / 0.13
-                              ly = (py - 0.25) / 0.08
-                              rot_x = lx * 0.78 - ly * 0.62
-                              rot_y = lx * 0.62 + ly * 0.78
-                              in_leaf = (rot_x * rot_x + rot_y * rot_y) <= 1.0
-                              if in_leaf and not in_top:
-                                  cr, cg, cb = 22.0, 163.0, 74.0
-                              elif in_stem or in_top or in_mid:
-                                  cr, cg, cb = 255.0, 255.0, 255.0
-                              r_acc += cr
-                              g_acc += cg
-                              b_acc += cb
-                              a_acc += 255.0
-                      idx = (y * size + x) * 4
-                      if a_acc > 0:
-                          buf[idx] = int(round(r_acc / (a_acc / 255.0)))
-                          buf[idx + 1] = int(round(g_acc / (a_acc / 255.0)))
-                          buf[idx + 2] = int(round(b_acc / (a_acc / 255.0)))
-                          buf[idx + 3] = int(round(a_acc * inv))
-              return bytes(buf)
-          densities = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
-          base = os.path.join(os.environ["PROJECT_DIR"], "app", "src", "main", "res")
-          for folder, sz in densities.items():
-              sq_path = os.path.join(base, folder, "ic_launcher.png")
-              rd_path = os.path.join(base, folder, "ic_launcher_round.png")
-              write_png(sq_path, sz, sz, render_icon(sz, is_round=False))
-              write_png(rd_path, sz, sz, render_icon(sz, is_round=True))
-              print(f"Generated {folder}: {sz}x{sz} ({os.path.getsize(sq_path)} bytes)")
-          PYEOF
-
-      - name: Prepare release signing keystore (non-interactive)
-        env:
-          KEYSTORE_BASE64: ${{ secrets.FRUVELLA_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.FRUVELLA_KEYSTORE_PASS }}
-          KEY_ALIAS: ${{ secrets.FRUVELLA_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.FRUVELLA_KEY_PASS }}
-        run: |
-          set -euo pipefail
-          KS_FILE="$RUNNER_TEMP/fruvella-release.jks"
-          rm -f "$KS_FILE"
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
-            EFF_STORE_PASS="$KEYSTORE_PASS"
-            EFF_ALIAS="${KEY_ALIAS:-fruvella}"
-            EFF_KEY_PASS="${KEY_PASS:-$EFF_STORE_PASS}"
-          else
-            EFF_STORE_PASS="fruvella2026"
-            EFF_ALIAS="fruvella"
-            EFF_KEY_PASS="$EFF_STORE_PASS"
-            keytool -genkeypair -noprompt \
-              -keystore "$KS_FILE" \
-              -alias "$EFF_ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$EFF_STORE_PASS" \
-              -keypass "$EFF_KEY_PASS" \
-              -dname "CN=Fruvella, OU=Mobile, O=Fruvella, L=Dhaka, S=Dhaka, C=BD"
-          fi
-          echo "FRUVELLA_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
-          echo "FRUVELLA_KEYSTORE_PASS_EFF=$EFF_STORE_PASS" >> "$GITHUB_ENV"
-          echo "FRUVELLA_KEY_ALIAS_EFF=$EFF_ALIAS" >> "$GITHUB_ENV"
-          echo "FRUVELLA_KEY_PASS_EFF=$EFF_KEY_PASS" >> "$GITHUB_ENV"
-
-      - name: Build signed release APK with Gradle
-        run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
-          gradle --no-daemon --stacktrace assembleRelease
-          APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          if [ ! -s "$APK_SRC" ]; then
-            echo "ERROR: app-release.apk was not created or is empty!"
-            exit 1
-          fi
-          mkdir -p ../apk-output
-          cp "$APK_SRC" ../apk-output/fruvella-client.apk
-          MAGIC=$(od -An -tx1 -N4 ../apk-output/fruvella-client.apk | tr -d ' \n')
-          if [ "$MAGIC" != "504b0304" ]; then
-            echo "ERROR: Output file is not a valid APK/ZIP archive (magic=${MAGIC})"
-            exit 1
-          fi
-          ls -lh ../apk-output/fruvella-client.apk
-          sha256sum ../apk-output/fruvella-client.apk
-
-      - name: Upload fruvella-client.apk Artifact
+          gradle wrapper --gradle-version 8.5 || true
+      - name: Build APK
+        run: ./gradlew assembleDebug
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: fruvella-client-apk
-          path: apk-output/fruvella-client.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload signed APK to Cloudflare R2 via Worker
-        env:
-          APK_UPLOAD_SECRET: ${{ secrets.APK_UPLOAD_SECRET }}
-          R2_APK_WORKER_URL: ${{ secrets.R2_APK_WORKER_URL }}
-        run: |
-          if [ -z "$APK_UPLOAD_SECRET" ]; then
-            echo "WARNING: APK_UPLOAD_SECRET is not set. Skipping R2 upload (APK saved as GitHub Actions Artifact)."
-            exit 0
-          fi
-          TARGET_BASE="${R2_APK_WORKER_URL:-https://fruvella.xyz}"
-          HTTP_CODE=$(curl -sS -o /tmp/r2_upload_resp.json -w "%{http_code}" \
-            -X PUT \
-            -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" \
-            -H "Content-Type: application/vnd.android.package-archive" \
-            --data-binary "@apk-output/fruvella-client.apk" \
-            "${TARGET_BASE%/}/api/apk/r2/upload?version=${APK_VERSION_NAME}")
-          cat /tmp/r2_upload_resp.json
-          echo ""
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "ERROR: R2 upload failed with HTTP ${HTTP_CODE}"
-            exit 1
-          fi
-          echo "SUCCESS: Live APK updated at https://fruvella.xyz/download/client/fruvella-client.apk"
+          path: app/build/outputs/apk/debug/*.apk
