@@ -6,65 +6,112 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up Temurin JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Pillow for Logo
+      - name: Install Pillow
         run: pip install Pillow
 
-      - name: Create Fruvella App
+      - name: Set up Gradle 8.2
+        uses: gradle/gradle-build-action@v2
+        with:
+          gradle-version: '8.2'
+
+      - name: Create Android project structure
         run: |
+          set -euo pipefail
+          rm -rf app settings.gradle build.gradle gradle.properties gradlew gradlew.bat gradle
           mkdir -p app/src/main/java/com/fruvella/app
-          mkdir -p app/src/main/res/values
-          mkdir -p gradle/wrapper
+          mkdir -p app/src/main/res
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
-              repositories { gradlePluginPortal(); google(); mavenCentral() }
+              repositories {
+                  gradlePluginPortal()
+                  google()
+                  mavenCentral()
+              }
           }
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories { google(); mavenCentral() }
+              repositories {
+                  google()
+                  mavenCentral()
+              }
           }
           rootProject.name = "Fruvella"
           include ':app'
           EOF
 
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
+
           cat > build.gradle <<'EOF'
           buildscript {
-              repositories { google(); mavenCentral() }
-              dependencies { classpath 'com.android.application:8.1.4' }
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.1.4'
+                  classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22'
+              }
           }
-          allprojects { repositories { google(); mavenCentral() } }
           EOF
 
           cat > app/build.gradle <<'EOF'
-          apply plugin: 'com.android.application'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android' version '1.9.22'
+          }
+
           android {
               namespace 'com.fruvella.app'
               compileSdk 34
+
               defaultConfig {
-                  applicationId "com.fruvella.app"
+                  applicationId 'com.fruvella.app'
                   minSdk 24
                   targetSdk 34
-                  versionCode 3
-                  versionName "1.2"
+                  versionCode 4
+                  versionName "1.3"
               }
-              buildTypes { release { minifyEnabled false } }
-              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.debug
+                  }
+                  debug {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
           }
+
           dependencies {
               implementation 'androidx.appcompat:appcompat:1.6.1'
               implementation 'androidx.activity:activity-ktx:1.8.0'
@@ -74,180 +121,289 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-              <uses-feature android:name="android.hardware.camera" android:required="false" />
+
               <application
-                  android:label="Fruvella"
+                  android:allowBackup="true"
                   android:icon="@mipmap/ic_launcher"
+                  android:label="Fruvella"
                   android:roundIcon="@mipmap/ic_launcher_round"
+                  android:supportsRtl="true"
                   android:theme="@style/Theme.AppCompat.NoActionBar"
-                  android:usesCleartextTraffic="true">
-                  <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
               </application>
+
           </manifest>
           EOF
 
-          cat > app/src/main/res/values/colors.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <color name="white">#FFFFFF</color>
-              <color name="green">#16A34A</color>
-          </resources>
-          EOF
-
-          # লোগো বানানো - Pillow এখন ইন্সটল করা আছে
-          python3 -c "
-          from PIL import Image, ImageDraw
-          import os
-          def make_icon(size, path):
-              img = Image.new('RGB', (size, size), (22, 163, 74))
-              draw = ImageDraw.Draw(img)
-              w = size
-              draw.rectangle([int(w*0.28), int(w*0.22), int(w*0.42), int(w*0.78)], fill=(255,255,255))
-              draw.rectangle([int(w*0.28), int(w*0.22), int(w*0.74), int(w*0.36)], fill=(255,255,255))
-              draw.rectangle([int(w*0.28), int(w*0.46), int(w*0.66), int(w*0.58)], fill=(255,255,255))
-              os.makedirs(os.path.dirname(path), exist_ok=True)
-              img.save(path)
-          for folder, size in [('mipmap-mdpi',48), ('mipmap-hdpi',72), ('mipmap-xhdpi',96), ('mipmap-xxhdpi',144), ('mipmap-xxxhdpi',192)]:
-              make_icon(size, f'app/src/main/res/{folder}/ic_launcher.png')
-              make_icon(size, f'app/src/main/res/{folder}/ic_launcher_round.png')
-          print('Icon Done')
-          "
-
           cat > app/src/main/java/com/fruvella/app/MainActivity.kt <<'EOF'
           package com.fruvella.app
+
           import android.annotation.SuppressLint
+          import android.app.Activity
           import android.app.DownloadManager
+          import android.content.Context
           import android.content.Intent
           import android.net.Uri
           import android.os.Bundle
           import android.os.Environment
           import android.view.Window
           import android.view.WindowManager
-          import android.webkit.*
+          import android.webkit.CookieManager
+          import android.webkit.GeolocationPermissions
+          import android.webkit.URLUtil
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
+
           class MainActivity : AppCompatActivity() {
               private lateinit var webView: WebView
               private var filePathCallback: ValueCallback<Array<Uri>>? = null
-              private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-                  var uris: Array<Uri>? = null
-                  if (result.resultCode == RESULT_OK) {
-                      val data = result.data
-                      if (data?.clipData != null) {
-                          val count = data.clipData!!.itemCount
-                          uris = Array(count) { i -> data.clipData!!.getItemAt(i).uri }
-                      } else if (data?.data != null) { uris = arrayOf(data.data!!) }
+
+              private val fileChooserLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  val results: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                      val data = result.data!!
+                      val clipData = data.clipData
+                      if (clipData != null && clipData.itemCount > 0) {
+                          Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
+                      } else {
+                          data.data?.let { arrayOf(it) }
+                      }
+                  } else {
+                      null
                   }
-                  filePathCallback?.onReceiveValue(uris)
+                  filePathCallback?.onReceiveValue(results)
                   filePathCallback = null
               }
+
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
-                  window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                  @Suppress("DEPRECATION")
+                  window.setFlags(
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN
+                  )
                   supportActionBar?.hide()
+
                   webView = WebView(this)
                   webView.settings.apply {
                       javaScriptEnabled = true
                       domStorageEnabled = true
+                      allowFileAccess = true
+                      allowContentAccess = true
                       databaseEnabled = true
                       loadWithOverviewMode = true
                       useWideViewPort = true
-                      allowFileAccess = true
-                      allowContentAccess = true
-                      javaScriptCanOpenWindowsAutomatically = true
-                      mediaPlaybackRequiresUserGesture = false
-                      setSupportMultipleWindows(false)
                   }
+
                   webView.webViewClient = object : WebViewClient() {
-                      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                          val url = request?.url.toString()
-                          if (url.startsWith("tel:") || url.startsWith("mailto:") || url.startsWith("whatsapp:") || url.startsWith("intent:")) {
-                              try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) {}
-                              return true
+                      override fun shouldOverrideUrlLoading(
+                          view: WebView?,
+                          request: WebResourceRequest?
+                      ): Boolean {
+                          val uri = request?.url ?: return false
+                          val scheme = uri.scheme?.lowercase() ?: ""
+                          if (scheme == "tel" || scheme == "mailto" || scheme == "whatsapp") {
+                              return try {
+                                  startActivity(Intent(Intent.ACTION_VIEW, uri))
+                                  true
+                              } catch (_: Exception) {
+                                  Toast.makeText(
+                                      this@MainActivity,
+                                      "No app found to open this link",
+                                      Toast.LENGTH_SHORT
+                                  ).show()
+                                  true
+                              }
                           }
                           return false
                       }
                   }
+
                   webView.webChromeClient = object : WebChromeClient() {
-                      override fun onShowFileChooser(webView: WebView?, callback: ValueCallback<Array<Uri>>?, params: FileChooserParams?): Boolean {
+                      override fun onShowFileChooser(
+                          webView: WebView?,
+                          callback: ValueCallback<Array<Uri>>?,
+                          fileChooserParams: FileChooserParams?
+                      ): Boolean {
                           filePathCallback?.onReceiveValue(null)
                           filePathCallback = callback
-                          val intent = Intent(Intent.ACTION_GET_CONTENT)
-                          intent.addCategory(Intent.CATEGORY_OPENABLE)
-                          intent.type = "*/*"
-                          intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                          filePicker.launch(Intent.createChooser(intent, "ফাইল বাছাই করুন"))
-                          return true
+                          val intent = fileChooserParams?.createIntent()
+                              ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                                  addCategory(Intent.CATEGORY_OPENABLE)
+                                  type = "*/*"
+                              }
+                          return try {
+                              fileChooserLauncher.launch(intent)
+                              true
+                          } catch (_: Exception) {
+                              filePathCallback?.onReceiveValue(null)
+                              filePathCallback = null
+                              false
+                          }
                       }
-                      override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+
+                      override fun onGeolocationPermissionsShowPrompt(
+                          origin: String?,
+                          callback: GeolocationPermissions.Callback?
+                      ) {
                           callback?.invoke(origin, true, false)
                       }
                   }
-                  webView.setDownloadListener { url, _, contentDisposition, mimetype, _ ->
-                      val request = DownloadManager.Request(Uri.parse(url))
-                      request.setMimeType(mimetype)
-                      request.addRequestHeader("User-Agent", webView.settings.userAgentString)
-                      request.setTitle(URLUtil.guessFileName(url, contentDisposition, mimetype))
-                      request.setDescription("Downloading file...")
-                      request.allowScanningByMediaScanner()
-                      request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, contentDisposition, mimetype))
-                      val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-                      dm.enqueue(request)
+
+                  webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                      if (url.isNullOrBlank()) return@setDownloadListener
+                      if (url.startsWith("http://") || url.startsWith("https://")) {
+                          try {
+                              val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                              val request = DownloadManager.Request(Uri.parse(url)).apply {
+                                  setMimeType(mimetype)
+                                  val cookies = CookieManager.getInstance().getCookie(url)
+                                  if (!cookies.isNullOrEmpty()) {
+                                      addRequestHeader("cookie", cookies)
+                                  }
+                                  if (!userAgent.isNullOrEmpty()) {
+                                      addRequestHeader("User-Agent", userAgent)
+                                  }
+                                  setDescription("Downloading $fileName")
+                                  setTitle(fileName)
+                                  setNotificationVisibility(
+                                      DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                                  )
+                                  setDestinationInExternalPublicDir(
+                                      Environment.DIRECTORY_DOWNLOADS,
+                                      fileName
+                                  )
+                              }
+                              val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                              dm.enqueue(request)
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "Downloading $fileName",
+                                  Toast.LENGTH_SHORT
+                              ).show()
+                          } catch (_: Exception) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "Download failed",
+                                  Toast.LENGTH_SHORT
+                              ).show()
+                          }
+                      } else {
+                          try {
+                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                          } catch (_: Exception) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "Cannot download this link",
+                                  Toast.LENGTH_SHORT
+                              ).show()
+                          }
+                      }
                   }
+
                   setContentView(webView)
                   webView.loadUrl("https://fruvella.xyz")
+
                   onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                       override fun handleOnBackPressed() {
-                          if (webView.canGoBack()) webView.goBack()
-                          else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
+                          if (webView.canGoBack()) {
+                              webView.goBack()
+                          } else {
+                              isEnabled = false
+                              onBackPressedDispatcher.onBackPressed()
+                          }
                       }
                   })
               }
           }
           EOF
 
-          cat > gradle/wrapper/gradle-wrapper.properties <<'EOF'
-          distributionBase=GRADLE_USER_HOME
-          distributionPath=wrapper/dists
-          distributionUrl=https\://services.gradle.org/distributions/gradle-8.2-bin.zip
-          zipStoreBase=GRADLE_USER_HOME
-          zipStorePath=wrapper/dists
+      - name: Generate PNG launcher icons with Pillow
+        run: |
+          python3 - <<'EOF'
+          import os
+          from PIL import Image, ImageDraw
+
+          BG = (22, 163, 74, 255)
+          WHITE = (255, 255, 255, 255)
+
+          SIZES = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+
+          def draw_f(draw, size):
+              x1 = int(size * 0.30)
+              stem_x2 = int(size * 0.45)
+              top_y1 = int(size * 0.20)
+              top_y2 = int(size * 0.33)
+              mid_y1 = int(size * 0.45)
+              mid_y2 = int(size * 0.57)
+              bot_y2 = int(size * 0.80)
+              top_x2 = int(size * 0.73)
+              mid_x2 = int(size * 0.66)
+
+              draw.rectangle([x1, top_y1, stem_x2, bot_y2], fill=WHITE)
+              draw.rectangle([x1, top_y1, top_x2, top_y2], fill=WHITE)
+              draw.rectangle([x1, mid_y1, mid_x2, mid_y2], fill=WHITE)
+
+          for folder, size in SIZES.items():
+              out_dir = os.path.join("app/src/main/res", folder)
+              os.makedirs(out_dir, exist_ok=True)
+
+              sq = Image.new("RGBA", (size, size), BG)
+              draw_f(ImageDraw.Draw(sq), size)
+              sq.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+
+              rd = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              rd_draw = ImageDraw.Draw(rd)
+              rd_draw.ellipse([0, 0, size - 1, size - 1], fill=BG)
+              draw_f(rd_draw, size)
+              rd.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
           EOF
 
-      - name: Build APK
+      - name: Generate Gradle Wrapper 8.2
         run: |
-          wget https://raw.githubusercontent.com/gradle/gradle/master/gradle/wrapper/gradle-wrapper.jar -O gradle/wrapper/gradle-wrapper.jar
-          wget https://raw.githubusercontent.com/gradle/gradle/master/gradle/wrapper/gradle-wrapper.properties -O gradle/wrapper/gradle-wrapper.properties || true
-          # gradlew ফাইল বানানো
-          cat > gradlew <<'GRADLEW'
-          #!/bin/sh
-          exec gradle "$@"
-          GRADLEW
+          gradle wrapper --gradle-version 8.2
           chmod +x gradlew
-          # Gradle ইন্সটল করে বিল্ড
-          sudo apt-get update -qq && sudo apt-get install -y -qq gradle || true
-          gradle assembleRelease --stacktrace || gradle assembleDebug --stacktrace
-          ls -lh app/build/outputs/apk/*/*.apk || ls -lh app/build/outputs/apk/**/*.apk
 
-      - name: Upload APK
+      - name: Build Release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: fruvella-client-apk
