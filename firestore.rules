@@ -971,6 +971,22 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(uid) && isValidId(cycleId) && isAdmin();
       }
+
+      // --- Subcollection: /members/{uid}/team_target_recharges/{reqNum} (Zero-PII B/C/D target aggregate, Admin-written) ---
+      match /team_target_recharges/{reqNum} {
+        allow get, list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+        allow create, update: if isValidId(uid) && isValidId(reqNum) && isAdmin() &&
+          exists(/databases/$(database)/documents/members/$(uid)) &&
+          incoming().keys().hasAll(['req_num', 'tier', 'amount', 'verified_at', 'createdAt']) &&
+          incoming().keys().hasOnly(['req_num', 'tier', 'amount', 'verified_at', 'createdAt']) &&
+          incoming().req_num == reqNum &&
+          incoming().tier in ['B', 'C', 'D'] &&
+          incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000000 &&
+          incoming().verified_at is string && incoming().verified_at.size() <= 64 &&
+          incoming().createdAt == request.time;
+        allow delete: if isValidId(uid) && isValidId(reqNum) && isAdmin();
+      }
     }
 
     // --- Collection: /withdraw_requests/{reqNum} ---

@@ -537,6 +537,19 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["cycleIndex", "reward", "createdAt"]
+    },
+    "TeamTargetRecharge": {
+      "title": "TeamTargetRecharge",
+      "description": "Zero-PII approved recharge aggregate record for upline B/C/D target bonus tracking.",
+      "type": "object",
+      "properties": {
+        "req_num": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tier": { "type": "string", "enum": ["B", "C", "D"] },
+        "amount": { "type": "number" },
+        "verified_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["req_num", "tier", "amount", "verified_at", "createdAt"]
     }
   },
   "firestore": {
@@ -555,6 +568,10 @@
     "/members/{uid}/target_claims/{cycleId}": {
       "schema": { "$ref": "#/entities/TargetClaim" },
       "description": "Write-once target bonus cycle claim locks per member."
+    },
+    "/members/{uid}/team_target_recharges/{reqNum}": {
+      "schema": { "$ref": "#/entities/TeamTargetRecharge" },
+      "description": "Zero-PII approved recharge records propagated by Admin to upline B/C/D members for target bonus parity."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminDoc" },

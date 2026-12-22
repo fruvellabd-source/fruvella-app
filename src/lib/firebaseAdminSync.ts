@@ -874,6 +874,7 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
     const notifRef = doc(db, 'notifications', notifId);
     let alreadyProcessed = false;
     let newTopupBalanceAfter = 0;
+    let processedCreditAmount = 0;
 
     await runTransaction(db, async (tx) => {
       const mSnap = await tx.get(memRef);
@@ -902,6 +903,7 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
       const creditAmount = topSnap.exists()
         ? Number(topSnap.data()?.amount || params.topup.amount || 0)
         : Number(params.topup.amount || 0);
+      processedCreditAmount = creditAmount;
 
       if (params.topup.status === 'approved' && mSnap.exists() && creditAmount > 0) {
         // Atomic increment on Firestore's authoritative balance — NEVER overwrite with stale SQLite!
@@ -969,6 +971,15 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
       return { ok: false, error: 'Firestore-এ টপ-আপ লেনদেন সংরক্ষণ যাচাই ব্যর্থ হয়েছে।' };
     }
 
+    if (params.topup.status === 'approved' && processedCreditAmount > 0) {
+      await propagateTeamTargetRechargeByAdmin({
+        buyerUid: uid,
+        reqNum,
+        amount: processedCreditAmount,
+        verifiedAtIso: params.topup.verified_at || new Date().toISOString(),
+      });
+    }
+
     invalidateAdminMembersCache();
     return { ok: true, newTopupBalance: newTopupBalanceAfter };
   } catch (err: any) {
@@ -977,6 +988,64 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
       ok: false,
       error: err?.message || 'Firebase Firestore-এ টপ-আপ অনুমোদন সংরক্ষণ করা যায়নি।',
     };
+  }
+}
+
+export async function propagateTeamTargetRechargeByAdmin(params: {
+  buyerUid: string;
+  reqNum: string;
+  amount: number;
+  verifiedAtIso: string;
+}): Promise<void> {
+  const adminUser = auth.currentUser;
+  const cleanBuyerUid = String(params.buyerUid || '').trim();
+  const cleanReqNum = String(params.reqNum || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const amount = Math.round(Number(params.amount || 0) * 100) / 100;
+  if (
+    !adminUser ||
+    !isFirebaseAdminSessionEmail(adminUser.email) ||
+    !cleanBuyerUid ||
+    !cleanReqNum ||
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    return;
+  }
+
+  const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
+  const visited = new Set<string>([cleanBuyerUid]);
+  let currentUid = cleanBuyerUid;
+  const verifiedAt = String(params.verifiedAtIso || new Date().toISOString()).slice(0, 64);
+
+  try {
+    for (const tier of tiers) {
+      const mSnap = await getDoc(doc(db, 'members', currentUid)).catch(() => null);
+      if (!mSnap?.exists()) break;
+      const refCode = String(mSnap.data()?.referred_by_code || '').trim().toUpperCase();
+      if (!refCode) break;
+      const refIdxSnap = await getDoc(doc(db, 'member_referral_index', refCode)).catch(() => null);
+      if (!refIdxSnap?.exists()) break;
+      const uplineUid = String(refIdxSnap.data()?.uid || '').trim();
+      if (!uplineUid || visited.has(uplineUid)) break;
+      visited.add(uplineUid);
+
+      const uplineSnap = await getDoc(doc(db, 'members', uplineUid)).catch(() => null);
+      if (!uplineSnap?.exists()) {
+        currentUid = uplineUid;
+        continue;
+      }
+
+      await setDoc(doc(db, 'members', uplineUid, 'team_target_recharges', cleanReqNum), {
+        req_num: cleanReqNum,
+        tier,
+        amount,
+        verified_at: verifiedAt,
+        createdAt: serverTimestamp(),
+      });
+      currentUid = uplineUid;
+    }
+  } catch (err: any) {
+    console.warn(`Team target recharge propagation skipped (${cleanReqNum}):`, err?.message || err);
   }
 }
 

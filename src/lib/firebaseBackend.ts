@@ -58,6 +58,7 @@ import {
   fetchConfigSnapshotsFromFirestore,
   isFirebaseAdminSessionEmail,
   logErrorToFirestore,
+  propagateTeamTargetRechargeByAdmin,
   wipeAllMembersFromFirestoreByAdmin,
   rollbackConfigSnapshotInFirestore,
   saveConfigSnapshotToFirestore,
@@ -3612,6 +3613,14 @@ export async function handleFirebaseApiRequest(
           topup_wallet_balance: Number(checkMemSnap.data()?.topup_wallet_balance || 0),
         };
       }
+      if (decision === 'approved' && verifiedTopupOut && uidForCheck && Number((verifiedTopupOut as any).amount || 0) > 0) {
+        await propagateTeamTargetRechargeByAdmin({
+          buyerUid: uidForCheck,
+          reqNum: String((verifiedTopupOut as any).request_number || reqNum),
+          amount: Number((verifiedTopupOut as any).amount || 0),
+          verifiedAtIso: String((verifiedTopupOut as any).verified_at || new Date().toISOString()),
+        });
+      }
       invalidateFirebaseReadCaches({ overview: true, uid: uidForCheck || 'all' });
     } catch (err: any) {
       await logErrorToFirestore({
@@ -4328,18 +4337,34 @@ export async function handleFirebaseApiRequest(
     };
 
     let totalRecharge = 0;
+    const countedReqNums = new Set<string>();
     try {
-      const topupsSnap = await getDocs(
-        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(500))
-      );
+      const [topupsSnap, teamSnap] = await Promise.all([
+        getDocs(query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(500))),
+        getDocs(query(collection(db, 'members', cur.uid, 'team_target_recharges'), limit(500))).catch(() => null),
+      ]);
       for (const td of topupsSnap.docs) {
         const tData = td.data();
         if (tData.status !== 'approved') continue;
+        const reqKey = String(tData.request_number || td.id);
         const tTime = parseTopupTimestampMs(tData);
-        if (tTime >= cycleStartMs && tTime < cycleEndMs) {
+        if (tTime >= cycleStartMs && tTime < cycleEndMs && !countedReqNums.has(reqKey)) {
+          countedReqNums.add(reqKey);
           totalRecharge += Number(tData.amount || 0);
         }
       }
+      if (teamSnap) {
+        for (const bd of teamSnap.docs) {
+          const bData = bd.data();
+          const reqKey = String(bData.req_num || bd.id);
+          const tTime = parseTopupTimestampMs(bData);
+          if (tTime >= cycleStartMs && tTime < cycleEndMs && !countedReqNums.has(reqKey)) {
+            countedReqNums.add(reqKey);
+            totalRecharge += Number(bData.amount || 0);
+          }
+        }
+      }
+      totalRecharge = Math.round(totalRecharge * 100) / 100;
     } catch {
       // ignore if empty or transient
     }
@@ -4411,18 +4436,34 @@ export async function handleFirebaseApiRequest(
       }
       return 0;
     };
-    const topupsSnap = await getDocs(
-      query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(500))
-    );
+    const [topupsSnap, teamClaimSnap] = await Promise.all([
+      getDocs(query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(500))),
+      getDocs(query(collection(db, 'members', cur.uid, 'team_target_recharges'), limit(500))).catch(() => null),
+    ]);
     let verifiedRecharge = 0;
+    const claimCountedReqNums = new Set<string>();
     for (const td of topupsSnap.docs) {
       const tData = td.data();
       if (tData.status !== 'approved') continue;
+      const reqKey = String(tData.request_number || td.id);
       const tTime = parseClaimTopupMs(tData);
-      if (tTime >= cycleStartMs && tTime < cycleEndMs) {
+      if (tTime >= cycleStartMs && tTime < cycleEndMs && !claimCountedReqNums.has(reqKey)) {
+        claimCountedReqNums.add(reqKey);
         verifiedRecharge += Number(tData.amount || 0);
       }
     }
+    if (teamClaimSnap) {
+      for (const bd of teamClaimSnap.docs) {
+        const bData = bd.data();
+        const reqKey = String(bData.req_num || bd.id);
+        const tTime = parseClaimTopupMs(bData);
+        if (tTime >= cycleStartMs && tTime < cycleEndMs && !claimCountedReqNums.has(reqKey)) {
+          claimCountedReqNums.add(reqKey);
+          verifiedRecharge += Number(bData.amount || 0);
+        }
+      }
+    }
+    verifiedRecharge = Math.round(verifiedRecharge * 100) / 100;
     if (verifiedRecharge < targetRecharge) {
       throw Object.assign(
         new Error(`টার্গেট এখনো পূরণ হয়নি (সম্পন্ন: ৳${verifiedRecharge} / লক্ষ্য: ৳${targetRecharge})।`),
