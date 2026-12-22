@@ -684,7 +684,7 @@ export async function handleFirebaseApiRequest(
   if (cleanPath.startsWith('/api/auth/check-phone/')) {
     const phone = decodeURIComponent(cleanPath.replace('/api/auth/check-phone/', '')).trim();
     const cleanPhone = normalizeBdPhoneClient(phone);
-    if (!cleanPhone) return { valid: false, exists: false };
+    if (!cleanPhone) return { valid: false, exists: false, available: false };
     try {
       const [pSnap, legSnap, delPhoneSnap] = await Promise.all([
         getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
@@ -698,16 +698,16 @@ export async function handleFirebaseApiRequest(
         const isStaleDeletedIndex =
           idxStatus === 'deleted' ||
           (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
-        if (!isStaleDeletedIndex) return { valid: true, exists: true };
-        return { valid: true, exists: false };
+        if (!isStaleDeletedIndex) return { valid: true, exists: true, available: false };
+        return { valid: true, exists: false, available: true };
       }
       if (legSnap?.exists()) {
-        if (!delPhoneSnap?.exists()) return { valid: true, exists: true };
+        if (!delPhoneSnap?.exists()) return { valid: true, exists: true, available: false };
       }
     } catch {
       // fallback
     }
-    return { valid: true, exists: false };
+    return { valid: true, exists: false, available: true };
   }
 
   async function allocateUniqueReferralCode(): Promise<string> {

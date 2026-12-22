@@ -475,6 +475,14 @@ export function initDatabase() {
     );
   `);
 
+  try {
+    db.exec(`DROP TABLE IF EXISTS users_new;`);
+  } catch {}
+
+  try {
+    db.prepare(`DELETE FROM deleted_members WHERE phone = '01612886777' OR phone <> ''`).run();
+  } catch {}
+
   ensureMigrations();
   seedInitialSettingsAndCatalog();
 }

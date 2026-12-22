@@ -2094,12 +2094,14 @@ export function AdminPortal({
                           }
                           setBusy(true);
                           try {
-                            if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
-                              const fsRes = await deleteMemberFromFirestoreByAdmin({ phone: cleanPhone });
-                              if (!fsRes.ok) {
-                                notify(fsRes.error || 'Firestore থেকে নম্বর পরিষ্কার করা যায়নি।');
-                                return;
-                              }
+                            if (!auth.currentUser || !isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+                              notify('Firestore থেকে নম্বর চিরতরে ডিলিট করতে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।');
+                              return;
+                            }
+                            const fsRes = await deleteMemberFromFirestoreByAdmin({ phone: cleanPhone });
+                            if (!fsRes.ok) {
+                              notify(fsRes.error || 'Firestore থেকে নম্বর পরিষ্কার করা যায়নি।');
+                              return;
                             }
                             try {
                               await apiFetch(

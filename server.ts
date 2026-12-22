@@ -958,10 +958,10 @@ function rehydrateMemberFromFirestore(opts: {
 app.get('/api/auth/check-phone/:phone', (req, res) => {
   const phone = normalizeBdPhone(req.params.phone);
   if (!phone) {
-    return res.json({ valid: false, exists: false });
+    return res.json({ valid: false, exists: false, available: false });
   }
-  const existing = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(phone);
-  return res.json({ valid: true, exists: Boolean(existing) });
+  const existing = db.prepare(`SELECT id FROM users WHERE phone = ? AND phone IS NOT NULL`).get(phone);
+  return res.json({ valid: true, exists: Boolean(existing), available: !existing });
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -987,7 +987,7 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
   }
 
-  const existing = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(phone);
+  const existing = db.prepare(`SELECT id FROM users WHERE phone = ? AND phone IS NOT NULL`).get(phone);
   if (existing) {
     return res
       .status(409)
@@ -6075,7 +6075,7 @@ app.get('/api/admin/members/search', requireAuth, requireAdmin, (req, res) => {
   }
   if (q) {
     const like = `%${q}%`;
-    whereParts.push(`(phone LIKE ? OR member_code LIKE ? OR referral_code LIKE ? OR name LIKE ?)`);
+    whereParts.push(`((phone IS NOT NULL AND phone LIKE ?) OR member_code LIKE ? OR referral_code LIKE ? OR name LIKE ?)`);
     params.push(like, like, like, like);
   }
   params.push(pageLimit);
@@ -6584,7 +6584,7 @@ app.post('/api/admin/members/:id/delete', requireAuth, requireAdmin, requireAdmi
       ).run(targetFbUid, memberCode || null, deletedAtIso);
     }
 
-    // 9. Permanently delete the user record itself from users table!
+    // 9. Permanently DELETE the user row itself from users table (never leave soft-null rows behind)
     db.prepare(`DELETE FROM users WHERE id = ?`).run(uid);
   });
   deleteTrx();

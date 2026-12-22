@@ -1533,18 +1533,25 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       await batch.commit().catch(() => {});
     }
 
-    // Final read-back verification so phone_index & deleted_members phone lock are guaranteed gone
+    // Final read-back verification so phone_index, legacy_accounts & deleted_members phone lock are guaranteed gone
     if (normalizedTargetPhone && /^01[0-9]{9}$/.test(normalizedTargetPhone)) {
       await Promise.all([
         deleteDoc(doc(db, 'phone_index', normalizedTargetPhone)).catch(() => {}),
         deleteDoc(doc(db, 'legacy_accounts', normalizedTargetPhone)).catch(() => {}),
         deleteDoc(doc(db, 'deleted_members', `del_phone_${normalizedTargetPhone}`)).catch(() => {}),
       ]);
-      const remainIdx = await getDoc(doc(db, 'phone_index', normalizedTargetPhone)).catch(() => null);
-      if (remainIdx?.exists()) {
+      const [remainIdx, remainLegacy] = await Promise.all([
+        getDoc(doc(db, 'phone_index', normalizedTargetPhone)).catch(() => null),
+        getDoc(doc(db, 'legacy_accounts', normalizedTargetPhone)).catch(() => null),
+      ]);
+      if (remainIdx?.exists() || remainLegacy?.exists()) {
+        const stuck = [
+          remainIdx?.exists() ? `phone_index/${normalizedTargetPhone}` : '',
+          remainLegacy?.exists() ? `legacy_accounts/${normalizedTargetPhone}` : '',
+        ].filter(Boolean).join(', ');
         return {
           ok: false,
-          error: 'Firestore phone_index থেকে নম্বরটি মুছতে ব্যর্থ হয়েছে। অনুগ্রহ করে অ্যাডমিন প্যানেল রিলোড করে আবার চেষ্টা করুন।',
+          error: `Firestore থেকে নম্বরটি এখনো মুছে যায়নি (${stuck})। অনুগ্রহ করে অ্যাডমিন প্যানেলে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করে আবার চেষ্টা করুন।`,
         };
       }
     }
