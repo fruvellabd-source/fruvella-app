@@ -3407,6 +3407,8 @@ export async function handleFirebaseApiRequest(
         if (decision === 'rejected' && (!mSnap || !mSnap.exists())) {
           throw new Error('সদস্যের মূল অ্যাকাউন্ট না পাওয়ায় অর্থ ফেরত প্রক্রিয়া সম্পন্ন করা যায়নি।');
         }
+        const txwRef = doc(db, 'transactions', `TXW_${realReqNum}`);
+        const txwSnap = await tx.get(txwRef);
         const rfdTxNum = `RFD_${realReqNum}`;
         const rfdTxRef = doc(db, 'transactions', rfdTxNum);
         const rfdTxSnap = decision === 'rejected' ? await tx.get(rfdTxRef) : null;
@@ -3419,6 +3421,11 @@ export async function handleFirebaseApiRequest(
           admin_note: adminNote || '',
           processed_at: serverTimestamp(),
         });
+        if (txwSnap.exists()) {
+          tx.update(txwRef, {
+            status: decision === 'approved' ? 'completed' : 'rejected',
+          });
+        }
 
         // ONLY on rejection: refund deducted amount to wallet once
         if (decision === 'rejected' && mSnap && mSnap.exists()) {

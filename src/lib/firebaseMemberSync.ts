@@ -946,7 +946,7 @@ export async function syncCustomerOrderToFirestore(
         uid,
         type: 'order_purchase',
         amount: -totalCost,
-        balance_after: curWallet,
+        balance_after: Math.round((curTopup + curWallet) * 100) / 100,
         status: 'completed',
         reference_id: orderNum,
         description_bn: `${orderPayload.product_name_bn} (${orderPayload.quantity}টি) পণ্য সংগ্রহ`,

@@ -626,7 +626,7 @@ export async function syncAppSettingsToFirestore(
 
   try {
     const appSettingsRef = doc(db, 'public_config', 'app_settings');
-    await setDoc(appSettingsRef, payload);
+    await setDoc(appSettingsRef, payload, { merge: true });
     const snap = await getDoc(appSettingsRef);
     if (!snap.exists()) {
       return { ok: false, error: 'Firebase Firestore-এ সেটিংস যাচাই ব্যর্থ হয়েছে।' };
@@ -1005,15 +1005,17 @@ export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
   try {
     const wRef = doc(db, 'withdraw_requests', reqNum);
     const memRef = doc(db, 'members', uid);
+    const txwRef = doc(db, 'transactions', `TXW_${reqNum}`);
     const wdTxRef = doc(db, 'transactions', `WD_${reqNum}`);
     const rfdTxRef = doc(db, 'transactions', `RFD_${reqNum}`);
     const notifId = `notif_w_${reqNum}`;
     const notifRef = doc(db, 'notifications', notifId);
 
     await runTransaction(db, async (tx) => {
-      const [wSnap, mSnap, wdTxSnap, rfdTxSnap] = await Promise.all([
+      const [wSnap, mSnap, txwSnap, wdTxSnap, rfdTxSnap] = await Promise.all([
         tx.get(wRef),
         tx.get(memRef),
+        tx.get(txwRef),
         tx.get(wdTxRef),
         tx.get(rfdTxRef),
       ]);
@@ -1027,10 +1029,12 @@ export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
           processed_at: params.withdrawal.processed_at || new Date().toISOString(),
         });
       }
+      const nextTxStatus = params.withdrawal.status === 'approved' ? 'completed' : 'rejected';
+      if (txwSnap.exists()) {
+        tx.update(txwRef, { status: nextTxStatus });
+      }
       if (wdTxSnap.exists()) {
-        tx.update(wdTxRef, {
-          status: params.withdrawal.status === 'approved' ? 'completed' : 'rejected',
-        });
+        tx.update(wdTxRef, { status: nextTxStatus });
       }
       if (params.withdrawal.status === 'rejected' && mSnap.exists() && !rfdTxSnap.exists()) {
         const refundAmt = wSnap.exists() ? Number(wSnap.data()?.amount || params.withdrawal.amount) : Number(params.withdrawal.amount);

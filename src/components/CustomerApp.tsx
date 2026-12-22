@@ -718,6 +718,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     }
   }, [bonusModalOpen, loadTimedBonusStatus]);
 
+  const approvedTopupCount = topups.filter((t) => t.status === 'approved').length;
+
   useEffect(() => {
     if (subPage === 'topup' || subPage === 'topup_cashier') {
       loadActiveTopupNumbers(false);
@@ -725,7 +727,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     if (subPage === 'target') {
       loadTargetStatus();
     }
-  }, [subPage, loadActiveTopupNumbers, loadTargetStatus]);
+  }, [subPage, user.topup_wallet_balance, approvedTopupCount, loadActiveTopupNumbers, loadTargetStatus]);
 
   useEffect(() => {
     if (subPage !== 'my_products') return;
