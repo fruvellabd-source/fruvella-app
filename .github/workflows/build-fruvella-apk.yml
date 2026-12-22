@@ -49,7 +49,7 @@ jobs:
             "signing": { "enabled": false }
           }
           JSON
-          printf 'n\n%s\nn\n%s\n' "$JAVA_HOME" "$ANDROID_HOME" | bubblewrap build --skipPwaValidation
+          printf 'y\ny\n' | bubblewrap build --skipPwaValidation
       - uses: actions/upload-artifact@v4
         with:
           name: fruvella-apk
