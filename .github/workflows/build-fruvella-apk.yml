@@ -44,6 +44,8 @@ jobs:
             "fullScopeUrl": "https://fruvella.xyz/",
             "minSdkVersion": 23,
             "targetSdkVersion": 34,
+            "appVersionName": "1.0",
+            "appVersionCode": 1,
             "signing": { "enabled": false }
           }
           JSON
@@ -54,6 +56,7 @@ jobs:
           export ANDROID_SDK_ROOT=$ANDROID_HOME
           sudo ln -sfn $ANDROID_HOME/cmdline-tools/latest/bin $ANDROID_HOME/bin
           sudo ln -sfn $ANDROID_HOME/cmdline-tools/latest $ANDROID_HOME/tools
+          bubblewrap update
           printf 'y\n' | bubblewrap build --skipPwaValidation --skipSdkValidation
       - uses: actions/upload-artifact@v4
         with:
