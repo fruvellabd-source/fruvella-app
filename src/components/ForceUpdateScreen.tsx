@@ -2,7 +2,7 @@ import React, { useEffect } from 'react';
 import { ArrowRight, Download, ShieldAlert } from 'lucide-react';
 import {
   AppVersionConfig,
-  CURRENT_APP_VERSION,
+  getEffectiveCurrentAppVersion,
   sanitizeForceUpdateUrl,
 } from '../lib/forceUpdate.ts';
 import { FruvellaAppleLogo } from './FruitVisual.tsx';
@@ -13,6 +13,7 @@ interface ForceUpdateScreenProps {
 
 export function ForceUpdateScreen({ config }: ForceUpdateScreenProps) {
   const targetUrl = sanitizeForceUpdateUrl(config.updateUrl);
+  const currentVersion = getEffectiveCurrentAppVersion();
   const displayLatest = String(config.latestVersion || '').replace(/^v/i, '');
 
   useEffect(() => {
@@ -102,10 +103,10 @@ export function ForceUpdateScreen({ config }: ForceUpdateScreenProps) {
           </div>
 
           <div className="flex items-center justify-center gap-2.5 text-xs font-mono-num bg-white border border-slate-200/90 rounded-2xl py-2.5 px-4 shadow-2xs">
-            <span className="text-slate-500 font-semibold">v{CURRENT_APP_VERSION}</span>
+            <span className="text-slate-500 font-semibold">v{currentVersion}</span>
             <ArrowRight className="w-3.5 h-3.5 text-[#C8102E]" />
             <span className="text-emerald-700 font-extrabold">
-              v{displayLatest || CURRENT_APP_VERSION}
+              v{displayLatest || currentVersion}
             </span>
           </div>
 

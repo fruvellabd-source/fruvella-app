@@ -1,9 +1,18 @@
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db, OperationType } from '../firebase.ts';
-import { compareVersionLabels } from './appUpdateChecker.ts';
+import { compareVersionLabels, getLocalInstalledApkInfo } from './appUpdateChecker.ts';
 
 export const CURRENT_APP_VERSION = '1.0.1';
 export const DEFAULT_FORCE_UPDATE_URL = 'https://tinyurl.com/fruvella-app';
+
+export function getEffectiveCurrentAppVersion(): string {
+  const local = getLocalInstalledApkInfo();
+  if (local.insideAndroidApp && local.versionLabel) {
+    const cleaned = local.versionLabel.trim().replace(/^v/i, '');
+    if (cleaned) return cleaned;
+  }
+  return CURRENT_APP_VERSION;
+}
 
 export interface AppVersionConfig {
   latestVersion: string;
@@ -21,7 +30,7 @@ export function sanitizeForceUpdateUrl(raw?: unknown): string {
 
 export function shouldForceUpdate(
   config: AppVersionConfig | null,
-  currentVersion: string = CURRENT_APP_VERSION
+  currentVersion: string = getEffectiveCurrentAppVersion()
 ): boolean {
   if (!config || config.forceUpdate !== true) return false;
   const latest = String(config.latestVersion || '').trim();
