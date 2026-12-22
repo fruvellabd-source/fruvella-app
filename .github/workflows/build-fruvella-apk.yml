@@ -27,11 +27,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      
+        
 
       - name: Build APK
-        run: mkdir -p ~/.bubblewrap && echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_HOME\"}" > ~/.bubblewrap/config.json && npx @bubblewrap/cli build
+        run: mkdir -p ~/.bubblewrap && echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"/usr/lib/android-sdk\"}" > ~/.bubblewrap/config.json && npx @bubblewrap/cli build
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
