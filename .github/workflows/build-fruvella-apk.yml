@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'App Version Name (e.g. 1.0.5)'
+        description: 'App Version Name (e.g. 1.0.6)'
         required: true
-        default: '1.0.5'
+        default: '1.0.6'
       version_code:
         description: 'App Version Code (integer, must increase every update)'
         required: true
-        default: '6'
+        default: '7'
 
 permissions:
   contents: write
@@ -19,8 +19,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.5' }}
-      VERSION_CODE: ${{ github.event.inputs.version_code || '6' }}
+      VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.6' }}
+      VERSION_CODE: ${{ github.event.inputs.version_code || '7' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -97,10 +97,23 @@ jobs:
                   versionCode ${VERSION_CODE}
                   versionName "${VERSION_NAME}"
               }
+              signingConfigs {
+                  release {
+                      def storeFilePath = System.getenv("RELEASE_STORE_FILE")
+                      if (storeFilePath) {
+                          storeFile file(storeFilePath)
+                          storePassword System.getenv("KEYSTORE_PASSWORD")
+                          keyAlias System.getenv("KEY_ALIAS")
+                          keyPassword System.getenv("KEY_PASSWORD")
+                          v1SigningEnabled true
+                          v2SigningEnabled true
+                      }
+                  }
+              }
               buildTypes {
                   release {
                       minifyEnabled false
-                      signingConfig signingConfigs.debug
+                      signingConfig signingConfigs.release
                   }
                   debug {
                       minifyEnabled false
@@ -126,6 +139,8 @@ jobs:
           <paths xmlns:android="http://schemas.android.com/apk/res/android">
               <external-files-path name="apk_updates" path="Download/" />
               <external-path name="public_downloads" path="Download/" />
+              <files-path name="internal_apk_updates" path="updates/" />
+              <cache-path name="cache_apk_updates" path="updates/" />
           </paths>
           EOF
 
@@ -191,9 +206,11 @@ jobs:
           import android.app.Activity
           import android.app.DownloadManager
           import android.content.BroadcastReceiver
+          import android.content.ClipData
           import android.content.Context
           import android.content.Intent
           import android.content.IntentFilter
+          import android.content.pm.PackageManager
           import android.graphics.Color
           import android.net.Uri
           import android.os.Build
@@ -254,8 +271,28 @@ jobs:
                       val completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
                       if (completedId <= 0L || completedId != pendingApkDownloadId) return
                       pendingApkDownloadId = -1L
+                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                      var succeeded = false
+                      try {
+                          dm.query(DownloadManager.Query().setFilterById(completedId))?.use { cursor ->
+                              if (cursor.moveToFirst()) {
+                                  val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                                  if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
+                                      succeeded = true
+                                  }
+                              }
+                          }
+                      } catch (_: Exception) { }
+                      if (!succeeded) {
+                          Toast.makeText(this@MainActivity, "আপডেট ডাউনলোড সম্পন্ন হয়নি, আবার চেষ্টা করুন", Toast.LENGTH_LONG).show()
+                          return
+                      }
                       val apkFile = pendingApkFile ?: return
-                      if (apkFile.exists() && apkFile.length() > 1024L) { launchApkInstaller(apkFile) }
+                      if (apkFile.exists() && apkFile.length() > 102400L) {
+                          launchApkInstaller(apkFile)
+                      } else {
+                          Toast.makeText(this@MainActivity, "ডাউনলোড হওয়া APK ফাইলটি অসম্পূর্ণ", Toast.LENGTH_LONG).show()
+                      }
                   }
               }
               inner class FruvellaBridge {
@@ -269,14 +306,19 @@ jobs:
               }
               private fun startApkUpdateDownload(url: String, versionLabel: String?) {
                   try {
-                      val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-                      val outFile = File(dir, "fruvella-client-update.apk")
+                      val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(filesDir, "updates")
+                      if (!baseDir.exists()) { baseDir.mkdirs() }
+                      val outFile = File(baseDir, "fruvella-client-update.apk")
                       if (outFile.exists()) { outFile.delete() }
                       pendingApkFile = outFile
                       val req = DownloadManager.Request(Uri.parse(url)).apply {
                           setMimeType("application/vnd.android.package-archive")
-                          setTitle("FRUVELLA আপডেট")
+                          addRequestHeader("Accept", "application/vnd.android.package-archive, */*")
+                          setTitle("FRUVELLA আপডেট${if (!versionLabel.isNullOrBlank()) " v$versionLabel" else ""}")
                           setDescription("নতুন ভার্সন ডাউনলোড হচ্ছে...")
+                          setAllowedOverMetered(true)
+                          setAllowedOverRoaming(true)
+                          setAllowedNetworkTypes(DownloadManager.Request.NETWORK_WIFI or DownloadManager.Request.NETWORK_MOBILE)
                           setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                           setDestinationUri(Uri.fromFile(outFile))
                       }
@@ -289,6 +331,16 @@ jobs:
               }
               private fun launchApkInstaller(apkFile: File) {
                   try {
+                      if (!apkFile.exists() || apkFile.length() <= 102400L) {
+                          Toast.makeText(this, "APK ফাইলটি সঠিক নয়, আবার ডাউনলোড করুন", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                      @Suppress("DEPRECATION")
+                      val archiveInfo = packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+                      if (archiveInfo == null || archiveInfo.packageName != packageName) {
+                          Toast.makeText(this, "APK প্যাকেজটি যাচাই করা যায়নি", Toast.LENGTH_LONG).show()
+                          return
+                      }
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                           pendingInstallAfterPermission = apkFile
                           val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
@@ -300,6 +352,12 @@ jobs:
                           setDataAndType(apkUri, "application/vnd.android.package-archive")
                           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                           addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          clipData = ClipData.newRawUri("Fruvella APK", apkUri)
+                      }
+                      @Suppress("DEPRECATION")
+                      val resolved = packageManager.queryIntentActivities(installIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                      for (info in resolved) {
+                          grantUriPermission(info.activityInfo.packageName, apkUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                       }
                       startActivity(installIntent)
                   } catch (ex: Exception) {
@@ -458,17 +516,51 @@ jobs:
           print("Logo Done")
           EOF
 
-      - name: Build Release APK
+      - name: Decode & Validate Permanent Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
+          [ -z "${KEYSTORE_PASSWORD:-}" ] && MISSING="$MISSING KEYSTORE_PASSWORD"
+          [ -z "${KEY_ALIAS:-}" ] && MISSING="$MISSING KEY_ALIAS"
+          [ -z "${KEY_PASSWORD:-}" ] && MISSING="$MISSING KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required GitHub Secrets:$MISSING"
+            echo "::error::Debug signing is disabled. Add all 4 secrets under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > app/release.keystore
+          if [ ! -s app/release.keystore ]; then
+            echo "::error::Decoded app/release.keystore is empty!"
+            exit 1
+          fi
+          keytool -list -v -keystore app/release.keystore -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /tmp/ks_info.txt
+          KS_SHA256="$(grep -m1 'SHA256:' /tmp/ks_info.txt | awk '{print $2}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          KS_OWNER="$(grep -m1 'Owner:' /tmp/ks_info.txt || true)"
+          echo "Keystore validated OK. Alias=$KEY_ALIAS | SHA256=$KS_SHA256"
+          echo "$KS_OWNER"
+          if echo "$KS_OWNER" | grep -qi 'CN=Android Debug'; then
+            echo "::error::Refusing to sign release APK with a Debug Keystore!"
+            exit 1
+          fi
+          echo "EXPECTED_RELEASE_SHA256=$KS_SHA256" >> "$GITHUB_ENV"
+          rm -f /tmp/ks_info.txt
+
+      - name: Build Release APK (Signed with Permanent Release Keystore)
         uses: gradle/gradle-build-action@v2
+        env:
+          RELEASE_STORE_FILE: release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         with:
           gradle-version: '8.2'
           arguments: assembleRelease --no-daemon
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: fruvella-client-apk
-          path: app/build/outputs/apk/**/app-*.apk
 
       - name: Prepare fixed APK filename for Latest Release
         run: |
@@ -480,6 +572,78 @@ jobs:
           mkdir -p dist-apk
           cp "$APK_PATH" dist-apk/fruvella-client.apk
           ls -lh dist-apk/fruvella-client.apk
+
+      - name: Verify APK Signature & Compare with Previous Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          echo "=== Verifying new APK signature ==="
+          "$APKSIGNER" verify --verbose --print-certs dist-apk/fruvella-client.apk | tee /tmp/new_cert.txt
+          NEW_SHA256="$(grep -m1 'certificate SHA-256 digest:' /tmp/new_cert.txt | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')"
+          NEW_DN="$(grep -m1 'certificate DN:' /tmp/new_cert.txt | sed 's/^.*certificate DN: //' || true)"
+          if [ -z "$NEW_SHA256" ]; then
+            echo "::error::Could not extract SHA-256 certificate digest from new APK!"
+            exit 1
+          fi
+          if echo "$NEW_DN" | grep -qi 'CN=Android Debug'; then
+            echo "::error::New APK appears to be signed with a Debug Keystore! Aborting."
+            exit 1
+          fi
+          if [ -n "${EXPECTED_RELEASE_SHA256:-}" ] && [ "$NEW_SHA256" != "$EXPECTED_RELEASE_SHA256" ]; then
+            echo "::error::New APK SHA-256 ($NEW_SHA256) does not match configured Release Keystore ($EXPECTED_RELEASE_SHA256)!"
+            exit 1
+          fi
+
+          PREV_URL="https://github.com/${{ github.repository }}/releases/latest/download/fruvella-client.apk"
+          PREV_STATUS="none"
+          PREV_SHA256=""
+          PREV_DN=""
+          rm -f /tmp/prev-fruvella-client.apk
+          HTTP_CODE="$(curl -sSL -o /tmp/prev-fruvella-client.apk -w "%{http_code}" -H "Authorization: Bearer ${GITHUB_TOKEN}" "$PREV_URL" || true)"
+          if [ "$HTTP_CODE" = "200" ] && [ -s /tmp/prev-fruvella-client.apk ]; then
+            if "$APKSIGNER" verify --print-certs /tmp/prev-fruvella-client.apk > /tmp/prev_cert.txt 2>/dev/null; then
+              PREV_SHA256="$(grep -m1 'certificate SHA-256 digest:' /tmp/prev_cert.txt | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')"
+              PREV_DN="$(grep -m1 'certificate DN:' /tmp/prev_cert.txt | sed 's/^.*certificate DN: //' || true)"
+              if [ "$PREV_SHA256" = "$NEW_SHA256" ]; then
+                PREV_STATUS="match"
+                echo "✅ SIGNATURE MATCH: New APK is signed with the EXACT same Permanent Release Keystore as previous release!"
+              elif echo "$PREV_DN" | grep -qi 'CN=Android Debug'; then
+                PREV_STATUS="migrated_from_debug"
+                echo "::warning::Previous release APK was signed with an ephemeral Debug Key ($PREV_SHA256). Migrating to Permanent Release Keystore ($NEW_SHA256). Old debug-signed installs must uninstall ONCE."
+              else
+                echo "::error::SIGNATURE MISMATCH! Previous Release SHA-256=$PREV_SHA256 ($PREV_DN) != New SHA-256=$NEW_SHA256 ($NEW_DN). Aborting to prevent 'App not installed'!"
+                exit 1
+              fi
+            fi
+          fi
+
+          {
+            echo "### APK Signing Verification"
+            echo "- Version: \`${VERSION_NAME}\` (Code: \`${VERSION_CODE}\`)"
+            echo "- New APK DN: \`${NEW_DN}\`"
+            echo "- New APK SHA-256: \`${NEW_SHA256}\`"
+            if [ "$PREV_STATUS" = "match" ]; then
+              echo "- Previous Release Comparison: **MATCH** (\`${PREV_SHA256}\`)"
+            elif [ "$PREV_STATUS" = "migrated_from_debug" ]; then
+              echo "- Previous Release Comparison: **MIGRATED FROM DEBUG KEY** (Previous: \`${PREV_SHA256}\` — old debug-signed installs must uninstall once; all future updates will match automatically)"
+            else
+              echo "- Previous Release Comparison: No previous release APK found to compare"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          rm -f /tmp/new_cert.txt /tmp/prev_cert.txt /tmp/prev-fruvella-client.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fruvella-client-apk
+          path: app/build/outputs/apk/**/app-*.apk
 
       - name: Publish Latest GitHub Release (fruvella-client.apk)
         uses: softprops/action-gh-release@v2
@@ -520,3 +684,7 @@ jobs:
           HTTP_CODE="$(curl -sS -o /tmp/resp.txt -w "%{http_code}" -X PUT -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" -H "Content-Type: application/vnd.android.package-archive" --data-binary "@${APK_PATH}" "${WORKER_BASE}/api/apk/r2/upload?version=${VERSION_NAME}&versionCode=${VERSION_CODE}")"
           echo "R2 Upload: $HTTP_CODE"
           cat /tmp/resp.txt
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f app/release.keystore /tmp/ks_info.txt /tmp/new_cert.txt /tmp/prev_cert.txt /tmp/prev-fruvella-client.apk
