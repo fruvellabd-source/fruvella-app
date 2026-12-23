@@ -1075,7 +1075,7 @@ export async function handleFirebaseApiRequest(
     if (!cleanPhone) return { valid: false, exists: false, available: false };
     try {
       const [pSnap, legSnap, delPhoneSnap] = await Promise.all([
-        getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+        auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
         getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
         getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
       ]);
@@ -1091,6 +1091,17 @@ export async function handleFirebaseApiRequest(
       }
       if (legSnap?.exists()) {
         if (!delPhoneSnap?.exists()) return { valid: true, exists: true, available: false };
+      }
+      if (!auth.currentUser) {
+        const resp = await fetch(
+          `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`
+        ).catch(() => null);
+        if (resp?.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data?.exists) {
+            return { valid: true, exists: true, available: false };
+          }
+        }
       }
     } catch {
       // fallback
@@ -1132,7 +1143,7 @@ export async function handleFirebaseApiRequest(
     }
 
     const [pSnap, delPhoneSnap] = await Promise.all([
-      getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+      auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
       getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
     ]);
     if (pSnap?.exists()) {
@@ -1587,7 +1598,7 @@ export async function handleFirebaseApiRequest(
     }
 
     const [pSnap, slotSnap, legSnap] = await Promise.all([
-      getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+      auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
       getDoc(doc(db, 'forgot_otp_slots', cleanPhone)).catch(() => null),
       getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
     ]);
@@ -1606,15 +1617,14 @@ export async function handleFirebaseApiRequest(
 
     const pData = pSnap?.exists() ? (pSnap.data() as Record<string, any>) : null;
     const legData = legSnap?.exists() ? (legSnap.data() as Record<string, any>) : null;
+    const slotData = slotSnap?.exists() ? (slotSnap.data() as Record<string, any>) : null;
     const memberCode = String(pData?.member_code || legData?.member_code || '');
-    if (!memberCode) {
+    if (!memberCode && !slotData) {
       throw Object.assign(new Error('এই মোবাইল নম্বরে কোনো নিবন্ধিত সদস্য পাওয়া যায়নি।'), { status: 404 });
     }
 
     const enteredNameHash = await computePhoneNameHash(cleanPhone, cleanName);
-    const expectedNameHash = String(
-      (slotSnap?.exists() ? slotSnap.data().name_hash : '') || pData?.name_hash || ''
-    );
+    const expectedNameHash = String(slotData?.name_hash || pData?.name_hash || '');
     if (expectedNameHash) {
       if (enteredNameHash !== expectedNameHash) {
         throw Object.assign(
@@ -1629,7 +1639,6 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    const slotData = slotSnap?.exists() ? (slotSnap.data() as Record<string, any>) : null;
     const hasActiveOtp = Boolean(
       slotData &&
         !slotData.used_at &&
@@ -1642,7 +1651,7 @@ export async function handleFirebaseApiRequest(
       ok: true,
       phone: cleanPhone,
       memberCode,
-      memberHint: `${cleanName.slice(0, 2)}*** (${memberCode})`,
+      memberHint: memberCode ? `${cleanName.slice(0, 2)}*** (${memberCode})` : `${cleanName.slice(0, 2)}***`,
       hasActiveOtp,
       message: hasActiveOtp
         ? 'নাম্বার ও নাম যাচাই হয়েছে এবং অ্যাডমিনের দেওয়া ৩ মিনিটের একবারের OTP সক্রিয় আছে। নিচে OTP দিন।'
@@ -3462,26 +3471,12 @@ export async function handleFirebaseApiRequest(
             ? async (phone: string) => {
                 const clean = normalizeBdPhoneClient(phone);
                 if (!clean) return false;
-                // 1) Zero-PII unauthenticated REST check on Firestore phone_index (allowed by firestore.rules !isSignedIn())
-                try {
-                  const fsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-                    firebaseConfig.projectId
-                  )}/databases/${encodeURIComponent(
-                    firebaseConfig.firestoreDatabaseId
-                  )}/documents/phone_index/${encodeURIComponent(clean)}`;
-                  const fsResp = await fetch(fsUrl, {
-                    method: 'GET',
-                    credentials: 'omit',
-                  });
-                  if (fsResp.status === 200) {
-                    const fsDoc = await fsResp.json().catch(() => null);
-                    const statusVal = String(fsDoc?.fields?.status?.stringValue || 'active');
-                    if (statusVal !== 'deleted') return true;
-                  }
-                } catch {
-                  // fall through to Render SQLite check
+                // 1) Authenticated in-memory match against the signed-in member's own verified profile (no unauthenticated phone_index read)
+                const ownCleanPhone = normalizeBdPhoneClient(memberProfile?.phone || '');
+                if (ownCleanPhone && ownCleanPhone === clean) {
+                  return true;
                 }
-                // 2) Secondary zero-PII check against Render SQLite backend
+                // 2) Zero-PII check against server endpoint instead of direct Firestore phone_index REST read
                 try {
                   const resp = await fetch(
                     `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(clean)}`

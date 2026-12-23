@@ -944,10 +944,8 @@ service cloud.firestore {
 
     // --- Collection: /phone_index/{phoneId} ---
     match /phone_index/{phoneId} {
-      allow get: if isValidPhone(phoneId) && (
-        !isSignedIn() ||
-        resource == null ||
-        resource.data.uid == request.auth.uid ||
+      allow get: if isValidPhone(phoneId) && isSignedIn() && (
+        (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
       allow list: if isAdmin();
@@ -1056,7 +1054,7 @@ service cloud.firestore {
     // --- Collection: /members/{uid} ---
     match /members/{uid} {
       allow get: if isValidId(uid) && (resource == null || isOwner(uid) || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow list: if isAdmin() || (isSignedIn() && resource != null && resource.data.uid == request.auth.uid);
 
       allow create: if isValidId(uid) &&
         isOwner(uid) &&
@@ -1246,7 +1244,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
+        (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
       allow create: if isValidId(reqNum) &&
@@ -1278,7 +1276,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
+        (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
       allow create: if isValidId(reqNum) &&
@@ -1382,8 +1380,10 @@ service cloud.firestore {
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
-        resource.data.uid == request.auth.uid ||
-        resource.data.userId == request.auth.uid
+        (resource != null && (
+          resource.data.uid == request.auth.uid ||
+          resource.data.userId == request.auth.uid
+        ))
       );
       allow create: if isValidId(otpId) && isSignedIn() &&
         incoming().keys().hasAll(['otpId', 'uid', 'phone', 'purpose', 'code_hash', 'expires_at', 'failed_attempts', 'max_attempts', 'createdAt']) &&
@@ -1554,7 +1554,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
+        (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
       allow create: if isSignedIn() &&
@@ -1576,7 +1576,7 @@ service cloud.firestore {
         isAdmin() ||
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && ((resource != null && resource.data.uid == request.auth.uid) || isAdmin());
       allow create: if isValidId(reqNum) && isSignedIn() && !isUidDeleted(request.auth.uid) && incoming().uid == request.auth.uid;
       allow update: if isAdmin();
       allow delete: if isAdmin();
@@ -1589,7 +1589,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
+        (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
       allow create: if isValidId(orderNumber) && isSignedIn() && (
@@ -1633,7 +1633,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
+        (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
       allow create: if isSignedIn() && (
@@ -1678,7 +1678,7 @@ service cloud.firestore {
         isAdmin() ||
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && ((resource != null && resource.data.uid == request.auth.uid) || isAdmin());
       allow create: if isValidId(claimId) && isSignedIn() && (
         isAdmin() ||
         (
@@ -1698,8 +1698,9 @@ service cloud.firestore {
         resource.data.uid == null ||
         (isSignedIn() && resource.data.uid == request.auth.uid)
       );
-      allow list: if resource.data.uid == null || (
-        isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin())
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (resource != null && (resource.data.uid == null || resource.data.uid == request.auth.uid))
       );
       allow create: if isAdmin() || (
         isSignedIn() && (
@@ -1727,7 +1728,7 @@ service cloud.firestore {
         ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
       );
       allow list: if isAdmin() || (
-        isSignedIn() && resource.data.uid == request.auth.uid
+        isSignedIn() && resource != null && resource.data.uid == request.auth.uid
       );
       allow create: if isValidId(ticketId) && (
         isAdmin() ||
