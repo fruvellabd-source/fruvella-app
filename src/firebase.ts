@@ -37,6 +37,8 @@ export const authPersistenceReady: Promise<void> = Promise.race([
 
 async function testConnection() {
   try {
+    await authPersistenceReady;
+    if (!auth.currentUser) return;
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
