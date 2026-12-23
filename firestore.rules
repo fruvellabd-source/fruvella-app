@@ -114,6 +114,10 @@ service cloud.firestore {
           'created_at',
           'updated_at',
           'auth_email',
+          'last_order_num',
+          'last_claim_order_num',
+          'last_weekly_claim_id',
+          'last_target_claim_id',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -149,8 +153,215 @@ service cloud.firestore {
         (!('migration_verified' in data) || data.migration_verified is bool || data.migration_verified is number) &&
         (!('must_change_password' in data) || data.must_change_password is number || data.must_change_password is bool) &&
         (!('id' in data) || data.id is number) &&
+        (!('last_order_num' in data) || isValidId(data.last_order_num)) &&
+        (!('last_claim_order_num' in data) || isValidId(data.last_claim_order_num)) &&
+        (!('last_weekly_claim_id' in data) || isValidId(data.last_weekly_claim_id)) &&
+        (!('last_target_claim_id' in data) || isValidId(data.last_target_claim_id)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function orderMatchesCatalogProduct(ord, prod) {
+      return ord.days_claimed == 0 &&
+        ord.product_price == prod.price &&
+        ord.quantity >= 1 &&
+        ord.quantity <= prod.max_per_user &&
+        ord.total_amount >= (prod.price * ord.quantity) - 0.02 &&
+        ord.total_amount <= (prod.price * ord.quantity) + 0.02 &&
+        ord.total_days >= 1 &&
+        ord.total_days <= prod.cycle_days &&
+        (
+          (prod.daily_return > 0 && ord.daily_payout_amount <= (prod.daily_return * ord.quantity) + 0.02) ||
+          (prod.daily_return <= 0 && ord.daily_payout_amount <= (prod.price * ord.quantity) + 0.02)
+        ) &&
+        (
+          !('product_bonus_amount' in ord) ||
+          ord.product_bonus_amount <= (prod.upload_bonus * ord.quantity) + 0.02
+        );
+    }
+
+    function isValidCatalogOrderForMember(ord) {
+      return ('product_slug' in ord) &&
+        isValidId(ord.product_slug) &&
+        exists(/databases/$(database)/documents/products/$(ord.product_slug)) &&
+        orderMatchesCatalogProduct(ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data);
+    }
+
+    function memberOrderWalletAndBonusOk(inc, ex, ord) {
+      return (
+        !('product_bonus_amount' in ord) &&
+        inc.product_bonus_total == ex.product_bonus_total &&
+        inc.wallet_balance <= ex.wallet_balance &&
+        (inc.topup_wallet_balance + inc.wallet_balance) >= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount - 0.02) &&
+        (inc.topup_wallet_balance + inc.wallet_balance) <= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount + 0.02)
+      ) || (
+        ('product_bonus_amount' in ord) &&
+        ord.product_bonus_amount is number &&
+        ord.product_bonus_amount >= 0 &&
+        inc.product_bonus_total >= ex.product_bonus_total &&
+        inc.product_bonus_total <= ex.product_bonus_total + ord.product_bonus_amount + 0.02 &&
+        inc.wallet_balance <= ex.wallet_balance + ord.product_bonus_amount + 0.02 &&
+        (inc.topup_wallet_balance + inc.wallet_balance) >= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount + ord.product_bonus_amount - 0.02) &&
+        (inc.topup_wallet_balance + inc.wallet_balance) <= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount + ord.product_bonus_amount + 0.02)
+      );
+    }
+
+    function memberOrderPendingOk(inc, ex, ord, prod) {
+      return inc.pending_amount >= ex.pending_amount && (
+        (prod.total_return > 0 && inc.pending_amount <= ex.pending_amount + (prod.total_return * ord.quantity) + 0.02) ||
+        (prod.total_return <= 0 && inc.pending_amount <= ex.pending_amount + (ord.daily_payout_amount * ord.total_days) + 0.02)
+      );
+    }
+
+    function memberOrderCreateActionOk(inc, ex, uid) {
+      return inc.diff(ex).affectedKeys().hasOnly([
+          'topup_wallet_balance',
+          'wallet_balance',
+          'product_bonus_total',
+          'pending_amount',
+          'last_order_num',
+          'updatedAt'
+        ]) &&
+        ('last_order_num' in inc) &&
+        isValidId(inc.last_order_num) &&
+        !exists(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num)) &&
+        existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num)) &&
+        inc.topup_wallet_balance <= ex.topup_wallet_balance &&
+        inc.received_amount == ex.received_amount &&
+        inc.referral_bonus_total == ex.referral_bonus_total &&
+        isValidOrderCreateDelta(
+          inc,
+          ex,
+          uid,
+          getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num)).data
+        );
+    }
+
+    function isValidOrderCreateDelta(inc, ex, uid, ord) {
+      return ord.uid == uid &&
+        isValidCatalogOrderForMember(ord) &&
+        memberOrderWalletAndBonusOk(inc, ex, ord) &&
+        memberOrderPendingOk(inc, ex, ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data);
+    }
+
+    function memberDailyClaimActionOk(inc, ex, uid) {
+      return inc.diff(ex).affectedKeys().hasOnly([
+          'wallet_balance',
+          'pending_amount',
+          'received_amount',
+          'last_claim_order_num',
+          'updatedAt'
+        ]) &&
+        ('last_claim_order_num' in inc) &&
+        isValidId(inc.last_claim_order_num) &&
+        exists(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)) &&
+        existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)) &&
+        isValidDailyClaimDelta(
+          inc,
+          ex,
+          get(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)).data,
+          getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)).data
+        );
+    }
+
+    function isValidDailyClaimDelta(inc, ex, preOrd, postOrd) {
+      return preOrd.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+        preOrd.days_claimed < preOrd.total_days &&
+        postOrd.days_claimed == preOrd.days_claimed + 1 &&
+        inc.wallet_balance >= ex.wallet_balance &&
+        inc.wallet_balance <= ex.wallet_balance + preOrd.daily_payout_amount + 0.02 &&
+        inc.received_amount >= ex.received_amount &&
+        inc.received_amount <= ex.received_amount + preOrd.daily_payout_amount + 0.02 &&
+        inc.pending_amount <= ex.pending_amount &&
+        inc.pending_amount >= ex.pending_amount - preOrd.daily_payout_amount - 0.02;
+    }
+
+    function isValidWeeklySalaryClaimDoc(data, claimId, uid) {
+      return (
+        data.keys().hasAll(['uid', 'tierCount', 'reward', 'weekKey', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'tierCount', 'reward', 'weekKey', 'createdAt']) &&
+        data.uid == uid &&
+        data.weekKey is string &&
+        data.weekKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.createdAt == request.time &&
+        (
+          (data.tierCount == 5 && data.reward == 400 && claimId == ('wsc_' + uid + '_' + data.weekKey + '_5')) ||
+          (data.tierCount == 10 && data.reward == 900 && claimId == ('wsc_' + uid + '_' + data.weekKey + '_10')) ||
+          (data.tierCount == 20 && data.reward == 1900 && claimId == ('wsc_' + uid + '_' + data.weekKey + '_20')) ||
+          (data.tierCount == 45 && data.reward == 5500 && claimId == ('wsc_' + uid + '_' + data.weekKey + '_45')) ||
+          (data.tierCount == 100 && data.reward == 15000 && claimId == ('wsc_' + uid + '_' + data.weekKey + '_100'))
+        )
+      ) || (
+        data.keys().hasAll(['uid', 'week_key', 'tier_count', 'reward_amount', 'code', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'week_key', 'tier_count', 'reward_amount', 'code', 'createdAt']) &&
+        data.uid == uid &&
+        data.tier_count in [10, 17, 21] &&
+        data.week_key is string &&
+        data.week_key.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}_(10|17|21)$') &&
+        claimId == ('TB_' + uid + '_' + data.week_key) &&
+        data.reward_amount is number && data.reward_amount >= 1 && data.reward_amount <= 5 &&
+        data.code is string && data.code.size() >= 6 && data.code.size() <= 32 &&
+        data.createdAt == request.time
+      );
+    }
+
+    function memberWeeklyClaimActionOk(inc, ex, uid) {
+      return inc.diff(ex).affectedKeys().hasOnly([
+          'wallet_balance',
+          'last_weekly_claim_id',
+          'updatedAt'
+        ]) &&
+        ('last_weekly_claim_id' in inc) &&
+        isValidId(inc.last_weekly_claim_id) &&
+        !exists(/databases/$(database)/documents/weekly_salary_claims/$(inc.last_weekly_claim_id)) &&
+        existsAfter(/databases/$(database)/documents/weekly_salary_claims/$(inc.last_weekly_claim_id)) &&
+        isValidWeeklyClaimDelta(
+          inc,
+          ex,
+          uid,
+          inc.last_weekly_claim_id,
+          getAfter(/databases/$(database)/documents/weekly_salary_claims/$(inc.last_weekly_claim_id)).data
+        );
+    }
+
+    function isValidWeeklyClaimDelta(inc, ex, uid, claimId, wsc) {
+      return isValidWeeklySalaryClaimDoc(wsc, claimId, uid) &&
+        inc.wallet_balance >= ex.wallet_balance && (
+          (('reward' in wsc) && inc.wallet_balance <= ex.wallet_balance + wsc.reward + 0.02) ||
+          (('reward_amount' in wsc) && inc.wallet_balance <= ex.wallet_balance + wsc.reward_amount + 0.02)
+        );
+    }
+
+    function memberTargetClaimActionOk(inc, ex, uid) {
+      return inc.diff(ex).affectedKeys().hasOnly([
+          'wallet_balance',
+          'last_target_claim_id',
+          'updatedAt'
+        ]) &&
+        ('last_target_claim_id' in inc) &&
+        isValidId(inc.last_target_claim_id) &&
+        !exists(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)) &&
+        existsAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)) &&
+        inc.wallet_balance >= ex.wallet_balance &&
+        inc.wallet_balance <= ex.wallet_balance + getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.reward + 0.02;
+    }
+
+    function isValidTargetBonusReward(reward) {
+      return reward is number && reward >= 0 && (
+        (
+          exists(/databases/$(database)/documents/public_config/app_settings) &&
+          ('target_bonus_amount' in get(/databases/$(database)/documents/public_config/app_settings).data) &&
+          get(/databases/$(database)/documents/public_config/app_settings).data.target_bonus_amount is number &&
+          reward <= get(/databases/$(database)/documents/public_config/app_settings).data.target_bonus_amount + 0.01
+        ) ||
+        (
+          (
+            !exists(/databases/$(database)/documents/public_config/app_settings) ||
+            !('target_bonus_amount' in get(/databases/$(database)/documents/public_config/app_settings).data)
+          ) &&
+          reward <= 8000
+        )
+      );
     }
 
     function isValidPhoneIndex(data, phoneId) {
@@ -872,25 +1083,43 @@ service cloud.firestore {
             incoming().updatedAt == request.time &&
             isOwner(uid) &&
             (existing().status != 'suspended' || incoming().status == 'suspended') &&
-            incoming().topup_wallet_balance <= existing().topup_wallet_balance &&
             (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || incoming().referral_bonus_awarded == true) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name',
-              'status',
-              'suspension_reason',
-              'wallet_balance',
-              'topup_wallet_balance',
-              'pending_amount',
-              'received_amount',
-              'referral_bonus_total',
-              'product_bonus_total',
-              'referral_bonus_awarded',
-              'login_bonus_awarded',
-              'is_migrated',
-              'legacy_member_id',
-              'migration_verified',
-              'updatedAt'
-            ])
+            (
+              // Action 1: Profile edit, migration flags, or withdraw/decrease-only (NO balance/counter increases allowed)
+              (
+                incoming().wallet_balance <= existing().wallet_balance &&
+                incoming().topup_wallet_balance <= existing().topup_wallet_balance &&
+                incoming().pending_amount <= existing().pending_amount &&
+                incoming().received_amount <= existing().received_amount &&
+                incoming().referral_bonus_total <= existing().referral_bonus_total &&
+                incoming().product_bonus_total <= existing().product_bonus_total &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'name',
+                  'status',
+                  'suspension_reason',
+                  'wallet_balance',
+                  'topup_wallet_balance',
+                  'pending_amount',
+                  'received_amount',
+                  'referral_bonus_total',
+                  'product_bonus_total',
+                  'referral_bonus_awarded',
+                  'login_bonus_awarded',
+                  'is_migrated',
+                  'legacy_member_id',
+                  'migration_verified',
+                  'updatedAt'
+                ])
+              ) ||
+              // Action 2: Order Create (atomic proof against newly created order + catalog product)
+              memberOrderCreateActionOk(incoming(), existing(), uid) ||
+              // Action 3: Daily Profit Claim (atomic proof against existing order days_claimed + 1)
+              memberDailyClaimActionOk(incoming(), existing(), uid) ||
+              // Action 4: Weekly Salary / Daily Bonus Code Claim (atomic proof against weekly_salary_claims)
+              memberWeeklyClaimActionOk(incoming(), existing(), uid) ||
+              // Action 5: Target Bonus Claim (atomic proof against target_claims)
+              memberTargetClaimActionOk(incoming(), existing(), uid)
+            )
           ) ||
           (
             request.auth.uid != uid &&
@@ -926,7 +1155,13 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/members/$(uid)) &&
           get(/databases/$(database)/documents/members/$(uid)).data.uid == uid &&
           isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
-          (isAdmin() || incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout']) &&
+          (
+            isAdmin() ||
+            (
+              incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+              isValidCatalogOrderForMember(incoming())
+            )
+          ) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
 
@@ -939,11 +1174,10 @@ service cloud.firestore {
             incoming().order_number == existing().order_number &&
             incoming().createdAt == existing().createdAt &&
             incoming().updatedAt == request.time &&
-            existing().status != 'completed' &&
-            existing().status != 'cancelled' &&
-            existing().status != 'refunded' &&
+            existing().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
             incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
-            incoming().days_claimed >= existing().days_claimed &&
+            existing().days_claimed < existing().total_days &&
+            incoming().days_claimed == existing().days_claimed + 1 &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'days_claimed',
               'status',
@@ -973,7 +1207,7 @@ service cloud.firestore {
           incoming().keys().hasAll(['cycleIndex', 'reward', 'createdAt']) &&
           incoming().keys().hasOnly(['cycleIndex', 'reward', 'createdAt']) &&
           incoming().cycleIndex is number && incoming().cycleIndex >= 1 && incoming().cycleIndex <= 10000 &&
-          incoming().reward is number && incoming().reward >= 0 && incoming().reward <= 10000000 &&
+          (isAdmin() || isValidTargetBonusReward(incoming().reward)) &&
           incoming().createdAt == request.time;
 
         allow update: if false;
@@ -1363,7 +1597,8 @@ service cloud.firestore {
           incoming().uid == request.auth.uid &&
           !isUidDeleted(request.auth.uid) &&
           isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
-          incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout']
+          incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+          isValidCatalogOrderForMember(incoming())
         ) ||
         isAdmin()
       );
@@ -1373,11 +1608,10 @@ service cloud.firestore {
           existing().uid == request.auth.uid &&
           incoming().uid == existing().uid &&
           isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
-          existing().status != 'completed' &&
-          existing().status != 'cancelled' &&
-          existing().status != 'refunded' &&
+          existing().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
           incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
-          incoming().days_claimed >= existing().days_claimed &&
+          existing().days_claimed < existing().total_days &&
+          incoming().days_claimed == existing().days_claimed + 1 &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'days_claimed',
             'status',
@@ -1445,7 +1679,13 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid))
       );
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if isValidId(claimId) && isSignedIn() && !isUidDeleted(request.auth.uid) && incoming().uid == request.auth.uid;
+      allow create: if isValidId(claimId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          !isUidDeleted(request.auth.uid) &&
+          isValidWeeklySalaryClaimDoc(incoming(), claimId, request.auth.uid)
+        )
+      );
       allow update: if isAdmin();
       allow delete: if isAdmin();
     }

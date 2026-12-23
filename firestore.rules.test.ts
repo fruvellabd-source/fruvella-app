@@ -93,5 +93,60 @@ assert.ok(
   "topup_requests admin update must enforce existing().status == 'pending' to prevent double approval"
 );
 
-console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');
+// Block-level invariants: hardened /members/{uid} owner update must forbid unconstrained increases
+const memberMatch = rulesText.match(/match \/members\/\{uid\}\s*\{[\s\S]*?allow delete:/);
+assert.ok(memberMatch, 'Could not locate /members/{uid} match block');
+const memberUpdateBlock = memberMatch[0].slice(memberMatch[0].indexOf('allow update:'));
+for (const field of [
+  'wallet_balance',
+  'topup_wallet_balance',
+  'pending_amount',
+  'received_amount',
+  'referral_bonus_total',
+  'product_bonus_total',
+]) {
+  assert.ok(
+    memberUpdateBlock.includes(`incoming().${field} <= existing().${field}`),
+    `Default owner update branch must cap ${field} to <= existing().${field}`
+  );
+}
+for (const fnName of [
+  'memberOrderCreateActionOk(incoming(), existing(), uid)',
+  'memberDailyClaimActionOk(incoming(), existing(), uid)',
+  'memberWeeklyClaimActionOk(incoming(), existing(), uid)',
+  'memberTargetClaimActionOk(incoming(), existing(), uid)',
+]) {
+  assert.ok(
+    memberUpdateBlock.includes(fnName),
+    `/members/{uid} owner update missing atomic action branch ${fnName}`
+  );
+}
+assert.ok(
+  rulesText.includes('incoming().days_claimed == existing().days_claimed + 1'),
+  'Order update must require days_claimed to increment strictly by +1'
+);
+assert.ok(
+  rulesText.includes('isValidCatalogOrderForMember(incoming())'),
+  'Member order creation must validate prices and bonuses against /products/{slug}'
+);
+assert.ok(
+  rulesText.includes('isValidWeeklySalaryClaimDoc(incoming(), claimId, request.auth.uid)'),
+  'weekly_salary_claims create must enforce strict reward tables and daily bonus code bounds'
+);
+assert.ok(
+  rulesText.includes('isValidTargetBonusReward(incoming().reward)'),
+  'target_claims create must cap reward against live target_bonus_amount setting'
+);
+for (const proofField of [
+  'last_order_num',
+  'last_claim_order_num',
+  'last_weekly_claim_id',
+  'last_target_claim_id',
+]) {
+  assert.ok(
+    memberSchema.properties[proofField],
+    `Blueprint MemberProfile missing optional proof field ${proofField}`
+  );
+}
 
+console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');

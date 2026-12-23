@@ -2680,6 +2680,7 @@ export async function handleFirebaseApiRequest(
           wallet_balance: finalWallet,
           product_bonus_total: nextProdBonusTotal,
           pending_amount: Math.round((Number(mData.pending_amount || 0) + totalReturnExpected) * 100) / 100,
+          last_order_num: orderNum,
           updatedAt: serverTimestamp(),
         });
 
@@ -2899,6 +2900,7 @@ export async function handleFirebaseApiRequest(
           wallet_balance: newWallet,
           pending_amount: newPending,
           received_amount: newReceived,
+          last_claim_order_num: orderNum,
           updatedAt: serverTimestamp(),
         });
 
@@ -3014,6 +3016,7 @@ export async function handleFirebaseApiRequest(
       });
       tx.update(memRef, {
         wallet_balance: nextBal,
+        last_weekly_claim_id: claimId,
         updatedAt: serverTimestamp(),
       });
     });
@@ -5645,6 +5648,7 @@ export async function handleFirebaseApiRequest(
       });
       tx.update(mRef, {
         wallet_balance: newBal,
+        last_target_claim_id: String(cycleIndex - 1),
         updatedAt: serverTimestamp(),
       });
       tx.set(doc(db, 'transactions', txNum), {
@@ -5746,7 +5750,7 @@ export async function handleFirebaseApiRequest(
       if (!mSnap.exists()) throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
       const newBal = Math.round((Number(mSnap.data().wallet_balance || 0) + rewardAmount) * 100) / 100;
       tx.set(claimRef, { uid: cur.uid, week_key: slotKey, tier_count: slotHour, reward_amount: rewardAmount, code: activeCode, createdAt: serverTimestamp() });
-      tx.update(mRef, { wallet_balance: newBal, updatedAt: serverTimestamp() });
+      tx.update(mRef, { wallet_balance: newBal, last_weekly_claim_id: claimRef.id, updatedAt: serverTimestamp() });
       tx.set(doc(db, 'transactions', txNum), {
         uid: cur.uid,
         tx_number: txNum,
