@@ -121,7 +121,7 @@ type SubPage =
 
 interface CustomerAppProps {
   initialUser: UserProfile;
-  onLogout: () => void;
+  onLogout: (reason?: string) => void;
 }
 
 const WEEKLY_MILESTONES = [
@@ -384,7 +384,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         const fbUid = fbUser.uid;
         const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone, data.user.created_at).catch(() => false);
         if (isDel) {
-          onLogoutRef.current();
+          onLogoutRef.current('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
           return;
         }
 
@@ -567,7 +567,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
     } catch (err: any) {
       if (err && err.status === 401) {
-        onLogoutRef.current();
+        onLogoutRef.current(
+          typeof err?.message === 'string' && err.message.trim()
+            ? err.message.trim()
+            : 'আপনার লগইন সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।'
+        );
       }
     }
   }, []);
@@ -654,7 +658,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             }));
           },
           () => {
-            onLogoutRef.current();
+            onLogoutRef.current('আপনার অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।');
           }
         );
         unsubFbCollections = subscribeMemberLiveCollections(nextUid, {

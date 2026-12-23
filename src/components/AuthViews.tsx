@@ -15,14 +15,20 @@ import { signInWithCustomToken } from 'firebase/auth';
 import { auth } from '../firebase.ts';
 import { apiFetch, setCustomerToken } from '../api.ts';
 import {
+  cacheMemberAuthEmail,
+  clearCachedMemberAuthEmail,
   enrollLegacyFirebaseMember,
   fetchMemberFromFirestore,
+  fetchMemberFromFirestoreDetailed,
   fetchOrdersFromFirestore,
+  isDeletedMemberInFirestore,
   normalizeBdPhoneClient,
+  normalizeFirebaseAuthErrorMessage,
   registerFirebaseMember,
   signInFirebaseMember,
   signOutFirebaseMember,
   syncMemberSnapshotToFirestore,
+  syncMemberSnapshotToFirestoreDetailed,
 } from '../lib/firebaseMemberSync.ts';
 import { UserProfile } from '../types.ts';
 import { FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
@@ -72,6 +78,7 @@ export function clearSavedMemberCreds() {
 
 interface AuthViewsProps {
   initialInviteCode?: string;
+  initialError?: string;
   onAuthenticated: (user: UserProfile, token: string) => void;
 }
 
@@ -79,6 +86,7 @@ type AuthScreen = 'login' | 'register' | 'support_reset';
 
 export function AuthViews({
   initialInviteCode = '',
+  initialError = '',
   onAuthenticated,
 }: AuthViewsProps) {
   // First screen matches Login layout (or Register directly if referral link is used)
@@ -111,7 +119,7 @@ export function AuthViews({
   const [supportInitialTab, setSupportInitialTab] = useState<'ai' | 'agent' | 'password'>('ai');
 
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError || '');
   const [successMsg, setSuccessMsg] = useState('');
   const [liveSettings, setLiveSettings] = useState<Record<string, string>>({});
   const [fbMaint, setFbMaint] = useState<MaintenanceState>({
@@ -120,6 +128,12 @@ export function AuthViews({
     hasRemoteDoc: false,
     loaded: false,
   });
+
+  useEffect(() => {
+    if (initialError) {
+      setError(initialError);
+    }
+  }, [initialError]);
 
   useEffect(() => {
     if (initialInviteCode) {
@@ -220,23 +234,40 @@ export function AuthViews({
       }
 
       // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
-      let fbRes: { uid: string | null; idToken: string | null; needsEnroll: boolean; deleted?: boolean } = {
+      let fbRes: {
+        uid: string | null;
+        idToken: string | null;
+        needsEnroll: boolean;
+        deleted?: boolean;
+        error?: string;
+        authEmail?: string;
+      } = {
         uid: null,
         idToken: null,
         needsEnroll: false,
       };
+      let fbPreLoginErr: any = null;
       let firestoreProfile = null;
       let firestoreOrders: any[] = [];
       try {
         fbRes = await signInFirebaseMember(normPhone, loginPassword);
-        if (fbRes.uid && !fbRes.deleted) {
+        if (fbRes.deleted) {
+          throw new Error(
+            fbRes.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'
+          );
+        }
+        if (fbRes.uid) {
           [firestoreProfile, firestoreOrders] = await Promise.all([
             fetchMemberFromFirestore(fbRes.uid).catch(() => null),
             fetchOrdersFromFirestore(fbRes.uid).catch(() => []),
           ]);
         }
-      } catch {
-        // Proceed cleanly to server verification; never lose legacy SQLite login access
+      } catch (fbErr: any) {
+        if (fbRes.deleted) {
+          throw fbErr;
+        }
+        fbPreLoginErr = fbErr;
+        // Proceed cleanly to server verification; preserve fbPreLoginErr if Firebase session cannot establish
       }
 
       const res = await apiFetch<{
@@ -261,40 +292,137 @@ export function AuthViews({
         null
       );
 
-      let activeUid = fbRes.uid;
-      if (!activeUid && res.firebaseCustomToken && res.user.role === 'member') {
-        const customCred = await signInWithCustomToken(auth, res.firebaseCustomToken).catch(() => null);
-        if (customCred?.user?.uid) {
-          activeUid = customCred.user.uid;
-        }
-      }
-      if (!activeUid && fbRes.needsEnroll && res.user.role === 'member' && res.firebaseAuthEmail) {
-        const retryFb = await signInFirebaseMember(res.user.phone || normPhone, loginPassword, res.firebaseAuthEmail).catch(
-          () => null
-        );
-        if (retryFb?.uid) {
-          activeUid = retryFb.uid;
-        }
-      }
-      if (!activeUid && fbRes.needsEnroll && res.user.role === 'member') {
-        const enrolled = await enrollLegacyFirebaseMember(res.user.phone || normPhone, loginPassword);
-        if (enrolled) {
-          activeUid = enrolled.uid;
-          await apiFetch(
-            '/api/auth/firebase-session',
-            {
-              method: 'POST',
-              body: JSON.stringify({ firebaseIdToken: enrolled.idToken }),
-            },
-            null
-          ).catch(() => {});
-        }
-      }
+      if (res.user.role === 'member') {
+        const targetPhone = res.user.phone || normPhone;
+        let activeUid = fbRes.uid;
+        let fbPostLoginErr: any = null;
+        let enrolledCreatedUser: import('firebase/auth').User | null = null;
 
-      if (activeUid && res.user.role === 'member') {
-        await syncMemberSnapshotToFirestore(activeUid, res.user).catch(() => {});
-        const fbStatusDoc = await fetchMemberFromFirestore(activeUid).catch(() => null);
-        if (fbStatusDoc && !res.user.firebase_uid) {
+        // If pre-login sign-in matched a stale/legacy Auth account whose UID or email differs
+        // from the authoritative server account, sign it out and re-authenticate with the authoritative account.
+        const serverAuthEmail = String(res.firebaseAuthEmail || '').trim().toLowerCase();
+        const uidMismatchesServer = Boolean(
+          activeUid && res.user.firebase_uid && activeUid !== res.user.firebase_uid
+        );
+        const emailMismatchesMissingDoc = Boolean(
+          activeUid &&
+            !firestoreProfile &&
+            serverAuthEmail &&
+            String(fbRes.authEmail || '').trim().toLowerCase() !== serverAuthEmail
+        );
+        if (uidMismatchesServer || emailMismatchesMissingDoc) {
+          await signOutFirebaseMember().catch(() => {});
+          activeUid = null;
+        }
+
+        if (!activeUid && res.firebaseCustomToken) {
+          try {
+            const customCred = await signInWithCustomToken(auth, res.firebaseCustomToken);
+            if (customCred?.user?.uid) {
+              await customCred.user.getIdToken(true).catch(() => {});
+              activeUid = customCred.user.uid;
+              if (customCred.user.email) {
+                cacheMemberAuthEmail(targetPhone, customCred.user.email);
+              }
+            }
+          } catch (err: any) {
+            fbPostLoginErr = err;
+          }
+        }
+
+        if (!activeUid && serverAuthEmail) {
+          try {
+            const retryFb = await signInFirebaseMember(targetPhone, loginPassword, serverAuthEmail);
+            if (retryFb.deleted) {
+              throw new Error(
+                retryFb.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'
+              );
+            }
+            if (retryFb.uid) {
+              activeUid = retryFb.uid;
+            }
+          } catch (err: any) {
+            if (err?.message?.includes('ডিলিট করা হয়েছে')) {
+              throw err;
+            }
+            fbPostLoginErr = err;
+          }
+        }
+
+        if (!activeUid && !fbPreLoginErr) {
+          const enrolled = await enrollLegacyFirebaseMember(targetPhone, loginPassword);
+          if (enrolled) {
+            activeUid = enrolled.uid;
+            enrolledCreatedUser = enrolled.user;
+            await apiFetch(
+              '/api/auth/firebase-session',
+              {
+                method: 'POST',
+                body: JSON.stringify({ firebaseIdToken: enrolled.idToken }),
+              },
+              null
+            ).catch(() => {});
+          }
+        }
+
+        if (!activeUid || !auth.currentUser) {
+          throw new Error(
+            fbPostLoginErr || fbPreLoginErr
+              ? normalizeFirebaseAuthErrorMessage(fbPostLoginErr || fbPreLoginErr)
+              : 'আপনার Firebase অ্যাকাউন্ট সেশন যাচাই করা যায়নি। পাসওয়ার্ড ভুলে গেলে "পাসওয়ার্ড ভুলে গেছেন?" থেকে নতুন পাসওয়ার্ড সেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
+          );
+        }
+
+        if (auth.currentUser.email) {
+          cacheMemberAuthEmail(targetPhone, auth.currentUser.email);
+        }
+
+        const syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
+          signOutIfDeleted: false,
+          forceVerifyDoc: true,
+        });
+        if (syncRes.reason === 'deleted') {
+          throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+        }
+
+        const fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
+        if (!fetchRes.snapshot) {
+          const isDel = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
+          if (enrolledCreatedUser) {
+            await enrolledCreatedUser.delete().catch(() => {});
+          }
+          if (isDel) {
+            throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+          }
+          if (enrolledCreatedUser) {
+            throw new Error(
+              'আপনার মোবাইল নম্বরটি ইতিমধ্যে মূল অ্যাকাউন্টের সাথে যুক্ত আছে, কিন্তু পাসওয়ার্ড মিলছে না। অনুগ্রহ করে "পাসওয়ার্ড ভুলে গেছেন?" থেকে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
+            );
+          }
+          const diagCode = fetchRes.errorCode || syncRes.errorCode || syncRes.reason || '';
+          if (fetchRes.errorCode === 'permission-denied') {
+            throw new Error(
+              `সদস্য প্রোফাইল (members/${activeUid}) পড়ার অনুমতি পাওয়া যায়নি (${fetchRes.errorCode})। অনুগ্রহ করে আবার লগইন করুন অথবা সাপোর্টে যোগাযোগ করুন।`
+            );
+          }
+          if (syncRes.reason === 'phone-index-conflict') {
+            throw new Error(
+              `এই মোবাইল নম্বরের প্রোফাইল অন্য একটি Firebase অ্যাকাউন্টের সাথে যুক্ত আছে (${diagCode})। অনুগ্রহ করে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।`
+            );
+          }
+          if (syncRes.errorCode === 'permission-denied') {
+            throw new Error(
+              `Firestore-এ সদস্য প্রোফাইল সংরক্ষণ/যাচাইয়ে অনুমতি মেলেনি (${syncRes.errorCode})। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।`
+            );
+          }
+          throw new Error(
+            diagCode
+              ? `সদস্য প্রোফাইল লোড করা যায়নি (${diagCode})। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।`
+              : 'সদস্য প্রোফাইল লোড করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।'
+          );
+        }
+
+        if (!res.user.firebase_uid) {
           res.user.firebase_uid = activeUid;
         }
       }
@@ -305,7 +433,12 @@ export function AuthViews({
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
       await signOutFirebaseMember().catch(() => {});
-      setError(err.message);
+      setError(
+        normalizeFirebaseAuthErrorMessage(
+          err,
+          'লগইন সম্পন্ন করা যায়নি। অনুগ্রহ করে মোবাইল নম্বর, পাসওয়ার্ড ও ক্যাপচা যাচাই করে আবার চেষ্টা করুন।'
+        )
+      );
       loadCaptcha();
     } finally {
       setLoading(false);
@@ -408,6 +541,7 @@ export function AuthViews({
   }
 
   function handleClearSavedCreds() {
+    clearCachedMemberAuthEmail(loginPhone);
     clearSavedMemberCreds();
     setLoginPhone('');
     setLoginPassword('');

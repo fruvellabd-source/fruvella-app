@@ -68,6 +68,7 @@ export default function App() {
   );
   const [splashDone, setSplashDone] = useState<boolean>(getInitialPortalMode() !== 'customer');
   const [inviteCode] = useState<string>(getInitialInviteCode);
+  const [sessionNotice, setSessionNotice] = useState<string>('');
   const [appVersionConfig, setAppVersionConfig] = useState<AppVersionConfig | null>(null);
   const [versionCheckDone, setVersionCheckDone] = useState<boolean>(false);
 
@@ -359,7 +360,9 @@ export default function App() {
         <AppUpdatePrompt />
         <AuthViews
           initialInviteCode={inviteCode}
+          initialError={sessionNotice}
           onAuthenticated={(user, token) => {
+            setSessionNotice('');
             setCustomerToken(token);
             setCustomerUser(user);
           }}
@@ -373,11 +376,12 @@ export default function App() {
       <AppUpdatePrompt />
       <CustomerApp
         initialUser={customerUser}
-        onLogout={() => {
+        onLogout={(reason?: string) => {
           const currentToken = getCustomerToken();
           signOutFirebaseMember().catch(() => {});
           apiFetch('/api/auth/logout', { method: 'POST' }, currentToken).catch(() => {});
           setCustomerToken(null);
+          setSessionNotice(typeof reason === 'string' ? reason : '');
           setCustomerUser(null);
         }}
       />

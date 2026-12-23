@@ -38,6 +38,88 @@ export function normalizeBdPhoneClient(raw: string): string | null {
   return null;
 }
 
+const MEMBER_AUTH_EMAILS_STORAGE_KEY = 'fruvella_member_auth_emails_v1';
+
+export function cacheMemberAuthEmail(phone: string, authEmail?: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const cleanPhone = normalizeBdPhoneClient(phone);
+    const cleanEmail = String(authEmail || '').trim().toLowerCase();
+    if (!cleanPhone || !cleanEmail.includes('@')) return;
+    const raw = window.localStorage.getItem(MEMBER_AUTH_EMAILS_STORAGE_KEY);
+    const map: Record<string, string> = raw ? JSON.parse(raw) || {} : {};
+    if (map[cleanPhone] === cleanEmail) return;
+    map[cleanPhone] = cleanEmail.slice(0, 160);
+    window.localStorage.setItem(MEMBER_AUTH_EMAILS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getCachedMemberAuthEmail(phone: string): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const cleanPhone = normalizeBdPhoneClient(phone);
+    if (!cleanPhone) return null;
+    const raw = window.localStorage.getItem(MEMBER_AUTH_EMAILS_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw);
+    const email = map && typeof map[cleanPhone] === 'string' ? map[cleanPhone].trim().toLowerCase() : '';
+    return email && email.includes('@') ? email : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearCachedMemberAuthEmail(phone?: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (!phone) {
+      window.localStorage.removeItem(MEMBER_AUTH_EMAILS_STORAGE_KEY);
+      return;
+    }
+    const cleanPhone = normalizeBdPhoneClient(phone);
+    if (!cleanPhone) return;
+    const raw = window.localStorage.getItem(MEMBER_AUTH_EMAILS_STORAGE_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    if (map && cleanPhone in map) {
+      delete map[cleanPhone];
+      window.localStorage.setItem(MEMBER_AUTH_EMAILS_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function normalizeFirebaseAuthErrorMessage(
+  err: any,
+  fallbackBn = 'লগইন সম্পন্ন করা যায়নি। অনুগ্রহ করে নম্বর, পাসওয়ার্ড ও ক্যাপচা যাচাই করে আবার চেষ্টা করুন।'
+): string {
+  const code = String(err?.code || '').trim();
+  if (
+    code === 'auth/user-not-found' ||
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password'
+  ) {
+    return 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'অতিরিক্ত ভুল চেষ্টার কারণে সাময়িকভাবে লগইন ব্লক করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'ইন্টারনেট সংযোগে সমস্যা হয়েছে। অনুগ্রহ করে সংযোগ যাচাই করে আবার চেষ্টা করুন।';
+  }
+  if (code === 'auth/user-disabled') {
+    return 'এই অ্যাকাউন্টটি সাময়িকভাবে নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।';
+  }
+  if (code === 'permission-denied') {
+    return 'অ্যাকাউন্টের তথ্য যাচাইয়ে অনুমতি পাওয়া যায়নি। অনুগ্রহ করে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।';
+  }
+  const msg = typeof err === 'string' ? err.trim() : String(err?.message || '').trim();
+  return msg || fallbackBn;
+}
+
 export function toMemberAuthEmail(phone: string): string {
   const norm = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
   return `member.${norm}@auth.fruvella.app`;
@@ -256,10 +338,18 @@ export async function resolveMemberAuthEmail(phone: string, explicitEmail?: stri
   }
   const cleanPhone = normalizeBdPhoneClient(phone);
   if (cleanPhone && VALID_PHONE_RE.test(cleanPhone)) {
-    const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
-    const indexedEmail = pIdxSnap?.exists() ? String(pIdxSnap.data()?.auth_email || '').trim().toLowerCase() : '';
-    if (indexedEmail && indexedEmail.includes('@')) {
-      return indexedEmail;
+    // Under hardened rules, phone_index is readable only when signed in
+    if (auth.currentUser) {
+      const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+      const indexedEmail = pIdxSnap?.exists() ? String(pIdxSnap.data()?.auth_email || '').trim().toLowerCase() : '';
+      if (indexedEmail && indexedEmail.includes('@')) {
+        cacheMemberAuthEmail(cleanPhone, indexedEmail);
+        return indexedEmail;
+      }
+    }
+    const cachedEmail = getCachedMemberAuthEmail(cleanPhone);
+    if (cachedEmail) {
+      return cachedEmail;
     }
   }
   return toMemberAuthEmail(phone);
@@ -269,36 +359,74 @@ export async function signInFirebaseMember(
   phone: string,
   password: string,
   explicitEmail?: string | null
-): Promise<{ uid: string | null; idToken: string | null; needsEnroll: boolean; deleted?: boolean }> {
+): Promise<{
+  uid: string | null;
+  idToken: string | null;
+  needsEnroll: boolean;
+  deleted?: boolean;
+  error?: string;
+  authEmail?: string;
+}> {
   await authPersistenceReady;
   const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
-  const email = await resolveMemberAuthEmail(cleanPhone, explicitEmail);
-  try {
-    const cred = await signInWithEmailAndPassword(auth, email, password);
-    const isDeleted = await isDeletedMemberInFirestore(cred.user.uid, cleanPhone);
-    if (isDeleted) {
-      await signOut(auth).catch(() => {});
-      return { uid: null, idToken: null, needsEnroll: false, deleted: true };
+
+  const candidates: string[] = [];
+  const pushCandidate = (e?: string | null) => {
+    const clean = String(e || '').trim().toLowerCase();
+    if (clean && clean.includes('@') && !candidates.includes(clean)) {
+      candidates.push(clean);
     }
-    const idToken = await cred.user.getIdToken();
-    return { uid: cred.user.uid, idToken, needsEnroll: false };
-  } catch (err: any) {
-    const code = String(err?.code || '');
-    if (
-      code === 'auth/user-not-found' ||
-      code === 'auth/invalid-credential' ||
-      code === 'auth/wrong-password'
-    ) {
-      return { uid: null, idToken: null, needsEnroll: true };
+  };
+
+  pushCandidate(explicitEmail);
+  if (auth.currentUser && VALID_PHONE_RE.test(cleanPhone)) {
+    const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+    if (pIdxSnap?.exists()) {
+      pushCandidate(String(pIdxSnap.data()?.auth_email || ''));
     }
-    throw err;
   }
+  pushCandidate(getCachedMemberAuthEmail(cleanPhone));
+  pushCandidate(toMemberAuthEmail(cleanPhone));
+
+  for (const email of candidates) {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email, password);
+      const isDeleted = await isDeletedMemberInFirestore(cred.user.uid, cleanPhone);
+      if (isDeleted) {
+        await signOut(auth).catch(() => {});
+        return {
+          uid: null,
+          idToken: null,
+          needsEnroll: false,
+          deleted: true,
+          error: 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।',
+        };
+      }
+      cacheMemberAuthEmail(cleanPhone, email);
+      const idToken = await cred.user.getIdToken();
+      return { uid: cred.user.uid, idToken, needsEnroll: false, authEmail: email };
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password'
+      ) {
+        continue;
+      }
+      throw Object.assign(new Error(normalizeFirebaseAuthErrorMessage(err)), {
+        code: code || undefined,
+      });
+    }
+  }
+
+  return { uid: null, idToken: null, needsEnroll: true };
 }
 
 export async function enrollLegacyFirebaseMember(
   phone: string,
   password: string
-): Promise<{ uid: string; idToken: string; authEmail: string } | null> {
+): Promise<{ uid: string; idToken: string; authEmail: string; user: FirebaseUser } | null> {
   await authPersistenceReady;
   const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
   const delPhoneSnap = VALID_PHONE_RE.test(cleanPhone)
@@ -307,15 +435,17 @@ export async function enrollLegacyFirebaseMember(
   let email = delPhoneSnap?.exists() ? toFreshMemberAuthEmail(cleanPhone) : toMemberAuthEmail(cleanPhone);
   try {
     const cred = await createUserWithEmailAndPassword(auth, email, password);
+    cacheMemberAuthEmail(cleanPhone, email);
     const idToken = await cred.user.getIdToken();
-    return { uid: cred.user.uid, idToken, authEmail: email };
+    return { uid: cred.user.uid, idToken, authEmail: email, user: cred.user };
   } catch (err: any) {
     if (String(err?.code || '') === 'auth/email-already-in-use') {
       try {
         email = toFreshMemberAuthEmail(cleanPhone);
         const cred = await createUserWithEmailAndPassword(auth, email, password);
+        cacheMemberAuthEmail(cleanPhone, email);
         const idToken = await cred.user.getIdToken();
-        return { uid: cred.user.uid, idToken, authEmail: email };
+        return { uid: cred.user.uid, idToken, authEmail: email, user: cred.user };
       } catch {
         return null;
       }
@@ -341,44 +471,97 @@ export async function signOutFirebaseMember(): Promise<void> {
   }
 }
 
-export async function fetchMemberFromFirestore(uid: string): Promise<FirestoreMemberSnapshot | null> {
-  if (!uid || !auth.currentUser) return null;
-  const path = `members/${uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'members', uid));
-    if (!snap.exists()) return null;
-    const data = snap.data() as Record<string, any>;
-    let createdAtIso: string | undefined;
-    if (data.createdAt && typeof data.createdAt.toDate === 'function') {
-      createdAtIso = data.createdAt.toDate().toISOString();
-    }
-    return {
-      uid: String(data.uid || uid),
-      member_code: String(data.member_code || ''),
-      name: String(data.name || ''),
-      phone: String(data.phone || ''),
-      role: 'member',
-      status: data.status === 'suspended' ? 'suspended' : 'active',
-      suspension_reason: data.suspension_reason ? String(data.suspension_reason) : undefined,
-      referral_code: String(data.referral_code || ''),
-      referred_by_code: data.referred_by_code ? String(data.referred_by_code) : undefined,
-      referred_by_admin: Boolean(data.referred_by_admin),
-      wallet_balance: Number(data.wallet_balance || 0),
-      topup_wallet_balance: Number(data.topup_wallet_balance || 0),
-      pending_amount: Number(data.pending_amount || 0),
-      received_amount: Number(data.received_amount || 0),
-      referral_bonus_total: Number(data.referral_bonus_total || 0),
-      product_bonus_total: Number(data.product_bonus_total || 0),
-      login_bonus_awarded: Boolean(data.login_bonus_awarded),
-      is_migrated: Boolean(data.is_migrated),
-      legacy_member_id: data.legacy_member_id ? String(data.legacy_member_id) : undefined,
-      migration_verified: Boolean(data.migration_verified),
-      created_at: createdAtIso,
-    };
-  } catch (err: any) {
-    console.warn(`Firestore member fetch skipped (${path}):`, err?.message || err);
-    return null;
+export interface FetchMemberDetailedResult {
+  snapshot: FirestoreMemberSnapshot | null;
+  exists: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+function mapMemberSnapToSnapshot(uid: string, data: Record<string, any>): FirestoreMemberSnapshot {
+  let createdAtIso: string | undefined;
+  if (data.createdAt && typeof data.createdAt.toDate === 'function') {
+    createdAtIso = data.createdAt.toDate().toISOString();
   }
+  return {
+    uid: String(data.uid || uid),
+    member_code: String(data.member_code || ''),
+    name: String(data.name || ''),
+    phone: String(data.phone || ''),
+    role: 'member',
+    status: data.status === 'suspended' ? 'suspended' : 'active',
+    suspension_reason: data.suspension_reason ? String(data.suspension_reason) : undefined,
+    referral_code: String(data.referral_code || ''),
+    referred_by_code: data.referred_by_code ? String(data.referred_by_code) : undefined,
+    referred_by_admin: Boolean(data.referred_by_admin),
+    wallet_balance: Number(data.wallet_balance || 0),
+    topup_wallet_balance: Number(data.topup_wallet_balance || 0),
+    pending_amount: Number(data.pending_amount || 0),
+    received_amount: Number(data.received_amount || 0),
+    referral_bonus_total: Number(data.referral_bonus_total || 0),
+    product_bonus_total: Number(data.product_bonus_total || 0),
+    login_bonus_awarded: Boolean(data.login_bonus_awarded),
+    is_migrated: Boolean(data.is_migrated),
+    legacy_member_id: data.legacy_member_id ? String(data.legacy_member_id) : undefined,
+    migration_verified: Boolean(data.migration_verified),
+    created_at: createdAtIso,
+  };
+}
+
+export async function fetchMemberFromFirestoreDetailed(uid: string): Promise<FetchMemberDetailedResult> {
+  await authPersistenceReady;
+  if (!uid || !auth.currentUser) {
+    return {
+      snapshot: null,
+      exists: false,
+      errorCode: 'auth/no-current-user',
+      errorMessage: 'Firebase সেশন সক্রিয় নয়।',
+    };
+  }
+  if (auth.currentUser.uid !== uid) {
+    return {
+      snapshot: null,
+      exists: false,
+      errorCode: 'auth/uid-mismatch',
+      errorMessage: `Auth UID (${auth.currentUser.uid}) এবং প্রোফাইল UID (${uid}) মেলেনি।`,
+    };
+  }
+  const path = `members/${uid}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const snap = await getDoc(doc(db, 'members', uid));
+      if (!snap.exists()) {
+        return { snapshot: null, exists: false };
+      }
+      return {
+        snapshot: mapMemberSnapToSnapshot(uid, snap.data() as Record<string, any>),
+        exists: true,
+      };
+    } catch (err: any) {
+      const code = String(err?.code || '').trim();
+      const message = String(err?.message || err || '').trim();
+      if (
+        attempt === 0 &&
+        (code === 'permission-denied' || code === 'unauthenticated' || code === 'unavailable')
+      ) {
+        await auth.currentUser.getIdToken(true).catch(() => {});
+        continue;
+      }
+      console.warn(`Firestore member fetch failed (${path}):`, code || message);
+      return {
+        snapshot: null,
+        exists: false,
+        errorCode: code || 'firestore/unknown',
+        errorMessage: message,
+      };
+    }
+  }
+  return { snapshot: null, exists: false };
+}
+
+export async function fetchMemberFromFirestore(uid: string): Promise<FirestoreMemberSnapshot | null> {
+  const res = await fetchMemberFromFirestoreDetailed(uid);
+  return res.snapshot;
 }
 
 export function subscribeMemberFromFirestore(
@@ -574,16 +757,49 @@ export async function fetchOrdersFromFirestore(uid: string): Promise<OrderRecord
 const lastMemberFingerprintMap = new Map<string, string>();
 const lastOrderFingerprintMap = new Map<string, string>();
 
-export async function syncMemberSnapshotToFirestore(
+export interface SyncMemberDetailedResult {
+  ok: boolean;
+  reason?:
+    | 'ok'
+    | 'not-signed-in'
+    | 'not-member'
+    | 'invalid-payload'
+    | 'deleted'
+    | 'member-get-error'
+    | 'phone-index-conflict'
+    | 'create-error';
+  errorCode?: string;
+  errorMessage?: string;
+  phoneIndexUid?: string;
+}
+
+export async function syncMemberSnapshotToFirestoreDetailed(
   uid: string,
   user: UserProfile,
-  orders?: OrderRecord[]
-): Promise<void> {
-  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
-  if (user.role !== 'member') return;
+  orders?: OrderRecord[],
+  opts?: { signOutIfDeleted?: boolean; forceVerifyDoc?: boolean }
+): Promise<SyncMemberDetailedResult> {
+  await authPersistenceReady;
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) {
+    return {
+      ok: false,
+      reason: 'not-signed-in',
+      errorCode: 'auth/no-current-user',
+    };
+  }
+  if (user.role !== 'member') {
+    return { ok: false, reason: 'not-member' };
+  }
 
   const payload = sanitizeMemberDocPayload(uid, user);
-  if (!payload) return;
+  if (!payload) {
+    return {
+      ok: false,
+      reason: 'invalid-payload',
+      errorCode: 'invalid-member-payload',
+      errorMessage: 'সদস্যের তথ্য (নম্বর/কোড/নাম) ফরম্যাট সঠিক নয়।',
+    };
+  }
 
   // CRITICAL: Never restore or sync a deleted account (uid or deleted phone tombstone) back to Firestore!
   const deletedInList = await isDeletedMemberInFirestore(uid, payload.phone, user.created_at);
@@ -592,8 +808,10 @@ export async function syncMemberSnapshotToFirestore(
     for (const k of Array.from(lastOrderFingerprintMap.keys())) {
       if (k.startsWith(`${uid}:`)) lastOrderFingerprintMap.delete(k);
     }
-    await signOutFirebaseMember();
-    return;
+    if (opts?.signOutIfDeleted !== false) {
+      await signOutFirebaseMember();
+    }
+    return { ok: false, reason: 'deleted' };
   }
 
   const fingerprint = JSON.stringify([
@@ -602,41 +820,82 @@ export async function syncMemberSnapshotToFirestore(
     payload.status,
   ]);
 
-  let memberDocReady = lastMemberFingerprintMap.get(uid) === fingerprint;
+  let memberDocReady = !opts?.forceVerifyDoc && lastMemberFingerprintMap.get(uid) === fingerprint;
   const authEmail = String(auth.currentUser.email || '').trim().toLowerCase().slice(0, 160);
+  if (authEmail && authEmail.includes('@')) {
+    cacheMemberAuthEmail(payload.phone, authEmail);
+  }
 
-  if (lastMemberFingerprintMap.get(uid) !== fingerprint) {
+  if (!memberDocReady) {
     const memberRef = doc(db, 'members', uid);
     const phoneRef = doc(db, 'phone_index', payload.phone);
     let existingSnap;
     try {
       existingSnap = await getDoc(memberRef);
     } catch (err: any) {
-      console.warn(`Firestore member get skipped (members/${uid}):`, err?.message || err);
-      return;
+      const code = String(err?.code || '').trim();
+      if (code === 'permission-denied' || code === 'unauthenticated') {
+        await auth.currentUser.getIdToken(true).catch(() => {});
+        try {
+          existingSnap = await getDoc(memberRef);
+        } catch (retryErr: any) {
+          console.warn(`Firestore member get skipped (members/${uid}):`, retryErr?.message || retryErr);
+          return {
+            ok: false,
+            reason: 'member-get-error',
+            errorCode: String(retryErr?.code || code || 'permission-denied'),
+            errorMessage: String(retryErr?.message || err?.message || ''),
+          };
+        }
+      } else {
+        console.warn(`Firestore member get skipped (members/${uid}):`, err?.message || err);
+        return {
+          ok: false,
+          reason: 'member-get-error',
+          errorCode: code || 'firestore/unavailable',
+          errorMessage: String(err?.message || err || ''),
+        };
+      }
     }
 
     if (!existingSnap.exists()) {
-      const phoneSnap = await getDoc(phoneRef).catch(() => null);
-      if (phoneSnap?.exists() && String(phoneSnap.data()?.uid || '') !== uid) {
-        return;
-      }
+      let phoneSnap: import('firebase/firestore').DocumentSnapshot | null = null;
+      let phoneGetErrCode = '';
       try {
-        const nameHash = await computePhoneNameHashSync(payload.phone, payload.name).catch(() => '');
-        const phoneDocData: Record<string, any> = {
-          uid,
-          phone: payload.phone,
-          member_code: payload.member_code,
-          status: 'active',
-          ...(nameHash ? { name_hash: nameHash } : {}),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+        phoneSnap = await getDoc(phoneRef);
+      } catch (pErr: any) {
+        phoneGetErrCode = String(pErr?.code || '');
+      }
+
+      if (phoneSnap?.exists() && String(phoneSnap.data()?.uid || '') !== uid) {
+        return {
+          ok: false,
+          reason: 'phone-index-conflict',
+          errorCode: 'phone-index-conflict',
+          phoneIndexUid: String(phoneSnap.data()?.uid || ''),
         };
-        if (authEmail && authEmail.includes('@')) {
-          phoneDocData.auth_email = authEmail;
-        }
+      }
+
+      const nameHash = await computePhoneNameHashSync(payload.phone, payload.name).catch(() => '');
+      const phoneAlreadyOwnedByUid = Boolean(phoneSnap?.exists() && String(phoneSnap.data()?.uid || '') === uid);
+
+      try {
         const batch = writeBatch(db);
-        batch.set(phoneRef, phoneDocData);
+        if (!phoneAlreadyOwnedByUid) {
+          const phoneDocData: Record<string, any> = {
+            uid,
+            phone: payload.phone,
+            member_code: payload.member_code,
+            status: 'active',
+            ...(nameHash ? { name_hash: nameHash } : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (authEmail && authEmail.includes('@')) {
+            phoneDocData.auth_email = authEmail;
+          }
+          batch.set(phoneRef, phoneDocData);
+        }
         batch.set(memberRef, {
           ...payload,
           status: 'active',
@@ -644,11 +903,36 @@ export async function syncMemberSnapshotToFirestore(
           updatedAt: serverTimestamp(),
         });
         await batch.commit();
+
+        if (phoneAlreadyOwnedByUid) {
+          const phonePatch: Record<string, any> = {
+            member_code: payload.member_code,
+            updatedAt: serverTimestamp(),
+          };
+          if (nameHash) phonePatch.name_hash = nameHash;
+          if (authEmail && authEmail.includes('@')) phonePatch.auth_email = authEmail;
+          await updateDoc(phoneRef, phonePatch).catch(() => {});
+        }
+
         lastMemberFingerprintMap.set(uid, fingerprint);
         memberDocReady = true;
       } catch (err: any) {
+        const errCode = String(err?.code || '').trim();
         console.warn(`Firestore member create mirror skipped (members/${uid}):`, err?.message || err);
-        return;
+        if (errCode === 'permission-denied' && phoneGetErrCode === 'permission-denied') {
+          return {
+            ok: false,
+            reason: 'phone-index-conflict',
+            errorCode: 'permission-denied',
+            errorMessage: String(err?.message || err || ''),
+          };
+        }
+        return {
+          ok: false,
+          reason: 'create-error',
+          errorCode: errCode || 'firestore/create-failed',
+          errorMessage: String(err?.message || err || ''),
+        };
       }
     } else {
       // CRITICAL: Never overwrite financial balances (wallet_balance, topup_wallet_balance, etc.)
@@ -670,11 +954,15 @@ export async function syncMemberSnapshotToFirestore(
           const pIdxSnap = await getDoc(phoneRef).catch(() => null);
           if (pIdxSnap?.exists()) {
             const pData = pIdxSnap.data() as Record<string, any>;
-            if (String(pData.uid || '') === uid && pData.name_hash !== expectedHash) {
-              await updateDoc(phoneRef, {
+            if (String(pData.uid || '') === uid && (pData.name_hash !== expectedHash || (authEmail && pData.auth_email !== authEmail))) {
+              const patch: Record<string, any> = {
                 name_hash: expectedHash,
                 updatedAt: serverTimestamp(),
-              }).catch(() => {});
+              };
+              if (authEmail && authEmail.includes('@')) {
+                patch.auth_email = authEmail;
+              }
+              await updateDoc(phoneRef, patch).catch(() => {});
             }
           } else if (pIdxSnap && !pIdxSnap.exists()) {
             await setDoc(phoneRef, {
@@ -695,7 +983,9 @@ export async function syncMemberSnapshotToFirestore(
     }
   }
 
-  if (!memberDocReady) return;
+  if (!memberDocReady) {
+    return { ok: false, reason: 'create-error' };
+  }
 
   // Ensure this member's unique referral code is indexed in member_referral_index so referral links always resolve
   try {
@@ -716,6 +1006,15 @@ export async function syncMemberSnapshotToFirestore(
   // Orders are synchronized strictly atomically via syncCustomerOrderToFirestore / syncCustomerOrderClaimToFirestore.
   // Never push stale local order arrays inside syncMemberSnapshotToFirestore.
   void orders;
+  return { ok: true, reason: 'ok' };
+}
+
+export async function syncMemberSnapshotToFirestore(
+  uid: string,
+  user: UserProfile,
+  orders?: OrderRecord[]
+): Promise<void> {
+  await syncMemberSnapshotToFirestoreDetailed(uid, user, orders);
 }
 
 export async function syncMemberPaymentAccountToFirestore(

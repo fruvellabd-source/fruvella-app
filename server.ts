@@ -1413,8 +1413,19 @@ app.post('/api/auth/login', async (req, res) => {
   setSessionCookie(res, 'fruvella_session', token);
 
   let firebaseCustomToken: string | null = null;
-  if (freshUser.role === 'member' && freshUser.firebase_uid && !decodedFirebase) {
-    firebaseCustomToken = await createFirebaseMemberCustomToken(String(freshUser.firebase_uid));
+  const firebaseUidMatches = Boolean(decodedFirebase && (!freshUser.firebase_uid || decodedFirebase.uid === freshUser.firebase_uid));
+  if (freshUser.role === 'member' && !firebaseUidMatches) {
+    if (freshUser.firebase_uid) {
+      firebaseCustomToken = await createFirebaseMemberCustomToken(String(freshUser.firebase_uid));
+    }
+    if (freshUser.firebase_uid || freshUser.firebase_auth_email) {
+      syncFirebaseMemberPasswordAdmin({
+        uid: freshUser.firebase_uid || null,
+        phone,
+        email: freshUser.firebase_auth_email || null,
+        newPassword: String(password),
+      }).catch(() => {});
+    }
   }
 
   res.json({

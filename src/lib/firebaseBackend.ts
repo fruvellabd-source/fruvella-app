@@ -49,10 +49,13 @@ import {
   type RechargeFlowState,
 } from './rechargeFlowShared.ts';
 import {
+  cacheMemberAuthEmail,
   isDeletedMemberInFirestore,
   normalizeBdPhoneClient,
+  normalizeFirebaseAuthErrorMessage,
   registerFirebaseMember,
   resolveMemberAuthEmail,
+  signInFirebaseMember,
   toMemberAuthEmail,
 } from './firebaseMemberSync.ts';
 import {
@@ -1317,96 +1320,152 @@ export async function handleFirebaseApiRequest(
       if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
     }
 
-    const email = await resolveMemberAuthEmail(cleanPhone);
     let uid: string | null = null;
     let token: string | null = null;
 
     try {
-      const cred = await signInWithEmailAndPassword(auth, email, password);
-      uid = cred.user.uid;
-      token = await cred.user.getIdToken();
-    } catch {
+      const fbRes = await signInFirebaseMember(cleanPhone, password);
+      if (fbRes.deleted) {
+        throw Object.assign(
+          new Error(fbRes.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'),
+          { status: 401 }
+        );
+      }
+      uid = fbRes.uid;
+      token = fbRes.idToken;
+    } catch (authErr: any) {
+      if (authErr?.status === 401 || String(authErr?.code || '').startsWith('auth/')) {
+        throw Object.assign(
+          new Error(normalizeFirebaseAuthErrorMessage(authErr, 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।')),
+          { status: authErr?.status || 401 }
+        );
+      }
+      throw authErr;
+    }
+
+    if (!uid || !token) {
       // Check legacy_accounts in Firestore ONLY if not permanently deleted
       const [legSnap, delPhoneSnap] = await Promise.all([
-        getDoc(doc(db, 'legacy_accounts', cleanPhone)),
+        getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
         getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
       ]);
-      if (legSnap.exists() && !delPhoneSnap?.exists()) {
+      if (legSnap?.exists() && !delPhoneSnap?.exists()) {
         const leg = legSnap.data();
         const matches = await verifyScryptPassword(password, leg.password_hash);
         if (matches) {
-          // Enroll into Firebase Auth
-          let enrolledCred;
+          const email = await resolveMemberAuthEmail(cleanPhone);
+          let enrolledUser: import('firebase/auth').User | null = null;
+          let enrolledEmail = email;
           try {
-            enrolledCred = await createUserWithEmailAndPassword(auth, email, password);
-          } catch {
-            enrolledCred = await signInWithEmailAndPassword(auth, email, password);
+            const enrolledCred = await createUserWithEmailAndPassword(auth, email, password);
+            enrolledUser = enrolledCred.user;
+          } catch (createErr: any) {
+            if (String(createErr?.code || '') === 'auth/email-already-in-use') {
+              const retryCred = await signInWithEmailAndPassword(auth, email, password).catch(() => null);
+              if (retryCred?.user) {
+                enrolledUser = retryCred.user;
+              }
+            }
           }
-          uid = enrolledCred.user.uid;
+          if (!enrolledUser) {
+            throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
+          }
+
+          uid = enrolledUser.uid;
+          enrolledEmail = String(enrolledUser.email || email).trim().toLowerCase();
+          cacheMemberAuthEmail(cleanPhone, enrolledEmail);
+
           if (await isDeletedMemberInFirestore(uid, cleanPhone)) {
             await signOut(auth).catch(() => {});
-            throw Object.assign(new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'), { status: 401 });
+            throw Object.assign(
+              new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'),
+              { status: 401 }
+            );
           }
-          token = await enrolledCred.user.getIdToken();
+          token = await enrolledUser.getIdToken();
 
-          const legRefCode =
-            leg.referral_code && String(leg.referral_code).trim().length >= 3
-              ? String(leg.referral_code).trim().toUpperCase()
-              : await allocateUniqueReferralCode();
+          const existingMemSnap = await getDoc(doc(db, 'members', uid)).catch(() => null);
+          if (!existingMemSnap?.exists()) {
+            const legRefCode =
+              leg.referral_code && String(leg.referral_code).trim().length >= 3
+                ? String(leg.referral_code).trim().toUpperCase()
+                : await allocateUniqueReferralCode();
 
-          const userProfile: UserProfile = {
-            id: cleanPhone === '01612886777' ? 1 : 2,
-            firebase_uid: uid,
-            member_code: leg.member_code || 'FRV-200201',
-            name: leg.name || 'সদস্য',
-            phone: cleanPhone,
-            role: 'member',
-            status: 'active',
-            referral_code: legRefCode,
-            referred_by_admin: String(leg.referred_by_code || 'ADM-620935').startsWith('ADM-') ? 1 : 0,
-            referred_by_code: leg.referred_by_code || 'ADM-620935',
-            wallet_balance: Number(leg.wallet_balance || 200),
-            topup_wallet_balance: 0,
-            pending_amount: 0,
-            received_amount: 0,
-            referral_bonus_total: 0,
-            product_bonus_total: 0,
-            login_bonus_awarded: 1,
-            is_migrated: 1,
-            migration_verified: 1,
-            created_at: new Date().toISOString(),
-          };
+            const userProfile: UserProfile = {
+              id: cleanPhone === '01612886777' ? 1 : 2,
+              firebase_uid: uid,
+              member_code: leg.member_code || 'FRV-200201',
+              name: leg.name || 'সদস্য',
+              phone: cleanPhone,
+              role: 'member',
+              status: 'active',
+              referral_code: legRefCode,
+              referred_by_admin: String(leg.referred_by_code || 'ADM-620935').startsWith('ADM-') ? 1 : 0,
+              referred_by_code: leg.referred_by_code || 'ADM-620935',
+              wallet_balance: Number(leg.wallet_balance || 200),
+              topup_wallet_balance: 0,
+              pending_amount: 0,
+              received_amount: 0,
+              referral_bonus_total: 0,
+              product_bonus_total: 0,
+              login_bonus_awarded: 1,
+              is_migrated: 1,
+              migration_verified: 1,
+              created_at: new Date().toISOString(),
+            };
 
-          const legNameHash = await computePhoneNameHash(cleanPhone, userProfile.name);
-          const legBatch = writeBatch(db);
-          legBatch.set(doc(db, 'phone_index', cleanPhone), {
-            uid,
-            phone: cleanPhone,
-            member_code: userProfile.member_code,
-            auth_email: email,
-            name_hash: legNameHash,
-            status: 'active',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          legBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, userProfile.referred_by_admin === 1));
-          legBatch.set(doc(db, 'member_referral_index', legRefCode), {
-            uid,
-            name: userProfile.name,
-            member_code: userProfile.member_code,
-            createdAt: serverTimestamp(),
-          });
-          legBatch.update(doc(db, 'legacy_accounts', cleanPhone), {
-            is_migrated: true,
-            migrated_uid: uid,
-            updatedAt: serverTimestamp(),
-          });
-          await legBatch.commit();
+            const legNameHash = await computePhoneNameHash(cleanPhone, userProfile.name);
+            const [existingPhoneSnap, existingRefIdxSnap] = await Promise.all([
+              getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+              getDoc(doc(db, 'member_referral_index', legRefCode)).catch(() => null),
+            ]);
 
-          return { ok: true, user: userProfile, token };
+            const legBatch = writeBatch(db);
+            if (existingPhoneSnap?.exists() && String(existingPhoneSnap.data()?.uid || '') === uid) {
+              legBatch.update(doc(db, 'phone_index', cleanPhone), {
+                member_code: userProfile.member_code,
+                auth_email: enrolledEmail,
+                name_hash: legNameHash,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              legBatch.set(doc(db, 'phone_index', cleanPhone), {
+                uid,
+                phone: cleanPhone,
+                member_code: userProfile.member_code,
+                auth_email: enrolledEmail,
+                name_hash: legNameHash,
+                status: 'active',
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+            legBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, userProfile.referred_by_admin === 1));
+            if (!existingRefIdxSnap?.exists()) {
+              legBatch.set(doc(db, 'member_referral_index', legRefCode), {
+                uid,
+                name: userProfile.name,
+                member_code: userProfile.member_code,
+                createdAt: serverTimestamp(),
+              });
+            }
+            if (leg.is_migrated !== true) {
+              legBatch.update(doc(db, 'legacy_accounts', cleanPhone), {
+                is_migrated: true,
+                migrated_uid: uid,
+                updatedAt: serverTimestamp(),
+              });
+            }
+            await legBatch.commit();
+
+            return { ok: true, user: userProfile, token };
+          }
+        } else {
+          throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
         }
+      } else {
+        throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
       }
-      throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
     }
 
     if (!uid || !token) {
