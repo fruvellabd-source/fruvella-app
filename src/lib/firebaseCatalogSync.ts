@@ -2,13 +2,46 @@ import { collection, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore
 import { db } from '../firebase.ts';
 import type { Product } from '../types.ts';
 
+export function normalizeProductActiveFlag(raw: unknown): 0 | 1 {
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, any>;
+    if (obj.disabled === true || obj.disabled === 1) return 0;
+    if (typeof obj.disabled === 'string' && ['true', '1', 'yes', 'on'].includes(obj.disabled.trim().toLowerCase())) {
+      return 0;
+    }
+    if (obj.is_active !== undefined && obj.is_active !== null && String(obj.is_active).trim() !== '') {
+      return normalizeProductActiveFlag(obj.is_active);
+    }
+    if (obj.status !== undefined && obj.status !== null && String(obj.status).trim() !== '') {
+      return normalizeProductActiveFlag(obj.status);
+    }
+    if (obj.enabled !== undefined && obj.enabled !== null && String(obj.enabled).trim() !== '') {
+      return normalizeProductActiveFlag(obj.enabled);
+    }
+    return 1;
+  }
+  if (raw === false || raw === 0) return 0;
+  if (raw === true || raw === 1) return 1;
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (['false', '0', 'inactive', 'disabled', 'off', 'no', 'paused'].includes(clean)) {
+      return 0;
+    }
+    if (['true', '1', 'active', 'enabled', 'on', 'yes'].includes(clean)) {
+      return 1;
+    }
+  }
+  return 1;
+}
+
 export function sortProductsByPrice(list: Product[]): Product[] {
   return [...list]
     .sort(
       (a, b) =>
         Number(a.price) - Number(b.price) ||
         Number(a.sort_order ?? 9999) - Number(b.sort_order ?? 9999) ||
-        Number(a.id ?? 0) - Number(b.id ?? 0)
+        Number(a.id ?? 0) - Number(b.id ?? 0) ||
+        String(a.slug || '').localeCompare(String(b.slug || ''))
     )
     .map((p, idx) => ({
       ...p,
@@ -47,8 +80,8 @@ function parseOptionalTierBonus(val: unknown): number | null {
   return Math.round(Math.min(1000000, n) * 100) / 100;
 }
 
-function docToProduct(data: Record<string, any>, idx: number): Product | null {
-  const slug = String(data.slug || '').trim();
+function docToProduct(data: Record<string, any>, idx: number, docId?: string): Product | null {
+  const slug = String(data.slug || docId || '').trim();
   if (!slug) return null;
   const updatedAt = extractIsoTimestamp(data.updatedAt) || extractIsoTimestamp(data.updated_at);
   return {
@@ -78,7 +111,7 @@ function docToProduct(data: Record<string, any>, idx: number): Product | null {
         : 'available',
     image_key: String(data.image_key || slug),
     custom_image_url: data.custom_image_url ? String(data.custom_image_url) : null,
-    is_active: data.is_active === false || data.is_active === 0 ? 0 : 1,
+    is_active: normalizeProductActiveFlag(data),
     sort_order: Number(data.sort_order ?? idx + 1),
     ...(updatedAt ? { updated_at: updatedAt } : {}),
   };
@@ -132,7 +165,7 @@ export async function fetchProductsFromFirestore(): Promise<Product[]> {
   try {
     const snap = await getDocs(collection(db, 'products'));
     const parsed = snap.docs
-      .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx))
+      .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx, d.id))
       .filter((p): p is Product => Boolean(p));
     return sortProductsByPrice(parsed);
   } catch {
@@ -160,7 +193,7 @@ export function subscribeProductsFromFirestore(onUpdate: (products: Product[]) =
       (snap) => {
         if (snap.empty) return;
         const parsed = snap.docs
-          .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx))
+          .map((d, idx) => docToProduct(d.data() as Record<string, any>, idx, d.id))
           .filter((p): p is Product => Boolean(p));
         if (parsed.length > 0) {
           onUpdate(sortProductsByPrice(parsed));

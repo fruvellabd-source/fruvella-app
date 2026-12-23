@@ -3394,17 +3394,33 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
   if (getSetting('orders_enabled', 'true') !== 'true') {
     return res.status(403).json({ error: 'বর্তমানে নতুন পণ্য সংগ্রহ সাময়িকভাবে বন্ধ রয়েছে।' });
   }
-  const { productId, quantity = 1 } = req.body || {};
+  const { productId, productSlug, quantity = 1 } = req.body || {};
   const qty = Math.max(1, Math.min(50, Math.floor(Number(quantity) || 1)));
 
-  const product = db
-    .prepare(`SELECT * FROM products WHERE id = ? AND is_active = 1`)
-    .get(Number(productId)) as any;
+  const cleanSlugParam = typeof productSlug === 'string' ? productSlug.trim() : '';
+  const product = (
+    (cleanSlugParam
+      ? (db.prepare(`SELECT * FROM products WHERE slug = ?`).get(cleanSlugParam) as any)
+      : null) ||
+    (db.prepare(`SELECT * FROM products WHERE id = ? OR slug = ?`).get(Number(productId || 0), String(productId || '').trim()) as any)
+  );
   if (!product) {
-    return res.status(404).json({ error: 'নির্বাচিত পণ্যটি পাওয়া যায়নি বা বর্তমানে বন্ধ রয়েছে।' });
+    return res.status(404).json({
+      error: `নির্বাচিত পণ্যটির ID/Slug (${String(cleanSlugParam || productId || 'অজানা')}) ডাটাবেজে মেলেনি।`,
+    });
+  }
+  const prodActiveRaw = product.is_active;
+  const isProdActive =
+    prodActiveRaw === 1 ||
+    prodActiveRaw === true ||
+    ['1', 'true', 'active', 'enabled'].includes(String(prodActiveRaw ?? '').trim().toLowerCase());
+  if (!isProdActive) {
+    return res.status(400).json({
+      error: `পণ্যের Status বন্ধ আছে (${product.name_bn})। অ্যাডমিন প্যানেল থেকে পণ্যের Status চালু করুন।`,
+    });
   }
   if (product.availability_status === 'out_of_stock' || product.stock_qty < qty) {
-    return res.status(400).json({ error: 'দুঃখিত, এই পণ্যটি বর্তমানে Sold Out / স্টক শেষ।' });
+    return res.status(400).json({ error: `দুঃখিত, ${product.name_bn} পণ্যটি বর্তমানে Sold Out / স্টক শেষ।` });
   }
 
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
@@ -7326,9 +7342,14 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
 });
 
 app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
-  const prod = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
+  const rawParam = decodeURIComponent(String(req.params.id || '')).trim();
+  const prod = (
+    /^\d+$/.test(rawParam)
+      ? db.prepare(`SELECT * FROM products WHERE id = ? OR slug = ?`).get(Number(rawParam), rawParam)
+      : db.prepare(`SELECT * FROM products WHERE slug = ?`).get(rawParam)
+  ) as any;
   if (!prod) return res.status(404).json({ error: 'পণ্য পাওয়া যায়নি।' });
+  const id = Number(prod.id);
 
   const b = req.body || {};
   if (b.price !== undefined) {
@@ -7375,6 +7396,21 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
   const nextTierC = rawTierC !== undefined ? parseOptionalProductBonus(rawTierC) : parseOptionalProductBonus(prod.tier_c_bonus);
   const nextTierD = rawTierD !== undefined ? parseOptionalProductBonus(rawTierD) : parseOptionalProductBonus(prod.tier_d_bonus);
 
+  const normalizeActive = (raw: unknown): number => {
+    if (raw === false || raw === 0) return 0;
+    if (raw === true || raw === 1) return 1;
+    const s = String(raw ?? '').trim().toLowerCase();
+    if (['false', '0', 'inactive', 'disabled', 'off', 'no'].includes(s)) return 0;
+    if (['true', '1', 'active', 'enabled', 'on', 'yes'].includes(s)) return 1;
+    return raw ? 1 : 0;
+  };
+  const nextActive =
+    b.is_active !== undefined
+      ? normalizeActive(b.is_active)
+      : b.status !== undefined
+      ? normalizeActive(b.status)
+      : prod.is_active;
+
   db.prepare(
     `UPDATE products SET
       name_bn = ?, name_en = ?, origin_country = ?, category = ?, description_bn = ?,
@@ -7406,7 +7442,7 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
     nextStock,
     nextAvail,
     b.custom_image_url !== undefined ? b.custom_image_url : prod.custom_image_url,
-    b.is_active !== undefined ? (b.is_active ? 1 : 0) : prod.is_active,
+    nextActive,
     now,
     id
   );
@@ -7421,9 +7457,14 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPerm
 });
 
 app.delete('/api/admin/products/:id', requireAuth, requireAdmin, requireAdminPermission('products'), (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
-  const prod = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
+  const rawParam = decodeURIComponent(String(req.params.id || '')).trim();
+  const prod = (
+    /^\d+$/.test(rawParam)
+      ? db.prepare(`SELECT * FROM products WHERE id = ? OR slug = ?`).get(Number(rawParam), rawParam)
+      : db.prepare(`SELECT * FROM products WHERE slug = ?`).get(rawParam)
+  ) as any;
   if (!prod) return res.status(404).json({ error: 'পণ্য পাওয়া যায়নি।' });
+  const id = Number(prod.id);
 
   const orderCount = (
     db.prepare(`SELECT COUNT(*) as c FROM orders WHERE product_id = ?`).get(id) as { c: number }

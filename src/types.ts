@@ -64,6 +64,7 @@ export interface OrderRecord {
   order_number: string;
   user_id: number;
   product_id: number;
+  product_slug?: string | null;
   product_name_bn: string;
   product_name_en: string;
   product_price: number;

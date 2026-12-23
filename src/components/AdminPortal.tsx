@@ -72,6 +72,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { collection, limit, onSnapshot, query } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
 import { handleFirebaseApiRequest } from '../lib/firebaseBackend.ts';
+import { normalizeProductActiveFlag } from '../lib/firebaseCatalogSync.ts';
 import {
   checkAdminLockInFirestore,
   creditMemberInFirestoreByAdmin,
@@ -688,7 +689,7 @@ export function AdminPortal({
         setOverview((prev: any) => (prev ? { ...prev, hasMoreMembers: false, nextMemberCursor: null } : prev));
       }
     } catch (err: any) {
-      notify(err?.message || 'আরও সদস্য লোড করা যায়নি।');
+      notify(err?.message || 'আরও সদস্য লোড করা যায়নি।', 'err');
     } finally {
       setLoadingMoreMembers(false);
     }
@@ -1152,6 +1153,7 @@ export function AdminPortal({
               url.startsWith('/api/admin/deleted-members') ||
               url.startsWith('/api/admin/topups/') ||
               url.startsWith('/api/admin/withdrawals/') ||
+              url.startsWith('/api/admin/products') ||
               url.startsWith('/api/admin/orders/')) &&
             auth.currentUser &&
             isFirebaseAdminSessionEmail(auth.currentUser.email)
@@ -1441,7 +1443,7 @@ export function AdminPortal({
     const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.type);
     const isVideo = /^video\/(mp4|webm|quicktime)$/i.test(file.type);
     if (!isImage && !isVideo) {
-      notify('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।');
+      notify('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF ছবি অথবা MP4, WEBM, MOV ভিডিও।', 'err');
       return;
     }
     const maxBytes = isImage ? 5 * 1024 * 1024 : 20 * 1024 * 1024;
@@ -1449,7 +1451,8 @@ export function AdminPortal({
       notify(
         isImage
           ? 'ছবির আকার সর্বোচ্চ ৫ মেগাবাইট হতে পারবে।'
-          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
+          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।',
+        'err'
       );
       return;
     }
@@ -1487,7 +1490,7 @@ export function AdminPortal({
         mediaName: res.mediaName,
       });
     } catch (err: any) {
-      notify(err.message);
+      notify(err?.message || 'ফাইল আপলোড করা যায়নি।', 'err');
     } finally {
       setAdminUploadingMedia(false);
     }
@@ -1507,18 +1510,35 @@ export function AdminPortal({
 
   async function handleDownloadBackup(id: number, name: string) {
     const token = getAdminToken();
-    const res = await apiFetch<{ backup: { snapshot_json: string } }>(
-      `/api/admin/backups/${id}/download`,
-      {},
-      token || undefined
-    );
-    const blob = new Blob([res.backup.snapshot_json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${name.replace(/\s+/g, '_')}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setBusy(true);
+    setBusyActionKey(`backup-dl-${id}`);
+    try {
+      const res = await withAdminTimeout(
+        apiFetch<{ backup: { snapshot_json: string } }>(
+          `/api/admin/backups/${id}/download`,
+          {},
+          token || undefined
+        )
+      );
+      const blob = new Blob([res.backup.snapshot_json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${name.replace(/\s+/g, '_')}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify(`সফল হয়েছে — ${name} ব্যাকআপ ফাইল ডাউনলোড শুরু হয়েছে।`, 'ok');
+    } catch (err: any) {
+      notify(
+        err?.message
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}`
+          : 'ব্যর্থ হয়েছে, ব্যাকআপ ডাউনলোড করা যায়নি।',
+        'err'
+      );
+    } finally {
+      setBusy(false);
+      setBusyActionKey(null);
+    }
   }
 
   if (checkingSession) {
@@ -2231,12 +2251,12 @@ export function AdminPortal({
                             if (auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
                               const fsRes = await wipeAllMembersFromFirestoreByAdmin();
                               if (!fsRes.ok) {
-                                notify(fsRes.error || 'Firebase Firestore থেকে সব সদস্য ডিলিট করা যায়নি।');
+                                notify(fsRes.error || 'Firebase Firestore থেকে সব সদস্য ডিলিট করা যায়নি।', 'err');
                                 return;
                               }
                               fsDeleted = fsRes.deletedMembersCount || 0;
                             } else {
-                              notify('Firestore থেকেও ডিলিট করতে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।');
+                              notify('Firestore থেকেও ডিলিট করতে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।', 'err');
                               return;
                             }
                             let sqlDeleted = 0;
@@ -2257,11 +2277,12 @@ export function AdminPortal({
                             setWipeAllOpen(false);
                             setWipeAllConfirmText('');
                             notify(
-                              `অ্যাডমিন বাদে সব সদস্য ডিলিট সম্পন্ন (Firestore: ${fsDeleted}, Server: ${sqlDeleted})।`
+                              `অ্যাডমিন বাদে সব সদস্য ডিলিট সম্পন্ন (Firestore: ${fsDeleted}, Server: ${sqlDeleted})।`,
+                              'ok'
                             );
                             await loadData(true);
                           } catch (err: any) {
-                            notify(err?.message || 'সব সদস্য ডিলিট করা যায়নি।');
+                            notify(err?.message || 'সব সদস্য ডিলিট করা যায়নি।', 'err');
                           } finally {
                             setBusy(false);
                           }
@@ -2304,18 +2325,18 @@ export function AdminPortal({
                         onClick={async () => {
                           const cleanPhone = normalizeBdPhoneClient(orphanPhoneInput);
                           if (!cleanPhone) {
-                            notify('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।');
+                            notify('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।', 'err');
                             return;
                           }
                           setBusy(true);
                           try {
                             if (!auth.currentUser || !isFirebaseAdminSessionEmail(auth.currentUser.email)) {
-                              notify('Firestore থেকে নম্বর চিরতরে ডিলিট করতে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।');
+                              notify('Firestore থেকে নম্বর চিরতরে ডিলিট করতে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।', 'err');
                               return;
                             }
                             const fsRes = await deleteMemberFromFirestoreByAdmin({ phone: cleanPhone });
                             if (!fsRes.ok) {
-                              notify(fsRes.error || 'Firestore থেকে নম্বর পরিষ্কার করা যায়নি।');
+                              notify(fsRes.error || 'Firestore থেকে নম্বর পরিষ্কার করা যায়নি।', 'err');
                               return;
                             }
                             try {
@@ -2332,10 +2353,10 @@ export function AdminPortal({
                             }
                             invalidateAdminMembersCache();
                             setOrphanPhoneInput('');
-                            notify(`${cleanPhone} নম্বরটি সব তালিকা থেকে পরিষ্কার করা হয়েছে। এখন নতুন রেজিস্ট্রেশন করা যাবে।`);
+                            notify(`${cleanPhone} নম্বরটি সব তালিকা থেকে পরিষ্কার করা হয়েছে। এখন নতুন রেজিস্ট্রেশন করা যাবে।`, 'ok');
                             await loadData(true);
                           } catch (err: any) {
-                            notify(err?.message || 'নম্বর পরিষ্কার করা যায়নি।');
+                            notify(err?.message || 'নম্বর পরিষ্কার করা যায়নি।', 'err');
                           } finally {
                             setBusy(false);
                           }
@@ -2600,20 +2621,28 @@ export function AdminPortal({
               {/* Sub-Admin RBAC Management */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <form
-                  onSubmit={(e) => {
+                  noValidate
+                  onSubmit={async (e) => {
                     e.preventDefault();
-                    adminAction(
+                    if (!newSubAdmin.name.trim() || !newSubAdmin.phone.trim() || newSubAdmin.password.length < 6) {
+                      notify('সাব-অ্যাডমিনের নাম, মোবাইল নম্বর ও কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।', 'err');
+                      return;
+                    }
+                    const created = await adminAction(
                       '/api/admin/sub-admins',
                       'POST',
                       newSubAdmin,
-                      'নতুন অনুমোদিত সাব-অ্যাডমিন তৈরি হয়েছে!'
+                      'নতুন অনুমোদিত সাব-অ্যাডমিন তৈরি হয়েছে!',
+                      { actionKey: 'create-sub-admin' }
                     );
-                    setNewSubAdmin({
-                      name: '',
-                      phone: '',
-                      password: '',
-                      permissions: ['members', 'payments', 'support', 'otps'],
-                    });
+                    if (created) {
+                      setNewSubAdmin({
+                        name: '',
+                        phone: '',
+                        password: '',
+                        permissions: ['members', 'payments', 'support', 'otps'],
+                      });
+                    }
                   }}
                   className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 space-y-3"
                 >
@@ -2690,9 +2719,9 @@ export function AdminPortal({
                   <button
                     type="submit"
                     disabled={busy}
-                    className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm"
+                    className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-bold text-sm"
                   >
-                    সাব-অ্যাডমিন যুক্ত করুন
+                    {busyActionKey === 'create-sub-admin' ? 'অপেক্ষা করুন...' : 'সাব-অ্যাডমিন যুক্ত করুন'}
                   </button>
                 </form>
 
@@ -2715,18 +2744,27 @@ export function AdminPortal({
                           <div className="flex items-center gap-2 flex-wrap">
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
-                                adminAction(`/api/admin/sub-admins/${sa.id}`, 'PATCH', {
-                                  status: sa.status === 'active' ? 'suspended' : 'active',
-                                })
+                                adminAction(
+                                  `/api/admin/sub-admins/${sa.id}`,
+                                  'PATCH',
+                                  { status: sa.status === 'active' ? 'suspended' : 'active' },
+                                  sa.status === 'active' ? 'সাব-অ্যাডমিন সাময়িক বন্ধ করা হয়েছে।' : 'সাব-অ্যাডমিন পুনরায় চালু হয়েছে।',
+                                  { actionKey: `sub-toggle-${sa.id}` }
+                                )
                               }
-                              className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60 ${
                                 sa.status === 'active'
                                   ? 'bg-emerald-100 text-emerald-800'
                                   : 'bg-red-100 text-red-700'
                               }`}
                             >
-                              {sa.status === 'active' ? 'সক্রিয় (বন্ধ করুন)' : 'বন্ধ (চালু করুন)'}
+                              {busyActionKey === `sub-toggle-${sa.id}`
+                                ? 'অপেক্ষা করুন...'
+                                : sa.status === 'active'
+                                ? 'সক্রিয় (বন্ধ করুন)'
+                                : 'বন্ধ (চালু করুন)'}
                             </button>
                             {confirmDeleteSubId === sa.id ? (
                               <div className="flex items-center gap-1">
@@ -3395,7 +3433,7 @@ export function AdminPortal({
                                     const errMsg =
                                       'সার্ভার ও Firebase Firestore উভয় জায়গায় স্থায়ীভাবে ডিলিট করতে অনুগ্রহ করে Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।';
                                     setFirestoreSyncError(errMsg);
-                                    notify(errMsg);
+                                    notify(errMsg, 'err');
                                     return;
                                   }
 
@@ -3410,7 +3448,7 @@ export function AdminPortal({
                                       const fsErr =
                                         fsDel.error || 'Firebase Firestore থেকে সদস্য ডিলিট করা যায়নি।';
                                       setFirestoreSyncError(fsErr);
-                                      notify(fsErr);
+                                      notify(fsErr, 'err');
                                       return;
                                     }
 
@@ -3441,11 +3479,11 @@ export function AdminPortal({
                                       setDeleteMemberPhoneInput('');
                                       setConfirmDeleteMemberStep(false);
                                       setMemberDetails(null);
-                                      notify('সদস্যের সমস্ত তথ্য সার্ভার ও Firebase থেকে চিরতরে ডিলিট করা হয়েছে।');
+                                      notify('সদস্যের সমস্ত তথ্য সার্ভার ও Firebase থেকে চিরতরে ডিলিট করা হয়েছে।', 'ok');
                                       await loadData(true);
                                     }
                                   } catch (err: any) {
-                                    notify(err.message || 'সদস্য ডিলিট করা যায়নি।');
+                                    notify(err.message || 'সদস্য ডিলিট করা যায়নি।', 'err');
                                   } finally {
                                     setBusy(false);
                                   }
@@ -3620,13 +3658,31 @@ export function AdminPortal({
           {tab === 'products' && (
             <div className="space-y-5">
               <form
+                noValidate
                 onSubmit={async (e) => {
                   e.preventDefault();
+                  const cleanNameBn = newProd.name_bn.trim();
+                  const cleanNameEn = newProd.name_en.trim();
+                  const cleanOrigin = newProd.origin_country.trim();
+                  const numPrice = Number(newProd.price);
+                  if (!cleanNameBn || !cleanNameEn || !cleanOrigin) {
+                    const errMsg = 'ব্যর্থ হয়েছে — বাংলা নাম, ইংরেজি নাম ও উৎপত্তির দেশ পূরণ করুন।';
+                    setAdminFeedback({ scope: 'product-create', type: 'err', text: errMsg });
+                    notify(errMsg, 'err');
+                    return;
+                  }
+                  if (!Number.isFinite(numPrice) || numPrice < 1080 || numPrice > 134000) {
+                    const errMsg = 'ব্যর্থ হয়েছে — পণ্যের মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০-এর মধ্যে হতে হবে।';
+                    setAdminFeedback({ scope: 'product-create', type: 'err', text: errMsg });
+                    notify(errMsg, 'err');
+                    return;
+                  }
                   const created = await adminAction(
                     '/api/admin/products',
                     'POST',
                     newProd,
-                    'নতুন পণ্য যুক্ত হয়েছে এবং লোগোর উপরে সকল তথ্য স্বয়ংক্রিয়ভাবে প্রদর্শিত হচ্ছে।'
+                    'নতুন পণ্য যুক্ত হয়েছে এবং লোগোর উপরে সকল তথ্য স্বয়ংক্রিয়ভাবে প্রদর্শিত হচ্ছে।',
+                    { actionKey: 'create-product', feedbackScope: 'product-create' }
                   );
                   if (!created) return;
                   setNewProd({
@@ -3899,12 +3955,24 @@ export function AdminPortal({
                     </div>
                   ) : null;
                 })()}
+                {adminFeedback?.scope === 'product-create' && (
+                  <div
+                    role="alert"
+                    className={`p-3 rounded-xl border text-xs font-bold ${
+                      adminFeedback.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-red-50 border-red-300 text-red-700'
+                    }`}
+                  >
+                    {adminFeedback.text}
+                  </div>
+                )}
                 <button
                   type="submit"
                   disabled={busy}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm"
+                  className="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-bold text-sm"
                 >
-                  নতুন পণ্য প্রকাশ করুন
+                  {busyActionKey === 'create-product' ? 'প্রকাশ হচ্ছে, অপেক্ষা করুন...' : 'নতুন পণ্য প্রকাশ করুন'}
                 </button>
               </form>
 
@@ -3961,46 +4029,69 @@ export function AdminPortal({
                             )}
                           </td>
                           <td className="py-2.5 flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setEditingProduct({ ...p })}
-                              className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold"
-                            >
-                              সম্পাদনা
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                adminAction(`/api/admin/products/${p.id}`, 'PATCH', {
-                                  is_active: p.is_active === 1 ? 0 : 1,
-                                })
-                              }
-                              className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
-                                p.is_active === 1
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-red-100 text-red-700'
-                              }`}
-                            >
-                              {p.is_active === 1 ? 'চালু (বন্ধ করুন)' : 'বন্ধ (চালু করুন)'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                const delRes = await adminAction(
-                                  `/api/admin/products/${p.id}`,
-                                  'DELETE',
-                                  undefined,
-                                  'পণ্য অপসারণ সম্পন্ন হয়েছে (গ্রাহক অ্যাপে স্বয়ংক্রিয়ভাবে আপডেট)।'
-                                );
-                                if (delRes?.deleted) {
-                                  deleteProductFromFirestore(delRes.productSlug || p.slug).catch(() => {});
-                                }
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold"
-                            >
-                              মুছুন
-                            </button>
+                            {(() => {
+                              const prodKey = encodeURIComponent(p.slug || String(p.id));
+                              const isProdActive = normalizeProductActiveFlag(p) === 1;
+                              return (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setAdminFeedback(null);
+                                      setEditingProduct({ ...p });
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold"
+                                  >
+                                    সম্পাদনা
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      adminAction(
+                                        `/api/admin/products/${prodKey}`,
+                                        'PATCH',
+                                        { is_active: isProdActive ? 0 : 1 },
+                                        isProdActive
+                                          ? `${p.name_bn} পণ্যটি বন্ধ করা হয়েছে।`
+                                          : `${p.name_bn} পণ্যটি সচল করা হয়েছে।`,
+                                        { actionKey: `prod-toggle-${p.slug || p.id}` }
+                                      )
+                                    }
+                                    className={`px-2.5 py-1 rounded-lg text-xs font-bold disabled:opacity-60 ${
+                                      isProdActive
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-red-100 text-red-700'
+                                    }`}
+                                  >
+                                    {busyActionKey === `prod-toggle-${p.slug || p.id}`
+                                      ? 'অপেক্ষা করুন...'
+                                      : isProdActive
+                                      ? 'চালু (বন্ধ করুন)'
+                                      : 'বন্ধ (চালু করুন)'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      const delRes = await adminAction(
+                                        `/api/admin/products/${prodKey}`,
+                                        'DELETE',
+                                        undefined,
+                                        'পণ্য অপসারণ সম্পন্ন হয়েছে (গ্রাহক অ্যাপে স্বয়ংক্রিয়ভাবে আপডেট)।',
+                                        { actionKey: `prod-del-${p.slug || p.id}` }
+                                      );
+                                      if (delRes?.deleted) {
+                                        deleteProductFromFirestore(delRes.productSlug || p.slug).catch(() => {});
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold"
+                                  >
+                                    {busyActionKey === `prod-del-${p.slug || p.id}` ? 'অপেক্ষা করুন...' : 'মুছুন'}
+                                  </button>
+                                </>
+                              );
+                            })()}
                           </td>
                         </tr>
                       ))}
@@ -4221,6 +4312,18 @@ export function AdminPortal({
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                       rows={3}
                     />
+                    {adminFeedback?.scope === 'product-edit' && (
+                      <div
+                        role="alert"
+                        className={`p-3 rounded-xl border text-xs font-bold ${
+                          adminFeedback.type === 'ok'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                            : 'bg-red-50 border-red-300 text-red-700'
+                        }`}
+                      >
+                        {adminFeedback.text}
+                      </div>
+                    )}
                     <div className="flex gap-2 justify-end">
                       <button
                         type="button"
@@ -4234,7 +4337,7 @@ export function AdminPortal({
                         disabled={busy}
                         onClick={async () => {
                           const updated = await adminAction(
-                            `/api/admin/products/${editingProduct.id}`,
+                            `/api/admin/products/${encodeURIComponent(editingProduct.slug || String(editingProduct.id))}`,
                             'PATCH',
                             {
                               ...editingProduct,
@@ -4242,7 +4345,8 @@ export function AdminPortal({
                               tier_c_bonus: editingProduct.tier_c_bonus ?? null,
                               tier_d_bonus: editingProduct.tier_d_bonus ?? null,
                             },
-                            'পণ্য তথ্য আপডেট ও গ্রাহক অ্যাপে সাথে সাথে কার্যকর হয়েছে।'
+                            'পণ্য তথ্য আপডেট ও গ্রাহক অ্যাপে সাথে সাথে কার্যকর হয়েছে।',
+                            { actionKey: 'prod-save', feedbackScope: 'product-edit' }
                           );
                           if (updated) {
                             setEditingProduct(null);
@@ -4250,7 +4354,7 @@ export function AdminPortal({
                         }}
                         className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold"
                       >
-                        সংরক্ষণ
+                        {busyActionKey === 'prod-save' ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ'}
                       </button>
                     </div>
                   </div>
@@ -4304,18 +4408,20 @@ export function AdminPortal({
                             {o.status === 'waiting_24h' && (
                               <button
                                 type="button"
+                                disabled={busy}
                                 onClick={() =>
                                   adminAction(
                                     `/api/admin/orders/${o.id}/advance-window`,
                                     'POST',
                                     undefined,
-                                    'অর্ডারটি দ্বিতীয় ২৪ ঘণ্টার গ্রহণ পর্যায়ে উন্নীত হয়েছে।'
+                                    'অর্ডারটি দ্বিতীয় ২৪ ঘণ্টার গ্রহণ পর্যায়ে উন্নীত হয়েছে।',
+                                    { actionKey: `ord-adv-${o.id}` }
                                   )
                                 }
-                                className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 text-xs font-bold inline-flex items-center gap-1"
+                                className="px-2.5 py-1 rounded-lg bg-amber-100 disabled:opacity-60 text-amber-900 text-xs font-bold inline-flex items-center gap-1"
                               >
                                 <Clock className="w-3 h-3" />
-                                ২৪ ঘণ্টা পূর্ণ করুন
+                                {busyActionKey === `ord-adv-${o.id}` ? 'অপেক্ষা করুন...' : '২৪ ঘণ্টা পূর্ণ করুন'}
                               </button>
                             )}
                             <button
@@ -4328,6 +4434,7 @@ export function AdminPortal({
                             {['waiting_24h', 'claim_window_open', 'paused'].includes(o.status) && (
                               <button
                                 type="button"
+                                disabled={busy}
                                 onClick={() =>
                                   adminAction(
                                     `/api/admin/orders/${o.id}`,
@@ -4335,28 +4442,35 @@ export function AdminPortal({
                                     { status: o.status === 'paused' ? 'waiting_24h' : 'paused' },
                                     o.status === 'paused'
                                       ? 'অর্ডার পুনরায় চালু হয়েছে।'
-                                      : 'অর্ডার সাময়িক বিরতিতে রাখা হয়েছে।'
+                                      : 'অর্ডার সাময়িক বিরতিতে রাখা হয়েছে।',
+                                    { actionKey: `ord-pause-${o.id}` }
                                   )
                                 }
-                                className="px-2.5 py-1 rounded-lg bg-blue-100 text-blue-900 text-xs font-bold"
+                                className="px-2.5 py-1 rounded-lg bg-blue-100 disabled:opacity-60 text-blue-900 text-xs font-bold"
                               >
-                                {o.status === 'paused' ? 'চালু করুন' : 'বিরতি'}
+                                {busyActionKey === `ord-pause-${o.id}`
+                                  ? 'অপেক্ষা করুন...'
+                                  : o.status === 'paused'
+                                  ? 'চালু করুন'
+                                  : 'বিরতি'}
                               </button>
                             )}
                             {!['cancelled', 'refunded'].includes(o.status) && (
                               <button
                                 type="button"
+                                disabled={busy}
                                 onClick={() =>
                                   adminAction(
                                     `/api/admin/orders/${o.id}/cancel-refund`,
                                     'POST',
                                     { reason: 'অ্যাডমিন কর্তৃক বাতিল ও সমন্বয়' },
-                                    'অর্ডার ফেরত ও পণ্য বোনাস সমন্বয় করা হয়েছে।'
+                                    'অর্ডার ফেরত ও পণ্য বোনাস সমন্বয় করা হয়েছে।',
+                                    { actionKey: `ord-refund-${o.id}` }
                                   )
                                 }
-                                className="px-2.5 py-1 rounded-lg bg-red-100 text-red-700 text-xs font-bold"
+                                className="px-2.5 py-1 rounded-lg bg-red-100 disabled:opacity-60 text-red-700 text-xs font-bold"
                               >
-                                ফেরত ও বোনাস সমন্বয়
+                                {busyActionKey === `ord-refund-${o.id}` ? 'অপেক্ষা করুন...' : 'ফেরত ও বোনাস সমন্বয়'}
                               </button>
                             )}
                           </td>
@@ -4450,13 +4564,14 @@ export function AdminPortal({
                               total_days: editingOrder.total_days,
                               notes: editingOrder.notes,
                             },
-                            'অর্ডার তথ্য সফলভাবে আপডেট হয়েছে।'
+                            'অর্ডার তথ্য সফলভাবে আপডেট হয়েছে।',
+                            { actionKey: 'ord-save' }
                           );
                           if (res) setEditingOrder(null);
                         }}
-                        className="px-4 py-2 rounded-xl bg-emerald-700 text-white text-sm font-bold"
+                        className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold"
                       >
-                        সংরক্ষণ
+                        {busyActionKey === 'ord-save' ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ'}
                       </button>
                     </div>
                   </div>
@@ -5051,26 +5166,35 @@ export function AdminPortal({
                           <div className="flex gap-2">
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
-                                adminAction(`/api/admin/payment-changes/${pc.id}/decide`, 'POST', {
-                                  decision: 'approved',
-                                })
+                                adminAction(
+                                  `/api/admin/payment-changes/${pc.id}/decide`,
+                                  'POST',
+                                  { decision: 'approved' },
+                                  'পেমেন্ট অ্যাকাউন্ট পরিবর্তন অনুমোদিত হয়েছে।',
+                                  { actionKey: `paychg-ok-${pc.id}` }
+                                )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold"
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold"
                             >
-                              অনুমোদন
+                              {busyActionKey === `paychg-ok-${pc.id}` ? 'অপেক্ষা করুন...' : 'অনুমোদন'}
                             </button>
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
-                                adminAction(`/api/admin/payment-changes/${pc.id}/decide`, 'POST', {
-                                  decision: 'rejected',
-                                  adminNote: 'অ্যাডমিন কর্তৃক বাতিল',
-                                })
+                                adminAction(
+                                  `/api/admin/payment-changes/${pc.id}/decide`,
+                                  'POST',
+                                  { decision: 'rejected', adminNote: 'অ্যাডমিন কর্তৃক বাতিল' },
+                                  'পেমেন্ট পরিবর্তন আবেদন বাতিল করা হয়েছে।',
+                                  { actionKey: `paychg-no-${pc.id}` }
+                                )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-bold"
+                              className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-60 text-white text-xs font-bold"
                             >
-                              বাতিল
+                              {busyActionKey === `paychg-no-${pc.id}` ? 'অপেক্ষা করুন...' : 'বাতিল'}
                             </button>
                           </div>
                         ) : (
@@ -5176,15 +5300,28 @@ export function AdminPortal({
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <form
-                  onSubmit={(e) => {
+                  noValidate
+                  onSubmit={async (e) => {
                     e.preventDefault();
-                    adminAction('/api/admin/agents', 'POST', newAgent, 'নতুন এজেন্ট তৈরি করা হয়েছে।');
-                    setNewAgent({
-                      name: '',
-                      phone: '',
-                      password: '',
-                      agent_duty: 'গ্রাহক সহায়তা ও হিসাব সমাধান',
-                    });
+                    if (!newAgent.name.trim() || !newAgent.phone.trim() || newAgent.password.length < 6) {
+                      notify('এজেন্টের নাম, মোবাইল নম্বর ও কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।', 'err');
+                      return;
+                    }
+                    const created = await adminAction(
+                      '/api/admin/agents',
+                      'POST',
+                      newAgent,
+                      'নতুন এজেন্ট তৈরি করা হয়েছে।',
+                      { actionKey: 'create-agent' }
+                    );
+                    if (created) {
+                      setNewAgent({
+                        name: '',
+                        phone: '',
+                        password: '',
+                        agent_duty: 'গ্রাহক সহায়তা ও হিসাব সমাধান',
+                      });
+                    }
                   }}
                   className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 space-y-3"
                 >
@@ -5224,9 +5361,9 @@ export function AdminPortal({
                   <button
                     type="submit"
                     disabled={busy}
-                    className="w-full py-2.5 rounded-xl bg-emerald-700 text-white font-bold text-sm"
+                    className="w-full py-2.5 rounded-xl bg-emerald-700 disabled:opacity-60 text-white font-bold text-sm"
                   >
-                    এজেন্ট তৈরি করুন
+                    {busyActionKey === 'create-agent' ? 'তৈরি হচ্ছে...' : 'এজেন্ট তৈরি করুন'}
                   </button>
                 </form>
 
@@ -5248,18 +5385,27 @@ export function AdminPortal({
                           </div>
                           <button
                             type="button"
+                            disabled={busy}
                             onClick={() =>
-                              adminAction(`/api/admin/agents/${ag.id}`, 'PATCH', {
-                                status: ag.status === 'active' ? 'suspended' : 'active',
-                              })
+                              adminAction(
+                                `/api/admin/agents/${ag.id}`,
+                                'PATCH',
+                                { status: ag.status === 'active' ? 'suspended' : 'active' },
+                                ag.status === 'active' ? 'এজেন্ট সাময়িক বন্ধ করা হয়েছে।' : 'এজেন্ট পুনরায় চালু হয়েছে।',
+                                { actionKey: `agent-toggle-${ag.id}` }
+                              )
                             }
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60 ${
                               ag.status === 'active'
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-red-100 text-red-700'
                             }`}
                           >
-                            {ag.status === 'active' ? 'সক্রিয় (বন্ধ করুন)' : 'বন্ধ (চালু করুন)'}
+                            {busyActionKey === `agent-toggle-${ag.id}`
+                              ? 'অপেক্ষা করুন...'
+                              : ag.status === 'active'
+                              ? 'সক্রিয় (বন্ধ করুন)'
+                              : 'বন্ধ (চালু করুন)'}
                           </button>
                         </div>
                       ))}
@@ -5374,27 +5520,38 @@ export function AdminPortal({
                           {selectedTicket.ai_paused === 0 && selectedTicket.status !== 'resolved' && (
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
-                                adminAction(`/api/support-desk/tickets/${selectedTicket.id}/accept`, 'POST')
+                                adminAction(
+                                  `/api/support-desk/tickets/${selectedTicket.id}/accept`,
+                                  'POST',
+                                  undefined,
+                                  'টিকিটটি গ্রহণ করা হয়েছে এবং AI থামানো হয়েছে।',
+                                  { actionKey: `tkt-accept-${selectedTicket.id}` }
+                                )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1"
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1"
                             >
                               <UserCheck className="w-3.5 h-3.5" />
-                              গ্রহণ করুন (AI থামান)
+                              {busyActionKey === `tkt-accept-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'গ্রহণ করুন (AI থামান)'}
                             </button>
                           )}
                           {selectedTicket.ai_paused === 1 && (
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
                                 adminAction(
                                   `/api/support-desk/tickets/${selectedTicket.id}/propose-resolution`,
-                                  'POST'
+                                  'POST',
+                                  undefined,
+                                  'গ্রাহককে সমাধানের প্রস্তাব পাঠানো হয়েছে।',
+                                  { actionKey: `tkt-resolve-${selectedTicket.id}` }
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-orange-500 text-white text-xs font-bold"
+                              className="px-3 py-1.5 rounded-lg bg-orange-500 disabled:opacity-60 text-white text-xs font-bold"
                             >
-                              সমাধান প্রস্তাব করুন
+                              {busyActionKey === `tkt-resolve-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'সমাধান প্রস্তাব করুন'}
                             </button>
                           )}
                         </div>
@@ -7562,15 +7719,23 @@ export function AdminPortal({
 
               <div className="space-y-6">
                 <form
-                  onSubmit={(e) => {
+                  noValidate
+                  onSubmit={async (e) => {
                     e.preventDefault();
-                    adminAction(
+                    if (!noticeForm.title_bn.trim() || !noticeForm.body_bn.trim()) {
+                      notify('বিজ্ঞপ্তির শিরোনাম ও বিস্তারিত বার্তা লিখুন।', 'err');
+                      return;
+                    }
+                    const created = await adminAction(
                       '/api/admin/notifications',
                       'POST',
                       noticeForm,
-                      'বিজ্ঞপ্তি প্রকাশ করা হয়েছে!'
+                      'বিজ্ঞপ্তি প্রকাশ করা হয়েছে!',
+                      { actionKey: 'create-notice' }
                     );
-                    setNoticeForm({ title_bn: '', body_bn: '' });
+                    if (created) {
+                      setNoticeForm({ title_bn: '', body_bn: '' });
+                    }
                   }}
                   className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 h-fit"
                 >
@@ -7593,9 +7758,9 @@ export function AdminPortal({
                   <button
                     type="submit"
                     disabled={busy}
-                    className="w-full py-2.5 rounded-xl bg-orange-500 text-white font-bold text-sm"
+                    className="w-full py-2.5 rounded-xl bg-orange-500 disabled:opacity-60 text-white font-bold text-sm"
                   >
-                    বিজ্ঞপ্তি প্রকাশ করুন
+                    {busyActionKey === 'create-notice' ? 'প্রকাশ হচ্ছে...' : 'বিজ্ঞপ্তি প্রকাশ করুন'}
                   </button>
                 </form>
 
@@ -7770,24 +7935,28 @@ export function AdminPortal({
                       <div className="flex gap-2">
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={() => handleDownloadBackup(b.id, b.backup_name)}
-                          className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold inline-flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-lg bg-slate-100 disabled:opacity-60 text-slate-800 text-xs font-bold inline-flex items-center gap-1"
                         >
-                          <Download className="w-3.5 h-3.5" /> ডাউনলোড
+                          <Download className="w-3.5 h-3.5" />
+                          {busyActionKey === `backup-dl-${b.id}` ? 'ডাউনলোড হচ্ছে...' : 'ডাউনলোড'}
                         </button>
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={() =>
                             adminAction(
                               '/api/admin/backups/restore',
                               'POST',
                               { backupId: b.id },
-                              'তথ্যভান্ডার সফলভাবে পুনরুদ্ধার করা হয়েছে!'
+                              'তথ্যভান্ডার সফলভাবে পুনরুদ্ধার করা হয়েছে!',
+                              { actionKey: `backup-restore-${b.id}` }
                             )
                           }
-                          className="px-3 py-1.5 rounded-lg bg-amber-100 text-amber-900 text-xs font-bold"
+                          className="px-3 py-1.5 rounded-lg bg-amber-100 disabled:opacity-60 text-amber-900 text-xs font-bold"
                         >
-                          পুনরুদ্ধার করুন
+                          {busyActionKey === `backup-restore-${b.id}` ? 'পুনরুদ্ধার হচ্ছে...' : 'পুনরুদ্ধার করুন'}
                         </button>
                       </div>
                     </div>

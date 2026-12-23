@@ -215,6 +215,9 @@ export function AuthViews({
         await loadCaptcha();
         throw new Error('ক্যাপচা কোড লোড হয়নি। অনুগ্রহ করে ক্যাপচা রিফ্রেশ করে আবার চেষ্টা করুন।');
       }
+      if (!captchaInput.trim()) {
+        throw new Error('ক্যাপচা কোডটি সঠিকভাবে লিখুন।');
+      }
 
       // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
       let fbRes: { uid: string | null; idToken: string | null; needsEnroll: boolean; deleted?: boolean } = {
@@ -511,7 +514,7 @@ export function AuthViews({
 
           {/* LOGIN SCREEN */}
           {screen === 'login' && (
-            <form onSubmit={handleLogin} className="w-full space-y-3.5">
+            <form onSubmit={handleLogin} noValidate className="w-full space-y-3.5">
               {error && (
                 <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">
                   {error}
@@ -652,6 +655,7 @@ export function AuthViews({
           {screen === 'register' && (
             <form
               onSubmit={handleRegister}
+              noValidate
               className="w-full rounded-3xl bg-white shadow-xl border border-emerald-100 p-5 space-y-3.5"
             >
               <div className="flex items-center justify-between">

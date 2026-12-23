@@ -72,6 +72,7 @@ import {
   syncProductToFirestore,
   toAdminAuthEmail,
 } from './firebaseAdminSync.ts';
+import { normalizeProductActiveFlag } from './firebaseCatalogSync.ts';
 import { syncMaintenanceModeToFirestore } from './firebaseMaintenance.ts';
 
 // 10 Static Exotic Fruit Products
@@ -555,19 +556,49 @@ async function loadMergedAppSettings(forceRefresh = false): Promise<Record<strin
   return settings;
 }
 
+export function resolveOrderProductMatch(
+  catalog: Product[],
+  rawProductId: unknown,
+  rawProductSlug?: unknown,
+  rawProductNameBn?: unknown
+): Product | undefined {
+  const cleanSlug = typeof rawProductSlug === 'string' ? rawProductSlug.trim() : '';
+  if (cleanSlug) {
+    const bySlug = catalog.find((p) => String(p.slug || '').trim() === cleanSlug);
+    if (bySlug) return bySlug;
+  }
+  const rawIdStr = String(rawProductId ?? '').trim();
+  if (rawIdStr) {
+    const byIdAsSlug = catalog.find((p) => String(p.slug || '').trim() === rawIdStr);
+    if (byIdAsSlug) return byIdAsSlug;
+    const numericId = Number(rawProductId);
+    if (Number.isFinite(numericId) && numericId > 0) {
+      const byId = catalog.find((p) => Number(p.id) === numericId);
+      if (byId) return byId;
+    }
+  }
+  const cleanName = String(rawProductNameBn ?? '').trim();
+  if (cleanName) {
+    const byName = catalog.filter((p) => String(p.name_bn || '').trim() === cleanName);
+    if (byName.length === 1) return byName[0];
+  }
+  return undefined;
+}
+
 function sortAndIndexProducts(list: Product[]): Product[] {
   const active = list
-    .filter((p) => p.is_active !== 0 && (p.is_active as any) !== false)
+    .filter((p) => normalizeProductActiveFlag(p) === 1)
     .sort(
       (a, b) =>
         Number(a.price) - Number(b.price) ||
         Number(a.sort_order ?? 9999) - Number(b.sort_order ?? 9999) ||
-        Number(a.id ?? 0) - Number(b.id ?? 0)
+        Number(a.id ?? 0) - Number(b.id ?? 0) ||
+        String(a.slug || '').localeCompare(String(b.slug || ''))
     )
-    .map((p, idx) => ({ ...p, sort_order: idx + 1 }));
+    .map((p, idx) => ({ ...p, is_active: 1, sort_order: idx + 1 }));
   const inactive = list
-    .filter((p) => p.is_active === 0 || (p.is_active as any) === false)
-    .map((p) => ({ ...p, sort_order: 9999 }));
+    .filter((p) => normalizeProductActiveFlag(p) === 0)
+    .map((p) => ({ ...p, is_active: 0, sort_order: 9999 }));
   return [...active, ...inactive];
 }
 
@@ -579,12 +610,17 @@ async function loadSortedProducts(forceRefresh = false): Promise<Product[]> {
   try {
     const pSnap = await getDocs(collection(db, 'products'));
     if (!pSnap.empty) {
-      products = pSnap.docs.map((d, i) => ({
-        ...(d.data() as any),
-        id: Number(d.data().id || i + 1),
-        is_active: d.data().is_active !== false && d.data().is_active !== 0 ? 1 : 0,
-        sort_order: Number(d.data().sort_order ?? i + 1),
-      }));
+      products = pSnap.docs.map((d, i) => {
+        const raw = d.data() as Record<string, any>;
+        const resolvedSlug = String(raw.slug || d.id || `fruit_${i + 1}`).trim();
+        return {
+          ...raw,
+          slug: resolvedSlug,
+          id: Number(raw.id || i + 1),
+          is_active: normalizeProductActiveFlag(raw),
+          sort_order: Number(raw.sort_order ?? i + 1),
+        } as Product;
+      });
     }
   } catch {
     // fallback
@@ -1798,12 +1834,20 @@ export async function handleFirebaseApiRequest(
       // ignore
     }
 
-    // Product purchase counts for max_per_user UI & validation
+    // Product purchase counts for max_per_user UI & validation (by both numeric ID and canonical slug)
     const productPurchaseCounts: Record<number, number> = {};
+    const productPurchaseCountsBySlug: Record<string, number> = {};
     for (const o of orders) {
       if (!['cancelled', 'refunded'].includes(String(o.status))) {
+        const q = Number(o.quantity || 1);
         const pid = Number(o.product_id || 0);
-        productPurchaseCounts[pid] = (productPurchaseCounts[pid] || 0) + Number(o.quantity || 1);
+        if (pid > 0) {
+          productPurchaseCounts[pid] = (productPurchaseCounts[pid] || 0) + q;
+        }
+        const pslug = String((o as any).product_slug || '').trim();
+        if (pslug) {
+          productPurchaseCountsBySlug[pslug] = (productPurchaseCountsBySlug[pslug] || 0) + q;
+        }
       }
     }
 
@@ -2042,6 +2086,7 @@ export async function handleFirebaseApiRequest(
         claimedTiers,
       },
       productPurchaseCounts,
+      productPurchaseCountsBySlug,
       supportUnreadCount: 0,
       serverNow: new Date().toISOString(),
     };
@@ -2451,9 +2496,9 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/orders' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
-    const { productId, quantity, clientRequestId } = body;
+    const { productId, productSlug, productNameBn, quantity, clientRequestId } = body;
     const qty = Math.max(1, Math.min(50, Math.floor(Number(quantity || 1))));
-    const [liveSettings, catalog] = await Promise.all([loadMergedAppSettings(), loadSortedProducts()]);
+    const [liveSettings, initialCatalog] = await Promise.all([loadMergedAppSettings(), loadSortedProducts()]);
     if (liveSettings.maintenance_mode === 'true') {
       throw Object.assign(
         new Error(liveSettings.maintenance_message || 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
@@ -2463,12 +2508,30 @@ export async function handleFirebaseApiRequest(
     if (liveSettings.orders_enabled === 'false') {
       throw Object.assign(new Error('বর্তমানে নতুন পণ্য সংগ্রহ সাময়িকভাবে বন্ধ রয়েছে।'), { status: 403 });
     }
-    const prod = catalog.find((p) => p.id === Number(productId) || p.slug === String(productId));
-    if (!prod || prod.is_active === 0) {
-      throw Object.assign(new Error('নির্বাচিত পণ্যটি পাওয়া যায়নি বা বর্তমানে বন্ধ রয়েছে।'), { status: 404 });
+    let prod = resolveOrderProductMatch(initialCatalog, productId, productSlug, productNameBn);
+    if (!prod) {
+      const freshCatalog = await loadSortedProducts(true);
+      prod = resolveOrderProductMatch(freshCatalog, productId, productSlug, productNameBn);
+    }
+    if (!prod) {
+      throw Object.assign(
+        new Error(
+          `নির্বাচিত পণ্যটির ID/Slug (${String(productSlug || productId || 'অজানা')}) Firestore পণ্যের তালিকায় মেলেনি।`
+        ),
+        { status: 404 }
+      );
+    }
+    if (normalizeProductActiveFlag(prod) !== 1) {
+      throw Object.assign(
+        new Error(`পণ্যের Status বন্ধ আছে (${prod.name_bn})। অ্যাডমিন প্যানেল থেকে পণ্যের Status চালু করুন।`),
+        { status: 400 }
+      );
     }
     if (prod.availability_status === 'out_of_stock' || Number(prod.stock_qty ?? 0) < qty) {
-      throw Object.assign(new Error('দুঃখিত, এই পণ্যটি বর্তমানে Sold Out / স্টক শেষ।'), { status: 400 });
+      throw Object.assign(
+        new Error(`দুঃখিত, ${prod.name_bn} পণ্যটি বর্তমানে Sold Out / স্টক শেষ।`),
+        { status: 400 }
+      );
     }
 
     const maxPerUser = Math.max(1, Number(prod.max_per_user || 10));
@@ -2482,7 +2545,13 @@ export async function handleFirebaseApiRequest(
     );
     const isFirstProductOrder = priorValidUnits === 0;
     const alreadyBoughtQty = validExistingOrders
-      .filter((d) => Number(d.data().product_id) === Number(prod.id))
+      .filter((d) => {
+        const odSlug = String(d.data().product_slug || '').trim();
+        if (odSlug && prod!.slug) {
+          return odSlug === prod!.slug;
+        }
+        return Number(d.data().product_id) === Number(prod!.id);
+      })
       .reduce((acc, d) => acc + Number(d.data().quantity || 1), 0);
     if (alreadyBoughtQty + qty > maxPerUser) {
       throw Object.assign(
@@ -4656,7 +4725,7 @@ export async function handleFirebaseApiRequest(
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    const existingList = await loadSortedProducts();
+    const existingList = await loadSortedProducts(true);
     const cleanNameBn = String(body.name_bn || '').trim();
     if (cleanNameBn.length < 2) {
       throw Object.assign(new Error('পণ্যের সঠিক বাংলা নাম দিন।'), { status: 400 });
@@ -4671,12 +4740,17 @@ export async function handleFirebaseApiRequest(
     if (!Number.isFinite(nextDailyReturn) || nextDailyReturn < 0 || !Number.isFinite(nextTotalReturn) || nextTotalReturn < 0 || !Number.isFinite(nextStock) || nextStock < 0) {
       throw Object.assign(new Error('রিটার্ন ও স্টকের পরিমাণ অবশ্যই সঠিক সংখ্যা (০ বা বেশি) হতে হবে।'), { status: 400 });
     }
-    const slug = String(body.slug || `fruit_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const baseSlug = String(body.name_en || body.slug || `fruit_${Date.now()}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const slug = String(body.slug || `${baseSlug || 'fruit'}-${Date.now().toString().slice(-4)}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+    const maxId = existingList.reduce((mx, p) => Math.max(mx, Number(p.id || 0)), 0);
     const newProd: Product = {
       ...STATIC_PRODUCTS[0],
       ...body,
       name_bn: cleanNameBn,
-      id: Date.now(),
+      id: maxId + 1,
       slug,
       price: nextPrice,
       daily_return: nextDailyReturn,
@@ -4689,12 +4763,12 @@ export async function handleFirebaseApiRequest(
       tier_c_bonus: parseOptTierBonus(body.tier_c_bonus !== undefined ? body.tier_c_bonus : body.c_bonus),
       tier_d_bonus: parseOptTierBonus(body.tier_d_bonus !== undefined ? body.tier_d_bonus : body.d_bonus),
       stock_qty: Math.floor(nextStock),
-      is_active: body.is_active === 0 || body.is_active === false ? 0 : 1,
+      is_active: normalizeProductActiveFlag(body.is_active !== undefined ? body.is_active : body.status !== undefined ? body.status : 1),
       sort_order: Number(body.sort_order ?? 99),
     };
     const resorted = sortAndIndexProducts([...existingList, newProd]);
     const finalProd = resorted.find((p) => p.slug === slug) || newProd;
-    const settings = await loadMergedAppSettings();
+    const settings = await loadMergedAppSettings(true);
     settings.config_version = String(Date.now());
     await syncAllProductsToFirestore(resorted, true);
     await syncAppSettingsToFirestore(settings);
@@ -4704,6 +4778,7 @@ export async function handleFirebaseApiRequest(
       summaryBn: `নতুন পণ্য যোগ: ${finalProd.name_bn}`,
       createdBy: cur.email || 'Admin',
     });
+    invalidateFirebaseReadCaches({ products: true, settings: true, overview: true, snapshots: true });
     return { ok: true, product: finalProd, products: resorted };
   }
 
@@ -4712,11 +4787,11 @@ export async function handleFirebaseApiRequest(
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    const targetIdOrSlug = cleanPath.replace('/api/admin/products/', '').trim();
-    const products = await loadSortedProducts();
-    const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
+    const targetIdOrSlug = decodeURIComponent(cleanPath.replace('/api/admin/products/', '')).trim();
+    const products = await loadSortedProducts(true);
+    const existing = products.find((p) => p.slug === targetIdOrSlug || String(p.id) === targetIdOrSlug);
     if (!existing) {
-      throw Object.assign(new Error('পণ্যটি পাওয়া যায়নি।'), { status: 404 });
+      throw Object.assign(new Error(`পণ্যটি (${targetIdOrSlug}) Firestore তালিকায় পাওয়া যায়নি।`), { status: 404 });
     }
     if (body.name_bn !== undefined && String(body.name_bn).trim().length < 2) {
       throw Object.assign(new Error('পণ্যের সঠিক বাংলা নাম দিন।'), { status: 400 });
@@ -4743,9 +4818,16 @@ export async function handleFirebaseApiRequest(
         ? 'out_of_stock'
         : body.availability_status ||
           (existing.availability_status === 'out_of_stock' ? 'available' : existing.availability_status);
+    const nextActiveFlag =
+      body.is_active !== undefined
+        ? normalizeProductActiveFlag(body.is_active)
+        : body.status !== undefined
+        ? normalizeProductActiveFlag(body.status)
+        : normalizeProductActiveFlag(existing);
     const updated: Product = {
       ...existing,
       ...body,
+      id: Number(existing.id),
       name_bn: body.name_bn !== undefined ? String(body.name_bn).trim() : existing.name_bn,
       slug: existing.slug,
       price: nextPrice,
@@ -4769,13 +4851,13 @@ export async function handleFirebaseApiRequest(
           : (existing.tier_d_bonus ?? null),
       stock_qty: Math.floor(nextStock),
       availability_status: nextAvailabilityStatus,
-      is_active: body.is_active !== undefined ? (body.is_active === 0 || body.is_active === false ? 0 : 1) : existing.is_active,
+      is_active: nextActiveFlag,
       sort_order: body.sort_order !== undefined ? Number(body.sort_order) : existing.sort_order,
     };
     const replaced = products.map((p) => (p.slug === existing.slug ? updated : p));
     const resorted = sortAndIndexProducts(replaced);
     const finalProd = resorted.find((p) => p.slug === existing.slug) || updated;
-    const settings = await loadMergedAppSettings();
+    const settings = await loadMergedAppSettings(true);
     settings.config_version = String(Date.now());
     await syncAllProductsToFirestore(resorted, true);
     await syncProductToFirestore(finalProd);
@@ -4786,6 +4868,7 @@ export async function handleFirebaseApiRequest(
       summaryBn: `পণ্য আপডেট: ${finalProd.name_bn}`,
       createdBy: cur.email || 'Admin',
     });
+    invalidateFirebaseReadCaches({ products: true, settings: true, overview: true, snapshots: true });
     return { ok: true, product: finalProd, products: resorted };
   }
 
@@ -4798,12 +4881,12 @@ export async function handleFirebaseApiRequest(
     if (!targetIdOrSlug) {
       throw Object.assign(new Error('সঠিক পণ্যের আইডি দিন।'), { status: 400 });
     }
-    const products = await loadSortedProducts();
-    const existing = products.find((p) => String(p.id) === targetIdOrSlug || p.slug === targetIdOrSlug);
+    const products = await loadSortedProducts(true);
+    const existing = products.find((p) => p.slug === targetIdOrSlug || String(p.id) === targetIdOrSlug);
     if (!existing) {
-      throw Object.assign(new Error('পণ্যটি পাওয়া যায়নি।'), { status: 404 });
+      throw Object.assign(new Error(`পণ্যটি (${targetIdOrSlug}) Firestore তালিকায় পাওয়া যায়নি।`), { status: 404 });
     }
-    const settings = await loadMergedAppSettings();
+    const settings = await loadMergedAppSettings(true);
     settings.config_version = String(Date.now());
     await deleteProductFromFirestore(existing.slug);
     const remaining = sortAndIndexProducts(products.filter((p) => p.slug !== existing.slug));
@@ -4817,6 +4900,7 @@ export async function handleFirebaseApiRequest(
       summaryBn: `পণ্য অপসারণ: ${existing.name_bn}`,
       createdBy: cur.email || 'Admin',
     });
+    invalidateFirebaseReadCaches({ products: true, settings: true, overview: true, snapshots: true });
     return { ok: true, deleted: true, productSlug: existing.slug, products: remaining };
   }
 

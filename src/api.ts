@@ -298,22 +298,25 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
     return true;
   }
   if (
-    cleanPath === '/api/admin/overview' ||
-    cleanPath === '/api/admin/target/backfill' ||
-    cleanPath.startsWith('/api/admin/topups/') ||
-    cleanPath.startsWith('/api/admin/withdrawals/') ||
-    cleanPath.startsWith('/api/admin/otps/') ||
-    cleanPath === '/api/admin/members/page' ||
-    cleanPath === '/api/admin/members/search' ||
-    cleanPath === '/api/admin/members/wipe-all' ||
-    /^\/api\/admin\/members\/[^/]+$/.test(cleanPath) ||
-    (cleanPath.startsWith('/api/admin/members/') &&
-      (cleanPath.endsWith('/credit') ||
-        cleanPath.endsWith('/status') ||
-        cleanPath.endsWith('/unlock-login') ||
-        cleanPath.endsWith('/reset-otp') ||
-        cleanPath.endsWith('/details') ||
-        cleanPath.endsWith('/delete')))
+    (cleanPath === '/api/admin/overview' ||
+      cleanPath === '/api/admin/products' ||
+      cleanPath.startsWith('/api/admin/products/') ||
+      cleanPath === '/api/admin/target/backfill' ||
+      cleanPath.startsWith('/api/admin/topups/') ||
+      cleanPath.startsWith('/api/admin/withdrawals/') ||
+      cleanPath.startsWith('/api/admin/otps/') ||
+      cleanPath === '/api/admin/members/page' ||
+      cleanPath === '/api/admin/members/search' ||
+      cleanPath === '/api/admin/members/wipe-all' ||
+      /^\/api\/admin\/members\/[^/]+$/.test(cleanPath) ||
+      (cleanPath.startsWith('/api/admin/members/') &&
+        (cleanPath.endsWith('/credit') ||
+          cleanPath.endsWith('/status') ||
+          cleanPath.endsWith('/unlock-login') ||
+          cleanPath.endsWith('/reset-otp') ||
+          cleanPath.endsWith('/details') ||
+          cleanPath.endsWith('/delete')))) &&
+    Boolean(auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email))
   ) {
     return true;
   }

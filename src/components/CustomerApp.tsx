@@ -57,7 +57,7 @@ import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
 import {
   fetchAppSettingsFromFirestore,
   fetchProductsFromFirestore,
-  getIsoTimeMs,
+  normalizeProductActiveFlag,
   sortProductsByPrice,
   subscribeAppSettingsFromFirestore,
   subscribePaymentChannelsFromFirestore,
@@ -174,6 +174,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     claimedTiers: number[];
   }>({ weekKey: '', weeklyInviteCount: 0, claimedTiers: [] });
   const [productPurchaseCounts, setProductPurchaseCounts] = useState<Record<number, number>>({});
+  const [productPurchaseCountsBySlug, setProductPurchaseCountsBySlug] = useState<Record<string, number>>({});
+  const [maintChecking, setMaintChecking] = useState(false);
+  const [maintCheckFeedback, setMaintCheckFeedback] = useState('');
   const [supportUnreadCount, setSupportUnreadCount] = useState(0);
 
   const [nowMs, setNowMs] = useState(Date.now());
@@ -235,7 +238,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const inFlightActionRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{
-    scope: 'order' | 'topup' | 'withdraw' | 'target' | 'weekly' | 'claim' | 'payment_account' | 'password';
+    scope: 'order' | 'topup' | 'withdraw' | 'target' | 'weekly' | 'claim' | 'payment_account' | 'password' | 'timed_bonus';
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
@@ -338,28 +341,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
 
       const sqlProducts = cfg.products || [];
-      if (fsSlugs.length > 0 && isFreshDefaultSqlite) {
-        // Fresh container restart default SQLite (version=1): keep Firestore authoritative catalog
+      if (fsSlugs.length > 0) {
+        // Firestore `/products` is authoritative across all devices; never let stale SQLite IDs/status overwrite it
         const fsActive = sortProductsByPrice(
-          Object.values(fsMap).filter((p) => p.is_active !== 0)
+          Object.values(fsMap).filter((p) => normalizeProductActiveFlag(p) === 1)
         );
-        if (fsActive.length > 0) setProducts(fsActive);
+        setProducts(fsActive);
+        setOrderModalProduct((prev) =>
+          prev ? fsActive.find((x) => x.slug === prev.slug || x.id === prev.id) || prev : null
+        );
       } else {
-        const seenSlugs = new Set<string>();
-        const merged: Product[] = sqlProducts.map((sp) => {
-          seenSlugs.add(sp.slug);
-          const fp = fsMap[sp.slug];
-          if (fp && getIsoTimeMs(fp.updated_at) > getIsoTimeMs(sp.updated_at)) {
-            return fp;
-          }
-          return sp;
-        });
-        for (const fp of Object.values(fsMap)) {
-          if (!seenSlugs.has(fp.slug)) {
-            merged.push(fp);
-          }
-        }
-        setProducts(sortProductsByPrice(merged.filter((p) => p.is_active !== 0)));
+        setProducts(sortProductsByPrice(sqlProducts.filter((p) => normalizeProductActiveFlag(p) === 1)));
       }
 
       const nextVer = String(cfg.configVersion || '1');
@@ -571,6 +563,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         setWeeklySalary(data.weeklySalary);
       }
       setProductPurchaseCounts(data.productPurchaseCounts || {});
+      setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
       setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
     } catch (err: any) {
       if (err && err.status === 401) {
@@ -586,7 +579,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         nextMap[fp.slug] = fp;
       }
       firestoreProductsMapRef.current = nextMap;
-      const activeList = sortProductsByPrice(fsProducts.filter((p) => p.is_active !== 0));
+      const activeList = sortProductsByPrice(fsProducts.filter((p) => normalizeProductActiveFlag(p) === 1));
       if (activeList.length > 0) {
         setProducts(activeList);
         setOrderModalProduct((prev) =>
@@ -825,7 +818,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           inviteBonusAmount?: number;
         }>('/api/orders', {
           method: 'POST',
-          body: JSON.stringify({ productId: orderModalProduct.id, quantity: effectiveQty, clientRequestId }),
+          body: JSON.stringify({
+            productId: orderModalProduct.id,
+            productSlug: orderModalProduct.slug,
+            productNameBn: orderModalProduct.name_bn,
+            quantity: effectiveQty,
+            clientRequestId,
+          }),
         })
       );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders') && auth.currentUser && res.order) {
@@ -1010,8 +1009,18 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   async function handleClaimTimedBonus(e: React.FormEvent) {
     e.preventDefault();
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      return;
+    }
     const code = (timedBonusCodeInput || timedBonusStatus?.activeCode || '').trim().toUpperCase();
-    if (!code || busy || inFlightActionRef.current) return;
+    if (!code) {
+      const msg = 'ব্যর্থ হয়েছে — অনুগ্রহ করে সক্রিয় বোনাস কোড লিখুন।';
+      setActionFeedback({ scope: 'timed_bonus', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
@@ -1032,12 +1041,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           descriptionBn: `দৈনিক বোনাস কোড (${usedCode})`,
         });
       }
-      showToast('ok', `সফল হয়েছে — ${res.message}`);
+      const okMsg = `সফল হয়েছে — ${res.message}`;
+      setActionFeedback({ scope: 'timed_bonus', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
       setTimedBonusCodeInput('');
       await Promise.allSettled([loadMe(true), loadTimedBonusStatus()]);
     } catch (err: any) {
       console.error('[FRUVELLA Timed Bonus Error]', err);
-      showToast('err', err?.message ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন');
+      const errMsg = err?.message ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'timed_bonus', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -1485,16 +1498,33 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             </p>
           </div>
           <div className="w-full space-y-2.5 pt-2">
+            {maintCheckFeedback && (
+              <p className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                {maintCheckFeedback}
+              </p>
+            )}
             <button
               type="button"
+              disabled={maintChecking}
               onClick={async () => {
-                const st = await fetchMaintenanceStateOnce();
-                setFbMaint(st);
-                await loadLiveConfig();
+                setMaintChecking(true);
+                setMaintCheckFeedback('');
+                try {
+                  const st = await fetchMaintenanceStateOnce();
+                  setFbMaint(st);
+                  await loadLiveConfig();
+                  if (st.maintenance_mode) {
+                    setMaintCheckFeedback('রক্ষণাবেক্ষণ এখনো চলমান রয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+                  }
+                } catch {
+                  setMaintCheckFeedback('ব্যর্থ হয়েছে, সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।');
+                } finally {
+                  setMaintChecking(false);
+                }
               }}
-              className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
+              className="w-full py-3 rounded-full bg-[#C8102E] disabled:opacity-60 text-white font-bold text-sm"
             >
-              পুনরায় যাচাই করুন
+              {maintChecking ? 'অপেক্ষা করুন, যাচাই হচ্ছে...' : 'পুনরায় যাচাই করুন'}
             </button>
             <button
               type="button"
@@ -2117,7 +2147,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 {/* Product Cards matching 09-05-53 + live auto-written fields above logo */}
                 <div className="grid grid-cols-1 gap-4">
                   {filteredProducts.map((p) => {
-                    const bought = Number(productPurchaseCounts[p.id] || 0);
+                    const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
                     const maxPerUser = Number(p.max_per_user || 5);
                     const totalReturn = Number(
                       p.total_return || p.daily_return * (p.cycle_days || 1)
@@ -2459,7 +2489,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       {/* Product Detail & Direct Order Modal */}
       {orderModalProduct && (() => {
         const p = orderModalProduct;
-        const bought = Number(productPurchaseCounts[p.id] || 0);
+        const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
         const maxPerUser = Number(p.max_per_user || 5);
         const remainingAllowance = Math.max(0, maxPerUser - bought);
         const outOfStock =
@@ -2778,12 +2808,24 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         </button>
                       </div>
 
+                      {actionFeedback?.scope === 'timed_bonus' && (
+                        <div
+                          role="alert"
+                          className={`px-3 py-2 rounded-xl border text-xs font-bold text-center ${
+                            actionFeedback.type === 'ok'
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                              : 'bg-red-50 border-red-300 text-[#C8102E]'
+                          }`}
+                        >
+                          {actionFeedback.text}
+                        </div>
+                      )}
                       {timedBonusStatus.alreadyClaimed ? (
                         <div className="px-3 py-2 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold text-center">
                           এই সময়ের বোনাস (৳{Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: {timedBonusStatus.nextDropLabel}
                         </div>
                       ) : (
-                        <form onSubmit={handleClaimTimedBonus} className="flex gap-2">
+                        <form onSubmit={handleClaimTimedBonus} noValidate className="flex gap-2">
                           <input
                             type="text"
                             value={timedBonusCodeInput}
@@ -2796,7 +2838,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             disabled={busy}
                             className="shrink-0 px-4 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white text-xs font-bold"
                           >
-                            {busy ? '...' : 'গ্রহণ'}
+                            {busy ? 'অপেক্ষা করুন...' : 'গ্রহণ'}
                           </button>
                         </form>
                       )}
