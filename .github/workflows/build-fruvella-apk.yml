@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'App Version Name (e.g. 1.0.4)'
+        description: 'App Version Name (e.g. 1.0.5)'
         required: true
-        default: '1.0.4'
+        default: '1.0.5'
       version_code:
         description: 'App Version Code (integer, must increase every update)'
         required: true
-        default: '5'
+        default: '6'
 
 permissions:
   contents: write
@@ -19,8 +19,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.4' }}
-      VERSION_CODE: ${{ github.event.inputs.version_code || '5' }}
+      VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.5' }}
+      VERSION_CODE: ${{ github.event.inputs.version_code || '6' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
