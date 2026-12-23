@@ -28,6 +28,7 @@ import {
   MessageSquare,
   ChevronRight,
   Target,
+  Loader2,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch, formatBdt, isFirebaseDirectMode, isFirestoreAuthoritativePath } from '../api.ts';
@@ -231,11 +232,39 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   const [busy, setBusy] = useState(false);
   const inFlightActionRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    scope: 'order' | 'topup' | 'withdraw' | 'target' | 'weekly' | 'claim';
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ type, text });
-    setTimeout(() => setToast(null), 4500);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 5000);
   }, []);
+
+  const withActionTimeout = async <T,>(promise: Promise<T>, ms = 22000): Promise<T> => {
+    let timerId: number | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timerId = window.setTimeout(() => {
+            reject(new Error('সংযোগে বেশি সময় লাগছে, অনুগ্রহ করে আবার চেষ্টা করুন।'));
+          }, ms);
+        }),
+      ]);
+    } finally {
+      if (timerId !== null) window.clearTimeout(timerId);
+    }
+  };
 
   const lastConfigVersionRef = useRef<string>('');
   const firestoreProductsMapRef = useRef<Record<string, Product>>({});
@@ -763,83 +792,117 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }
 
   async function handleConfirmOrder(qtyOverride?: number) {
-    if (!orderModalProduct || busy || inFlightActionRef.current) return;
+    if (!orderModalProduct) return;
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      return;
+    }
     const isSoldOut =
       Number(orderModalProduct.stock_qty ?? 0) <= 0 ||
       orderModalProduct.availability_status === 'out_of_stock';
     if (isSoldOut) {
-      showToast('err', 'দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।');
+      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।';
+      setActionFeedback({ scope: 'order', type: 'err', text: msg });
+      showToast('err', msg);
       return;
     }
     const effectiveQty = Math.max(1, Math.floor(Number(qtyOverride ?? orderQty) || 1));
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
       const clientRequestId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const res = await apiFetch<{
-        message: string;
-        order?: OrderRecord;
-        productSlug?: string;
-        totalCost?: number;
-        totalPendingForOrder?: number;
-        productBonusAmount?: number;
-        isFirstProductOrder?: boolean;
-        inviteBonusAmount?: number;
-      }>('/api/orders', {
-        method: 'POST',
-        body: JSON.stringify({ productId: orderModalProduct.id, quantity: effectiveQty, clientRequestId }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{
+          message: string;
+          order?: OrderRecord;
+          productSlug?: string;
+          totalCost?: number;
+          totalPendingForOrder?: number;
+          productBonusAmount?: number;
+          isFirstProductOrder?: boolean;
+          inviteBonusAmount?: number;
+        }>('/api/orders', {
+          method: 'POST',
+          body: JSON.stringify({ productId: orderModalProduct.id, quantity: effectiveQty, clientRequestId }),
+        })
+      );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders') && auth.currentUser && res.order) {
-        await syncCustomerOrderToFirestore(auth.currentUser.uid, {
-          order: res.order,
-          productSlug: res.productSlug || orderModalProduct.slug,
-          totalCost: Number(res.totalCost ?? res.order.total_amount ?? 0),
-          totalPendingForOrder: Number(res.totalPendingForOrder ?? res.order.daily_payout_amount * res.order.total_days),
-          productBonusAmount: Number(res.productBonusAmount ?? res.order.product_bonus_amount ?? 0),
-          isFirstProductOrder: res.isFirstProductOrder,
-          inviteBonusAmount: res.inviteBonusAmount,
-        });
+        await withActionTimeout(
+          syncCustomerOrderToFirestore(auth.currentUser.uid, {
+            order: res.order,
+            productSlug: res.productSlug || orderModalProduct.slug,
+            totalCost: Number(res.totalCost ?? res.order.total_amount ?? 0),
+            totalPendingForOrder: Number(res.totalPendingForOrder ?? res.order.daily_payout_amount * res.order.total_days),
+            productBonusAmount: Number(res.productBonusAmount ?? res.order.product_bonus_amount ?? 0),
+            isFirstProductOrder: res.isFirstProductOrder,
+            inviteBonusAmount: res.inviteBonusAmount,
+          })
+        );
       }
-      showToast('ok', res.message);
+      const okMsg = `সফল হয়েছে — ${res.message || 'পণ্য অর্ডার সফলভাবে সম্পন্ন হয়েছে।'}`;
+      setActionFeedback({ scope: 'order', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
       setOrderModalProduct(null);
       setOrderQty(1);
-      await loadMe(true);
-      await loadLiveConfig();
       setSubPage('my_products');
+      await Promise.allSettled([loadMe(true), loadLiveConfig()]);
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Order Error]', err);
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg
+        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
+        : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'order', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
-  async function handleClaimOrder(orderId: number) {
-    if (busy || inFlightActionRef.current) return;
+  async function handleClaimOrder(orderId: number | string) {
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      return;
+    }
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
-      const clientRequestId = `clm_${orderId}_${new Date().toISOString().slice(0, 10)}`;
-      const res = await apiFetch<{
-        message: string;
-        order?: OrderRecord;
-        payoutAmt?: number;
-        claimedDay?: number;
-      }>(`/api/orders/${orderId}/claim`, {
-        method: 'POST',
-        body: JSON.stringify({ clientRequestId }),
-      });
+      const clientRequestId = `clm_${String(orderId)}_${new Date().toISOString().slice(0, 10)}`;
+      const res = await withActionTimeout(
+        apiFetch<{
+          message: string;
+          order?: OrderRecord;
+          payoutAmt?: number;
+          claimedDay?: number;
+        }>(`/api/orders/${encodeURIComponent(String(orderId))}/claim`, {
+          method: 'POST',
+          body: JSON.stringify({ clientRequestId }),
+        })
+      );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders/claim') && auth.currentUser && res.order) {
-        await syncCustomerOrderClaimToFirestore(auth.currentUser.uid, {
-          order: res.order,
-          payoutAmt: Number(res.payoutAmt ?? res.order.daily_payout_amount ?? 0),
-          claimedDay: Number(res.claimedDay ?? res.order.days_claimed ?? 1),
-        });
+        await withActionTimeout(
+          syncCustomerOrderClaimToFirestore(auth.currentUser.uid, {
+            order: res.order,
+            payoutAmt: Number(res.payoutAmt ?? res.order.daily_payout_amount ?? 0),
+            claimedDay: Number(res.claimedDay ?? res.order.days_claimed ?? 1),
+          })
+        );
       }
-      showToast('ok', res.message);
-      await loadMe(true);
+      const okMsg = `সফল হয়েছে — ${res.message || 'দৈনিক আয় যুক্ত হয়েছে।'}`;
+      setActionFeedback({ scope: 'claim', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
+      await loadMe(true).catch(() => {});
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Claim Order Error]', err);
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg
+        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
+        : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'claim', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -847,35 +910,49 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }
 
   async function handleClaimWeeklySalary(tierCount: number) {
-    if (busy || inFlightActionRef.current) return;
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      return;
+    }
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
       const clientRequestId = `wsl_${tierCount}_${Date.now()}`;
-      const res = await apiFetch<{
-        message: string;
-        rewardAmount?: number;
-        weekKey?: string;
-        tierCount?: number;
-      }>('/api/weekly-salary/claim', {
-        method: 'POST',
-        body: JSON.stringify({ tierCount, clientRequestId }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{
+          message: string;
+          rewardAmount?: number;
+          weekKey?: string;
+          tierCount?: number;
+        }>('/api/weekly-salary/claim', {
+          method: 'POST',
+          body: JSON.stringify({ tierCount, clientRequestId }),
+        })
+      );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/weekly-salary/claim') && auth.currentUser && res.rewardAmount && res.weekKey) {
         const tCount = Number(res.tierCount || tierCount);
-        await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
-          lockTxId: `WSL_${auth.currentUser.uid}_${res.weekKey}_T${tCount}`,
-          type: 'referral_bonus',
-          amount: Number(res.rewardAmount),
-          referenceId: `${res.weekKey}-T${tCount}`,
-          descriptionBn: `সাপ্তাহিক বেতন বোনাস (${tCount} জন আমন্ত্রণ পূর্ণ)`,
-          weeklyClaim: { weekKey: res.weekKey, tierCount: tCount },
-        });
+        await withActionTimeout(
+          syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
+            lockTxId: `WSL_${auth.currentUser.uid}_${res.weekKey}_T${tCount}`,
+            type: 'referral_bonus',
+            amount: Number(res.rewardAmount),
+            referenceId: `${res.weekKey}-T${tCount}`,
+            descriptionBn: `সাপ্তাহিক বেতন বোনাস (${tCount} জন আমন্ত্রণ পূর্ণ)`,
+            weeklyClaim: { weekKey: res.weekKey, tierCount: tCount },
+          })
+        );
       }
-      showToast('ok', res.message);
-      await loadMe();
+      const okMsg = `সফল হয়েছে — ${res.message}`;
+      setActionFeedback({ scope: 'weekly', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
+      await loadMe(true).catch(() => {});
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Weekly Claim Error]', err);
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'weekly', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -883,34 +960,47 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }
 
   async function handleClaimTarget(cycleIndex: number) {
-    if (busy || inFlightActionRef.current) return;
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      return;
+    }
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
-      const res = await apiFetch<{
-        message: string;
-        rewardAmount?: number;
-        cycleIndex?: number;
-      }>('/api/target/claim', {
-        method: 'POST',
-        body: JSON.stringify({ cycleIndex }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{
+          message: string;
+          rewardAmount?: number;
+          cycleIndex?: number;
+        }>('/api/target/claim', {
+          method: 'POST',
+          body: JSON.stringify({ cycleIndex }),
+        })
+      );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/target/claim') && auth.currentUser && res.rewardAmount && res.cycleIndex) {
         const cIdx = Math.max(1, Number(res.cycleIndex));
-        await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
-          lockTxId: `TRG_${auth.currentUser.uid}_C${cIdx}`,
-          type: 'target_bonus',
-          amount: Number(res.rewardAmount),
-          referenceId: `target_cycle_${cIdx - 1}`,
-          descriptionBn: `টার্গেট বোনাস (${cIdx}ম সাইকেল)`,
-          targetClaimCycle: cIdx,
-        });
+        await withActionTimeout(
+          syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
+            lockTxId: `TRG_${auth.currentUser.uid}_C${cIdx}`,
+            type: 'target_bonus',
+            amount: Number(res.rewardAmount),
+            referenceId: `target_cycle_${cIdx - 1}`,
+            descriptionBn: `টার্গেট বোনাস (${cIdx}ম সাইকেল)`,
+            targetClaimCycle: cIdx,
+          })
+        );
       }
-      showToast('ok', res.message);
-      await loadTargetStatus();
-      await loadMe(true);
+      const okMsg = `সফল হয়েছে — ${res.message || 'টার্গেট বোনাস যুক্ত হয়েছে।'}`;
+      setActionFeedback({ scope: 'target', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
+      await Promise.allSettled([loadTargetStatus(), loadMe(true)]);
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Target Claim Error]', err);
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'target', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -925,10 +1015,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setBusy(true);
     try {
       const clientRequestId = `tbc_${code}_${Date.now()}`;
-      const res = await apiFetch<{ message: string; amount?: number; code?: string }>('/api/bonus-codes/claim', {
-        method: 'POST',
-        body: JSON.stringify({ code, clientRequestId }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{ message: string; amount?: number; code?: string }>('/api/bonus-codes/claim', {
+          method: 'POST',
+          body: JSON.stringify({ code, clientRequestId }),
+        })
+      );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/bonus-codes/claim') && auth.currentUser && res.amount) {
         const usedCode = String(res.code || code);
         await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
@@ -939,11 +1031,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           descriptionBn: `দৈনিক বোনাস কোড (${usedCode})`,
         });
       }
-      showToast('ok', res.message);
+      showToast('ok', `সফল হয়েছে — ${res.message}`);
       setTimedBonusCodeInput('');
-      await Promise.all([loadMe(true), loadTimedBonusStatus()]);
+      await Promise.allSettled([loadMe(true), loadTimedBonusStatus()]);
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Timed Bonus Error]', err);
+      showToast('err', err?.message ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -952,42 +1045,56 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   async function handleTopupSubmit(e: React.FormEvent, screenshotDataUrl?: string) {
     e.preventDefault();
-    if (busy || inFlightActionRef.current) return;
-    if (!screenshotDataUrl) {
-      showToast('err', 'দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
       return;
     }
+    if (!screenshotDataUrl) {
+      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দয়া করে পেমেন্ট স্ক্রিনশট দিন।';
+      setActionFeedback({ scope: 'topup', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
       const submittedWalletNumber = activeDepositNumbers[topupChannel] || '';
       const clientRequestId = `top_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const res = await apiFetch<{ topup: TopupRequest }>('/api/topups', {
-        method: 'POST',
-        body: JSON.stringify({
-          amount: Number(topupAmount),
-          channel: topupChannel,
-          trxId: topupTrxId,
-          submittedWalletNumber,
-          screenshotUrl: screenshotDataUrl,
-          clientRequestId,
-        }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{ topup: TopupRequest }>('/api/topups', {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: Number(topupAmount),
+            channel: topupChannel,
+            trxId: topupTrxId,
+            submittedWalletNumber,
+            screenshotUrl: screenshotDataUrl,
+            clientRequestId,
+          }),
+        })
+      );
       const savedTopup: TopupRequest = {
         ...res.topup,
         screenshot_url: res.topup?.screenshot_url || screenshotDataUrl,
       };
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/topups') && auth.currentUser) {
-        await syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup);
+        await withActionTimeout(syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup));
       }
+      const okMsg = `সফল হয়েছে — রিচার্জ অনুরোধ (${savedTopup.request_number}) জমা হয়েছে।`;
+      setActionFeedback({ scope: 'topup', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
       setActivePendingTopup(savedTopup);
       setEditTrxInput(savedTopup.trx_id);
       setTopupTrxId('');
       setSubPage('topup_pending');
-      await loadMe(true);
-      await loadActiveTopupNumbers(false);
+      await Promise.allSettled([loadMe(true), loadActiveTopupNumbers(false)]);
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Topup Error]', err);
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'topup', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -999,14 +1106,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     inFlightActionRef.current = true;
     setBusy(true);
     try {
-      const res = await apiFetch<{ topup: TopupRequest }>(
-        `/api/topups/${activePendingTopup.id}/trx`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ trxId: editTrxInput.trim() }),
-        }
+      const res = await withActionTimeout(
+        apiFetch<{ topup: TopupRequest }>(
+          `/api/topups/${encodeURIComponent(String(activePendingTopup.request_number || activePendingTopup.id))}/trx`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ trxId: editTrxInput.trim() }),
+          }
+        )
       );
-      if (!isFirebaseDirectMode() && auth.currentUser && activePendingTopup.request_number) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/topups') && auth.currentUser && activePendingTopup.request_number) {
         await updateMemberPendingTopupTrxInFirestore(
           auth.currentUser.uid,
           activePendingTopup.request_number,
@@ -1014,10 +1123,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         );
       }
       setActivePendingTopup(res.topup);
-      showToast('ok', 'ট্রানজ্যাকশন আইডি সংশোধন করা হয়েছে।');
-      await loadMe();
+      const okMsg = 'সফল হয়েছে — ট্রানজ্যাকশন আইডি সংশোধন করা হয়েছে।';
+      setActionFeedback({ scope: 'topup', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
+      await loadMe(true).catch(() => {});
     } catch (err: any) {
-      showToast('err', err.message);
+      console.error('[FRUVELLA Update Trx Error]', err);
+      const errMsg = err?.message ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'topup', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -1026,39 +1140,71 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   async function handleWithdrawSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy || inFlightActionRef.current) return;
-    if (orders.length === 0) {
-      showToast(
-        'err',
-        'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ'
-      );
+    if (busy || inFlightActionRef.current) {
+      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
       return;
     }
+    if (orders.length === 0) {
+      const msg =
+        'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ';
+      setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (!primaryPayAccount) {
+      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — প্রথমে আপনার বিকাশ বা নগদ অ্যাকাউন্ট যুক্ত করুন।';
+      setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    const numAmt = Number(withdrawAmount);
+    if (!Number.isFinite(numAmt) || numAmt < minWithdraw || numAmt > 50000) {
+      const msg = `ব্যর্থ হয়েছে, আবার চেষ্টা করুন — উত্তোলনের পরিমাণ ৳${minWithdraw} থেকে ৳50,000-এর মধ্যে হতে হবে।`;
+      setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (numAmt > Number(user.wallet_balance || 0)) {
+      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — আপনার মূল ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।';
+      setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+
+    setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
       const clientRequestId = `wdr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const res = await apiFetch<{
-        message: string;
-        withdrawal?: WithdrawRequest;
-        wallet_balance?: number | null;
-      }>('/api/withdrawals', {
-        method: 'POST',
-        body: JSON.stringify({
-          amount: Number(withdrawAmount),
-          paymentAccountId: primaryPayAccount?.id,
-          clientRequestId,
-        }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{
+          message: string;
+          withdrawal?: WithdrawRequest;
+          wallet_balance?: number | null;
+        }>('/api/withdrawals', {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: numAmt,
+            paymentAccountId: primaryPayAccount?.id,
+            clientRequestId,
+          }),
+        })
+      );
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/withdrawals') && auth.currentUser && res.withdrawal) {
-        await syncCustomerWithdrawToFirestore(auth.currentUser.uid, res.withdrawal);
+        await withActionTimeout(syncCustomerWithdrawToFirestore(auth.currentUser.uid, res.withdrawal));
       }
-      showToast('ok', res.message);
+      const okMsg = `সফল হয়েছে — ${res.message || 'উইথড্র অনুরোধ জমা হয়েছে।'}`;
+      setActionFeedback({ scope: 'withdraw', type: 'ok', text: okMsg });
+      showToast('ok', okMsg);
       setWithdrawAmount('');
       setSubPage('withdraw_history');
-      await loadMe(true);
+      await loadMe(true).catch(() => {});
     } catch (err: any) {
-      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      console.error('[FRUVELLA Withdraw Error]', err);
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      setActionFeedback({ scope: 'withdraw', type: 'err', text: errMsg });
+      showToast('err', errMsg);
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -1335,14 +1481,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           </div>
         )}
 
-        {/* Toast Notification */}
+        {/* Toast Notification (High z-index above all modals) */}
         {toast && (
-          <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-[380px]">
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-[400px]">
             <div
-              className={`px-4 py-3 rounded-2xl shadow-xl text-xs sm:text-sm font-bold flex items-center justify-between gap-2 ${
+              role="status"
+              className={`px-4 py-3 rounded-2xl shadow-2xl border text-xs sm:text-sm font-bold flex items-center justify-between gap-2 ${
                 toast.type === 'ok'
-                  ? 'bg-[#0A0A0C]/90 text-white'
-                  : 'bg-[#C8102E] text-white'
+                  ? 'bg-emerald-700 border-emerald-500 text-white'
+                  : 'bg-[#C8102E] border-rose-400 text-white'
               }`}
             >
               <span>{toast.text}</span>
@@ -1406,6 +1553,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             weeklySalaryEnabled={weeklySalaryEnabled}
             onClaim={handleClaimWeeklySalary}
             busy={busy}
+            feedback={actionFeedback?.scope === 'weekly' ? actionFeedback : null}
             inviteLink={inviteLink}
             copiedText={copiedText}
             onCopy={copyValue}
@@ -1419,6 +1567,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             settings={settings}
             onClaim={handleClaimTarget}
             busy={busy}
+            feedback={actionFeedback?.scope === 'target' ? actionFeedback : null}
             onBack={() => setSubPage(null)}
           />
         )}
@@ -1431,6 +1580,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             receivedAmount={user.received_amount}
             nowMs={nowMs}
             busy={busy}
+            feedback={
+              actionFeedback && (actionFeedback.scope === 'order' || actionFeedback.scope === 'claim')
+                ? actionFeedback
+                : null
+            }
             onClaimOrder={handleClaimOrder}
             onGoToProducts={() => {
               setSubPage(null);
@@ -1457,7 +1611,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 ? 'history'
                 : 'topup'
             }
-            setSubView={(v) =>
+            setSubView={(v) => {
+              setActionFeedback(null);
               setSubPage(
                 v === 'cashier'
                   ? 'topup_cashier'
@@ -1466,8 +1621,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   : v === 'history'
                   ? 'topup_history'
                   : 'topup'
-              )
-            }
+              );
+            }}
             topupAmount={topupAmount}
             setTopupAmount={setTopupAmount}
             topupChannel={topupChannel}
@@ -1482,6 +1637,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             setEditTrxInput={setEditTrxInput}
             topups={topups}
             busy={busy}
+            feedback={actionFeedback?.scope === 'topup' ? actionFeedback : null}
             onCopy={copyValue}
             onSubmitTopup={handleTopupSubmit}
             onUpdateTrx={handleUpdatePendingTrx}
@@ -1500,7 +1656,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         {(subPage === 'withdraw' || subPage === 'withdraw_history') && (
           <WithdrawFlowView
             subView={subPage === 'withdraw_history' ? 'history' : 'withdraw'}
-            setSubView={(v) => setSubPage(v === 'history' ? 'withdraw_history' : 'withdraw')}
+            setSubView={(v) => {
+              setActionFeedback(null);
+              setSubPage(v === 'history' ? 'withdraw_history' : 'withdraw');
+            }}
             user={user}
             primaryPayAccount={primaryPayAccount}
             withdrawAmount={withdrawAmount}
@@ -1510,6 +1669,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             minWithdraw={minWithdraw}
             withdrawals={withdrawals}
             busy={busy}
+            feedback={actionFeedback?.scope === 'withdraw' ? actionFeedback : null}
             withdrawEnabled={withdrawEnabled}
             ordersCount={orders.length}
             onCopy={copyValue}
@@ -2344,6 +2504,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   })()}
                 </div>
 
+                {actionFeedback?.scope === 'order' && (
+                  <div
+                    role="alert"
+                    className={`p-3 rounded-2xl border text-xs font-bold text-center ${
+                      actionFeedback.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-red-50 border-red-300 text-[#C8102E]'
+                    }`}
+                  >
+                    {actionFeedback.text}
+                  </div>
+                )}
+
                 {!ordersEnabled ? (
                   <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
                     অ্যাডমিনের নির্দেশনায় নতুন পণ্য ক্রয় সাময়িকভাবে বন্ধ রয়েছে।
@@ -2360,6 +2533,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => {
+                      setActionFeedback(null);
                       setOrderModalProduct(null);
                       loadActiveTopupNumbers(true);
                       setSubPage('topup');
@@ -2373,9 +2547,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     type="button"
                     disabled={busy}
                     onClick={() => handleConfirmOrder(safeQty)}
-                    className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm min-h-[46px]"
+                    className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm min-h-[46px] inline-flex items-center justify-center gap-2"
                   >
-                    {busy ? 'সংগ্রহ হচ্ছে...' : 'ক্রয় নিশ্চিত করুন'}
+                    {busy ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>অপেক্ষা করুন...</span>
+                      </>
+                    ) : (
+                      'ক্রয় নিশ্চিত করুন'
+                    )}
                   </button>
                 )}
               </div>

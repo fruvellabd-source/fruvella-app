@@ -24,6 +24,7 @@ import {
   ImagePlus,
   Download,
   RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
@@ -547,6 +548,7 @@ export function MyProductsView({
   receivedAmount,
   nowMs,
   busy,
+  feedback,
   onClaimOrder,
   onGoToProducts,
   onBack,
@@ -557,7 +559,8 @@ export function MyProductsView({
   receivedAmount: number;
   nowMs: number;
   busy: boolean;
-  onClaimOrder: (orderId: number) => void;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
+  onClaimOrder: (orderId: number | string) => void;
   onGoToProducts: () => void;
   onBack: () => void;
 }) {
@@ -586,6 +589,23 @@ export function MyProductsView({
       </div>
 
       <div className="w-full px-4 py-4 space-y-4">
+        {feedback && (
+          <div
+            role="status"
+            className={`p-3 rounded-2xl border text-xs sm:text-sm font-bold flex items-start gap-2 ${
+              feedback.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-red-50 border-red-300 text-[#C8102E]'
+            }`}
+          >
+            {feedback.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+            )}
+            <span>{feedback.text}</span>
+          </div>
+        )}
         {/* Two Pill Filter Tabs matching screenshot */}
         <div className="grid grid-cols-2 gap-3">
           <button
@@ -695,10 +715,17 @@ export function MyProductsView({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => onClaimOrder(ord.id)}
-                          className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors"
+                          onClick={() => onClaimOrder(ord.order_number || ord.id)}
+                          className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm transition-colors inline-flex items-center justify-center gap-1.5"
                         >
-                          গ্রহণ করুন ({formatBdt(ord.daily_payout_amount)})
+                          {busy ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>অপেক্ষা করুন...</span>
+                            </>
+                          ) : (
+                            <span>গ্রহণ করুন ({formatBdt(ord.daily_payout_amount)})</span>
+                          )}
                         </button>
                       );
                     }
@@ -816,6 +843,7 @@ export function TopupFlowView({
   setEditTrxInput,
   topups,
   busy,
+  feedback,
   onCopy,
   onSubmitTopup,
   onUpdateTrx,
@@ -839,6 +867,7 @@ export function TopupFlowView({
   setEditTrxInput: (v: string) => void;
   topups: TopupRequest[];
   busy: boolean;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
   onCopy: (v: string) => void;
   onSubmitTopup: (e: React.FormEvent, screenshotDataUrl?: string) => void;
   onUpdateTrx: () => void;
@@ -1117,7 +1146,24 @@ export function TopupFlowView({
     return (
       <div className="min-h-[82vh] bg-[#F7FAF7]">
         <SubPageHeader title="যাচাই করা হচ্ছে" onBack={onBackToAccount} />
-        <div className="max-w-lg mx-auto p-4">
+        <div className="max-w-lg mx-auto p-4 space-y-3">
+          {feedback && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-2xl border text-xs sm:text-sm font-bold flex items-start gap-2 ${
+                feedback.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  : 'bg-red-50 border-red-300 text-[#C8102E]'
+              }`}
+            >
+              {feedback.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
           <div className="rounded-3xl bg-white border border-slate-200 p-6 space-y-5 text-center shadow-sm">
             <div className="w-12 h-12 rounded-full bg-amber-100 text-orange-600 mx-auto flex items-center justify-center">
               <Clock className="w-6 h-6" />
@@ -1188,10 +1234,19 @@ export function TopupFlowView({
                   type="button"
                   onClick={onUpdateTrx}
                   disabled={busy}
-                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold inline-flex items-center gap-1"
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
                 >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  সংশোধন করুন
+                  {busy ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>অপেক্ষা করুন...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>সংশোধন করুন</span>
+                    </>
+                  )}
                 </button>
               </div>
               <button
@@ -1381,22 +1436,49 @@ export function TopupFlowView({
             {cashierValidationError && (
               <div
                 role="alert"
-                className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-bold text-[#C8102E]"
+                className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-bold text-[#C8102E] flex items-start gap-2"
               >
-                {cashierValidationError}
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{cashierValidationError}</span>
+              </div>
+            )}
+
+            {feedback && (
+              <div
+                role="status"
+                className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold flex items-start gap-2 ${
+                  feedback.type === 'ok'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-red-50 border-red-300 text-[#C8102E]'
+                }`}
+              >
+                {feedback.type === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{feedback.text}</span>
               </div>
             )}
 
             <button
               type="submit"
               disabled={busy || revealingNumber || compressingScreenshot || !topupEnabled || !currentMerchant}
-              className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
+              className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
             >
-              {compressingScreenshot
-                ? 'স্ক্রিনশট প্রস্তুত হচ্ছে...'
-                : busy
-                ? 'জমা হচ্ছে...'
-                : 'কনফার্ম করুন'}
+              {compressingScreenshot ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>স্ক্রিনশট প্রস্তুত হচ্ছে...</span>
+                </>
+              ) : busy ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>অপেক্ষা করুন...</span>
+                </>
+              ) : (
+                'কনফার্ম করুন'
+              )}
             </button>
           </form>
         </div>
@@ -1521,6 +1603,12 @@ export function TopupFlowView({
             })}
           </div>
 
+          {topupAmount && Number(topupAmount) < Number(settings.min_topup || 200) && (
+            <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-[#C8102E]">
+              সর্বনিম্ন রিচার্জের পরিমাণ ৳{Number(settings.min_topup || 200)}।
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -1581,6 +1669,7 @@ export function WithdrawFlowView({
   minWithdraw,
   withdrawals,
   busy,
+  feedback,
   withdrawEnabled = true,
   ordersCount = 0,
   onCopy,
@@ -1599,6 +1688,7 @@ export function WithdrawFlowView({
   minWithdraw: number;
   withdrawals: WithdrawRequest[];
   busy: boolean;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
   withdrawEnabled?: boolean;
   ordersCount?: number;
   onCopy: (v: string) => void;
@@ -1703,6 +1793,25 @@ export function WithdrawFlowView({
       <div className="min-h-[82vh] bg-white">
         <SubPageHeader title="প্রত্যাহার রেকর্ড" onBack={() => setSubView('withdraw')} />
         <div className="max-w-lg mx-auto px-4 divide-y divide-slate-200">
+          {feedback && (
+            <div className="py-3">
+              <div
+                role="status"
+                className={`p-3 rounded-2xl border text-xs sm:text-sm font-bold flex items-start gap-2 ${
+                  feedback.type === 'ok'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-red-50 border-red-300 text-[#C8102E]'
+                }`}
+              >
+                {feedback.type === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+                )}
+                <span>{feedback.text}</span>
+              </div>
+            </div>
+          )}
           {withdrawals.length === 0 ? (
             <p className="text-sm text-slate-500 py-10 text-center">কোনো প্রত্যাহার রেকর্ড নেই।</p>
           ) : (
@@ -1822,6 +1931,7 @@ export function WithdrawFlowView({
         </div>
 
         <form
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
             if (ordersCount === 0) {
@@ -1835,19 +1945,18 @@ export function WithdrawFlowView({
           className="space-y-4"
         >
           <div>
-            <label className="block text-sm font-bold text-slate-900 mb-2">200 - 50000</label>
+            <label className="block text-sm font-bold text-slate-900 mb-2">
+              {minWithdraw} - 50000
+            </label>
             <div className="flex items-center border border-slate-300 rounded-xl px-4 py-2.5 bg-white">
               <input
                 type="number"
-                required
-                min={200}
-                max={50000}
                 value={withdrawAmount}
                 onChange={(e) => {
                   setWithdrawAmount(e.target.value);
                   if (purchaseBlockMsg) setPurchaseBlockMsg('');
                 }}
-                placeholder="200 - 50000"
+                placeholder={`${minWithdraw} - 50000`}
                 className="w-full font-mono-num text-sm focus:outline-none"
               />
               <span className="text-slate-600 font-bold ml-2">৳</span>
@@ -1879,12 +1988,37 @@ export function WithdrawFlowView({
             </div>
           )}
 
+          {feedback && (
+            <div
+              role="status"
+              className={`p-3 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                feedback.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  : 'bg-red-50 border-red-300 text-[#C8102E]'
+              }`}
+            >
+              {feedback.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
           <button
             type="submit"
-            disabled={busy || !primaryPayAccount || !withdrawEnabled}
-            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
+            disabled={busy || !withdrawEnabled}
+            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
           >
-            {busy ? 'জমা হচ্ছে...' : 'জমা দিন'}
+            {busy ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>অপেক্ষা করুন...</span>
+              </>
+            ) : (
+              'জমা দিন'
+            )}
           </button>
         </form>
       </div>
@@ -2216,6 +2350,7 @@ export function WeeklyBonusView({
   weeklySalaryEnabled,
   onClaim,
   busy,
+  feedback,
   inviteLink,
   copiedText,
   onCopy,
@@ -2230,6 +2365,7 @@ export function WeeklyBonusView({
   weeklySalaryEnabled: boolean;
   onClaim: (tierCount: number) => Promise<void>;
   busy: boolean;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
   inviteLink: string;
   copiedText: string;
   onCopy: (val: string) => void;
@@ -2326,6 +2462,24 @@ export function WeeklyBonusView({
           </div>
         </div>
 
+        {feedback && (
+          <div
+            role="status"
+            className={`p-3 rounded-2xl border text-xs sm:text-sm font-bold flex items-start gap-2 ${
+              feedback.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-red-50 border-red-300 text-[#C8102E]'
+            }`}
+          >
+            {feedback.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+            )}
+            <span>{feedback.text}</span>
+          </div>
+        )}
+
         {/* 5 Fixed Tiers List */}
         <div className="space-y-3">
           <div className="flex items-center justify-between px-1">
@@ -2387,9 +2541,16 @@ export function WeeklyBonusView({
                         type="button"
                         disabled={busy}
                         onClick={() => onClaim(tier.count)}
-                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-400 hover:from-amber-600 hover:to-yellow-500 text-slate-950 text-xs font-extrabold shadow transition-all active:scale-95 disabled:opacity-50"
+                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-400 hover:from-amber-600 hover:to-yellow-500 text-slate-950 text-xs font-extrabold shadow transition-all active:scale-95 disabled:opacity-50 inline-flex items-center gap-1.5"
                       >
-                        {busy ? 'দাবি হচ্ছে...' : 'গ্রহণ করুন'}
+                        {busy ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>অপেক্ষা করুন...</span>
+                          </>
+                        ) : (
+                          'গ্রহণ করুন'
+                        )}
                       </button>
                     ) : (
                       <span className="inline-flex items-center px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
@@ -2533,6 +2694,7 @@ export function TargetBonusView({
   settings,
   onClaim,
   busy,
+  feedback,
   onBack,
 }: {
   targetStatus: {
@@ -2550,6 +2712,7 @@ export function TargetBonusView({
   settings?: Record<string, string>;
   onClaim: (cycleIndex: number) => Promise<void>;
   busy: boolean;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
   onBack: () => void;
 }) {
   const targetDays = Number(targetStatus?.targetDays || settings?.target_days || 10);
@@ -2605,22 +2768,56 @@ export function TargetBonusView({
             <div>
               <p className="text-xs font-bold text-emerald-900">টার্গেট বোনাস পুরস্কার</p>
               <p className="text-sm font-extrabold font-mono-num text-emerald-700">{formatBdt(targetBonus)}</p>
+              {!targetStatus?.completed && !targetStatus?.claimed && (
+                <p className="text-[11px] font-semibold text-slate-600 mt-0.5">
+                  টার্গেট পূরণে আরও {formatBdt(Math.max(0, targetAmount - currentRecharge))} রিচার্জ প্রয়োজন
+                </p>
+              )}
             </div>
             <button
               type="button"
               disabled={busy || targetStatus?.claimed || !targetStatus?.completed}
               onClick={() => targetStatus && onClaim(targetStatus.cycleIndex)}
-              className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-colors shadow-sm ${
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-colors shadow-sm inline-flex items-center gap-1.5 ${
                 targetStatus?.claimed
                   ? 'bg-emerald-700 text-white cursor-default'
                   : targetStatus?.completed
-                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold'
+                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold disabled:opacity-60'
                   : 'bg-slate-200 text-slate-500 cursor-not-allowed'
               }`}
             >
-              {targetStatus?.claimed ? 'গৃহীত হয়েছে' : targetStatus?.completed ? 'গ্রহণ করুন' : 'চলমান (অসম্পূর্ণ)'}
+              {busy ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>অপেক্ষা করুন...</span>
+                </>
+              ) : targetStatus?.claimed ? (
+                'গৃহীত হয়েছে'
+              ) : targetStatus?.completed ? (
+                'গ্রহণ করুন'
+              ) : (
+                'চলমান (অসম্পূর্ণ)'
+              )}
             </button>
           </div>
+
+          {feedback && (
+            <div
+              role="status"
+              className={`p-3 rounded-2xl border text-xs sm:text-sm font-bold flex items-start gap-2 ${
+                feedback.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  : 'bg-red-50 border-red-300 text-[#C8102E]'
+              }`}
+            >
+              {feedback.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
         </div>
       </div>
     </div>

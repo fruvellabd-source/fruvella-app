@@ -35,6 +35,8 @@ import {
   Image as ImageIcon,
   Paperclip,
   X,
+  Loader2,
+  AlertCircle,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -227,8 +229,15 @@ export function AdminPortal({
   const [rejectionReason, setRejectionReason] = useState('');
   const [previewTopupModal, setPreviewTopupModal] = useState<TopupRequest | null>(null);
 
-  const [toast, setToast] = useState('');
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [adminFeedback, setAdminFeedback] = useState<{
+    scope: string;
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   // Add/Edit Product state
   const [newProd, setNewProd] = useState({
@@ -326,9 +335,38 @@ export function AdminPortal({
   tabRef.current = tab;
   const [simCalc, setSimCalc] = useState({ price: '2500', daily: '45', days: '36' });
 
-  const notify = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(''), 4500);
+  const withAdminTimeout = <T,>(promise: Promise<T>, ms = 22000): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new Error('সার্ভার/Firestore সাড়া দিতে বেশি সময় নিচ্ছে। দয়া করে আবার চেষ্টা করুন।'));
+      }, ms);
+      promise.then(
+        (val) => {
+          window.clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          window.clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+
+  const notify = (msg: string, explicitType?: 'ok' | 'err') => {
+    const inferredErr =
+      explicitType ||
+      (/^(ব্যর্থ|সতর্কতা|দুঃখিত|অনুগ্রহ|সঠিক|সমর্থিত)/.test(msg.trim()) ||
+      /(করা যায়নি|ব্যর্থ হয়েছে|পাওয়া যায়নি)/.test(msg)
+        ? 'err'
+        : 'ok');
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ type: inferredErr, text: msg });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 5500);
   };
 
   useEffect(() => {
@@ -1073,27 +1111,38 @@ export function AdminPortal({
     method = 'POST',
     body?: any,
     successMsg = 'সম্পন্ন হয়েছে।',
-    options?: { firestoreOnly?: boolean }
+    options?: { firestoreOnly?: boolean; actionKey?: string; feedbackScope?: string }
   ) {
-    if (adminActionLockRef.current) return null;
+    if (adminActionLockRef.current) {
+      notify('অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...', 'err');
+      return null;
+    }
     adminActionLockRef.current = true;
     const token = getAdminToken();
     setBusy(true);
+    setBusyActionKey(options?.actionKey || url);
+    if (options?.feedbackScope) {
+      setAdminFeedback(null);
+    }
     try {
       let res: any;
       let ranViaFirebaseFallback = false;
       if (options?.firestoreOnly && auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
-        res = await handleFirebaseApiRequest(url, {
-          method,
-          body: body ? JSON.stringify(body) : undefined,
-        });
+        res = await withAdminTimeout(
+          handleFirebaseApiRequest(url, {
+            method,
+            body: body ? JSON.stringify(body) : undefined,
+          })
+        );
         ranViaFirebaseFallback = true;
       } else {
         try {
-          res = await apiFetch<any>(
-            url,
-            { method, body: body ? JSON.stringify(body) : undefined },
-            token || undefined
+          res = await withAdminTimeout(
+            apiFetch<any>(
+              url,
+              { method, body: body ? JSON.stringify(body) : undefined },
+              token || undefined
+            )
           );
         } catch (primaryErr: any) {
           if (
@@ -1107,10 +1156,12 @@ export function AdminPortal({
             auth.currentUser &&
             isFirebaseAdminSessionEmail(auth.currentUser.email)
           ) {
-            res = await handleFirebaseApiRequest(url, {
-              method,
-              body: body ? JSON.stringify(body) : undefined,
-            });
+            res = await withAdminTimeout(
+              handleFirebaseApiRequest(url, {
+                method,
+                body: body ? JSON.stringify(body) : undefined,
+              })
+            );
             ranViaFirebaseFallback = true;
           } else {
             throw primaryErr;
@@ -1232,22 +1283,37 @@ export function AdminPortal({
 
       if (syncErrors.length > 0) {
         const msg = syncErrors[0];
+        console.error('[FRUVELLA Admin Sync Error]', url, msg);
         setFirestoreSyncError(msg);
-        notify(`সতর্কতা: ${msg}`);
+        const errMsg = `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}`;
+        notify(errMsg, 'err');
+        if (options?.feedbackScope) {
+          setAdminFeedback({ scope: options.feedbackScope, type: 'err', text: errMsg });
+        }
       } else {
         setFirestoreSyncError('');
-        notify(successMsg);
+        const okMsg = successMsg.startsWith('সফল') ? successMsg : `সফল হয়েছে — ${successMsg}`;
+        notify(okMsg, 'ok');
+        if (options?.feedbackScope) {
+          setAdminFeedback({ scope: options.feedbackScope, type: 'ok', text: okMsg });
+        }
       }
 
       await loadData(true);
       return res;
     } catch (err: any) {
+      console.error('[FRUVELLA Admin Action Error]', url, err);
       const msg = String(err?.message || '').trim();
-      notify(msg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      const errMsg = msg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।';
+      notify(errMsg, 'err');
+      if (options?.feedbackScope) {
+        setAdminFeedback({ scope: options.feedbackScope, type: 'err', text: errMsg });
+      }
       return null;
     } finally {
       adminActionLockRef.current = false;
       setBusy(false);
+      setBusyActionKey(null);
     }
   }
 
@@ -1256,14 +1322,13 @@ export function AdminPortal({
     const encodedId = encodeURIComponent(String(userIdOrUid));
     setDeleteMemberPhoneInput('');
     setConfirmDeleteMemberStep(false);
+    setAdminFeedback(null);
     setBusy(true);
     try {
       let res: any;
       try {
-        res = await apiFetch<any>(
-          `/api/admin/members/${encodedId}/details`,
-          {},
-          token || undefined
+        res = await withAdminTimeout(
+          apiFetch<any>(`/api/admin/members/${encodedId}/details`, {}, token || undefined)
         );
       } catch (primaryErr: any) {
         if (
@@ -1272,7 +1337,9 @@ export function AdminPortal({
           auth.currentUser &&
           isFirebaseAdminSessionEmail(auth.currentUser.email)
         ) {
-          res = await handleFirebaseApiRequest(`/api/admin/members/${encodedId}/details`);
+          res = await withAdminTimeout(
+            handleFirebaseApiRequest(`/api/admin/members/${encodedId}/details`)
+          );
         } else {
           throw primaryErr;
         }
@@ -1280,7 +1347,9 @@ export function AdminPortal({
       setMemberDetails(res);
       setCreditForm({ walletType: 'wallet_balance', amount: '', note: '' });
     } catch (err: any) {
-      notify(err.message);
+      console.error('[FRUVELLA Open Member Details Error]', userIdOrUid, err);
+      const rawMsg = String(err?.message || '').trim();
+      notify(rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।', 'err');
     } finally {
       setBusy(false);
     }
@@ -1861,8 +1930,32 @@ export function AdminPortal({
         })()}
 
         {toast && (
-          <div className="mx-6 mt-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm font-semibold text-emerald-900">
-            {toast}
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[120] w-[92%] max-w-lg">
+            <div
+              role="status"
+              className={`px-4 py-3 rounded-2xl shadow-2xl border text-xs sm:text-sm font-bold flex items-center justify-between gap-2.5 ${
+                toast.type === 'ok'
+                  ? 'bg-emerald-700 border-emerald-500 text-white'
+                  : 'bg-[#C8102E] border-rose-400 text-white'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {toast.type === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span className="break-words">{toast.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="p-1 rounded-lg hover:bg-black/15 shrink-0"
+                aria-label="বন্ধ করুন"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -2372,7 +2465,10 @@ export function AdminPortal({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setEditingMember({ ...m })}
+                                onClick={() => {
+                                  setAdminFeedback(null);
+                                  setEditingMember({ ...m });
+                                }}
                                 className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold"
                               >
                                 তথ্য সম্পাদনা
@@ -2381,6 +2477,7 @@ export function AdminPortal({
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    setAdminFeedback(null);
                                     setSuspendingMember(m);
                                     setSuspendReason('');
                                   }}
@@ -2389,27 +2486,73 @@ export function AdminPortal({
                                   সাময়িক স্থগিত
                                 </button>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    adminAction(`/api/admin/members/${m.id}/status`, 'POST', {
-                                      status: 'active',
-                                      reason: 'অ্যাডমিন কর্তৃক পুনরায় চালু',
-                                    })
-                                  }
-                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-bold"
-                                >
-                                  পুনরায় চালু করুন
-                                </button>
+                                (() => {
+                                  const targetKey = m.firebase_uid || m.phone || m.id;
+                                  const actionKey = `member-status-${targetKey}`;
+                                  const isBusyThis = busyActionKey === actionKey;
+                                  return (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        adminAction(
+                                          `/api/admin/members/${encodeURIComponent(String(targetKey))}/status`,
+                                          'POST',
+                                          {
+                                            status: 'active',
+                                            reason: 'অ্যাডমিন কর্তৃক পুনরায় চালু',
+                                          },
+                                          'সদস্যের অ্যাকাউন্ট পুনরায় চালু করা হয়েছে।',
+                                          { actionKey }
+                                        )
+                                      }
+                                      className="px-2.5 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
+                                    >
+                                      {isBusyThis ? (
+                                        <>
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                          <span>অপেক্ষা করুন...</span>
+                                        </>
+                                      ) : (
+                                        'পুনরায় চালু করুন'
+                                      )}
+                                    </button>
+                                  );
+                                })()
                               )}
-                              <button
-                                type="button"
-                                onClick={() => adminAction(`/api/admin/members/${m.id}/unlock-login`, 'POST')}
-                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold inline-flex items-center gap-1"
-                              >
-                                <LockOpen className="w-3 h-3" />
-                                আনলক
-                              </button>
+                              {(() => {
+                                const targetKey = m.firebase_uid || m.phone || m.id;
+                                const unlockKey = `member-unlock-${targetKey}`;
+                                const isUnlocking = busyActionKey === unlockKey;
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      adminAction(
+                                        `/api/admin/members/${encodeURIComponent(String(targetKey))}/unlock-login`,
+                                        'POST',
+                                        undefined,
+                                        'সদস্যের লগইন লক আনলক করা হয়েছে।',
+                                        { actionKey: unlockKey }
+                                      )
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 disabled:opacity-50 text-slate-700 text-xs font-bold inline-flex items-center gap-1"
+                                  >
+                                    {isUnlocking ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <span>অপেক্ষা করুন...</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <LockOpen className="w-3 h-3" />
+                                        <span>আনলক</span>
+                                      </>
+                                    )}
+                                  </button>
+                                );
+                              })()}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -2681,34 +2824,74 @@ export function AdminPortal({
                         />
                       </div>
                     </div>
+                    {adminFeedback?.scope === 'edit' && (
+                      <div
+                        role="status"
+                        className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                          adminFeedback.type === 'ok'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            : 'bg-red-50 border-red-300 text-[#C8102E]'
+                        }`}
+                      >
+                        {adminFeedback.type === 'ok' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        )}
+                        <span>{adminFeedback.text}</span>
+                      </div>
+                    )}
                     <div className="flex justify-end gap-2 pt-2">
                       <button
                         type="button"
-                        onClick={() => setEditingMember(null)}
-                        className="px-4 py-2 rounded-xl bg-slate-100 text-sm font-semibold"
+                        disabled={busy}
+                        onClick={() => {
+                          setAdminFeedback(null);
+                          setEditingMember(null);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-slate-100 disabled:opacity-50 text-sm font-semibold"
                       >
                         বাতিল
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          adminAction(
-                            `/api/admin/members/${editingMember.id}`,
-                            'PATCH',
-                            {
-                              name: editingMember.name,
-                              phone: editingMember.phone,
-                              wallet_balance: editingMember.wallet_balance,
-                              topup_wallet_balance: editingMember.topup_wallet_balance,
-                            },
-                            'সদস্যের তথ্য ও ব্যালেন্স সাথে সাথে হালনাগাদ হয়েছে।'
-                          );
-                          setEditingMember(null);
-                        }}
-                        className="px-4 py-2 rounded-xl bg-emerald-700 text-white text-sm font-bold"
-                      >
-                        সংরক্ষণ
-                      </button>
+                      {(() => {
+                        const targetKey =
+                          editingMember.firebase_uid || editingMember.phone || editingMember.id;
+                        const editKey = `member-edit-${targetKey}`;
+                        const isSaving = busyActionKey === editKey;
+                        return (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              const res = await adminAction(
+                                `/api/admin/members/${encodeURIComponent(String(targetKey))}`,
+                                'PATCH',
+                                {
+                                  name: editingMember.name,
+                                  phone: editingMember.phone,
+                                  wallet_balance: editingMember.wallet_balance,
+                                  topup_wallet_balance: editingMember.topup_wallet_balance,
+                                },
+                                'সদস্যের তথ্য ও ব্যালেন্স সাথে সাথে হালনাগাদ হয়েছে।',
+                                { actionKey: editKey, feedbackScope: 'edit' }
+                              );
+                              if (res) {
+                                setEditingMember(null);
+                              }
+                            }}
+                            className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1.5"
+                          >
+                            {isSaving ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>অপেক্ষা করুন...</span>
+                              </>
+                            ) : (
+                              'সংরক্ষণ'
+                            )}
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -2730,30 +2913,69 @@ export function AdminPortal({
                       placeholder="সুনির্দিষ্ট কারণ লিখুন..."
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                     />
+                    {adminFeedback?.scope === 'status' && (
+                      <div
+                        role="status"
+                        className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                          adminFeedback.type === 'ok'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            : 'bg-red-50 border-red-300 text-[#C8102E]'
+                        }`}
+                      >
+                        {adminFeedback.type === 'ok' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        )}
+                        <span>{adminFeedback.text}</span>
+                      </div>
+                    )}
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() => setSuspendingMember(null)}
-                        className="px-4 py-2 rounded-xl bg-slate-100 text-sm font-semibold"
+                        disabled={busy}
+                        onClick={() => {
+                          setAdminFeedback(null);
+                          setSuspendingMember(null);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-slate-100 disabled:opacity-50 text-sm font-semibold"
                       >
                         বাতিল
                       </button>
-                      <button
-                        type="button"
-                        disabled={suspendReason.trim().length < 3}
-                        onClick={() => {
-                          adminAction(
-                            `/api/admin/members/${suspendingMember.id}/status`,
-                            'POST',
-                            { status: 'suspended', reason: suspendReason.trim() },
-                            'অ্যাকাউন্ট কারণসহ সাময়িক স্থগিত করা হয়েছে।'
-                          );
-                          setSuspendingMember(null);
-                        }}
-                        className="px-4 py-2 rounded-xl bg-red-600 disabled:opacity-50 text-white text-sm font-bold"
-                      >
-                        স্থগিত নিশ্চিত করুন
-                      </button>
+                      {(() => {
+                        const targetKey =
+                          suspendingMember.firebase_uid || suspendingMember.phone || suspendingMember.id;
+                        const suspendKey = `member-suspend-${targetKey}`;
+                        const isSuspending = busyActionKey === suspendKey;
+                        return (
+                          <button
+                            type="button"
+                            disabled={busy || suspendReason.trim().length < 3}
+                            onClick={async () => {
+                              const res = await adminAction(
+                                `/api/admin/members/${encodeURIComponent(String(targetKey))}/status`,
+                                'POST',
+                                { status: 'suspended', reason: suspendReason.trim() },
+                                'অ্যাকাউন্ট কারণসহ সাময়িক স্থগিত করা হয়েছে।',
+                                { actionKey: suspendKey, feedbackScope: 'status' }
+                              );
+                              if (res) {
+                                setSuspendingMember(null);
+                              }
+                            }}
+                            className="px-4 py-2 rounded-xl bg-red-600 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1.5"
+                          >
+                            {isSuspending ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>অপেক্ষা করুন...</span>
+                              </>
+                            ) : (
+                              'স্থগিত নিশ্চিত করুন'
+                            )}
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -2775,7 +2997,10 @@ export function AdminPortal({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setMemberDetails(null)}
+                        onClick={() => {
+                          setAdminFeedback(null);
+                          setMemberDetails(null);
+                        }}
                         className="px-3 py-1.5 rounded-xl bg-slate-100 text-xs font-bold"
                       >
                         বন্ধ করুন
@@ -2810,71 +3035,118 @@ export function AdminPortal({
                     </div>
 
                     {/* Direct Credit Form */}
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const targetMemberKey = memberDetails.member.firebase_uid || memberDetails.member.id;
-                        const clientRequestId = `adm_cr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-                        const res = await adminAction(
-                          `/api/admin/members/${encodeURIComponent(String(targetMemberKey))}/credit`,
-                          'POST',
-                          {
-                            walletType: creditForm.walletType,
-                            amount: Number(creditForm.amount),
-                            note: creditForm.note,
-                            clientRequestId,
-                          },
-                          'সদস্যের ওয়ালেটে সরাসরি টাকা সমন্বয়/যোগ করা হয়েছে!'
-                        );
-                        if (res) {
-                          setCreditForm((prev) => ({ ...prev, amount: '', note: '' }));
-                          await openMemberDetails(targetMemberKey);
-                        }
-                      }}
-                      className="p-4 rounded-2xl bg-emerald-950 text-white space-y-3"
-                    >
-                      <p className="text-xs font-bold text-amber-300">
-                        সরাসরি সদস্যের অ্যাকাউন্টে টাকা দিন / সমন্বয় করুন (সাথে সাথে কার্যকর হবে):
-                      </p>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-slate-900">
-                        <select
-                          value={creditForm.walletType}
-                          onChange={(e) =>
-                            setCreditForm({
-                              ...creditForm,
-                              walletType: e.target.value as 'wallet_balance' | 'topup_wallet_balance',
-                            })
-                          }
-                          className="px-3 py-2 rounded-xl text-xs font-bold bg-white"
+                    {(() => {
+                      const targetMemberKey =
+                        memberDetails.member.firebase_uid ||
+                        memberDetails.member.phone ||
+                        memberDetails.member.id;
+                      const creditActionKey = `member-credit-${targetMemberKey}`;
+                      const isCrediting = busyActionKey === creditActionKey;
+                      return (
+                        <form
+                          noValidate
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const parsedAmt = Number(creditForm.amount);
+                            if (!creditForm.amount.trim() || !Number.isFinite(parsedAmt) || parsedAmt === 0) {
+                              const errMsg =
+                                'ব্যর্থ হয়েছে, আবার চেষ্টা করুন: অনুগ্রহ করে সঠিক টাকার পরিমাণ লিখুন (শূন্য নয়)।';
+                              setAdminFeedback({ scope: 'credit', type: 'err', text: errMsg });
+                              notify(errMsg, 'err');
+                              return;
+                            }
+                            const clientRequestId = `adm_cr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                            const res = await adminAction(
+                              `/api/admin/members/${encodeURIComponent(String(targetMemberKey))}/credit`,
+                              'POST',
+                              {
+                                walletType: creditForm.walletType,
+                                amount: parsedAmt,
+                                note: creditForm.note,
+                                clientRequestId,
+                              },
+                              'সদস্যের ওয়ালেটে সরাসরি টাকা সমন্বয়/যোগ করা হয়েছে!',
+                              { actionKey: creditActionKey, feedbackScope: 'credit' }
+                            );
+                            if (res) {
+                              setCreditForm((prev) => ({ ...prev, amount: '', note: '' }));
+                              await openMemberDetails(targetMemberKey);
+                              setAdminFeedback({
+                                scope: 'credit',
+                                type: 'ok',
+                                text: 'সফল হয়েছে — সদস্যের ওয়ালেটে সরাসরি টাকা সমন্বয়/যোগ করা হয়েছে!',
+                              });
+                            }
+                          }}
+                          className="p-4 rounded-2xl bg-emerald-950 text-white space-y-3"
                         >
-                          <option value="wallet_balance">মূল ওয়ালেট (উইথড্রযোগ্য)</option>
-                          <option value="topup_wallet_balance">টপ-আপ ওয়ালেট</option>
-                        </select>
-                        <input
-                          type="number"
-                          step="any"
-                          required
-                          value={creditForm.amount}
-                          onChange={(e) => setCreditForm({ ...creditForm, amount: e.target.value })}
-                          placeholder="টাকার পরিমাণ (যেমন: 500 বা -100)"
-                          className="px-3 py-2 rounded-xl text-xs font-mono-num bg-white"
-                        />
-                        <input
-                          type="text"
-                          value={creditForm.note}
-                          onChange={(e) => setCreditForm({ ...creditForm, note: e.target.value })}
-                          placeholder="মন্তব্য (ঐচ্ছিক)"
-                          className="px-3 py-2 rounded-xl text-xs bg-white"
-                        />
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={busy}
-                        className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold"
-                      >
-                        এখনই টাকা পাঠান
-                      </button>
-                    </form>
+                          <p className="text-xs font-bold text-amber-300">
+                            সরাসরি সদস্যের অ্যাকাউন্টে টাকা দিন / সমন্বয় করুন (সাথে সাথে কার্যকর হবে):
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-slate-900">
+                            <select
+                              value={creditForm.walletType}
+                              onChange={(e) =>
+                                setCreditForm({
+                                  ...creditForm,
+                                  walletType: e.target.value as 'wallet_balance' | 'topup_wallet_balance',
+                                })
+                              }
+                              className="px-3 py-2 rounded-xl text-xs font-bold bg-white"
+                            >
+                              <option value="wallet_balance">মূল ওয়ালেট (উইথড্রযোগ্য)</option>
+                              <option value="topup_wallet_balance">টপ-আপ ওয়ালেট</option>
+                            </select>
+                            <input
+                              type="number"
+                              step="any"
+                              value={creditForm.amount}
+                              onChange={(e) => setCreditForm({ ...creditForm, amount: e.target.value })}
+                              placeholder="টাকার পরিমাণ (যেমন: 500 বা -100)"
+                              className="px-3 py-2 rounded-xl text-xs font-mono-num bg-white"
+                            />
+                            <input
+                              type="text"
+                              value={creditForm.note}
+                              onChange={(e) => setCreditForm({ ...creditForm, note: e.target.value })}
+                              placeholder="মন্তব্য (ঐচ্ছিক)"
+                              className="px-3 py-2 rounded-xl text-xs bg-white"
+                            />
+                          </div>
+                          {adminFeedback?.scope === 'credit' && (
+                            <div
+                              role="status"
+                              className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                                adminFeedback.type === 'ok'
+                                  ? 'bg-emerald-900/90 border-emerald-400 text-emerald-100'
+                                  : 'bg-red-950 border-red-400 text-red-100'
+                              }`}
+                            >
+                              {adminFeedback.type === 'ok' ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+                              ) : (
+                                <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
+                              )}
+                              <span>{adminFeedback.text}</span>
+                            </div>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={busy}
+                            className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            {isCrediting ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>অপেক্ষা করুন...</span>
+                              </>
+                            ) : (
+                              'এখনই টাকা পাঠান'
+                            )}
+                          </button>
+                        </form>
+                      );
+                    })()}
 
                     {/* Payment Accounts, Orders, Topups & Withdrawals */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -4224,13 +4496,32 @@ export function AdminPortal({
               {/* Topups */}
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
                 <h2 className="font-bold text-base">টপ-আপ যাচাই তালিকা ({topups.length})</h2>
+                {adminFeedback?.scope === 'topups' && (
+                  <div
+                    role="status"
+                    className={`p-3 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                      adminFeedback.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                        : 'bg-red-50 border-red-300 text-[#C8102E]'
+                    }`}
+                  >
+                    {adminFeedback.type === 'ok' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span>{adminFeedback.text}</span>
+                  </div>
+                )}
                 {topups.length === 0 ? (
                   <p className="text-sm text-slate-500">কোনো টপ-আপ অনুরোধ নেই।</p>
                 ) : (
                   <div className="divide-y divide-slate-100 text-sm">
                     {topups.map((t) => {
                       const useFirestoreTopup = isFirebaseDirectMode() || Boolean(t._firestoreOnly);
-                      const verifyTargetId = useFirestoreTopup ? t.request_number || t.id : t.id;
+                      const verifyTargetId = t.request_number || t.id;
+                      const approveActionKey = `topup-approve-${verifyTargetId}`;
+                      const isApproving = busyActionKey === approveActionKey;
                       return (
                         <div
                           key={t.request_number || t.id}
@@ -4240,7 +4531,10 @@ export function AdminPortal({
                             {t.screenshot_url ? (
                               <button
                                 type="button"
-                                onClick={() => setPreviewTopupModal(t)}
+                                onClick={() => {
+                                  setAdminFeedback(null);
+                                  setPreviewTopupModal(t);
+                                }}
                                 className="shrink-0 rounded-xl overflow-hidden border border-slate-200 hover:border-emerald-600 transition-colors bg-slate-50"
                                 title="পেমেন্ট স্ক্রিনশট বড় করে দেখুন"
                               >
@@ -4266,7 +4560,10 @@ export function AdminPortal({
                               {t.screenshot_url && (
                                 <button
                                   type="button"
-                                  onClick={() => setPreviewTopupModal(t)}
+                                  onClick={() => {
+                                    setAdminFeedback(null);
+                                    setPreviewTopupModal(t);
+                                  }}
                                   className="mt-1 inline-flex items-center gap-1 text-xs font-bold text-[#0F764A] hover:underline"
                                 >
                                   <Eye className="w-3.5 h-3.5" /> স্ক্রিনশট দেখুন
@@ -4290,17 +4587,32 @@ export function AdminPortal({
                                       decision: 'approved',
                                     },
                                     'টপ-আপ অনুমোদন ও ব্যালেন্স যোগ সম্পন্ন হয়েছে।',
-                                    { firestoreOnly: useFirestoreTopup }
+                                    {
+                                      firestoreOnly: useFirestoreTopup,
+                                      actionKey: approveActionKey,
+                                      feedbackScope: 'topups',
+                                    }
                                   )
                                 }
                                 className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
                               >
-                                <CheckCircle2 className="w-3.5 h-3.5" /> অনুমোদন
+                                {isApproving ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>অপেক্ষা করুন...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>অনুমোদন</span>
+                                  </>
+                                )}
                               </button>
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() => {
+                                  setAdminFeedback(null);
                                   setRejectionModal({
                                     type: 'topup',
                                     id: verifyTargetId,
@@ -4335,61 +4647,109 @@ export function AdminPortal({
               {/* Withdrawals */}
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
                 <h2 className="font-bold text-base">প্রত্যাহার যাচাই তালিকা ({withdrawals.length})</h2>
+                {adminFeedback?.scope === 'withdrawals' && (
+                  <div
+                    role="status"
+                    className={`p-3 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                      adminFeedback.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                        : 'bg-red-50 border-red-300 text-[#C8102E]'
+                    }`}
+                  >
+                    {adminFeedback.type === 'ok' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span>{adminFeedback.text}</span>
+                  </div>
+                )}
                 {withdrawals.length === 0 ? (
                   <p className="text-sm text-slate-500">কোনো প্রত্যাহার অনুরোধ নেই।</p>
                 ) : (
                   <div className="divide-y divide-slate-100 text-sm">
-                    {withdrawals.map((w) => (
-                      <div key={w.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <p className="font-bold">
-                            {w.member_name} ({w.member_code}) · অনুরোধ {formatBdt(w.amount)} (প্রাপ্য:{' '}
-                            {formatBdt(w.net_amount)})
-                          </p>
-                          <p className="text-xs text-slate-500 font-mono-num">
-                            {w.method.toUpperCase()} · {w.account_number} ({w.account_holder})
-                          </p>
-                          {w.admin_note && (
-                            <p className="text-xs text-red-700 font-semibold">কারণ: {w.admin_note}</p>
+                    {withdrawals.map((w) => {
+                      const useFirestoreWd = isFirebaseDirectMode() || Boolean((w as any)._firestoreOnly);
+                      const wdTargetId = w.request_number || w.id;
+                      const wdApproveKey = `wd-approve-${wdTargetId}`;
+                      const isApprovingWd = busyActionKey === wdApproveKey;
+                      return (
+                        <div key={w.request_number || w.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <p className="font-bold">
+                              {w.member_name} ({w.member_code}) · অনুরোধ {formatBdt(w.amount)} (প্রাপ্য:{' '}
+                              {formatBdt(w.net_amount)})
+                            </p>
+                            <p className="text-xs text-slate-500 font-mono-num">
+                              {w.method.toUpperCase()} · {w.account_number} ({w.account_holder})
+                            </p>
+                            {w.admin_note && (
+                              <p className="text-xs text-red-700 font-semibold">কারণ: {w.admin_note}</p>
+                            )}
+                          </div>
+                          {w.status === 'pending' ? (
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  adminAction(
+                                    `/api/admin/withdrawals/${encodeURIComponent(String(wdTargetId))}/verify`,
+                                    'POST',
+                                    {
+                                      decision: 'approved',
+                                    },
+                                    'পেমেন্ট অনুমোদন ও সম্পন্ন হয়েছে।',
+                                    {
+                                      firestoreOnly: useFirestoreWd,
+                                      actionKey: wdApproveKey,
+                                      feedbackScope: 'withdrawals',
+                                    }
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                {isApprovingWd ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>অপেক্ষা করুন...</span>
+                                  </>
+                                ) : (
+                                  'পেমেন্ট নিশ্চিত করুন'
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setAdminFeedback(null);
+                                  setRejectionModal({
+                                    type: 'withdraw',
+                                    id: wdTargetId,
+                                    requestNumber: w.request_number,
+                                    memberName: w.member_name,
+                                    amount: w.amount,
+                                    firestoreOnly: useFirestoreWd,
+                                  });
+                                  setRejectionReason('');
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold"
+                              >
+                                বাতিল ও ফেরত
+                              </button>
+                            </div>
+                          ) : w.status === 'approved' ? (
+                            <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" /> অনুমোদিত
+                            </span>
+                          ) : (
+                            <span className="px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-extrabold inline-flex items-center gap-1">
+                              <XCircle className="w-3.5 h-3.5" /> বাতিল
+                            </span>
                           )}
                         </div>
-                        {w.status === 'pending' ? (
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                adminAction(`/api/admin/withdrawals/${w.id}/verify`, 'POST', {
-                                  decision: 'approved',
-                                })
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold"
-                            >
-                              পেমেন্ট নিশ্চিত করুন
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => {
-                                setRejectionModal({
-                                  type: 'withdraw',
-                                  id: w.id,
-                                  requestNumber: w.request_number,
-                                  memberName: w.member_name,
-                                  amount: w.amount,
-                                });
-                                setRejectionReason('');
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-red-600 disabled:opacity-50 text-white text-xs font-bold"
-                            >
-                              বাতিল ও ফেরত
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-xs font-bold text-slate-600">{w.status}</span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -4410,8 +4770,12 @@ export function AdminPortal({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setPreviewTopupModal(null)}
-                        className="p-1.5 rounded-full hover:bg-slate-100 text-slate-600"
+                        disabled={busy}
+                        onClick={() => {
+                          setAdminFeedback(null);
+                          setPreviewTopupModal(null);
+                        }}
+                        className="p-1.5 rounded-full hover:bg-slate-100 text-slate-600 disabled:opacity-50"
                         aria-label="বন্ধ করুন"
                       >
                         <X className="w-5 h-5" />
@@ -4450,11 +4814,33 @@ export function AdminPortal({
                       </div>
                     )}
 
+                    {adminFeedback?.scope === 'preview-topup' && (
+                      <div
+                        role="status"
+                        className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                          adminFeedback.type === 'ok'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            : 'bg-red-50 border-red-300 text-[#C8102E]'
+                        }`}
+                      >
+                        {adminFeedback.type === 'ok' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        )}
+                        <span>{adminFeedback.text}</span>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap justify-end gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setPreviewTopupModal(null)}
-                        className="px-4 py-2 rounded-xl bg-slate-100 text-sm font-semibold text-slate-700"
+                        disabled={busy}
+                        onClick={() => {
+                          setAdminFeedback(null);
+                          setPreviewTopupModal(null);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-slate-100 disabled:opacity-50 text-sm font-semibold text-slate-700"
                       >
                         বন্ধ করুন
                       </button>
@@ -4466,9 +4852,8 @@ export function AdminPortal({
                             onClick={() => {
                               const target = previewTopupModal;
                               const useFirestoreTopup = isFirebaseDirectMode() || Boolean(target._firestoreOnly);
-                              const verifyTargetId = useFirestoreTopup
-                                ? target.request_number || target.id
-                                : target.id;
+                              const verifyTargetId = target.request_number || target.id;
+                              setAdminFeedback(null);
                               setPreviewTopupModal(null);
                               setRejectionModal({
                                 type: 'topup',
@@ -4484,28 +4869,48 @@ export function AdminPortal({
                           >
                             <XCircle className="w-4 h-4" /> বাতিল (Reject)
                           </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => {
-                              const target = previewTopupModal;
-                              const useFirestoreTopup = isFirebaseDirectMode() || Boolean(target._firestoreOnly);
-                              const verifyTargetId = useFirestoreTopup
-                                ? target.request_number || target.id
-                                : target.id;
-                              setPreviewTopupModal(null);
-                              adminAction(
-                                `/api/admin/topups/${encodeURIComponent(String(verifyTargetId))}/verify`,
-                                'POST',
-                                { decision: 'approved' },
-                                'টপ-আপ অনুমোদন ও ব্যালেন্স যোগ সম্পন্ন হয়েছে।',
-                                { firestoreOnly: useFirestoreTopup }
-                              );
-                            }}
-                            className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1"
-                          >
-                            <CheckCircle2 className="w-4 h-4" /> অনুমোদন (Approve)
-                          </button>
+                          {(() => {
+                            const target = previewTopupModal;
+                            const useFirestoreTopup = isFirebaseDirectMode() || Boolean(target._firestoreOnly);
+                            const verifyTargetId = target.request_number || target.id;
+                            const previewKey = `preview-approve-${verifyTargetId}`;
+                            const isPreviewApproving = busyActionKey === previewKey;
+                            return (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  const res = await adminAction(
+                                    `/api/admin/topups/${encodeURIComponent(String(verifyTargetId))}/verify`,
+                                    'POST',
+                                    { decision: 'approved' },
+                                    'টপ-আপ অনুমোদন ও ব্যালেন্স যোগ সম্পন্ন হয়েছে।',
+                                    {
+                                      firestoreOnly: useFirestoreTopup,
+                                      actionKey: previewKey,
+                                      feedbackScope: 'preview-topup',
+                                    }
+                                  );
+                                  if (res) {
+                                    setPreviewTopupModal(null);
+                                  }
+                                }}
+                                className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1"
+                              >
+                                {isPreviewApproving ? (
+                                  <>
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                    <span>অপেক্ষা করুন...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CheckCircle2 className="w-4 h-4" />
+                                    <span>অনুমোদন (Approve)</span>
+                                  </>
+                                )}
+                              </button>
+                            );
+                          })()}
                         </>
                       )}
                     </div>
@@ -4536,40 +4941,89 @@ export function AdminPortal({
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                       />
                     </div>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setRejectionModal(null)}
-                        className="px-4 py-2 rounded-xl bg-slate-100 text-sm font-semibold"
+                    {adminFeedback?.scope === 'reject' && (
+                      <div
+                        role="status"
+                        className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                          adminFeedback.type === 'ok'
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            : 'bg-red-50 border-red-300 text-[#C8102E]'
+                        }`}
                       >
-                        ফিরে যান
-                      </button>
+                        {adminFeedback.type === 'ok' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        )}
+                        <span>{adminFeedback.text}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-end gap-2">
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => {
-                          const targetUrl =
-                            rejectionModal.type === 'topup'
-                              ? `/api/admin/topups/${encodeURIComponent(String(rejectionModal.id))}/verify`
-                              : `/api/admin/withdrawals/${encodeURIComponent(String(rejectionModal.id))}/verify`;
-                          adminAction(
-                            targetUrl,
-                            'POST',
-                            {
-                              decision: 'rejected',
-                              adminNote: rejectionReason.trim() || undefined,
-                            },
-                            rejectionModal.type === 'topup'
-                              ? 'রিচার্জ অনুরোধ বাতিল করা হয়েছে।'
-                              : 'উইথড্র বাতিল করে অর্থ ওয়ালেটে ফেরত দেওয়া হয়েছে।',
-                            { firestoreOnly: Boolean(rejectionModal.firestoreOnly) }
-                          );
+                          setAdminFeedback(null);
                           setRejectionModal(null);
                         }}
-                        className="px-4 py-2 rounded-xl bg-red-600 text-white text-sm font-bold"
+                        className="px-4 py-2 rounded-xl bg-slate-100 disabled:opacity-50 text-sm font-semibold"
                       >
-                        বাতিল নিশ্চিত করুন
+                        ফিরে যান
                       </button>
+                      {(() => {
+                        const rejectKey = `reject-${rejectionModal.type}-${rejectionModal.id}`;
+                        const isRejecting = busyActionKey === rejectKey;
+                        return (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              const targetUrl =
+                                rejectionModal.type === 'topup'
+                                  ? `/api/admin/topups/${encodeURIComponent(String(rejectionModal.id))}/verify`
+                                  : `/api/admin/withdrawals/${encodeURIComponent(String(rejectionModal.id))}/verify`;
+                              const feedbackScope = rejectionModal.type === 'topup' ? 'topups' : 'withdrawals';
+                              const res = await adminAction(
+                                targetUrl,
+                                'POST',
+                                {
+                                  decision: 'rejected',
+                                  adminNote: rejectionReason.trim() || undefined,
+                                },
+                                rejectionModal.type === 'topup'
+                                  ? 'রিচার্জ অনুরোধ বাতিল করা হয়েছে।'
+                                  : 'উইথড্র বাতিল করে অর্থ ওয়ালেটে ফেরত দেওয়া হয়েছে।',
+                                {
+                                  firestoreOnly: Boolean(rejectionModal.firestoreOnly),
+                                  actionKey: rejectKey,
+                                  feedbackScope: 'reject',
+                                }
+                              );
+                              if (res) {
+                                setRejectionModal(null);
+                                setAdminFeedback({
+                                  scope: feedbackScope,
+                                  type: 'ok',
+                                  text:
+                                    rejectionModal.type === 'topup'
+                                      ? 'সফল হয়েছে — রিচার্জ অনুরোধ বাতিল করা হয়েছে।'
+                                      : 'সফল হয়েছে — উইথড্র বাতিল করে অর্থ ওয়ালেটে ফেরত দেওয়া হয়েছে।',
+                                });
+                              }
+                            }}
+                            className="px-4 py-2 rounded-xl bg-red-600 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1.5"
+                          >
+                            {isRejecting ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>অপেক্ষা করুন...</span>
+                              </>
+                            ) : (
+                              'বাতিল নিশ্চিত করুন'
+                            )}
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>

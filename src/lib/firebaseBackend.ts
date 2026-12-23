@@ -622,9 +622,7 @@ export async function handleFirebaseApiRequest(
     }
   }
 
-  if (cleanPath.startsWith('/api/admin') || cleanPath.startsWith('/api/support-desk')) {
-    await authPersistenceReady;
-  }
+  await authPersistenceReady;
 
   // 1. Health
   if (cleanPath === '/api/health') {
@@ -1620,6 +1618,11 @@ export async function handleFirebaseApiRequest(
     };
 
     await setDoc(topupRef, newTopup);
+    const verifiedTopupSnap = await getDoc(topupRef);
+    if (!verifiedTopupSnap.exists()) {
+      console.error('[FRUVELLA Firestore Error] Topup write read-back missing:', reqNum);
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
     invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
     return {
       ok: true,
@@ -1773,6 +1776,12 @@ export async function handleFirebaseApiRequest(
         createdAt: serverTimestamp(),
       });
     });
+
+    const checkWithdrawSnap = await getDoc(doc(db, 'withdraw_requests', reqNum));
+    if (!checkWithdrawSnap.exists()) {
+      console.error('[FRUVELLA Firestore Error] Withdraw write read-back missing:', reqNum);
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
 
     invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
 
@@ -2019,6 +2028,7 @@ export async function handleFirebaseApiRequest(
         }
       });
     } catch (err: any) {
+      console.error('[FRUVELLA Firestore Error] order_create:', err);
       await logErrorToFirestore({
         source: 'firebaseBackend',
         action: 'order_create',
@@ -2027,6 +2037,12 @@ export async function handleFirebaseApiRequest(
         details: { productId, qty, totalAmount },
       });
       throw err;
+    }
+
+    const checkOrderSnap = await getDoc(doc(db, 'members', cur.uid, 'orders', orderNum));
+    if (!checkOrderSnap.exists()) {
+      console.error('[FRUVELLA Firestore Error] Order write read-back missing:', orderNum);
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
     }
 
     // Permanent Invite Bonus rule (ALWAYS active):
@@ -2114,11 +2130,13 @@ export async function handleFirebaseApiRequest(
   if (cleanPath.startsWith('/api/orders/') && cleanPath.endsWith('/claim') && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
-    const idOrNum = cleanPath.split('/')[3];
+    const idOrNum = decodeURIComponent(cleanPath.split('/')[3] || '').trim();
     const ordListSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
     const idxNum = Number(idOrNum);
     const matchedDoc =
-      ordListSnap.docs.find((d) => d.id === idOrNum || d.data().order_number === idOrNum) ||
+      ordListSnap.docs.find(
+        (d) => d.id === idOrNum || String(d.data().order_number || '') === idOrNum || String(d.data().id || '') === idOrNum
+      ) ||
       (Number.isInteger(idxNum) && idxNum >= 1 ? ordListSnap.docs[idxNum - 1] : undefined);
     if (!matchedDoc) {
       throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
@@ -3452,8 +3470,10 @@ export async function handleFirebaseApiRequest(
     let targetDocRef = doc(db, 'withdraw_requests', reqNum);
     const directCheck = await getDoc(targetDocRef);
     if (!directCheck.exists()) {
-      const wQuery = await getDocs(query(collection(db, 'withdraw_requests'), where('status', '==', 'pending'), limit(200)));
-      const matched = wQuery.docs.find((d) => d.data().request_number === reqNum || d.id === reqNum);
+      const wQuery = await getDocs(query(collection(db, 'withdraw_requests'), limit(250)));
+      const matched = wQuery.docs.find(
+        (d) => d.data().request_number === reqNum || d.id === reqNum || String(d.data().id || '') === reqNum
+      );
       if (!matched) {
         throw Object.assign(new Error('প্রত্যাহার অনুরোধ পাওয়া যায়নি অথবা ইতিমধ্যে প্রক্রিয়াকরণ করা হয়েছে।'), { status: 404 });
       }
@@ -3535,8 +3555,13 @@ export async function handleFirebaseApiRequest(
           createdAt: serverTimestamp(),
         });
       });
+      const verifiedW = await getDoc(targetDocRef);
+      if (!verifiedW.exists() || verifiedW.data()?.status !== decision) {
+        throw new Error('প্রত্যাহার স্ট্যাটাস Firestore-এ সংরক্ষণ যাচাই ব্যর্থ হয়েছে।');
+      }
       invalidateFirebaseReadCaches({ overview: true, uid: processedWithdrawUid || 'all' });
     } catch (err: any) {
+      console.error('[FRUVELLA Firestore Error] admin_withdraw_verify:', err);
       await logErrorToFirestore({
         source: 'firebaseBackend',
         action: 'admin_withdraw_verify',
@@ -4158,11 +4183,14 @@ export async function handleFirebaseApiRequest(
     return { ok: true, deleted: true, productSlug: existing.slug, products: remaining };
   }
 
-  // Helper: Resolve Admin target member doc by Firebase UID, numeric legacy id, or phone
+  // Helper: Resolve Admin target member doc by Firebase UID, phone, member_code, or legacy numeric id
   const resolveAdminMemberDoc = async (rawMemberId: string) => {
-    const directSnap = await getDoc(doc(db, 'members', rawMemberId));
+    const cleanKey = decodeURIComponent(String(rawMemberId || '')).trim();
+    if (!cleanKey) return null;
+    const directSnap = await getDoc(doc(db, 'members', cleanKey));
     if (directSnap.exists()) return directSnap;
-    const phoneSnap = await getDoc(doc(db, 'phone_index', rawMemberId)).catch(() => null);
+    const normalizedPhone = normalizeBdPhoneClient(cleanKey) || cleanKey;
+    const phoneSnap = await getDoc(doc(db, 'phone_index', normalizedPhone)).catch(() => null);
     if (phoneSnap?.exists()) {
       const uid = String(phoneSnap.data().uid || '');
       if (uid) {
@@ -4170,10 +4198,22 @@ export async function handleFirebaseApiRequest(
         if (byPhoneSnap.exists()) return byPhoneSnap;
       }
     }
-    const allSnap = await getDocs(query(collection(db, 'members'), limit(200)));
-    const idxNum = Number(rawMemberId);
+    const byCodeSnap = await getDocs(
+      query(collection(db, 'members'), where('member_code', '==', cleanKey), limit(1))
+    ).catch(() => null);
+    if (byCodeSnap && !byCodeSnap.empty) {
+      return byCodeSnap.docs[0];
+    }
+    const allSnap = await getDocs(query(collection(db, 'members'), limit(500)));
+    const idxNum = Number(cleanKey);
     const matched =
-      allSnap.docs.find((d) => String(d.data().id || '') === rawMemberId || String(d.data().phone || '') === rawMemberId) ||
+      allSnap.docs.find(
+        (d) =>
+          d.id === cleanKey ||
+          String(d.data().id || '') === cleanKey ||
+          String(d.data().phone || '') === normalizedPhone ||
+          String(d.data().member_code || '') === cleanKey
+      ) ||
       (Number.isInteger(idxNum) && idxNum >= 1 ? allSnap.docs[idxNum - 1] : undefined);
     return matched || null;
   };
@@ -4282,10 +4322,95 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
     }
     const nextStatus = body?.status === 'suspended' ? 'suspended' : 'active';
-    const updates: Record<string, any> = { status: nextStatus, updatedAt: serverTimestamp() };
-    if (body?.reason) updates.suspension_reason = String(body.reason).slice(0, 300);
+    const nextReason =
+      nextStatus === 'suspended'
+        ? String(body?.reason || 'অ্যাডমিন কর্তৃক স্থগিত').slice(0, 300)
+        : '';
+    const updates: Record<string, any> = {
+      status: nextStatus,
+      suspension_reason: nextReason,
+      updatedAt: serverTimestamp(),
+    };
     await updateDoc(mSnap.ref, updates);
-    return { ok: true };
+    const verifiedStatusSnap = await getDoc(mSnap.ref);
+    if (!verifiedStatusSnap.exists() || verifiedStatusSnap.data()?.status !== nextStatus) {
+      console.error('[FRUVELLA Firestore Error] Member status read-back mismatch:', mSnap.id, nextStatus);
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
+    invalidateFirebaseReadCaches({ overview: true, uid: mSnap.id });
+    return {
+      ok: true,
+      member: {
+        firebase_uid: mSnap.id,
+        status: nextStatus,
+        suspension_reason: nextReason,
+      },
+    };
+  }
+
+  // Admin Member Unlock Login
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/unlock-login') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/unlock-login', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    await updateDoc(mSnap.ref, {
+      status: 'active',
+      suspension_reason: '',
+      failed_login_attempts: 0,
+      locked_until: null,
+      updatedAt: serverTimestamp(),
+    });
+    invalidateFirebaseReadCaches({ overview: true, uid: mSnap.id });
+    return {
+      ok: true,
+      member: {
+        firebase_uid: mSnap.id,
+        status: 'active',
+      },
+    };
+  }
+
+  // Admin Member Edit Fields (PATCH /api/admin/members/:id)
+  if (/^\/api\/admin\/members\/[^/]+$/.test(cleanPath) && method === 'PATCH') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const updates: Record<string, any> = { updatedAt: serverTimestamp() };
+    if (body?.name !== undefined && String(body.name).trim()) {
+      updates.name = String(body.name).trim().slice(0, 120);
+    }
+    if (body?.phone !== undefined && String(body.phone).trim()) {
+      const normP = normalizeBdPhoneClient(body.phone) || String(body.phone).trim();
+      updates.phone = normP;
+    }
+    if (body?.wallet_balance !== undefined && Number.isFinite(Number(body.wallet_balance))) {
+      updates.wallet_balance = Math.max(0, Math.round(Number(body.wallet_balance) * 100) / 100);
+    }
+    if (body?.topup_wallet_balance !== undefined && Number.isFinite(Number(body.topup_wallet_balance))) {
+      updates.topup_wallet_balance = Math.max(0, Math.round(Number(body.topup_wallet_balance) * 100) / 100);
+    }
+    await updateDoc(mSnap.ref, updates);
+    const verifiedEditSnap = await getDoc(mSnap.ref);
+    if (!verifiedEditSnap.exists()) {
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
+    invalidateFirebaseReadCaches({ overview: true, uid: mSnap.id });
+    return {
+      ok: true,
+      member: firestoreMemberToUserProfile(mSnap.id, verifiedEditSnap.data() as Record<string, any>, 1),
+    };
   }
 
   // Admin Wipe ALL Members Except Primary Admin (Requires "DELETE ALL MEMBERS")
@@ -4608,6 +4733,12 @@ export async function handleFirebaseApiRequest(
         createdAt: serverTimestamp(),
       });
     });
+
+    const verifiedClaimSnap = await getDoc(claimRef);
+    if (!verifiedClaimSnap.exists()) {
+      console.error('[FRUVELLA Firestore Error] Target claim read-back missing:', cur.uid, cycleIndex);
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
 
     invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
     return { ok: true, message: `অভিনন্দন! টার্গেট বোনাস ৳${targetBonus} আপনার ওয়ালেটে যুক্ত হয়েছে।` };

@@ -284,14 +284,16 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
     cleanPath === '/api/admin/target/backfill' ||
     cleanPath.startsWith('/api/admin/topups/') ||
     cleanPath.startsWith('/api/admin/withdrawals/') ||
+    cleanPath === '/api/admin/members/page' ||
+    cleanPath === '/api/admin/members/search' ||
+    cleanPath === '/api/admin/members/wipe-all' ||
+    /^\/api\/admin\/members\/[^/]+$/.test(cleanPath) ||
     (cleanPath.startsWith('/api/admin/members/') &&
       (cleanPath.endsWith('/credit') ||
         cleanPath.endsWith('/status') ||
+        cleanPath.endsWith('/unlock-login') ||
         cleanPath.endsWith('/details') ||
-        cleanPath.endsWith('/delete') ||
-        cleanPath === '/api/admin/members/page' ||
-        cleanPath === '/api/admin/members/search' ||
-        cleanPath === '/api/admin/members/wipe-all'))
+        cleanPath.endsWith('/delete')))
   ) {
     return true;
   }
