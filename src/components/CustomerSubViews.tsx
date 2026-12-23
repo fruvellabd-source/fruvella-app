@@ -60,7 +60,7 @@ export function SubPageHeader({
 }) {
   return (
     <div
-      className={`sticky top-0 z-20 h-14 px-4 flex items-center justify-between border-b ${
+      className={`sticky top-0 z-20 min-h-14 app-header-safe pb-2 px-4 flex items-center justify-between border-b ${
         crimson
           ? 'bg-[#C8102E] text-white border-[#A50D26]'
           : 'bg-white text-slate-900 border-slate-200'

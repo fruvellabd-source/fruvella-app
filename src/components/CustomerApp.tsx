@@ -1551,7 +1551,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         <OfflineBanner syncing={syncingOnReconnect} />
         {/* Top Crimson App Bar on Primary Tabs (hidden when inside SubPage that renders its own < ফেরত header) */}
         {!subPage && tab !== 'profile' && (
-          <header className="sticky top-0 z-20 bg-[#C8102E] text-white h-14 px-4 flex items-center justify-between gap-3 shadow-sm">
+          <header className="sticky top-0 z-20 bg-[#C8102E] text-white min-h-14 app-header-safe pb-3 px-4 flex items-center justify-between gap-3 shadow-sm">
             <FruvellaLogo size="sm" light />
 
             <div className="flex items-center gap-2">

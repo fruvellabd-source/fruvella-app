@@ -1,10 +1,20 @@
 @import "tailwindcss";
 
 @layer base {
+  html {
+    min-height: 100%;
+  }
+
   body {
+    min-height: 100%;
+    padding-top: env(safe-area-inset-top, 0px);
     font-family: 'Hind Siliguri', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     background-color: #F7FAF7;
     color: #0F172A;
+  }
+
+  .app-header-safe {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 28px);
   }
 
   .font-display {

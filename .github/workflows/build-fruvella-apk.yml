@@ -4,20 +4,23 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'App Version Name (e.g. 1.0.1)'
+        description: 'App Version Name (e.g. 1.0.3)'
         required: true
-        default: '1.0.1'
+        default: '1.0.3'
       version_code:
         description: 'App Version Code (integer, must increase every update)'
         required: true
-        default: '2'
+        default: '4'
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.1' }}
-      VERSION_CODE: ${{ github.event.inputs.version_code || '2' }}
+      VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.3' }}
+      VERSION_CODE: ${{ github.event.inputs.version_code || '4' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -406,6 +409,7 @@ jobs:
                   }
                   setContentView(rootContainer)
                   ViewCompat.requestApplyInsets(rootContainer)
+                  rootContainer.post { showSystemBars() }
                   webView.loadUrl("https://fruvella.xyz/?apk_ver=${Uri.encode(currentVersionName)}&apk_code=$currentVersionCode")
                   onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                       override fun handleOnBackPressed() {
@@ -465,6 +469,41 @@ jobs:
         with:
           name: fruvella-client-apk
           path: app/build/outputs/apk/**/app-*.apk
+
+      - name: Prepare fixed APK filename for Latest Release
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/release -name '*.apk' -print -quit || true)"
+          if [ -z "$APK_PATH" ]; then APK_PATH="$(find app/build/outputs/apk -name '*.apk' -print -quit || true)"; fi
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then echo "ERROR: APK not found"; exit 1; fi
+          rm -rf dist-apk
+          mkdir -p dist-apk
+          cp "$APK_PATH" dist-apk/fruvella-client.apk
+          ls -lh dist-apk/fruvella-client.apk
+
+      - name: Publish Latest GitHub Release (fruvella-client.apk)
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: Fruvella v${{ env.VERSION_NAME }} (Code ${{ env.VERSION_CODE }})
+          body: |
+            Fruvella Android APK v${{ env.VERSION_NAME }} (versionCode ${{ env.VERSION_CODE }})
+            Permanent latest download link: https://github.com/${{ github.repository }}/releases/latest/download/fruvella-client.apk
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          files: dist-apk/fruvella-client.apk
+
+      - name: Write permanent download link to summary
+        run: |
+          LATEST_URL="https://github.com/${{ github.repository }}/releases/latest/download/fruvella-client.apk"
+          echo "### Fruvella Latest Release APK" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: \`${VERSION_NAME}\` (Code: \`${VERSION_CODE}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Permanent Download URL (TinyURL target): ${LATEST_URL}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PERMANENT_DOWNLOAD_URL=${LATEST_URL}"
 
       - name: Upload to Cloudflare R2 (skip if no secret)
         env:
