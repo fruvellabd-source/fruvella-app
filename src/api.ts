@@ -299,6 +299,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   }
   if (
     (cleanPath === '/api/admin/overview' ||
+      cleanPath === '/api/admin/error-logs/clear' ||
       cleanPath === '/api/admin/products' ||
       cleanPath.startsWith('/api/admin/products/') ||
       cleanPath === '/api/admin/target/backfill' ||

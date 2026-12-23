@@ -6442,16 +6442,21 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
 
 app.post('/api/admin/error-logs/clear', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
   try {
-    db.prepare(`DELETE FROM error_logs`).run();
+    const info = db.prepare(`DELETE FROM error_logs`).run();
     logAdminAudit(
       req.authUser?.id || null,
       req.authUser?.name || 'Admin',
       'clear_error_logs',
       'system',
       'error_logs',
-      { clearedAt: new Date().toISOString() }
+      { clearedAt: new Date().toISOString(), deleted: Number(info.changes || 0) }
     );
-    res.json({ ok: true, message: 'সব সিস্টেম ত্রুটি লগ পরিষ্কার করা হয়েছে।' });
+    res.json({
+      ok: true,
+      deleted: Number(info.changes || 0),
+      remaining: 0,
+      message: 'সব সিস্টেম ত্রুটি লগ পরিষ্কার করা হয়েছে।',
+    });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || 'লগ পরিষ্কার করা যায়নি।' });
   }

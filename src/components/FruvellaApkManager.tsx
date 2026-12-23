@@ -41,6 +41,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
   const [workerOnline, setWorkerOnline] = useState<boolean | null>(null);
   const [versionInput, setVersionInput] = useState('1.5');
   const [versionCodeInput, setVersionCodeInput] = useState('6');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -81,16 +82,29 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
     setTimeout(() => setCopied(false), 2000);
   }
 
-  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.apk')) {
-      notify('শুধু সাইন করা .apk ফাইল আপলোড করুন।');
+      notify('শুধু সাইন করা .apk ফাইল বেছে নিন।');
       return;
     }
     if (file.size > 100 * 1024 * 1024) {
       notify('APK ফাইল ১০০ MB-এর বেশি হতে পারবে না (Cloudflare Workers Free সীমা)।');
+      return;
+    }
+    setSelectedFile(file);
+  }
+
+  async function handleFileUpload() {
+    const file = selectedFile;
+    if (!file) {
+      notify('প্রথমে একটি সাইন করা .apk ফাইল বেছে নিন।');
+      return;
+    }
+    if (!versionInput.trim()) {
+      notify('ভার্সন নম্বর লিখুন (যেমন 1.0.0 বা 1.5)।');
       return;
     }
 
@@ -120,6 +134,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
             if (r2Res.ok && r2Json?.ok) {
               setWorkerOnline(true);
               setStatus(r2Json.status || null);
+              setSelectedFile(null);
               notify('fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!');
               return;
             }
@@ -158,6 +173,7 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
         return;
       }
       setStatus(json.status || null);
+      setSelectedFile(null);
       notify(
         json.status?.storage === 'cloudflare-r2'
           ? 'fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!'
@@ -325,22 +341,31 @@ export function FruvellaApkManager({ notify }: { notify: (msg: string) => void }
           />
         </div>
         <label
-          className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+          className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer border transition-colors ${
             uploading
-              ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
-              : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+              ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+              : 'bg-white hover:bg-slate-50 border-slate-300 text-slate-800'
           }`}
         >
-          <Upload className="w-4 h-4" />
-          {uploading ? 'R2-তে আপলোড হচ্ছে…' : 'সাইন করা .apk আপলোড করুন'}
+          <Smartphone className="w-4 h-4" />
+          {selectedFile ? `${selectedFile.name} (${formatBytes(selectedFile.size)})` : 'APK বেছে নিন'}
           <input
             type="file"
             accept=".apk,application/vnd.android.package-archive"
             disabled={uploading}
-            onChange={handleFileUpload}
+            onChange={handleFileSelect}
             className="hidden"
           />
         </label>
+        <button
+          type="button"
+          disabled={uploading || !selectedFile}
+          onClick={handleFileUpload}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 text-white transition-colors"
+        >
+          <Upload className="w-4 h-4" />
+          {uploading ? 'আপলোড হচ্ছে…' : '১ চাপে যোগ করুন'}
+        </button>
         {status?.available && (
           <>
             <a

@@ -4457,6 +4457,44 @@ export async function handleFirebaseApiRequest(
     return res;
   }
 
+  // Admin Clear System Error Logs (Firestore-authoritative delete + read-back check)
+  if (cleanPath === '/api/admin/error-logs/clear' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    let deleted = 0;
+    try {
+      for (let round = 0; round < 10; round++) {
+        const snap = await getDocs(query(collection(db, 'error_logs'), limit(200)));
+        if (snap.empty) break;
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          batch.delete(d.ref);
+        }
+        await batch.commit();
+        deleted += snap.size;
+        if (snap.size < 200) break;
+      }
+      const checkSnap = await getDocs(query(collection(db, 'error_logs'), limit(25)));
+      invalidateFirebaseReadCaches({ overview: true });
+      return {
+        ok: true,
+        deleted,
+        remaining: checkSnap.size,
+        message:
+          checkSnap.size === 0
+            ? `সব সিস্টেম ত্রুটি লগ (${deleted}টি) পরিষ্কার করা হয়েছে।`
+            : `${deleted}টি লগ মুছে ফেলা হয়েছে, এখনো ${checkSnap.size}টি বাকি আছে।`,
+      };
+    } catch (err: any) {
+      throw Object.assign(
+        new Error(err?.message || 'Firestore থেকে সিস্টেম ত্রুটি লগ পরিষ্কার করা যায়নি।'),
+        { status: err?.code === 'permission-denied' ? 403 : 500 }
+      );
+    }
+  }
+
   // Admin Settings
   if (cleanPath === '/api/admin/settings' && method === 'POST') {
     const cur = auth.currentUser;
@@ -4770,7 +4808,10 @@ export async function handleFirebaseApiRequest(
     const finalProd = resorted.find((p) => p.slug === slug) || newProd;
     const settings = await loadMergedAppSettings(true);
     settings.config_version = String(Date.now());
-    await syncAllProductsToFirestore(resorted, true);
+    const prodSyncRes = await syncAllProductsToFirestore(resorted, true);
+    if (!prodSyncRes.ok) {
+      throw Object.assign(new Error(prodSyncRes.error || 'Firestore-এ নতুন পণ্য সংরক্ষণ ব্যর্থ হয়েছে।'), { status: 403 });
+    }
     await syncAppSettingsToFirestore(settings);
     await saveConfigSnapshotToFirestore({
       settings,
@@ -4859,8 +4900,14 @@ export async function handleFirebaseApiRequest(
     const finalProd = resorted.find((p) => p.slug === existing.slug) || updated;
     const settings = await loadMergedAppSettings(true);
     settings.config_version = String(Date.now());
-    await syncAllProductsToFirestore(resorted, true);
-    await syncProductToFirestore(finalProd);
+    const batchRes = await syncAllProductsToFirestore(resorted, true);
+    if (!batchRes.ok) {
+      throw Object.assign(new Error(batchRes.error || 'Firestore-এ পণ্য আপডেট ব্যর্থ হয়েছে।'), { status: 403 });
+    }
+    const singleRes = await syncProductToFirestore(finalProd);
+    if (!singleRes.ok) {
+      throw Object.assign(new Error(singleRes.error || 'Firestore-এ পণ্য আপডেট ব্যর্থ হয়েছে।'), { status: 403 });
+    }
     await syncAppSettingsToFirestore(settings);
     await saveConfigSnapshotToFirestore({
       settings,
@@ -4888,10 +4935,16 @@ export async function handleFirebaseApiRequest(
     }
     const settings = await loadMergedAppSettings(true);
     settings.config_version = String(Date.now());
-    await deleteProductFromFirestore(existing.slug);
+    const delRes = await deleteProductFromFirestore(existing.slug);
+    if (!delRes.ok) {
+      throw Object.assign(new Error(delRes.error || 'Firestore থেকে পণ্য মুছে ফেলা ব্যর্থ হয়েছে।'), { status: 403 });
+    }
     const remaining = sortAndIndexProducts(products.filter((p) => p.slug !== existing.slug));
     if (remaining.length > 0) {
-      await syncAllProductsToFirestore(remaining, true);
+      const remRes = await syncAllProductsToFirestore(remaining, true);
+      if (!remRes.ok) {
+        throw Object.assign(new Error(remRes.error || 'Firestore পণ্য তালিকা হালনাগাদ ব্যর্থ হয়েছে।'), { status: 403 });
+      }
     }
     await syncAppSettingsToFirestore(settings);
     await saveConfigSnapshotToFirestore({

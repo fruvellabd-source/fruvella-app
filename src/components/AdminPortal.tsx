@@ -234,6 +234,7 @@ export function AdminPortal({
   const toastTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [confirmClearErrorLogs, setConfirmClearErrorLogs] = useState(false);
   const [adminFeedback, setAdminFeedback] = useState<{
     scope: string;
     type: 'ok' | 'err';
@@ -8010,36 +8011,64 @@ export function AdminPortal({
               </div>
 
               <div className="bg-white rounded-2xl border border-red-200 p-5 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="font-bold text-base text-red-900 flex items-center gap-2">
                     <Shield className="w-4 h-4 text-red-600" />
                     সিস্টেম ত্রুটি ও সুরক্ষা লগ ({(overview?.errorLogs || []).length})
                   </h2>
                   {(overview?.errorLogs || []).length > 0 && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={async () => {
-                        if (!window.confirm('সব সিস্টেম ত্রুটি লগ চিরতরে মুছে ফেলতে চান?')) return;
-                        setBusy(true);
-                        try {
-                          await apiFetch(
-                            '/api/admin/error-logs/clear',
-                            { method: 'POST' },
-                            getAdminToken() || undefined
-                          );
-                          notify('সব সিস্টেম ত্রুটি লগ পরিষ্কার করা হয়েছে।', 'ok');
-                          await loadData(true);
-                        } catch (err: any) {
-                          notify(err?.message || 'লগ পরিষ্কার করা যায়নি।', 'err');
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-red-100 hover:bg-red-200 text-red-800 text-[11px] font-bold transition"
-                    >
-                      লগ পরিষ্কার করুন
-                    </button>
+                    confirmClearErrorLogs ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setBusyActionKey('clear-error-logs');
+                            try {
+                              const res = await apiFetch(
+                                '/api/admin/error-logs/clear',
+                                { method: 'POST' },
+                                getAdminToken() || undefined
+                              );
+                              setConfirmClearErrorLogs(false);
+                              if (Number(res?.remaining || 0) === 0) {
+                                setOverview((prev: any) => (prev ? { ...prev, errorLogs: [] } : prev));
+                                notify(res?.message || 'সব সিস্টেম ত্রুটি লগ পরিষ্কার করা হয়েছে।', 'ok');
+                              } else {
+                                notify(res?.message || 'কিছু লগ এখনো বাকি আছে।', 'err');
+                              }
+                              await loadData(true);
+                            } catch (err: any) {
+                              notify(err?.message || 'লগ পরিষ্কার করা যায়নি।', 'err');
+                            } finally {
+                              setBusy(false);
+                              setBusyActionKey(null);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-[11px] font-bold transition"
+                        >
+                          {busyActionKey === 'clear-error-logs' ? 'পরিষ্কার হচ্ছে...' : 'নিশ্চিত মুছুন'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmClearErrorLogs(false)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold transition"
+                        >
+                          বাতিল
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmClearErrorLogs(true)}
+                        className="px-2.5 py-1 rounded-lg bg-red-100 hover:bg-red-200 text-red-800 text-[11px] font-bold transition"
+                      >
+                        লগ পরিষ্কার করুন
+                      </button>
+                    )
                   )}
                 </div>
                 {(overview?.errorLogs || []).length === 0 ? (

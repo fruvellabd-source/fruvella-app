@@ -380,7 +380,7 @@ function sanitizeProductDocPayload(product: Product, uid: string): Record<string
     stock_qty: Math.max(0, Math.min(1000000, Number(product.stock_qty || 0))),
     availability_status: avail,
     image_key: String(product.image_key || 'yubari_melon').trim().slice(0, 80) || 'yubari_melon',
-    is_active: normalizeProductActiveFlag(product.is_active),
+    is_active: normalizeProductActiveFlag(product.is_active) === 1,
     sort_order: Math.max(0, Math.min(10000, Math.round(Number(product.sort_order ?? 99)))),
     updatedByUid: uid,
     updatedAt: serverTimestamp(),

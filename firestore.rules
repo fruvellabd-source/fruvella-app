@@ -473,7 +473,7 @@ service cloud.firestore {
         data.availability_status in ['available', 'limited', 'out_of_stock'] &&
         data.image_key is string && data.image_key.size() >= 1 && data.image_key.size() <= 80 &&
         (!('custom_image_url' in data) || (data.custom_image_url is string && data.custom_image_url.size() <= 700000)) &&
-        data.is_active is bool &&
+        (data.is_active is bool || data.is_active in [0, 1]) &&
         data.sort_order is number && data.sort_order >= 0 && data.sort_order <= 10000 &&
         isValidId(data.updatedByUid) &&
         (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
@@ -1033,7 +1033,7 @@ service cloud.firestore {
         incoming().status in ['approved', 'rejected'] &&
         incoming().uid == existing().uid &&
         incoming().amount == existing().amount &&
-        incoming().request_number == existing().request_number;
+        (!('request_number' in existing()) || incoming().request_number == existing().request_number);
       allow delete: if isAdmin();
     }
 
@@ -1099,7 +1099,7 @@ service cloud.firestore {
             incoming().status in ['approved', 'rejected'] &&
             incoming().uid == existing().uid &&
             incoming().amount == existing().amount &&
-            incoming().request_number == existing().request_number &&
+            (!('request_number' in existing()) || incoming().request_number == existing().request_number) &&
             (!('verified_by' in incoming()) || incoming().verified_by == 'ADMIN')
           ) ||
           (
@@ -1429,7 +1429,7 @@ service cloud.firestore {
         incoming().buyer_uid == request.auth.uid &&
         isValidId(incoming().referrer_uid) &&
         incoming().referrer_uid != request.auth.uid &&
-        incoming().order_number is string && incoming().order_number.size() >= 3 && incoming().order_number.size() <= 48 &&
+        incoming().order_number is string && incoming().order_number.size() >= 3 && incoming().order_number.size() <= 64 &&
         incoming().product_id is number &&
         incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000 &&
         incoming().createdAt == request.time;
