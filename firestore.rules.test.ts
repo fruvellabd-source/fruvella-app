@@ -69,5 +69,29 @@ assert.ok(rulesText.includes('match /forgot_otp_slots/{phoneId}'), 'Missing /for
 assert.ok(rulesText.includes("incoming().purpose in ['payment_account_change', 'password_change']"), 'Non-admin OTP creation must forbid admin_password_reset');
 assert.ok(rulesText.includes('incoming().max_attempts == 3'), 'OTP rules must enforce max_attempts == 3');
 
+// Block-level invariant: isAdmin() email branch must strictly enforce email_verified == true with NO OR-bypass
+const isAdminMatch = rulesText.match(/function isAdmin\(\)\s*\{[\s\S]*?\n    \}/);
+assert.ok(isAdminMatch, 'Could not locate isAdmin() function block in firestore.rules');
+const isAdminBlock = isAdminMatch[0];
+assert.ok(
+  isAdminBlock.includes("request.auth.token.email == 'fruvella.bd@gmail.com' && request.auth.token.email_verified == true"),
+  'isAdmin() must strictly require email_verified == true for fruvella.bd@gmail.com'
+);
+assert.ok(
+  !isAdminBlock.includes("email_verified == true ||"),
+  'isAdmin() must NOT contain an OR-bypass after email_verified == true'
+);
+
+// Block-level invariant: topup_requests admin update must require existing().status == 'pending' (prevents double approval)
+const topupMatch = rulesText.match(/match \/topup_requests\/\{reqNum\}\s*\{[\s\S]*?allow delete:/);
+assert.ok(topupMatch, 'Could not locate /topup_requests/{reqNum} match block');
+const topupUpdateIdx = topupMatch[0].indexOf('allow update:');
+assert.ok(topupUpdateIdx >= 0, 'Missing allow update in /topup_requests/{reqNum}');
+const topupUpdateBlock = topupMatch[0].slice(topupUpdateIdx);
+assert.ok(
+  /isAdmin\(\)\s*&&\s*existing\(\)\.status == 'pending'\s*&&/.test(topupUpdateBlock),
+  "topup_requests admin update must enforce existing().status == 'pending' to prevent double approval"
+);
+
 console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');
 
