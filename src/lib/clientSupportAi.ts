@@ -46,6 +46,21 @@ export interface ClientSupportAiResult {
 }
 
 export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app';
+export const FRUVELLA_INFO_REPLY_BN = `প্রিয় সদস্য, আসসালামু আলাইকুম।
+
+আমাদের Fruvella অ্যাপটি চালু হয়েছে ১৭/১২/২০২৬ তারিখে।
+
+আমরা দীর্ঘমেয়াদি পরিকল্পনা নিয়ে কাজ করছি। ইনশাআল্লাহ অ্যাপটি ৩-৪ বছর চালু থাকবে।
+
+📱 Fruvella অ্যাপ ডাউনলোড লিংক
+${APP_DOWNLOAD_URL}
+
+লিংকে চাপ দিয়ে প্রথমে অ্যাপটি ডাউনলোড করে ইনস্টল করুন। তারপর আপনার মোবাইল নম্বর দিয়ে অ্যাকাউন্টে ঢুকতে পারবেন।
+
+আপনার আস্থার জন্য ধন্যবাদ।
+- Fruvella গ্রাহক সেবা`;
+const APP_LAUNCH_LONGEVITY_PATTERN =
+  /(অ্যাপ\s*কবে|কবে\s*(?:থেকে\s*)?চালু|কবে\s*খুলেছে|কবে\s*শুরু|কত\s*তারিখ(?:ে)?\s*চালু|কত\s*দিন\s*থাকবে|কতদিন\s*থাকবে|কত\s*দিন\s*চলবে|কতদিন\s*চলবে|কয়\s*বছর|কয়\s*বছর|কত\s*বছর|দীর্ঘমেয়াদি|দীর্ঘমেয়াদি|বন্ধ\s*হবে|চলে\s*যাবে|পালিয়ে\s*যাবে|পালিয়ে\s*যাবে|বিশ্বাস|বিশ্বস্ত|আসল\s*নাকি|রিয়েল\s*নাকি|রিয়েল\s*নাকি|app\s*launch|launch\s*date|app\s*kobe|kobe\s*chalu|koto\s*din\s*thakbe|kotodin\s*thakbe|koy\s*bochor|bondho\s*hobe|chole\s*jabe|scam|fake)/i;
 export const ADMIN_SECRET_WARNING_BN = 'দুঃখিত, এডমিনের গোপন তথ্য দেওয়া যাবে না।';
 export const OTHER_MEMBER_REFUSAL_BN =
   'দুঃখিত, অন্য কোনো সদস্যের তথ্য দেওয়া যাবে না। নিরাপত্তার জন্য আপনি শুধু নিজের অ্যাকাউন্টের তথ্যই দেখতে পারবেন।';
@@ -359,6 +374,20 @@ export async function generateClientSupportReply(
     }
   }
 
+  // Immediate Fruvella launch / longevity / download link reply (works even on the very first message)
+  if (
+    !OTP_REQUEST_PATTERN.test(rawMsg) &&
+    !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
+    (DOWNLOAD_LINK_PATTERN.test(rawMsg) || APP_LAUNCH_LONGEVITY_PATTERN.test(rawMsg))
+  ) {
+    return {
+      replyBn: FRUVELLA_INFO_REPLY_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'app_launch_longevity_download',
+    };
+  }
+
   // Rule 3: First message → immediately send download link + usage rules
   if (isFirstMessage) {
     return {
@@ -376,31 +405,6 @@ export async function generateClientSupportReply(
       canAnswer: true,
       needsAgent: false,
       topicKey: 'guest_restricted',
-    };
-  }
-
-  // Download link direct request
-  if (DOWNLOAD_LINK_PATTERN.test(rawMsg)) {
-    return {
-      replyBn: `FRUVELLA অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}\nডাউনলোড করে ইনস্টল করুন এবং রেজিস্টার করা নাম্বার ও পাসওয়ার্ড দিয়ে লগইন করুন।`,
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'download_link',
-    };
-  }
-
-  // App Launch & Longevity
-  if (
-    !OTP_REQUEST_PATTERN.test(rawMsg) &&
-    !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
-    /(অ্যাপ\s*কবে|কবে\s*থেকে\s*চালু|কতদিন\s*থাকবে|কত\s*দিন\s*থাকবে|কিভাবে\s*আয়|app\s*launch|app\s*kobe|kobe\s*chalu)/i.test(rawMsg)
-  ) {
-    return {
-      replyBn:
-        `FRUVELLA অ্যাপ ২৫/১২/২০২৬ তারিখ থেকে চালু হয়েছে। এই অ্যাপ ইনশাআল্লাহ ৩ থেকে ৪ বছর থাকবে। আপনি এখানে অর্ডার/পণ্য সংগ্রহ করে আয় করতে পারবেন, রিচার্জ করতে পারবেন, টার্গেট পূরণ করে বোনাস পাবেন, আর বন্ধুদের রেফার করে বাড়তি আয় করতে পারবেন।\nডাউনলোড লিংক: ${APP_DOWNLOAD_URL}`,
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'app_launch_longevity_extended',
     };
   }
 
