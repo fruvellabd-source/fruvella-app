@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Download, RefreshCw, ShieldCheck, Smartphone, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Download, RefreshCw, ShieldCheck, Smartphone, X } from 'lucide-react';
 import {
   dismissUpdateForSession,
   fetchRemoteApkStatus,
   getLocalInstalledApkInfo,
+  hasNativeProgressBridge,
   isNewerApkAvailable,
   LocalInstalledApkInfo,
+  NativeUpdateProgressEvent,
   RemoteApkStatus,
   triggerApkUpdateInstall,
 } from '../lib/appUpdateChecker.ts';
@@ -20,8 +22,21 @@ export function AppUpdatePrompt() {
   const [remoteStatus, setRemoteStatus] = useState<RemoteApkStatus | null>(null);
   const [localInfo, setLocalInfo] = useState<LocalInstalledApkInfo | null>(null);
   const [visible, setVisible] = useState(false);
-  const [installPhase, setInstallPhase] = useState<'idle' | 'downloading'>('idle');
+  const [installPhase, setInstallPhase] = useState<'idle' | 'downloading' | 'failed'>('idle');
+  const [progressPercent, setProgressPercent] = useState<number>(0);
+  const [downloadedBytes, setDownloadedBytes] = useState<number>(0);
+  const [totalBytes, setTotalBytes] = useState<number>(0);
   const [installHint, setInstallHint] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const fallbackTimerRef = useRef<number | null>(null);
+  const receivedProgressRef = useRef<boolean>(false);
+
+  const clearFallbackTimer = () => {
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -36,6 +51,7 @@ export function AppUpdatePrompt() {
           if (!active || !status) return;
           if (isNewerApkAvailable(status, currentLocal)) {
             setRemoteStatus(status);
+            setTotalBytes(status.sizeBytes || 0);
             setVisible(true);
           }
         })
@@ -51,9 +67,59 @@ export function AppUpdatePrompt() {
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
+    window.__fruvellaUpdateProgress = (rawPayload) => {
+      if (!active) return;
+      let event: NativeUpdateProgressEvent | null = null;
+      if (typeof rawPayload === 'string') {
+        try {
+          event = JSON.parse(rawPayload) as NativeUpdateProgressEvent;
+        } catch {
+          return;
+        }
+      } else if (rawPayload && typeof rawPayload === 'object') {
+        event = rawPayload;
+      }
+      if (!event || !event.status) return;
+
+      receivedProgressRef.current = true;
+      clearFallbackTimer();
+
+      const safeTotal = Number(event.total || 0);
+      const safeDownloaded = Number(event.downloaded || 0);
+      const safePct = Number.isFinite(Number(event.percent))
+        ? Math.max(0, Math.min(100, Math.round(Number(event.percent))))
+        : 0;
+
+      if (safeTotal > 0) setTotalBytes(safeTotal);
+      if (safeDownloaded >= 0) setDownloadedBytes(safeDownloaded);
+
+      if (event.status === 'pending' || event.status === 'running' || event.status === 'paused') {
+        setInstallPhase('downloading');
+        setErrorMsg('');
+        setProgressPercent(safePct);
+        setInstallHint(
+          event.status === 'paused'
+            ? 'ইন্টারনেট সংযোগের অপেক্ষায় আছে...'
+            : 'ডাউনলোড শেষ হলেই ডায়ালগ বন্ধ হয়ে Install পপ-আপ আসবে।'
+        );
+      } else if (event.status === 'completed') {
+        setProgressPercent(100);
+        setErrorMsg('');
+        setVisible(false);
+      } else if (event.status === 'failed') {
+        setInstallPhase('failed');
+        setInstallHint('');
+        setErrorMsg('ডাউনলোড সম্পন্ন হয়নি। ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।');
+      }
+    };
+
     return () => {
       active = false;
+      clearFallbackTimer();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (window.__fruvellaUpdateProgress) {
+        delete window.__fruvellaUpdateProgress;
+      }
     };
   }, []);
 
@@ -61,21 +127,43 @@ export function AppUpdatePrompt() {
 
   function handleUpdateClick() {
     if (!remoteStatus) return;
+    clearFallbackTimer();
+    receivedProgressRef.current = false;
+    setErrorMsg('');
+    setDownloadedBytes(0);
+    setProgressPercent(0);
+    setTotalBytes(remoteStatus.sizeBytes || 0);
     setInstallPhase('downloading');
+
     const mode = triggerApkUpdateInstall(remoteStatus);
     if (mode === 'native-installer') {
       setInstallHint(
-        'আপডেট ফাইল ডাউনলোড শুরু হয়েছে! ডাউনলোড শেষ হলেই স্বয়ংক্রিয়ভাবে Install পপ-আপ আসবে (পুরনো অ্যাপ ডিলিট হবে না)।'
+        'আপডেট ফাইল ডাউনলোড শুরু হচ্ছে... শেষ হলেই ডায়ালগ বন্ধ হয়ে Install পপ-আপ আসবে।'
       );
+      if (!hasNativeProgressBridge()) {
+        // Older APK wrapper without live % callback: avoid endless spinner
+        fallbackTimerRef.current = window.setTimeout(() => {
+          if (!receivedProgressRef.current) {
+            setInstallPhase('failed');
+            setInstallHint('');
+            setErrorMsg(
+              'নোটিফিকেশন বারে ডাউনলোড স্ট্যাটাস দেখুন। ডাউনলোড শুরু না হলে আবার চেষ্টা করুন।'
+            );
+          }
+        }, 20000);
+      }
     } else {
       setInstallHint(
-        'নতুন APK ডাউনলোড শুরু হয়েছে। ডাউনলোড শেষ হলে নোটিফিকেশনে ট্যাপ করে Install চাপুন — পুরনো অ্যাপ ডিলিট করার প্রয়োজন নেই।'
+        'নতুন APK ডাউনলোড শুরু হয়েছে। ডাউনলোড শেষ হলে নোটিফিকেশনে ট্যাপ করে Install চাপুন।'
       );
-      dismissUpdateForSession(remoteStatus, true);
+      fallbackTimerRef.current = window.setTimeout(() => {
+        setVisible(false);
+      }, 1500);
     }
   }
 
   function handleLater() {
+    clearFallbackTimer();
     if (remoteStatus) {
       dismissUpdateForSession(remoteStatus, false);
     }
@@ -83,11 +171,15 @@ export function AppUpdatePrompt() {
   }
 
   function handleAlreadyInstalled() {
+    clearFallbackTimer();
     if (remoteStatus) {
       dismissUpdateForSession(remoteStatus, true);
     }
     setVisible(false);
   }
+
+  const displayTotal = totalBytes || remoteStatus.sizeBytes || 0;
+  const showProgressBar = installPhase === 'downloading';
 
   return (
     <div
@@ -146,7 +238,35 @@ export function AppUpdatePrompt() {
             </p>
           </div>
 
-          {installHint && (
+          {showProgressBar && (
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                <span>ডাউনলোড হচ্ছে...</span>
+                <span className="text-[#C8102E]">{progressPercent}%</span>
+              </div>
+              <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#C8102E] rounded-full transition-all duration-300"
+                  style={{ width: `${Math.max(progressPercent, 3)}%` }}
+                />
+              </div>
+              {displayTotal > 0 && (
+                <div className="text-[11px] text-slate-500 text-right">
+                  {downloadedBytes > 0 ? `${formatApkSize(downloadedBytes)} / ` : ''}
+                  {formatApkSize(displayTotal)}
+                </div>
+              )}
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="flex items-start gap-2 p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 leading-relaxed">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <p>{errorMsg}</p>
+            </div>
+          )}
+
+          {installHint && !errorMsg && (
             <div className="flex items-start gap-2 p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed">
               <CheckCircle2 className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <p>{installHint}</p>
@@ -156,18 +276,24 @@ export function AppUpdatePrompt() {
           <div className="space-y-2">
             <button
               type="button"
+              disabled={installPhase === 'downloading'}
               onClick={handleUpdateClick}
-              className="w-full py-3 px-4 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"
+              className="w-full py-3 px-4 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-80 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"
             >
               {installPhase === 'downloading' ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  পুনরায় ডাউনলোড ও ইনস্টল করুন
+                  ডাউনলোড হচ্ছে... {progressPercent}%
+                </>
+              ) : installPhase === 'failed' ? (
+                <>
+                  <RefreshCw className="w-4 h-4" />
+                  আবার চেষ্টা করুন
                 </>
               ) : (
                 <>
                   <Download className="w-4 h-4" />
-                  আপডেট ডাউনলোড ও ইনস্টল করুন
+                  আপডেট করুন
                 </>
               )}
             </button>

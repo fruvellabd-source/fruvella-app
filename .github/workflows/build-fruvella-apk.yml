@@ -216,6 +216,8 @@ jobs:
           import android.os.Build
           import android.os.Bundle
           import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
           import android.provider.Settings
           import android.view.View
           import android.view.ViewGroup
@@ -245,8 +247,12 @@ jobs:
               private lateinit var webView: WebView
               private var filePathCallback: ValueCallback<Array<Uri>>? = null
               private var pendingApkDownloadId: Long = -1L
+              private var lastLaunchedDownloadId: Long = -1L
               private var pendingApkFile: File? = null
               private var pendingInstallAfterPermission: File? = null
+              private var lastProgressBytes: Long = -1L
+              private var lastProgressAdvanceMs: Long = 0L
+              private val progressHandler = Handler(Looper.getMainLooper())
               private var currentVersionName: String = "1.0.0"
               private var currentVersionCode: Int = 1
               private val fileChooserLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -265,39 +271,152 @@ jobs:
                       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) { launchApkInstaller(target) }
                   }
               }
+              private fun emitUpdateProgress(status: String, percent: Int, downloaded: Long, total: Long, reason: Int = 0) {
+                  val safePct = percent.coerceIn(0, 100)
+                  val js = "window.__fruvellaUpdateProgress && window.__fruvellaUpdateProgress({\"status\":\"$status\",\"percent\":$safePct,\"downloaded\":$downloaded,\"total\":$total,\"reason\":$reason})"
+                  runOnUiThread {
+                      try {
+                          if (::webView.isInitialized) {
+                              webView.evaluateJavascript(js, null)
+                          }
+                      } catch (_: Exception) { }
+                  }
+              }
+              private val progressPoller = object : Runnable {
+                  override fun run() {
+                      val activeId = pendingApkDownloadId
+                      if (activeId <= 0L) return
+                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                      var shouldContinue = false
+                      try {
+                          dm.query(DownloadManager.Query().setFilterById(activeId))?.use { cursor ->
+                              if (!cursor.moveToFirst()) {
+                                  pendingApkDownloadId = -1L
+                                  emitUpdateProgress("failed", 0, 0L, 0L, -1)
+                                  return
+                              }
+                              val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                              val bytesIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                              val totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                              val reasonIdx = cursor.getColumnIndex(DownloadManager.COLUMN_REASON)
+                              val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else DownloadManager.STATUS_FAILED
+                              val downloaded = if (bytesIdx >= 0) cursor.getLong(bytesIdx).coerceAtLeast(0L) else 0L
+                              val total = if (totalIdx >= 0) cursor.getLong(totalIdx).coerceAtLeast(0L) else 0L
+                              val reason = if (reasonIdx >= 0) cursor.getInt(reasonIdx) else 0
+                              val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 99) else 0
+                              val nowMs = System.currentTimeMillis()
+                              if (downloaded > lastProgressBytes) {
+                                  lastProgressBytes = downloaded
+                                  lastProgressAdvanceMs = nowMs
+                              }
+                              when (status) {
+                                  DownloadManager.STATUS_PENDING -> {
+                                      if (nowMs - lastProgressAdvanceMs > 45000L) {
+                                          try { dm.remove(activeId) } catch (_: Exception) { }
+                                          pendingApkDownloadId = -1L
+                                          emitUpdateProgress("failed", pct, downloaded, total, -2)
+                                          Toast.makeText(this@MainActivity, "ডাউনলোড শুরু হয়নি, আবার চেষ্টা করুন", Toast.LENGTH_LONG).show()
+                                          return
+                                      }
+                                      emitUpdateProgress("pending", pct, downloaded, total, reason)
+                                      shouldContinue = true
+                                  }
+                                  DownloadManager.STATUS_RUNNING -> {
+                                      emitUpdateProgress("running", pct, downloaded, total, reason)
+                                      shouldContinue = true
+                                  }
+                                  DownloadManager.STATUS_PAUSED -> {
+                                      if (nowMs - lastProgressAdvanceMs > 45000L) {
+                                          try { dm.remove(activeId) } catch (_: Exception) { }
+                                          pendingApkDownloadId = -1L
+                                          emitUpdateProgress("failed", pct, downloaded, total, reason)
+                                          Toast.makeText(this@MainActivity, "নেটওয়ার্ক সমস্যায় ডাউনলোড বন্ধ হয়েছে, আবার চেষ্টা করুন", Toast.LENGTH_LONG).show()
+                                          return
+                                      }
+                                      emitUpdateProgress("paused", pct, downloaded, total, reason)
+                                      shouldContinue = true
+                                  }
+                                  DownloadManager.STATUS_SUCCESSFUL -> {
+                                      handleDownloadCompleted(activeId)
+                                      return
+                                  }
+                                  else -> {
+                                      pendingApkDownloadId = -1L
+                                      emitUpdateProgress("failed", pct, downloaded, total, reason)
+                                      Toast.makeText(this@MainActivity, "আপডেট ডাউনলোড ব্যর্থ হয়েছে, আবার চেষ্টা করুন", Toast.LENGTH_LONG).show()
+                                      return
+                                  }
+                              }
+                          }
+                      } catch (_: Exception) {
+                          pendingApkDownloadId = -1L
+                          emitUpdateProgress("failed", 0, 0L, 0L, -3)
+                          return
+                      }
+                      if (shouldContinue && pendingApkDownloadId == activeId) {
+                          progressHandler.postDelayed(this, 400L)
+                      }
+                  }
+              }
+              private fun handleDownloadCompleted(completedId: Long) {
+                  if (completedId <= 0L || completedId == lastLaunchedDownloadId) return
+                  lastLaunchedDownloadId = completedId
+                  pendingApkDownloadId = -1L
+                  progressHandler.removeCallbacks(progressPoller)
+                  val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                  var succeeded = false
+                  var total = 0L
+                  try {
+                      dm.query(DownloadManager.Query().setFilterById(completedId))?.use { cursor ->
+                          if (cursor.moveToFirst()) {
+                              val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                              val totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                              if (totalIdx >= 0) total = cursor.getLong(totalIdx).coerceAtLeast(0L)
+                              if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
+                                  succeeded = true
+                              }
+                          }
+                      }
+                  } catch (_: Exception) { }
+                  if (!succeeded) {
+                      emitUpdateProgress("failed", 0, 0L, total, -4)
+                      Toast.makeText(this@MainActivity, "আপডেট ডাউনলোড সম্পন্ন হয়নি, আবার চেষ্টা করুন", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val apkFile = pendingApkFile
+                  if (apkFile != null && apkFile.exists() && apkFile.length() > 102400L) {
+                      emitUpdateProgress("completed", 100, apkFile.length(), apkFile.length(), 0)
+                      launchApkInstaller(apkFile)
+                  } else {
+                      emitUpdateProgress("failed", 0, 0L, total, -5)
+                      Toast.makeText(this@MainActivity, "ডাউনলোড হওয়া APK ফাইলটি অসম্পূর্ণ", Toast.LENGTH_LONG).show()
+                  }
+              }
               private val downloadCompleteReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context?, intent: Intent?) {
                       if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
                       val completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
                       if (completedId <= 0L || completedId != pendingApkDownloadId) return
-                      pendingApkDownloadId = -1L
-                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                      var succeeded = false
-                      try {
-                          dm.query(DownloadManager.Query().setFilterById(completedId))?.use { cursor ->
-                              if (cursor.moveToFirst()) {
-                                  val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                                  if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
-                                      succeeded = true
-                                  }
-                              }
-                          }
-                      } catch (_: Exception) { }
-                      if (!succeeded) {
-                          Toast.makeText(this@MainActivity, "আপডেট ডাউনলোড সম্পন্ন হয়নি, আবার চেষ্টা করুন", Toast.LENGTH_LONG).show()
-                          return
-                      }
-                      val apkFile = pendingApkFile ?: return
-                      if (apkFile.exists() && apkFile.length() > 102400L) {
-                          launchApkInstaller(apkFile)
-                      } else {
-                          Toast.makeText(this@MainActivity, "ডাউনলোড হওয়া APK ফাইলটি অসম্পূর্ণ", Toast.LENGTH_LONG).show()
-                      }
+                      handleDownloadCompleted(completedId)
                   }
               }
               inner class FruvellaBridge {
                   @JavascriptInterface fun getAppVersionName(): String = currentVersionName
                   @JavascriptInterface fun getAppVersionCode(): Int = currentVersionCode
+                  @JavascriptInterface fun hasProgressBridge(): Boolean = true
+                  @JavascriptInterface fun cancelApkUpdateDownload() {
+                      runOnUiThread {
+                          progressHandler.removeCallbacks(progressPoller)
+                          val oldId = pendingApkDownloadId
+                          pendingApkDownloadId = -1L
+                          if (oldId > 0L) {
+                              try {
+                                  val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                                  dm.remove(oldId)
+                              } catch (_: Exception) { }
+                          }
+                      }
+                  }
                   @JavascriptInterface fun downloadAndInstallApk(url: String, versionLabel: String?): Boolean {
                       if (url.isBlank()) return false
                       runOnUiThread { startApkUpdateDownload(url, versionLabel) }
@@ -306,11 +425,20 @@ jobs:
               }
               private fun startApkUpdateDownload(url: String, versionLabel: String?) {
                   try {
+                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                      progressHandler.removeCallbacks(progressPoller)
+                      if (pendingApkDownloadId > 0L) {
+                          try { dm.remove(pendingApkDownloadId) } catch (_: Exception) { }
+                          pendingApkDownloadId = -1L
+                      }
                       val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(filesDir, "updates")
                       if (!baseDir.exists()) { baseDir.mkdirs() }
                       val outFile = File(baseDir, "fruvella-client-update.apk")
                       if (outFile.exists()) { outFile.delete() }
                       pendingApkFile = outFile
+                      lastLaunchedDownloadId = -1L
+                      lastProgressBytes = -1L
+                      lastProgressAdvanceMs = System.currentTimeMillis()
                       val req = DownloadManager.Request(Uri.parse(url)).apply {
                           setMimeType("application/vnd.android.package-archive")
                           addRequestHeader("Accept", "application/vnd.android.package-archive, */*")
@@ -322,22 +450,26 @@ jobs:
                           setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                           setDestinationUri(Uri.fromFile(outFile))
                       }
-                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                       pendingApkDownloadId = dm.enqueue(req)
-                      Toast.makeText(this, "নতুন আপডেট ডাউনলোড শুরু হয়েছে…", Toast.LENGTH_SHORT).show()
+                      emitUpdateProgress("pending", 0, 0L, 0L, 0)
+                      progressHandler.postDelayed(progressPoller, 350L)
                   } catch (ex: Exception) {
+                      pendingApkDownloadId = -1L
+                      emitUpdateProgress("failed", 0, 0L, 0L, -6)
                       Toast.makeText(this, "আপডেট ডাউনলোড শুরু করা যায়নি", Toast.LENGTH_LONG).show()
                   }
               }
               private fun launchApkInstaller(apkFile: File) {
                   try {
                       if (!apkFile.exists() || apkFile.length() <= 102400L) {
+                          emitUpdateProgress("failed", 0, 0L, 0L, -7)
                           Toast.makeText(this, "APK ফাইলটি সঠিক নয়, আবার ডাউনলোড করুন", Toast.LENGTH_LONG).show()
                           return
                       }
                       @Suppress("DEPRECATION")
                       val archiveInfo = packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
                       if (archiveInfo == null || archiveInfo.packageName != packageName) {
+                          emitUpdateProgress("failed", 0, 0L, 0L, -8)
                           Toast.makeText(this, "APK প্যাকেজটি যাচাই করা যায়নি", Toast.LENGTH_LONG).show()
                           return
                       }
@@ -361,6 +493,7 @@ jobs:
                       }
                       startActivity(installIntent)
                   } catch (ex: Exception) {
+                      emitUpdateProgress("failed", 0, 0L, 0L, -9)
                       Toast.makeText(this, "ইনস্টলার চালু করা যায়নি", Toast.LENGTH_LONG).show()
                   }
               }
@@ -486,6 +619,7 @@ jobs:
                   }
               }
               override fun onDestroy() {
+                  progressHandler.removeCallbacksAndMessages(null)
                   try { unregisterReceiver(downloadCompleteReceiver) } catch (_: Exception) { }
                   super.onDestroy()
               }

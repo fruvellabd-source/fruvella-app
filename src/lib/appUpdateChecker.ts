@@ -18,12 +18,23 @@ export interface LocalInstalledApkInfo {
   versionCode: number | null;
 }
 
+export interface NativeUpdateProgressEvent {
+  status: 'pending' | 'running' | 'paused' | 'completed' | 'failed';
+  percent: number;
+  downloaded: number;
+  total: number;
+  reason?: number;
+}
+
 declare global {
   interface Window {
+    __fruvellaUpdateProgress?: (payload: NativeUpdateProgressEvent | string) => void;
     FruvellaAndroid?: {
       getAppVersionName?: () => string;
       getAppVersionCode?: () => number;
+      hasProgressBridge?: () => boolean;
       downloadAndInstallApk?: (url: string, versionLabel?: string) => boolean | void;
+      cancelApkUpdateDownload?: () => void;
     };
   }
 }
@@ -39,6 +50,13 @@ const R2_WORKER_BASE = String(
 const LOCAL_APK_META_KEY = 'fruvella_installed_apk_meta';
 const ACK_RELEASE_KEY = 'fruvella_ack_apk_release';
 const SESSION_DISMISS_KEY = 'fruvella_update_dismissed_session';
+
+function isDirectNonRedirectUrl(rawUrl: string): boolean {
+  const cleaned = String(rawUrl || '').trim();
+  if (!/^https:\/\//i.test(cleaned)) return false;
+  if (/tinyurl\.com/i.test(cleaned)) return false;
+  return true;
+}
 
 export function compareVersionLabels(a: string, b: string): number {
   const pa = String(a || '')
@@ -94,7 +112,7 @@ export function getLocalInstalledApkInfo(): LocalInstalledApkInfo {
     }
   }
 
-  // 2) Custom User-Agent marker: FruvellaApp/1.5 (code:6)
+  // 2) Custom User-Agent marker: FruvellaApp/1.0.6 (code:7)
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
   const uaMatch = /FruvellaApp\/([0-9A-Za-z._-]+)(?:\s*\(code:(\d+)\))?/i.exec(ua);
   if (uaMatch) {
@@ -145,7 +163,10 @@ export function getLocalInstalledApkInfo(): LocalInstalledApkInfo {
 }
 
 export function buildReleaseSignature(status: RemoteApkStatus): string {
-  return `${status.versionLabel || '1.0.0'}:${status.versionCode || 0}:${status.sha256 || status.sizeBytes || 0}`;
+  if (typeof status.versionCode === 'number' && status.versionCode > 0) {
+    return `code:${status.versionCode}`;
+  }
+  return `ver:${String(status.versionLabel || '1.0.0').trim().replace(/^v/i, '')}`;
 }
 
 export function isUpdateDismissedThisSession(status: RemoteApkStatus): boolean {
@@ -182,28 +203,30 @@ export function isNewerApkAvailable(
     return false;
   }
 
-  if (isUpdateDismissedThisSession(remote)) {
-    return false;
-  }
-
-  // Case A: Exact versionCode comparison (reliable Android integer check)
+  // Case A: Exact versionCode comparison (strict integer increase only)
   if (
     typeof localInfo.versionCode === 'number' &&
     localInfo.versionCode > 0 &&
     typeof remote.versionCode === 'number' &&
     remote.versionCode > 0
   ) {
-    return remote.versionCode > localInfo.versionCode;
+    if (remote.versionCode <= localInfo.versionCode) {
+      return false;
+    }
+    return !isUpdateDismissedThisSession(remote);
   }
 
   // Case B: Semver label comparison when local version label is known
   if (localInfo.versionLabel && remote.versionLabel) {
-    return compareVersionLabels(remote.versionLabel, localInfo.versionLabel) > 0;
+    if (compareVersionLabels(remote.versionLabel, localInfo.versionLabel) <= 0) {
+      return false;
+    }
+    return !isUpdateDismissedThisSession(remote);
   }
 
-  // Case C: Legacy Fruvella Android WebView APK (v1.0–v1.4) which has no JS bridge yet
+  // Case C: Legacy Fruvella Android WebView APK (v1.0–v1.4) without version metadata
   if (localInfo.insideAndroidApp && !localInfo.versionCode && !localInfo.versionLabel) {
-    return true;
+    return !isUpdateDismissedThisSession(remote);
   }
 
   return false;
@@ -216,6 +239,9 @@ async function fetchStatusUrl(url: string): Promise<RemoteApkStatus | null> {
     if (!res.ok || !ct.includes('application/json')) return null;
     const data = (await res.json()) as RemoteApkStatus;
     if (!data || typeof data.available !== 'boolean') return null;
+    if (data.url && !isDirectNonRedirectUrl(data.url)) {
+      data.url = DIRECT_APK_URL;
+    }
     return data;
   } catch {
     return null;
@@ -237,8 +263,11 @@ async function fetchGithubLatestReleaseStatus(): Promise<RemoteApkStatus | null>
       assets.find((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'));
     if (!apkAsset || Number(apkAsset.size || 0) < 1024) return null;
 
+    const rawAssetUrl = String(apkAsset.browser_download_url || '').trim();
+    const directUrl = isDirectNonRedirectUrl(rawAssetUrl) ? rawAssetUrl : DIRECT_APK_URL;
+
     const rawTag = String(data.tag_name || '').trim().replace(/^v/i, '');
-    const codeMatch = /(?:versionCode|Code)\s*[:#]?\s*(\d+)/i.exec(
+    const codeMatch = /(?:versionCode|Code|Build)\s*[:#]?\s*(\d+)/i.exec(
       `${String(data.name || '')} ${String(data.body || '')}`
     );
     const parsedCode = codeMatch ? parseInt(codeMatch[1], 10) : null;
@@ -246,7 +275,7 @@ async function fetchGithubLatestReleaseStatus(): Promise<RemoteApkStatus | null>
     return {
       available: true,
       storage: 'github-release',
-      url: DIRECT_APK_URL,
+      url: directUrl,
       downloadPageUrl: DOWNLOAD_PAGE_SHORT_URL,
       fileName: String(apkAsset.name || 'fruvella-client.apk'),
       versionLabel: rawTag || null,
@@ -261,6 +290,10 @@ async function fetchGithubLatestReleaseStatus(): Promise<RemoteApkStatus | null>
 }
 
 export async function fetchRemoteApkStatus(): Promise<RemoteApkStatus | null> {
+  // Always check GitHub Releases directly first (never TinyURL / stale backend cache)
+  const ghStatus = await fetchGithubLatestReleaseStatus();
+  if (ghStatus && ghStatus.available) return ghStatus;
+
   const candidates = ['/api/apk/status'];
   if (R2_WORKER_BASE) {
     candidates.push(`${R2_WORKER_BASE}/api/apk/status`);
@@ -276,18 +309,28 @@ export async function fetchRemoteApkStatus(): Promise<RemoteApkStatus | null> {
     if (data) lastStatus = data;
   }
 
-  const ghStatus = await fetchGithubLatestReleaseStatus();
-  if (ghStatus && ghStatus.available) return ghStatus;
-
   return lastStatus;
 }
 
 export function buildApkDownloadUrl(status?: RemoteApkStatus | null): string {
-  const base = (status?.url || DIRECT_APK_URL).trim() || DIRECT_APK_URL;
-  const ver = encodeURIComponent(status?.versionLabel || 'latest');
-  const code = status?.versionCode ? `&code=${encodeURIComponent(String(status.versionCode))}` : '';
-  const sep = base.includes('?') ? '&' : '?';
-  return `${base}${sep}v=${ver}${code}`;
+  const candidate = String(status?.url || '').trim();
+  if (isDirectNonRedirectUrl(candidate)) {
+    return candidate;
+  }
+  return DIRECT_APK_URL;
+}
+
+export function hasNativeProgressBridge(): boolean {
+  try {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        window.FruvellaAndroid &&
+        typeof window.FruvellaAndroid.hasProgressBridge === 'function' &&
+        window.FruvellaAndroid.hasProgressBridge() === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function triggerApkUpdateInstall(status: RemoteApkStatus): 'native-installer' | 'browser-download' {
