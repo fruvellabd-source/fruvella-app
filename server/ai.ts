@@ -56,7 +56,7 @@ export interface SupportAiResult {
   otpIssued?: boolean;
 }
 
-export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app';
+export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app3';
 export const FRUVELLA_INFO_REPLY_BN = `প্রিয় সদস্য, আসসালামু আলাইকুম।
 
 আমাদের Fruvella অ্যাপটি চালু হয়েছে ১৭/১২/২০২৬ তারিখে।

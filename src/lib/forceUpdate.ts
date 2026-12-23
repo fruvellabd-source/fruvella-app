@@ -3,7 +3,7 @@ import { auth, db, OperationType } from '../firebase.ts';
 import { compareVersionLabels, getLocalInstalledApkInfo } from './appUpdateChecker.ts';
 
 export const CURRENT_APP_VERSION = '1.0.1';
-export const DEFAULT_FORCE_UPDATE_URL = 'https://tinyurl.com/fruvella-app';
+export const DEFAULT_FORCE_UPDATE_URL = 'https://tinyurl.com/fruvella-app3';
 
 export function getEffectiveCurrentAppVersion(): string {
   const local = getLocalInstalledApkInfo();
