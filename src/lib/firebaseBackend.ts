@@ -395,6 +395,55 @@ function generateUniqueId(prefix = 'FRV'): string {
   return `${prefix}-${rand}`;
 }
 
+const issuedRequestNumberByClientKey = new Map<string, string>();
+
+function randomSixDigitCode(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return String(100000 + (buf[0] % 900000));
+    }
+  } catch {
+    // fallback below
+  }
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+async function isFruvellaRequestNumberTaken(reqNum: string): Promise<boolean> {
+  const [topRes, wdrRes] = await Promise.allSettled([
+    getDoc(doc(db, 'topup_requests', reqNum)),
+    getDoc(doc(db, 'withdraw_requests', reqNum)),
+  ]);
+  const topTaken =
+    topRes.status === 'fulfilled'
+      ? topRes.value.exists()
+      : (topRes.reason as any)?.code === 'permission-denied';
+  const wdrTaken =
+    wdrRes.status === 'fulfilled'
+      ? wdrRes.value.exists()
+      : (wdrRes.reason as any)?.code === 'permission-denied';
+  if (topRes.status === 'rejected' && (topRes.reason as any)?.code !== 'permission-denied') {
+    throw topRes.reason;
+  }
+  if (wdrRes.status === 'rejected' && (wdrRes.reason as any)?.code !== 'permission-denied') {
+    throw wdrRes.reason;
+  }
+  return topTaken || wdrTaken;
+}
+
+async function generateUniqueFruvellaRequestNumber(): Promise<string> {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const candidate = `FRUVELLA-${randomSixDigitCode()}`;
+    if (!(await isFruvellaRequestNumberTaken(candidate))) {
+      return candidate;
+    }
+  }
+  throw Object.assign(new Error('অনুরোধ নম্বর তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'), {
+    status: 500,
+  });
+}
+
 function parseRequestBody(options: RequestInit): any {
   if (!options.body) return {};
   if (typeof options.body === 'string') {
@@ -2182,10 +2231,15 @@ export async function handleFirebaseApiRequest(
     }
 
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
-    const reqNum = cleanClientReqId ? `TOP_${cleanClientReqId}` : generateUniqueId('TOP');
+    const clientCacheKey = cleanClientReqId ? `top:${cur.uid}:${cleanClientReqId}` : '';
+    const cachedReqNum = clientCacheKey ? issuedRequestNumberByClientKey.get(clientCacheKey) : undefined;
+    const reqNum = cachedReqNum || (await generateUniqueFruvellaRequestNumber());
+    if (clientCacheKey && !cachedReqNum) {
+      issuedRequestNumberByClientKey.set(clientCacheKey, reqNum);
+    }
     const topupRef = doc(db, 'topup_requests', reqNum);
 
-    if (cleanClientReqId) {
+    if (cachedReqNum) {
       try {
         const existingSnap = await getDoc(topupRef);
         if (existingSnap.exists()) {
@@ -2335,7 +2389,12 @@ export async function handleFirebaseApiRequest(
     const feeAmount = Math.round(numAmt * (feePercent / 100) * 100) / 100;
     const netAmount = Math.round((numAmt - feeAmount) * 100) / 100;
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
-    const reqNum = cleanClientReqId ? `WDR_${cleanClientReqId}` : generateUniqueId('WDR');
+    const clientCacheKey = cleanClientReqId ? `wdr:${cur.uid}:${cleanClientReqId}` : '';
+    const cachedReqNum = clientCacheKey ? issuedRequestNumberByClientKey.get(clientCacheKey) : undefined;
+    const reqNum = cachedReqNum || (await generateUniqueFruvellaRequestNumber());
+    if (clientCacheKey && !cachedReqNum) {
+      issuedRequestNumberByClientKey.set(clientCacheKey, reqNum);
+    }
     const nowIso = new Date().toISOString();
     let updatedWalletBal: number | null = null;
     const withdrawMethod = selectedPayAccount.method === 'nagad' ? 'nagad' : 'bkash';

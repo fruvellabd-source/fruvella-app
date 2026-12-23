@@ -3125,6 +3125,19 @@ app.get('/api/topups/active-numbers', requireAuth, (_req, res) => {
   });
 });
 
+function generateUniqueFruvellaRequestNumber(): string {
+  const existsTopup = db.prepare(`SELECT 1 FROM topup_requests WHERE request_number = ?`);
+  const existsWithdraw = db.prepare(`SELECT 1 FROM withdraw_requests WHERE request_number = ?`);
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const code = crypto.randomInt(100000, 1000000);
+    const candidate = `FRUVELLA-${code}`;
+    if (!existsTopup.get(candidate) && !existsWithdraw.get(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error('অনুরোধ নম্বর তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+}
+
 app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
   const idemKey = extractIdempotencyKey(req);
   const replay = getIdempotentReplay('topup_create', req.authUser!.id, idemKey);
@@ -3203,14 +3216,7 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   }
 
   const now = new Date().toISOString();
-  const cleanClientReqId = String(req.body?.clientRequestId || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '')
-    .slice(0, 36);
-  let reqNumber = cleanClientReqId ? `TOP_${cleanClientReqId}` : generateUniqueCode('TOP');
-  if (db.prepare(`SELECT id FROM topup_requests WHERE request_number = ?`).get(reqNumber)) {
-    reqNumber = generateUniqueCode('TOP');
-  }
+  const reqNumber = generateUniqueFruvellaRequestNumber();
 
   const info = db
     .prepare(
@@ -3311,7 +3317,7 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
   const feeAmount = Math.round(numericAmount * (feePercent / 100) * 100) / 100;
   const netAmount = Math.round((numericAmount - feeAmount) * 100) / 100;
   const now = new Date().toISOString();
-  const reqNum = generateUniqueCode('WDR');
+  const reqNum = generateUniqueFruvellaRequestNumber();
 
   const trx = db.transaction(() => {
     const deductRes = db
