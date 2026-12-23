@@ -4230,23 +4230,44 @@ export async function handleFirebaseApiRequest(
     if (!['wallet_balance', 'topup_wallet_balance'].includes(walletType)) {
       throw Object.assign(new Error('সঠিক ওয়ালেট নির্বাচন করুন।'), { status: 400 });
     }
-    const curVal = Number(mSnap.data()[walletType] || 0);
-    const nextVal = Math.max(0, Math.round((curVal + creditAmt) * 100) / 100);
-    await updateDoc(mSnap.ref, { [walletType]: nextVal, updatedAt: serverTimestamp() });
     const txNum = `ADM_${Date.now()}`;
-    await setDoc(doc(db, 'transactions', txNum), {
-      tx_number: txNum,
-      uid: mSnap.id,
-      type: creditAmt > 0 ? 'admin_credit' : 'admin_debit',
-      amount: Math.abs(creditAmt),
-      balance_after: nextVal,
-      status: 'completed',
-      reference_id: txNum,
-      description_bn: String(note || `অ্যাডমিন সমন্বয় (${walletType})`).slice(0, 200),
-      created_at: new Date().toISOString(),
-      createdAt: serverTimestamp(),
+    let nextVal = 0;
+    await runTransaction(db, async (tx) => {
+      const freshSnap = await tx.get(mSnap.ref);
+      if (!freshSnap.exists()) {
+        throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+      }
+      const curVal = Number(freshSnap.data()[walletType] || 0);
+      nextVal = Math.max(0, Math.round((curVal + creditAmt) * 100) / 100);
+      tx.update(mSnap.ref, { [walletType]: nextVal, updatedAt: serverTimestamp() });
+      tx.set(doc(db, 'transactions', txNum), {
+        tx_number: txNum,
+        uid: mSnap.id,
+        type: creditAmt > 0 ? 'admin_credit' : 'admin_debit',
+        amount: Math.abs(creditAmt),
+        balance_after: nextVal,
+        status: 'completed',
+        reference_id: txNum,
+        description_bn: String(note || `অ্যাডমিন সমন্বয় (${walletType})`).slice(0, 200),
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
     });
-    return { ok: true, balance: nextVal };
+    const verifiedSnap = await getDoc(mSnap.ref);
+    if (!verifiedSnap.exists()) {
+      throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
+    nextVal = Number(verifiedSnap.data()[walletType] || nextVal);
+    invalidateFirebaseReadCaches({ overview: true, uid: mSnap.id });
+    return {
+      ok: true,
+      balance: nextVal,
+      member: {
+        firebase_uid: mSnap.id,
+        wallet_balance: Number(verifiedSnap.data().wallet_balance || 0),
+        topup_wallet_balance: Number(verifiedSnap.data().topup_wallet_balance || 0),
+      },
+    };
   }
 
   // Admin Member Status Update

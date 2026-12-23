@@ -268,6 +268,36 @@ function shouldUseFirebaseDirectNow(): boolean {
   return true;
 }
 
+export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
+  const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
+  if (!cleanPath.startsWith('/api/')) return false;
+  if (cleanPath === '/api/me') return true;
+  if (cleanPath === '/api/topups' || cleanPath.startsWith('/api/topups/')) return true;
+  if (cleanPath === '/api/withdrawals' || cleanPath.startsWith('/api/withdrawals/')) return true;
+  if (cleanPath === '/api/payment-accounts' || cleanPath.startsWith('/api/payment-accounts/')) return true;
+  if (cleanPath === '/api/orders' || cleanPath.startsWith('/api/orders/')) return true;
+  if (cleanPath === '/api/weekly-salary/claim') return true;
+  if (cleanPath === '/api/target/status' || cleanPath === '/api/target/claim') return true;
+  if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') return true;
+  if (
+    cleanPath === '/api/admin/overview' ||
+    cleanPath === '/api/admin/target/backfill' ||
+    cleanPath.startsWith('/api/admin/topups/') ||
+    cleanPath.startsWith('/api/admin/withdrawals/') ||
+    (cleanPath.startsWith('/api/admin/members/') &&
+      (cleanPath.endsWith('/credit') ||
+        cleanPath.endsWith('/status') ||
+        cleanPath.endsWith('/details') ||
+        cleanPath.endsWith('/delete') ||
+        cleanPath === '/api/admin/members/page' ||
+        cleanPath === '/api/admin/members/search' ||
+        cleanPath === '/api/admin/members/wipe-all'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function isFirebaseDirectMode(): boolean {
   return shouldUseFirebaseDirectNow();
 }
@@ -393,7 +423,7 @@ export async function apiFetch<T = any>(
     return directRes as T;
   };
 
-  if (shouldUseFirebaseDirectNow()) {
+  if (shouldUseFirebaseDirectNow() || isFirestoreAuthoritativePath(url)) {
     return runDirect();
   }
 

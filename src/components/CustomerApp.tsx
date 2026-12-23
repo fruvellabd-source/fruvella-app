@@ -30,7 +30,7 @@ import {
   Target,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { apiFetch, formatBdt, isFirebaseDirectMode } from '../api.ts';
+import { apiFetch, formatBdt, isFirebaseDirectMode, isFirestoreAuthoritativePath } from '../api.ts';
 import { auth } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
@@ -41,6 +41,7 @@ import {
   fetchOrdersFromFirestore,
   isDeletedMemberInFirestore,
   subscribeMemberFromFirestore,
+  subscribeMemberLiveCollections,
   syncCustomerBonusCreditToFirestore,
   syncCustomerOrderClaimToFirestore,
   syncCustomerOrderToFirestore,
@@ -133,6 +134,7 @@ const WEEKLY_MILESTONES = [
 export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const onLogoutRef = useRef(onLogout);
   onLogoutRef.current = onLogout;
+  const loadTargetStatusRef = useRef<() => Promise<void>>(async () => {});
   const [tab, setTab] = useState<CustomerTab>('home');
   const [subPage, setSubPage] = useState<SubPage>(null);
   const [lang, setLang] = useState<'bn' | 'en'>('bn');
@@ -602,11 +604,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       applyFirestoreProducts(fsProducts);
     });
     let unsubFbMember: () => void = () => {};
+    let unsubFbCollections: () => void = () => {};
     let currentSubscribedUid = '';
     const unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
       const nextUid = fbUser?.uid || '';
       if (nextUid === currentSubscribedUid) return;
       unsubFbMember();
+      unsubFbCollections();
       currentSubscribedUid = nextUid;
       if (nextUid) {
         unsubFbMember = subscribeMemberFromFirestore(
@@ -630,8 +634,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             onLogoutRef.current();
           }
         );
+        unsubFbCollections = subscribeMemberLiveCollections(nextUid, {
+          onDataChanged: () => {
+            void loadMe(true);
+          },
+          onTargetChanged: () => {
+            void loadTargetStatusRef.current();
+          },
+        });
       } else {
         unsubFbMember = () => {};
+        unsubFbCollections = () => {};
       }
     });
     loadLiveConfig();
@@ -671,6 +684,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       unsubFbProducts();
       unsubAuthState();
       unsubFbMember();
+      unsubFbCollections();
       clearInterval(poll);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', handleOnlineSync);
@@ -711,6 +725,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       // ignore
     }
   }, []);
+  loadTargetStatusRef.current = loadTargetStatus;
 
   useEffect(() => {
     if (bonusModalOpen) {
@@ -774,7 +789,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         method: 'POST',
         body: JSON.stringify({ productId: orderModalProduct.id, quantity: effectiveQty, clientRequestId }),
       });
-      if (!isFirebaseDirectMode() && auth.currentUser && res.order) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders') && auth.currentUser && res.order) {
         await syncCustomerOrderToFirestore(auth.currentUser.uid, {
           order: res.order,
           productSlug: res.productSlug || orderModalProduct.slug,
@@ -792,7 +807,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       await loadLiveConfig();
       setSubPage('my_products');
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -814,7 +829,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         method: 'POST',
         body: JSON.stringify({ clientRequestId }),
       });
-      if (!isFirebaseDirectMode() && auth.currentUser && res.order) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders/claim') && auth.currentUser && res.order) {
         await syncCustomerOrderClaimToFirestore(auth.currentUser.uid, {
           order: res.order,
           payoutAmt: Number(res.payoutAmt ?? res.order.daily_payout_amount ?? 0),
@@ -824,7 +839,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       showToast('ok', res.message);
       await loadMe(true);
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -846,7 +861,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         method: 'POST',
         body: JSON.stringify({ tierCount, clientRequestId }),
       });
-      if (!isFirebaseDirectMode() && auth.currentUser && res.rewardAmount && res.weekKey) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/weekly-salary/claim') && auth.currentUser && res.rewardAmount && res.weekKey) {
         const tCount = Number(res.tierCount || tierCount);
         await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
           lockTxId: `WSL_${auth.currentUser.uid}_${res.weekKey}_T${tCount}`,
@@ -860,7 +875,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       showToast('ok', res.message);
       await loadMe();
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -880,7 +895,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         method: 'POST',
         body: JSON.stringify({ cycleIndex }),
       });
-      if (!isFirebaseDirectMode() && auth.currentUser && res.rewardAmount && res.cycleIndex) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/target/claim') && auth.currentUser && res.rewardAmount && res.cycleIndex) {
         const cIdx = Math.max(1, Number(res.cycleIndex));
         await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
           lockTxId: `TRG_${auth.currentUser.uid}_C${cIdx}`,
@@ -895,7 +910,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       await loadTargetStatus();
       await loadMe(true);
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -914,7 +929,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         method: 'POST',
         body: JSON.stringify({ code, clientRequestId }),
       });
-      if (!isFirebaseDirectMode() && auth.currentUser && res.amount) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/bonus-codes/claim') && auth.currentUser && res.amount) {
         const usedCode = String(res.code || code);
         await syncCustomerBonusCreditToFirestore(auth.currentUser.uid, {
           lockTxId: `BNC_${usedCode}_${auth.currentUser.uid}`,
@@ -928,7 +943,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       setTimedBonusCodeInput('');
       await Promise.all([loadMe(true), loadTimedBonusStatus()]);
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -962,7 +977,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         ...res.topup,
         screenshot_url: res.topup?.screenshot_url || screenshotDataUrl,
       };
-      if (!isFirebaseDirectMode() && auth.currentUser) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/topups') && auth.currentUser) {
         await syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup);
       }
       setActivePendingTopup(savedTopup);
@@ -972,7 +987,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       await loadMe(true);
       await loadActiveTopupNumbers(false);
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -1035,10 +1050,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           clientRequestId,
         }),
       });
-      if (typeof res.wallet_balance === 'number' && Number.isFinite(res.wallet_balance)) {
-        setUser((prev) => ({ ...prev, wallet_balance: res.wallet_balance! }));
-      }
-      if (!isFirebaseDirectMode() && auth.currentUser && res.withdrawal) {
+      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/withdrawals') && auth.currentUser && res.withdrawal) {
         await syncCustomerWithdrawToFirestore(auth.currentUser.uid, res.withdrawal);
       }
       showToast('ok', res.message);
@@ -1046,7 +1058,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       setSubPage('withdraw_history');
       await loadMe(true);
     } catch (err: any) {
-      showToast('err', err.message);
+      showToast('err', err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
     } finally {
       inFlightActionRef.current = false;
       setBusy(false);
@@ -1782,78 +1794,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         সরাসরি বিশ্বখ্যাত বাগান থেকে সংগৃহীত সেরা প্রিমিয়াম ফলের সত্যতা ও গুণগত মান যাচাই করুন।
                       </p>
                     </div>
-                  </div>
-                </div>
-
-                {/* "কাজ" (Tasks) 2x2 Grid matching screenshot 09-04-44 */}
-                <div className="space-y-2.5 pt-1">
-                  <h2 className="font-bold text-base text-slate-900">কাজ</h2>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setTab('news')}
-                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
-                    >
-                      <div className="h-32 bg-gradient-to-br from-[#C8102E] to-[#7F1D1D] text-white p-3 flex flex-col items-center justify-center text-center">
-                        <MessageSquare className="w-7 h-7 text-amber-300 mb-1.5" />
-                        <p className="text-[11px] font-extrabold leading-tight">
-                          CONTENT CREATORS WANTED
-                        </p>
-                        <p className="text-[10px] text-rose-100 mt-1">Partner with FRUVELLA</p>
-                      </div>
-                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
-                        FRUVELLA সহযোগিতার জন্য বাংলাদেশে ব্লগার খুঁজছে
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setSubPage('invite')}
-                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
-                    >
-                      <div className="h-32 bg-amber-50 p-3 flex flex-col items-center justify-center text-center">
-                        <Users className="w-10 h-10 text-[#C8102E] mb-1.5" />
-                        <p className="text-xs font-bold text-slate-900">আমন্ত্রণ বোনাস</p>
-                        <p className="text-[11px] text-[#C8102E] font-mono-num font-bold">
-                          +৳{referralBonusAmt} প্রতি সদস্য
-                        </p>
-                      </div>
-                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
-                        দৈনিক আমন্ত্রণমূলক কাজ
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setTab('profile')}
-                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
-                    >
-                      <div className="h-32 bg-[#C8102E] p-3 flex flex-col items-center justify-center text-center">
-                        <FruvellaAppleLogo size="md" light />
-                        <span className="text-white font-extrabold text-xs mt-1.5">FRUVELLA</span>
-                      </div>
-                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
-                        প্রকৃত সদস্যের আইডি যাচাইকরণ
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setTab('news')}
-                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm text-left flex flex-col hover:border-[#C8102E]/50 transition-colors"
-                    >
-                      <div className="h-32 bg-slate-50 p-3 flex flex-col items-center justify-center text-center">
-                        <img
-                          src="/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg"
-                          alt="FRUVELLA মতামত"
-                          referrerPolicy="no-referrer"
-                          className="w-20 h-20 rounded-xl object-cover shadow-sm"
-                        />
-                      </div>
-                      <div className="p-2.5 text-xs font-semibold text-slate-800 leading-snug">
-                        FRUVELLA সম্পর্কে আপনার মতামত প্রকাশ করুন।
-                      </div>
-                    </button>
                   </div>
                 </div>
 

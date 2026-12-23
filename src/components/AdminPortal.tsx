@@ -42,6 +42,7 @@ import {
   formatDateTimeBn,
   getAdminToken,
   isFirebaseDirectMode,
+  isFirestoreAuthoritativePath,
   resolveApiUrl,
   setAdminToken,
 } from '../api.ts';
@@ -66,7 +67,8 @@ import {
   setBrandLogoUrl,
 } from './FruitVisual.tsx';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth } from '../firebase.ts';
+import { collection, limit, onSnapshot, query } from 'firebase/firestore';
+import { auth, db } from '../firebase.ts';
 import { handleFirebaseApiRequest } from '../lib/firebaseBackend.ts';
 import {
   checkAdminLockInFirestore,
@@ -797,12 +799,53 @@ export function AdminPortal({
       });
     });
 
+    const unsubData: Array<() => void> = [];
+    if (fbAdminConnected && auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+      let liveDebounce: ReturnType<typeof setTimeout> | null = null;
+      const seenFirst: Record<string, boolean> = {};
+      const scheduleAdminRefresh = () => {
+        if (liveDebounce) clearTimeout(liveDebounce);
+        liveDebounce = setTimeout(() => {
+          void loadData(true);
+        }, 350);
+      };
+      for (const colName of ['members', 'topup_requests', 'withdraw_requests', 'orders']) {
+        try {
+          unsubData.push(
+            onSnapshot(
+              query(collection(db, colName), limit(100)),
+              () => {
+                if (!seenFirst[colName]) {
+                  seenFirst[colName] = true;
+                  return;
+                }
+                scheduleAdminRefresh();
+              },
+              () => {}
+            )
+          );
+        } catch {
+          // ignore listener attach error
+        }
+      }
+      unsubData.push(() => {
+        if (liveDebounce) clearTimeout(liveDebounce);
+      });
+    }
+
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', onFocus);
       unsubSettings();
+      for (const u of unsubData) {
+        try {
+          u();
+        } catch {
+          // ignore unsubscribe error
+        }
+      }
     };
-  }, [authed, loadData]);
+  }, [authed, fbAdminConnected, loadData]);
 
   async function handleAdminAuth(e: React.FormEvent) {
     e.preventDefault();
@@ -1122,8 +1165,8 @@ export function AdminPortal({
         }
       }
 
-      // Targeted, non-wiping Firestore syncs when Express processed a financial/member/order mutation
-      if (!isFirebaseDirectMode() && !ranViaFirebaseFallback) {
+      // Targeted, non-wiping Firestore syncs when Express processed a non-Firestore-authoritative mutation
+      if (!isFirebaseDirectMode() && !ranViaFirebaseFallback && !isFirestoreAuthoritativePath(url)) {
         if (url.startsWith('/api/admin/topups/') && url.endsWith('/verify') && res?.topup && res?.member) {
           const topupSync = await syncTopupVerificationToFirestoreByAdmin({
             member: res.member,
@@ -1199,7 +1242,8 @@ export function AdminPortal({
       await loadData(true);
       return res;
     } catch (err: any) {
-      notify(err.message);
+      const msg = String(err?.message || '').trim();
+      notify(msg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
       return null;
     } finally {
       adminActionLockRef.current = false;

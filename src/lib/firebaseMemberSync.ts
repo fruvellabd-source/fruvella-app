@@ -429,6 +429,121 @@ export function subscribeMemberFromFirestore(
   }
 }
 
+export function subscribeMemberLiveCollections(
+  uid: string,
+  callbacks: {
+    onDataChanged: () => void;
+    onTargetChanged?: () => void;
+  }
+): () => void {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return () => {};
+  const unsubs: Array<() => void> = [];
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let targetDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let sawFirstOrders = false;
+  let sawFirstTopups = false;
+  let sawFirstWithdraws = false;
+  let sawFirstTarget = false;
+  let sawFirstNotifs = false;
+
+  const scheduleData = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      callbacks.onDataChanged();
+    }, 250);
+  };
+  const scheduleTarget = () => {
+    if (!callbacks.onTargetChanged) return;
+    if (targetDebounceTimer) clearTimeout(targetDebounceTimer);
+    targetDebounceTimer = setTimeout(() => {
+      callbacks.onTargetChanged?.();
+    }, 300);
+  };
+
+  try {
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'members', uid, 'orders'), limit(50)),
+        () => {
+          if (!sawFirstOrders) {
+            sawFirstOrders = true;
+            return;
+          }
+          scheduleData();
+        },
+        () => {}
+      )
+    );
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(50)),
+        () => {
+          if (!sawFirstTopups) {
+            sawFirstTopups = true;
+            return;
+          }
+          scheduleData();
+          scheduleTarget();
+        },
+        () => {}
+      )
+    );
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'withdraw_requests'), where('uid', '==', uid), limit(50)),
+        () => {
+          if (!sawFirstWithdraws) {
+            sawFirstWithdraws = true;
+            return;
+          }
+          scheduleData();
+        },
+        () => {}
+      )
+    );
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'members', uid, 'team_target_recharges'), limit(200)),
+        () => {
+          if (!sawFirstTarget) {
+            sawFirstTarget = true;
+            return;
+          }
+          scheduleTarget();
+        },
+        () => {}
+      )
+    );
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'notifications'), where('uid', '==', uid), limit(30)),
+        () => {
+          if (!sawFirstNotifs) {
+            sawFirstNotifs = true;
+            return;
+          }
+          scheduleData();
+        },
+        () => {}
+      )
+    );
+  } catch {
+    // Non-blocking fallback
+  }
+
+  return () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (targetDebounceTimer) clearTimeout(targetDebounceTimer);
+    for (const u of unsubs) {
+      try {
+        u();
+      } catch {
+        // ignore unsubscribe error
+      }
+    }
+  };
+}
+
 export async function fetchOrdersFromFirestore(uid: string): Promise<OrderRecord[]> {
   if (!uid || !auth.currentUser) return [];
   const path = `members/${uid}/orders`;
