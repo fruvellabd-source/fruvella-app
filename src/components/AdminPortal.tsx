@@ -365,6 +365,22 @@ export function AdminPortal({
     });
   }, []);
 
+  const formatBackfillStatus = (res: Awaited<ReturnType<typeof backfillTeamTargetRechargesByAdmin>>): string => {
+    if (!res.ok) return res.error || 'ব্যাকফিল ব্যর্থ হয়েছে।';
+    const diag = ` [members: ${res.totalMembers ?? 0}, topup_requests: ${res.totalTopupDocs ?? 0} (${res.topupStatuses || 'none'}), transactions/topup: ${res.totalTopupTxDocs ?? 0} (${res.txStatuses || 'none'})${res.readErrors ? `, ত্রুটি: ${res.readErrors}` : ''}]`;
+    if (res.scannedTopups === 0) {
+      return `কোনো রিচার্জ পাওয়া যায় নাই, ফিল্টার চেক করুন।${diag}`;
+    }
+    const parts = [
+      `${res.scannedTopups}টি স্ক্যান`,
+      `${res.written}টি নতুন যোগ`,
+      `${res.skipped}টি আগে থেকেই ছিল/বাদ`,
+    ];
+    if (res.noUpline) parts.push(`${res.noUpline}টি আপলাইনবিহীন`);
+    if (res.failed) parts.push(`${res.failed}টি ব্যর্থ`);
+    return `ব্যাকফিল সম্পন্ন: ${parts.join(', ')}।${diag}`;
+  };
+
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       const ok = Boolean(fbUser && isFirebaseAdminSessionEmail(fbUser.email));
@@ -372,25 +388,19 @@ export function AdminPortal({
       if (ok) {
         setFirestoreSyncError('');
         try {
-          if (localStorage.getItem('fruvella_bcd_backfill_v1_done') !== '1') {
+          if (localStorage.getItem('fruvella_bcd_backfill_v2_done') !== '1') {
             setBackfillRunning(true);
             setBackfillStatus('পুরনো অনুমোদিত রিচার্জ অটো-ব্যাকফিল চলছে…');
             void backfillTeamTargetRechargesByAdmin()
               .then((res) => {
-                if (res.ok) {
-                  if (res.failed === 0) {
-                    try {
-                      localStorage.setItem('fruvella_bcd_backfill_v1_done', '1');
-                    } catch {
-                      // ignore storage error
-                    }
+                if (res.ok && res.failed === 0 && res.scannedTopups > 0 && !res.readErrors) {
+                  try {
+                    localStorage.setItem('fruvella_bcd_backfill_v2_done', '1');
+                  } catch {
+                    // ignore storage error
                   }
-                  setBackfillStatus(
-                    `ব্যাকফিল সম্পন্ন: ${res.scannedTopups}টি স্ক্যান, ${res.written}টি নতুন যোগ, ${res.skipped}টি আগে থেকেই ছিল/বাদ${res.failed ? `, ${res.failed}টি ব্যর্থ` : ''}।`
-                  );
-                } else {
-                  setBackfillStatus(res.error || 'অটো-ব্যাকফিল ব্যর্থ হয়েছে।');
                 }
+                setBackfillStatus(formatBackfillStatus(res));
               })
               .catch((err: any) => {
                 setBackfillStatus(err?.message || 'অটো-ব্যাকফিল ব্যর্থ হয়েছে।');
@@ -1776,20 +1786,35 @@ export function AdminPortal({
             )}
           </div>
         )}
-        {authed && backfillStatus && (
-          <div className="mx-6 mt-3 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold">{backfillStatus}</span>
-            {!backfillRunning && (
-              <button
-                type="button"
-                onClick={() => setBackfillStatus('')}
-                className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px]"
-              >
-                বন্ধ করুন
-              </button>
-            )}
-          </div>
-        )}
+        {authed && backfillStatus && (() => {
+          const isWarn =
+            backfillStatus.includes('পাওয়া যায় নাই') ||
+            backfillStatus.includes('ব্যর্থ') ||
+            backfillStatus.includes('ত্রুটি') ||
+            backfillStatus.includes('সক্রিয় নয়');
+          return (
+            <div
+              className={`mx-6 mt-3 p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                isWarn
+                  ? 'bg-amber-50 border-amber-300 text-amber-950'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              }`}
+            >
+              <span className="font-semibold break-words">{backfillStatus}</span>
+              {!backfillRunning && (
+                <button
+                  type="button"
+                  onClick={() => setBackfillStatus('')}
+                  className={`px-2.5 py-1 rounded-lg text-white font-bold text-[11px] shrink-0 ${
+                    isWarn ? 'bg-amber-700 hover:bg-amber-800' : 'bg-emerald-700 hover:bg-emerald-800'
+                  }`}
+                >
+                  বন্ধ করুন
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         {toast && (
           <div className="mx-6 mt-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm font-semibold text-emerald-900">
@@ -6131,13 +6156,14 @@ export function AdminPortal({
                           setBackfillStatus('পুরনো অনুমোদিত রিচার্জ যাচাই ও ব্যাকফিল চলছে…');
                           try {
                             const res = await backfillTeamTargetRechargesByAdmin();
-                            if (res.ok) {
-                              setBackfillStatus(
-                                `সম্পন্ন: ${res.scannedTopups}টি অনুমোদিত রিচার্জ স্ক্যান, ${res.written}টি নতুন যোগ, ${res.skipped}টি আগে থেকেই ছিল/বাদ${res.failed ? `, ${res.failed}টি ব্যর্থ` : ''}।`
-                              );
-                            } else {
-                              setBackfillStatus(res.error || 'ব্যাকফিল ব্যর্থ হয়েছে।');
+                            if (res.ok && res.failed === 0 && res.scannedTopups > 0 && !res.readErrors) {
+                              try {
+                                localStorage.setItem('fruvella_bcd_backfill_v2_done', '1');
+                              } catch {
+                                // ignore storage error
+                              }
                             }
+                            setBackfillStatus(formatBackfillStatus(res));
                           } catch (err: any) {
                             setBackfillStatus(err?.message || 'ব্যাকফিল ব্যর্থ হয়েছে।');
                           } finally {

@@ -1054,8 +1054,42 @@ export interface TargetBackfillResult {
   scannedTopups: number;
   written: number;
   skipped: number;
+  noUpline?: number;
   failed: number;
+  totalMembers?: number;
+  totalTopupDocs?: number;
+  totalTopupTxDocs?: number;
+  topupStatuses?: string;
+  txStatuses?: string;
+  readErrors?: string;
   error?: string;
+}
+
+const APPROVED_RECHARGE_STATUSES = new Set([
+  'approved',
+  'completed',
+  'verified',
+  'success',
+  'paid',
+  'succeeded',
+  'accepted',
+]);
+
+function formatStatusCounts(map: Map<string, number>): string {
+  if (map.size === 0) return 'none';
+  return Array.from(map.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k}=${v}`)
+    .join(', ');
+}
+
+function normalizeReqNum(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^TOP_/i, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 128);
+  return cleaned;
 }
 
 export async function backfillTeamTargetRechargesByAdmin(): Promise<TargetBackfillResult> {
@@ -1067,6 +1101,7 @@ export async function backfillTeamTargetRechargesByAdmin(): Promise<TargetBackfi
       scannedTopups: 0,
       written: 0,
       skipped: 0,
+      noUpline: 0,
       failed: 0,
       error: 'অ্যাডমিন Firebase সেশন সক্রিয় নয়—অনুগ্রহ করে অ্যাডমিন প্যানেলে লগইন করুন।',
     };
@@ -1075,105 +1110,203 @@ export async function backfillTeamTargetRechargesByAdmin(): Promise<TargetBackfi
   let scannedTopups = 0;
   let written = 0;
   let skipped = 0;
+  let noUpline = 0;
   let failed = 0;
 
-  try {
-    const [membersSnap, topupsSnap] = await Promise.all([
-      getDocs(query(collection(db, 'members'), limit(5000))),
-      getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'approved'), limit(5000))),
-    ]);
+  const readErrorList: string[] = [];
+  const [membersRes, topupsRes, txRes] = await Promise.allSettled([
+    getDocs(query(collection(db, 'members'), limit(5000))),
+    getDocs(query(collection(db, 'topup_requests'), limit(5000))),
+    getDocs(query(collection(db, 'transactions'), limit(5000))),
+  ]);
 
-    const memberByUid = new Map<string, Record<string, any>>();
-    const uidByRefCode = new Map<string, string>();
-    for (const md of membersSnap.docs) {
-      const mData = md.data() as Record<string, any>;
-      memberByUid.set(md.id, mData);
-      const code = String(mData.referral_code || mData.member_code || '').trim().toUpperCase();
-      if (code) uidByRefCode.set(code, md.id);
+  if (membersRes.status === 'rejected') {
+    readErrorList.push(`members: ${membersRes.reason?.code || membersRes.reason?.message || 'read_failed'}`);
+  }
+  if (topupsRes.status === 'rejected') {
+    readErrorList.push(`topup_requests: ${topupsRes.reason?.code || topupsRes.reason?.message || 'read_failed'}`);
+  }
+  if (txRes.status === 'rejected') {
+    readErrorList.push(`transactions: ${txRes.reason?.code || txRes.reason?.message || 'read_failed'}`);
+  }
+
+  const membersDocs = membersRes.status === 'fulfilled' ? membersRes.value.docs : [];
+  const topupDocs = topupsRes.status === 'fulfilled' ? topupsRes.value.docs : [];
+  const txDocs = txRes.status === 'fulfilled' ? txRes.value.docs : [];
+
+  const memberByUid = new Map<string, Record<string, any>>();
+  const uidByRefCode = new Map<string, string>();
+  for (const md of membersDocs) {
+    const mData = md.data() as Record<string, any>;
+    memberByUid.set(md.id, mData);
+    const refCode = String(mData.referral_code || '').trim().toUpperCase();
+    const memCode = String(mData.member_code || '').trim().toUpperCase();
+    if (refCode) uidByRefCode.set(refCode, md.id);
+    if (memCode) uidByRefCode.set(memCode, md.id);
+  }
+
+  const topupStatusMap = new Map<string, number>();
+  const txStatusMap = new Map<string, number>();
+  let totalTopupTxDocs = 0;
+
+  interface BackfillCandidate {
+    buyerUid: string;
+    reqNum: string;
+    amount: number;
+    verifiedAtIso: string;
+  }
+
+  const candidateByReqNum = new Map<string, BackfillCandidate>();
+
+  const extractIso = (data: Record<string, any>): string => {
+    for (const candidate of [data.verified_at, data.processed_at, data.createdAt, data.created_at, data.updatedAt]) {
+      if (!candidate) continue;
+      if (typeof candidate?.toMillis === 'function') {
+        const ms = candidate.toMillis();
+        if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString().slice(0, 64);
+      }
+      const parsed = new Date(candidate).getTime();
+      if (Number.isFinite(parsed) && parsed > 0) return new Date(parsed).toISOString().slice(0, 64);
     }
+    return new Date().toISOString().slice(0, 64);
+  };
 
-    const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
-    for (const td of topupsSnap.docs) {
-      scannedTopups++;
-      const tData = td.data() as Record<string, any>;
-      const buyerUid = String(tData.uid || '').trim();
-      const reqNum = String(tData.request_number || td.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
-      const amount = Math.round(Number(tData.amount || 0) * 100) / 100;
-      if (!buyerUid || !reqNum || !Number.isFinite(amount) || amount <= 0) {
-        skipped++;
+  // Source 1: topup_requests (ALL statuses read without brittle where-filter)
+  for (const td of topupDocs) {
+    const tData = td.data() as Record<string, any>;
+    const rawStatus = String(tData.status ?? '(missing)').trim();
+    const normStatus = rawStatus.toLowerCase();
+    topupStatusMap.set(rawStatus || '(empty)', (topupStatusMap.get(rawStatus || '(empty)') || 0) + 1);
+    if (!APPROVED_RECHARGE_STATUSES.has(normStatus)) continue;
+
+    const buyerUid = String(tData.uid || '').trim();
+    const reqNum = normalizeReqNum(tData.request_number || td.id);
+    const amount = Math.round(Number(tData.amount || 0) * 100) / 100;
+    if (!buyerUid || !reqNum || !Number.isFinite(amount) || amount <= 0) {
+      skipped++;
+      continue;
+    }
+    if (!candidateByReqNum.has(reqNum)) {
+      candidateByReqNum.set(reqNum, {
+        buyerUid,
+        reqNum,
+        amount,
+        verifiedAtIso: extractIso(tData),
+      });
+    }
+  }
+
+  // Source 2: transactions where type == 'topup' (catches older/migrated approved recharges)
+  for (const xd of txDocs) {
+    const xData = xd.data() as Record<string, any>;
+    const txType = String(xData.type || '').trim().toLowerCase();
+    if (txType !== 'topup' && txType !== 'recharge') continue;
+    totalTopupTxDocs++;
+
+    const rawStatus = String(xData.status ?? '(missing)').trim();
+    const normStatus = rawStatus.toLowerCase();
+    txStatusMap.set(rawStatus || '(empty)', (txStatusMap.get(rawStatus || '(empty)') || 0) + 1);
+    if (!APPROVED_RECHARGE_STATUSES.has(normStatus)) continue;
+
+    const buyerUid = String(xData.uid || '').trim();
+    const reqNum = normalizeReqNum(xData.reference_id || xData.tx_number || xd.id);
+    const amount = Math.round(Number(xData.amount || 0) * 100) / 100;
+    if (!buyerUid || !reqNum || !Number.isFinite(amount) || amount <= 0) {
+      skipped++;
+      continue;
+    }
+    // Deduplicate against topup_requests so the same recharge is NEVER counted twice
+    if (!candidateByReqNum.has(reqNum)) {
+      candidateByReqNum.set(reqNum, {
+        buyerUid,
+        reqNum,
+        amount,
+        verifiedAtIso: extractIso(xData),
+      });
+    }
+  }
+
+  const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
+  for (const item of candidateByReqNum.values()) {
+    scannedTopups++;
+    const visited = new Set<string>([item.buyerUid]);
+    let currentUid = item.buyerUid;
+    let foundAnyUpline = false;
+
+    for (const tier of tiers) {
+      const curMem = memberByUid.get(currentUid);
+      if (!curMem) break;
+      const refCode = String(curMem.referred_by_code || curMem.referrer_code || '').trim().toUpperCase();
+      if (!refCode) break;
+      const uplineUid = uidByRefCode.get(refCode) || '';
+      if (!uplineUid || visited.has(uplineUid)) break;
+      visited.add(uplineUid);
+      if (!memberByUid.has(uplineUid)) {
+        currentUid = uplineUid;
         continue;
       }
 
-      // Preserve the original approval timestamp so historical cycles stay exact
-      let verifiedAtIso = '';
-      for (const candidate of [tData.verified_at, tData.processed_at, tData.createdAt, tData.created_at, tData.updatedAt]) {
-        if (!candidate) continue;
-        if (typeof candidate?.toMillis === 'function') {
-          const ms = candidate.toMillis();
-          if (Number.isFinite(ms) && ms > 0) {
-            verifiedAtIso = new Date(ms).toISOString();
-            break;
-          }
+      foundAnyUpline = true;
+      const targetRef = doc(db, 'members', uplineUid, 'team_target_recharges', item.reqNum);
+      try {
+        // Non-destructive & idempotent: never overwrite or delete an existing doc
+        const existing = await getDoc(targetRef);
+        if (existing.exists()) {
+          skipped++;
+        } else {
+          await setDoc(targetRef, {
+            req_num: item.reqNum,
+            tier,
+            amount: item.amount,
+            verified_at: item.verifiedAtIso,
+            createdAt: serverTimestamp(),
+          });
+          written++;
         }
-        const parsed = new Date(candidate).getTime();
-        if (Number.isFinite(parsed) && parsed > 0) {
-          verifiedAtIso = new Date(parsed).toISOString();
-          break;
-        }
+      } catch {
+        failed++;
       }
-      if (!verifiedAtIso) verifiedAtIso = new Date().toISOString();
-      verifiedAtIso = verifiedAtIso.slice(0, 64);
-
-      const visited = new Set<string>([buyerUid]);
-      let currentUid = buyerUid;
-      for (const tier of tiers) {
-        const curMem = memberByUid.get(currentUid);
-        if (!curMem) break;
-        const refCode = String(curMem.referred_by_code || '').trim().toUpperCase();
-        if (!refCode) break;
-        const uplineUid = uidByRefCode.get(refCode) || '';
-        if (!uplineUid || visited.has(uplineUid)) break;
-        visited.add(uplineUid);
-        if (!memberByUid.has(uplineUid)) {
-          currentUid = uplineUid;
-          continue;
-        }
-
-        const targetRef = doc(db, 'members', uplineUid, 'team_target_recharges', reqNum);
-        try {
-          // Non-destructive & idempotent: never overwrite or delete an existing doc
-          const existing = await getDoc(targetRef);
-          if (existing.exists()) {
-            skipped++;
-          } else {
-            await setDoc(targetRef, {
-              req_num: reqNum,
-              tier,
-              amount,
-              verified_at: verifiedAtIso,
-              createdAt: serverTimestamp(),
-            });
-            written++;
-          }
-        } catch {
-          failed++;
-        }
-        currentUid = uplineUid;
-      }
+      currentUid = uplineUid;
     }
 
-    invalidateAdminMembersCache();
-    return { ok: true, scannedTopups, written, skipped, failed };
-  } catch (err: any) {
+    if (!foundAnyUpline) {
+      noUpline++;
+    }
+  }
+
+  if (membersRes.status === 'rejected' && topupsRes.status === 'rejected' && txRes.status === 'rejected') {
     return {
       ok: false,
-      scannedTopups,
-      written,
-      skipped,
-      failed,
-      error: err?.message || 'ব্যাকফিল চালানো যায়নি।',
+      scannedTopups: 0,
+      written: 0,
+      skipped: 0,
+      noUpline: 0,
+      failed: 0,
+      totalMembers: 0,
+      totalTopupDocs: 0,
+      totalTopupTxDocs: 0,
+      topupStatuses: 'none',
+      txStatuses: 'none',
+      readErrors: readErrorList.join(' | '),
+      error: `Firestore পড়ার permission বা নেটওয়ার্ক ত্রুটি: ${readErrorList.join(' | ')}`,
     };
   }
+
+  invalidateAdminMembersCache();
+  return {
+    ok: true,
+    scannedTopups,
+    written,
+    skipped,
+    noUpline,
+    failed,
+    totalMembers: membersDocs.length,
+    totalTopupDocs: topupDocs.length,
+    totalTopupTxDocs,
+    topupStatuses: formatStatusCounts(topupStatusMap),
+    txStatuses: formatStatusCounts(txStatusMap),
+    readErrors: readErrorList.length > 0 ? readErrorList.join(' | ') : undefined,
+  };
 }
 
 export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
