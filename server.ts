@@ -6440,6 +6440,23 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
   });
 });
 
+app.post('/api/admin/error-logs/clear', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  try {
+    db.prepare(`DELETE FROM error_logs`).run();
+    logAdminAudit(
+      req.authUser?.id || null,
+      req.authUser?.name || 'Admin',
+      'clear_error_logs',
+      'system',
+      'error_logs',
+      { clearedAt: new Date().toISOString() }
+    );
+    res.json({ ok: true, message: 'সব সিস্টেম ত্রুটি লগ পরিষ্কার করা হয়েছে।' });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || 'লগ পরিষ্কার করা যায়নি।' });
+  }
+});
+
 // Fast keyset pagination (50 members per page) for 300-500+ members infinite scroll
 app.get('/api/admin/members/page', requireAuth, requireAdmin, (req, res) => {
   const limitRaw = Number(req.query.limit || 50);

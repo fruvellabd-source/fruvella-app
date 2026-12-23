@@ -8010,10 +8010,38 @@ export function AdminPortal({
               </div>
 
               <div className="bg-white rounded-2xl border border-red-200 p-5 space-y-3">
-                <h2 className="font-bold text-base text-red-900 flex items-center gap-2">
-                  <Shield className="w-4 h-4 text-red-600" />
-                  সিস্টেম ত্রুটি ও সুরক্ষা লগ ({(overview?.errorLogs || []).length})
-                </h2>
+                <div className="flex items-center justify-between">
+                  <h2 className="font-bold text-base text-red-900 flex items-center gap-2">
+                    <Shield className="w-4 h-4 text-red-600" />
+                    সিস্টেম ত্রুটি ও সুরক্ষা লগ ({(overview?.errorLogs || []).length})
+                  </h2>
+                  {(overview?.errorLogs || []).length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        if (!window.confirm('সব সিস্টেম ত্রুটি লগ চিরতরে মুছে ফেলতে চান?')) return;
+                        setBusy(true);
+                        try {
+                          await apiFetch(
+                            '/api/admin/error-logs/clear',
+                            { method: 'POST' },
+                            getAdminToken() || undefined
+                          );
+                          notify('সব সিস্টেম ত্রুটি লগ পরিষ্কার করা হয়েছে।', 'ok');
+                          await loadData(true);
+                        } catch (err: any) {
+                          notify(err?.message || 'লগ পরিষ্কার করা যায়নি।', 'err');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-red-100 hover:bg-red-200 text-red-800 text-[11px] font-bold transition"
+                    >
+                      লগ পরিষ্কার করুন
+                    </button>
+                  )}
+                </div>
                 {(overview?.errorLogs || []).length === 0 ? (
                   <p className="text-xs text-slate-500">কোনো সিস্টেম ত্রুটি রেকর্ড নেই — সব কার্যক্রম স্বাভাবিক রয়েছে।</p>
                 ) : (
