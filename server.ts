@@ -4103,11 +4103,31 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
-          checkRealAccountExistsByPhone: (phone) => {
+          checkRealAccountExistsByPhone: async (phone) => {
             const clean = normalizeBdPhone(phone);
             if (!clean) return false;
             const row = db.prepare(`SELECT id FROM users WHERE phone = ? AND role = 'member' LIMIT 1`).get(clean);
-            return Boolean(row);
+            if (row) return true;
+            try {
+              const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+              if (!fs.existsSync(cfgPath)) return false;
+              const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+              if (!cfg?.projectId || !cfg?.firestoreDatabaseId) return false;
+              const fsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+                String(cfg.projectId)
+              )}/databases/${encodeURIComponent(
+                String(cfg.firestoreDatabaseId)
+              )}/documents/phone_index/${encodeURIComponent(clean)}`;
+              const fsResp = await fetch(fsUrl, {
+                method: 'GET',
+                signal: AbortSignal.timeout(3000),
+              });
+              if (fsResp.status !== 200) return false;
+              const fsDoc: any = await fsResp.json().catch(() => null);
+              return String(fsDoc?.fields?.status?.stringValue || 'active') !== 'deleted';
+            } catch {
+              return false;
+            }
           },
           onIssueOtp: (opts) => {
             const issued = issueSingleUseOtp({
@@ -4316,11 +4336,31 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
-          checkRealAccountExistsByPhone: (phone) => {
+          checkRealAccountExistsByPhone: async (phone) => {
             const clean = normalizeBdPhone(phone);
             if (!clean) return false;
             const row = db.prepare(`SELECT id FROM users WHERE phone = ? AND role = 'member' LIMIT 1`).get(clean);
-            return Boolean(row);
+            if (row) return true;
+            try {
+              const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+              if (!fs.existsSync(cfgPath)) return false;
+              const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+              if (!cfg?.projectId || !cfg?.firestoreDatabaseId) return false;
+              const fsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+                String(cfg.projectId)
+              )}/databases/${encodeURIComponent(
+                String(cfg.firestoreDatabaseId)
+              )}/documents/phone_index/${encodeURIComponent(clean)}`;
+              const fsResp = await fetch(fsUrl, {
+                method: 'GET',
+                signal: AbortSignal.timeout(3000),
+              });
+              if (fsResp.status !== 200) return false;
+              const fsDoc: any = await fsResp.json().catch(() => null);
+              return String(fsDoc?.fields?.status?.stringValue || 'active') !== 'deleted';
+            } catch {
+              return false;
+            }
           },
           onIssueOtp: (opts) => {
             const issued = issueSingleUseOtp({

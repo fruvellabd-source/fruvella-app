@@ -24,6 +24,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db } from '../firebase.ts';
+import firebaseConfig from '../../firebase-applet-config.json';
 import type { MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
   generateClientCaptcha,
@@ -2728,6 +2729,26 @@ export async function handleFirebaseApiRequest(
             ? async (phone: string) => {
                 const clean = normalizeBdPhoneClient(phone);
                 if (!clean) return false;
+                // 1) Zero-PII unauthenticated REST check on Firestore phone_index (allowed by firestore.rules !isSignedIn())
+                try {
+                  const fsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+                    firebaseConfig.projectId
+                  )}/databases/${encodeURIComponent(
+                    firebaseConfig.firestoreDatabaseId
+                  )}/documents/phone_index/${encodeURIComponent(clean)}`;
+                  const fsResp = await fetch(fsUrl, {
+                    method: 'GET',
+                    credentials: 'omit',
+                  });
+                  if (fsResp.status === 200) {
+                    const fsDoc = await fsResp.json().catch(() => null);
+                    const statusVal = String(fsDoc?.fields?.status?.stringValue || 'active');
+                    if (statusVal !== 'deleted') return true;
+                  }
+                } catch {
+                  // fall through to Render SQLite check
+                }
+                // 2) Secondary zero-PII check against Render SQLite backend
                 try {
                   const resp = await fetch(
                     `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(clean)}`

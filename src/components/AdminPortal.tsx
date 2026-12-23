@@ -371,6 +371,37 @@ export function AdminPortal({
       setFbAdminConnected(ok);
       if (ok) {
         setFirestoreSyncError('');
+        try {
+          if (localStorage.getItem('fruvella_bcd_backfill_v1_done') !== '1') {
+            setBackfillRunning(true);
+            setBackfillStatus('পুরনো অনুমোদিত রিচার্জ অটো-ব্যাকফিল চলছে…');
+            void backfillTeamTargetRechargesByAdmin()
+              .then((res) => {
+                if (res.ok) {
+                  if (res.failed === 0) {
+                    try {
+                      localStorage.setItem('fruvella_bcd_backfill_v1_done', '1');
+                    } catch {
+                      // ignore storage error
+                    }
+                  }
+                  setBackfillStatus(
+                    `ব্যাকফিল সম্পন্ন: ${res.scannedTopups}টি স্ক্যান, ${res.written}টি নতুন যোগ, ${res.skipped}টি আগে থেকেই ছিল/বাদ${res.failed ? `, ${res.failed}টি ব্যর্থ` : ''}।`
+                  );
+                } else {
+                  setBackfillStatus(res.error || 'অটো-ব্যাকফিল ব্যর্থ হয়েছে।');
+                }
+              })
+              .catch((err: any) => {
+                setBackfillStatus(err?.message || 'অটো-ব্যাকফিল ব্যর্থ হয়েছে।');
+              })
+              .finally(() => {
+                setBackfillRunning(false);
+              });
+          }
+        } catch {
+          // ignore localStorage error
+        }
       }
     });
     return () => unsubAuth();
@@ -1741,6 +1772,20 @@ export function AdminPortal({
                 className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs"
               >
                 পুনরায় লগইন
+              </button>
+            )}
+          </div>
+        )}
+        {authed && backfillStatus && (
+          <div className="mx-6 mt-3 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">{backfillStatus}</span>
+            {!backfillRunning && (
+              <button
+                type="button"
+                onClick={() => setBackfillStatus('')}
+                className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px]"
+              >
+                বন্ধ করুন
               </button>
             )}
           </div>

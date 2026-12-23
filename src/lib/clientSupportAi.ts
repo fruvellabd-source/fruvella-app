@@ -239,9 +239,7 @@ export async function generateClientSupportReply(
     if (ctx.checkRealAccountExistsByPhone) {
       const exists = await ctx.checkRealAccountExistsByPhone(msgPhone);
       return {
-        replyBn: exists
-          ? 'হ্যাঁ, এই নাম্বারে রিয়েল অ্যাকাউন্ট আছে।'
-          : 'না, এই নাম্বারে কোনো অ্যাকাউন্ট নেই।',
+        replyBn: exists ? 'হ্যাঁ, রিয়েল অ্যাকাউন্ট আছে।' : 'না, নেই।',
         canAnswer: true,
         needsAgent: false,
         topicKey: 'member_phone_existence_check',
