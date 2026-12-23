@@ -48,6 +48,45 @@ export async function verifyFirebaseIdToken(
   }
 }
 
+export async function syncFirebaseMemberPasswordAdmin(opts: {
+  uid?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  newPassword: string;
+}): Promise<boolean> {
+  const adminAuth = getFirebaseAdminAuth();
+  if (!adminAuth || !opts.newPassword || opts.newPassword.length < 6) return false;
+  try {
+    let targetUid = typeof opts.uid === 'string' && opts.uid.trim() ? opts.uid.trim() : '';
+    if (!targetUid && opts.email) {
+      const rec = await adminAuth.getUserByEmail(String(opts.email).trim().toLowerCase()).catch(() => null);
+      if (rec?.uid) targetUid = rec.uid;
+    }
+    if (!targetUid && opts.phone) {
+      const norm = normalizeBdPhone(opts.phone);
+      if (norm) {
+        const rec = await adminAuth.getUserByEmail(`member.${norm}@auth.fruvella.app`).catch(() => null);
+        if (rec?.uid) targetUid = rec.uid;
+      }
+    }
+    if (!targetUid) return false;
+    await adminAuth.updateUser(targetUid, { password: opts.newPassword });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function createFirebaseMemberCustomToken(uid?: string | null): Promise<string | null> {
+  const adminAuth = getFirebaseAdminAuth();
+  if (!adminAuth || !uid || !uid.trim()) return null;
+  try {
+    return await adminAuth.createCustomToken(uid.trim());
+  } catch {
+    return null;
+  }
+}
+
 export async function deleteFirebaseAuthUsers(opts: {
   uid?: string | null;
   phone?: string | null;

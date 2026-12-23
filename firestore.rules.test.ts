@@ -62,5 +62,12 @@ assert.ok(rulesText.includes('match /target_claims/{cycleId}'), 'Missing /member
 assert.ok(rulesText.includes("'target_days'") && rulesText.includes("'target_recharge_amount'") && rulesText.includes("'target_bonus_amount'"), 'isValidAppSettingsConfig must allow Target settings fields');
 assert.ok(rulesText.includes('(resource == null || resource.data.uid == request.auth.uid)'), 'Idempotent get rules must allow resource == null safely');
 assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/members/$(existing().uid))'), 'Orphaned phone_index reclaim must verify previous member profile was deleted');
+assert.ok(blueprint.firestore['/otp_rate_limits/{limitId}'], 'Blueprint missing /otp_rate_limits/{limitId}');
+assert.ok(blueprint.firestore['/forgot_otp_slots/{phoneId}'], 'Blueprint missing /forgot_otp_slots/{phoneId}');
+assert.ok(rulesText.includes('match /otp_rate_limits/{limitId}'), 'Missing /otp_rate_limits/{limitId} match block');
+assert.ok(rulesText.includes('match /forgot_otp_slots/{phoneId}'), 'Missing /forgot_otp_slots/{phoneId} match block');
+assert.ok(rulesText.includes("incoming().purpose in ['payment_account_change', 'password_change']"), 'Non-admin OTP creation must forbid admin_password_reset');
+assert.ok(rulesText.includes('incoming().max_attempts == 3'), 'OTP rules must enforce max_attempts == 3');
 
 console.log('firestore.rules.test.ts passed all blueprint & security invariant checks!');
+

@@ -2040,6 +2040,9 @@ export function LinkPaymentAccountView({
   payOtpCode,
   setPayOtpCode,
   onNavigateSupport,
+  onRequestAiOtp,
+  aiOtpBusy = false,
+  feedback,
   pendingRequests,
   busy,
   onSubmit,
@@ -2054,21 +2057,54 @@ export function LinkPaymentAccountView({
   payOtpCode: string;
   setPayOtpCode: (v: string) => void;
   onNavigateSupport?: () => void;
+  onRequestAiOtp?: (proof: string) => Promise<{ ok: boolean; otpCode?: string; message: string } | null>;
+  aiOtpBusy?: boolean;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
   pendingRequests: PaymentChangeRequest[];
   busy: boolean;
   onSubmit: (e: React.FormEvent) => void;
   onBack: () => void;
 }) {
   const [showOtpHint, setShowOtpHint] = useState(false);
+  const [proofInput, setProofInput] = useState('');
+  const [aiOtpResult, setAiOtpResult] = useState<{
+    type: 'ok' | 'err';
+    otpCode?: string;
+    text: string;
+  } | null>(null);
+
+  async function handleAiIssueClick() {
+    if (!onRequestAiOtp || aiOtpBusy || busy) return;
+    if (!proofInput.trim()) {
+      setAiOtpResult({
+        type: 'err',
+        text: 'পরিচয় যাচাইয়ের জন্য আপনার নিবন্ধিত নাম্বার, FRV আইডি অথবা পুরো নাম লিখুন।',
+      });
+      return;
+    }
+    setAiOtpResult(null);
+    const res = await onRequestAiOtp(proofInput.trim());
+    if (!res) return;
+    if (res.ok && res.otpCode) {
+      setPayOtpCode(res.otpCode);
+      setAiOtpResult({ type: 'ok', otpCode: res.otpCode, text: res.message });
+    } else {
+      setAiOtpResult({ type: 'err', text: res.message });
+    }
+  }
 
   return (
     <div className="min-h-[82vh] bg-[#F4F5F7]">
       <SubPageHeader title="পেমেন্ট অ্যাকাউন্ট লিঙ্ক করুন" onBack={onBack} />
       <div className="max-w-lg mx-auto p-4">
         <div className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80">
+          {pendingRequests.length > 0 && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 font-semibold">
+              অপেক্ষমাণ অনুরোধ: {pendingRequests.length}টি
+            </div>
+          )}
 
-
-          <form onSubmit={onSubmit} className="space-y-4">
+          <form onSubmit={onSubmit} noValidate className="space-y-4">
             <div>
               <label className="block text-sm font-semibold text-slate-800 mb-1.5">নাম</label>
               <input
@@ -2131,15 +2167,50 @@ export function LinkPaymentAccountView({
                   className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-500 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1 shadow-xs"
                 >
                   <KeyRound className="w-3.5 h-3.5" />
-                  OTP
+                  {showOtpHint ? 'OTP বক্স বন্ধ' : 'OTP নিন'}
                 </button>
               </div>
               {showOtpHint && (
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-900 space-y-2">
-                  <p className="font-bold text-[#C8102E]">অ্যাডমিন বা AI থেকে OTP গ্রহণ করুন</p>
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-900 space-y-2.5">
+                  <p className="font-bold text-[#C8102E]">AI বা অ্যাডমিন থেকে একবারের ৬ সংখ্যার OTP নিন</p>
                   <p className="text-[11px] text-slate-700">
-                    নিরাপত্তার জন্য এই OTP একবারই ব্যবহার করা যাবে (মেয়াদ ৪–৫ মিনিট)।
+                    বিকাশ/নগদ প্রথমবার যোগ বা পরিবর্তন করতে OTP বাধ্যতামূলক। মেয়াদ ২ মিনিট · একবার ব্যবহারযোগ্য · ৩ বার ভুল দিলে ১০ মিনিট ব্লক।
                   </p>
+                  {onRequestAiOtp && (
+                    <div className="space-y-2 pt-1 border-t border-amber-200/80">
+                      <input
+                        type="text"
+                        value={proofInput}
+                        onChange={(e) => setProofInput(e.target.value)}
+                        placeholder="আপনার নিবন্ধিত নাম্বার / FRV আইডি / পুরো নাম"
+                        className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs focus:outline-none focus:border-[#C8102E]"
+                      />
+                      <button
+                        type="button"
+                        disabled={aiOtpBusy || busy}
+                        onClick={handleAiIssueClick}
+                        className="w-full py-2 px-3 rounded-lg bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white text-xs font-bold"
+                      >
+                        {aiOtpBusy ? 'অপেক্ষা করুন...' : 'তথ্য যাচাই করে AI OTP নিন (২ মিনিট)'}
+                      </button>
+                    </div>
+                  )}
+                  {aiOtpResult && (
+                    <div
+                      className={`p-2.5 rounded-lg text-[11px] font-semibold ${
+                        aiOtpResult.type === 'ok'
+                          ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                          : 'bg-red-50 border border-red-200 text-red-700'
+                      }`}
+                    >
+                      {aiOtpResult.text}
+                      {aiOtpResult.otpCode && (
+                        <div className="mt-1 font-mono-num text-base font-extrabold text-emerald-800 tracking-widest">
+                          {aiOtpResult.otpCode}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {onNavigateSupport && (
                     <button
                       type="button"
@@ -2154,20 +2225,34 @@ export function LinkPaymentAccountView({
               )}
               <input
                 type="text"
+                inputMode="numeric"
+                maxLength={6}
                 required
                 value={payOtpCode}
                 onChange={(e) => setPayOtpCode(e.target.value)}
-                placeholder="৬ সংখ্যার OTP লিখুন"
+                placeholder="৬ সংখ্যার OTP লিখুন (মেয়াদ ২ মিনিট)"
                 className="w-full px-4 py-3 rounded-xl border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#C8102E]"
               />
             </div>
 
+            {feedback && (
+              <div
+                className={`p-3 rounded-xl text-xs font-semibold ${
+                  feedback.type === 'ok'
+                    ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border border-red-200 text-red-700'
+                }`}
+              >
+                {feedback.text}
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={busy}
-              className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm"
+              className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm"
             >
-              {busy ? 'সংরক্ষণ হচ্ছে...' : 'জমা দিন'}
+              {busy ? 'অপেক্ষা করুন...' : 'জমা দিন'}
             </button>
           </form>
         </div>
@@ -2185,6 +2270,9 @@ export function ChangePasswordView({
   passOtpCode,
   setPassOtpCode,
   onNavigateSupport,
+  onRequestAiOtp,
+  aiOtpBusy = false,
+  feedback,
   busy,
   onSubmit,
   onBack,
@@ -2197,11 +2285,40 @@ export function ChangePasswordView({
   passOtpCode: string;
   setPassOtpCode: (v: string) => void;
   onNavigateSupport?: () => void;
+  onRequestAiOtp?: (proof: string) => Promise<{ ok: boolean; otpCode?: string; message: string } | null>;
+  aiOtpBusy?: boolean;
+  feedback?: { type: 'ok' | 'err'; text: string } | null;
   busy: boolean;
   onSubmit: (e: React.FormEvent) => void;
   onBack: () => void;
 }) {
   const [showOtpHint, setShowOtpHint] = useState(false);
+  const [proofInput, setProofInput] = useState('');
+  const [aiOtpResult, setAiOtpResult] = useState<{
+    type: 'ok' | 'err';
+    otpCode?: string;
+    text: string;
+  } | null>(null);
+
+  async function handleAiIssueClick() {
+    if (!onRequestAiOtp || aiOtpBusy || busy) return;
+    if (!proofInput.trim()) {
+      setAiOtpResult({
+        type: 'err',
+        text: 'পরিচয় যাচাইয়ের জন্য আপনার নিবন্ধিত নাম্বার, FRV আইডি অথবা পুরো নাম লিখুন।',
+      });
+      return;
+    }
+    setAiOtpResult(null);
+    const res = await onRequestAiOtp(proofInput.trim());
+    if (!res) return;
+    if (res.ok && res.otpCode) {
+      setPassOtpCode(res.otpCode);
+      setAiOtpResult({ type: 'ok', otpCode: res.otpCode, text: res.message });
+    } else {
+      setAiOtpResult({ type: 'err', text: res.message });
+    }
+  }
 
   return (
     <div className="min-h-[82vh] bg-[#F4F5F7]">
@@ -2209,6 +2326,7 @@ export function ChangePasswordView({
       <div className="max-w-lg mx-auto p-4">
         <form
           onSubmit={onSubmit}
+          noValidate
           className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80"
         >
           <div>
@@ -2255,15 +2373,50 @@ export function ChangePasswordView({
                 className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-500 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1 shadow-xs"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                OTP
+                {showOtpHint ? 'OTP বক্স বন্ধ' : 'OTP নিন'}
               </button>
             </div>
             {showOtpHint && (
-              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-900 space-y-2">
-                <p className="font-bold text-[#C8102E]">অ্যাডমিন বা AI থেকে OTP গ্রহণ করুন</p>
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-900 space-y-2.5">
+                <p className="font-bold text-[#C8102E]">AI বা অ্যাডমিন থেকে একবারের ৬ সংখ্যার OTP নিন</p>
                 <p className="text-[11px] text-slate-700">
-                  নিরাপত্তার জন্য এই OTP একবারই ব্যবহার করা যাবে (মেয়াদ ৪–৫ মিনিট)।
+                  নিরাপত্তার জন্য এই OTP একবারই ব্যবহারযোগ্য। মেয়াদ ২ মিনিট · ৩ বার ভুল দিলে ১০ মিনিট ব্লক।
                 </p>
+                {onRequestAiOtp && (
+                  <div className="space-y-2 pt-1 border-t border-amber-200/80">
+                    <input
+                      type="text"
+                      value={proofInput}
+                      onChange={(e) => setProofInput(e.target.value)}
+                      placeholder="আপনার নিবন্ধিত নাম্বার / FRV আইডি / পুরো নাম"
+                      className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs focus:outline-none focus:border-[#C8102E]"
+                    />
+                    <button
+                      type="button"
+                      disabled={aiOtpBusy || busy}
+                      onClick={handleAiIssueClick}
+                      className="w-full py-2 px-3 rounded-lg bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white text-xs font-bold"
+                    >
+                      {aiOtpBusy ? 'অপেক্ষা করুন...' : 'তথ্য যাচাই করে AI OTP নিন (২ মিনিট)'}
+                    </button>
+                  </div>
+                )}
+                {aiOtpResult && (
+                  <div
+                    className={`p-2.5 rounded-lg text-[11px] font-semibold ${
+                      aiOtpResult.type === 'ok'
+                        ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border border-red-200 text-red-700'
+                    }`}
+                  >
+                    {aiOtpResult.text}
+                    {aiOtpResult.otpCode && (
+                      <div className="mt-1 font-mono-num text-base font-extrabold text-emerald-800 tracking-widest">
+                        {aiOtpResult.otpCode}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {onNavigateSupport && (
                   <button
                     type="button"
@@ -2278,20 +2431,34 @@ export function ChangePasswordView({
             )}
             <input
               type="text"
+              inputMode="numeric"
+              maxLength={6}
               required
               value={passOtpCode}
               onChange={(e) => setPassOtpCode(e.target.value)}
-              placeholder="৬ সংখ্যার OTP লিখুন"
+              placeholder="৬ সংখ্যার OTP লিখুন (মেয়াদ ২ মিনিট)"
               className="w-full px-4 py-3 rounded-xl border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#C8102E]"
             />
           </div>
 
+          {feedback && (
+            <div
+              className={`p-3 rounded-xl text-xs font-semibold ${
+                feedback.type === 'ok'
+                  ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border border-red-200 text-red-700'
+              }`}
+            >
+              {feedback.text}
+            </div>
+          )}
+
           <button
             type="submit"
             disabled={busy}
-            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm"
+            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm"
           >
-            জমা দিন
+            {busy ? 'অপেক্ষা করুন...' : 'জমা দিন'}
           </button>
         </form>
       </div>

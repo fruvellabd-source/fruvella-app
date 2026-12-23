@@ -56,6 +56,7 @@
         "phone": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^01[0-9]{9}$" },
         "member_code": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
         "auth_email": { "type": "string", "maxLength": 160 },
+        "name_hash": { "type": "string", "maxLength": 64 },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -416,24 +417,59 @@
     },
     "OtpDocument": {
       "title": "OtpDocument",
-      "description": "Single-use 4-5 minute verification OTP document.",
+      "description": "Single-use 2-minute (post-login) or 3-minute (admin forgot-password) verification OTP document with 3-attempt limit.",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
+        "otpId": { "type": "string" },
+        "uid": { "type": "string" },
         "phone": { "type": "string", "pattern": "^01[0-9]{9}$" },
-        "otp_hash": { "type": "string" },
+        "code_hash": { "type": "string" },
         "purpose": { "type": "string", "enum": ["payment_account_change", "password_change", "admin_password_reset"] },
         "expires_at": { "type": "string" },
         "used_at": { "type": "string" },
         "revoked_at": { "type": "string" },
         "failed_attempts": { "type": "number" },
         "max_attempts": { "type": "number" },
-        "user_id": { "type": "number" },
         "member_code": { "type": "string" },
-        "approval_status": { "type": "string" },
+        "member_name": { "type": "string" },
+        "approval_status": { "type": "string", "enum": ["admin_issued", "ai_issued"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["phone", "otp_hash", "purpose", "expires_at", "createdAt"]
+      "required": ["otpId", "uid", "phone", "code_hash", "purpose", "expires_at", "failed_attempts", "max_attempts", "createdAt"]
+    },
+    "OtpRateLimit": {
+      "title": "OtpRateLimit",
+      "description": "Tracks consecutive wrong OTP attempts and enforces 10-minute OTP block after 3 wrong tries.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "phone": { "type": "string" },
+        "consecutive_failures": { "type": "number" },
+        "blocked_until": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "consecutive_failures", "updatedAt"]
+    },
+    "ForgotOtpSlot": {
+      "title": "ForgotOtpSlot",
+      "description": "Admin-issued pre-login password reset OTP slot keyed by normalized phone with hashed name & OTP.",
+      "type": "object",
+      "properties": {
+        "otpId": { "type": "string" },
+        "uid": { "type": "string" },
+        "phone": { "type": "string", "pattern": "^01[0-9]{9}$" },
+        "name_hash": { "type": "string" },
+        "code_hash": { "type": "string" },
+        "purpose": { "type": "string", "enum": ["admin_password_reset"] },
+        "expires_at": { "type": "string" },
+        "used_at": { "type": "string" },
+        "revoked_at": { "type": "string" },
+        "failed_attempts": { "type": "number" },
+        "max_attempts": { "type": "number" },
+        "blocked_until": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["otpId", "uid", "phone", "name_hash", "code_hash", "purpose", "expires_at", "failed_attempts", "max_attempts", "updatedAt"]
     },
     "SupportTicket": {
       "title": "SupportTicket",
@@ -625,7 +661,15 @@
     },
     "/otps/{otpId}": {
       "schema": { "$ref": "#/entities/OtpDocument" },
-      "description": "Single-use 4-5 min OTPs for payment account changes, password resets, and admin operations."
+      "description": "Single-use 2-min / 3-min OTPs for payment account changes, password changes, and admin password resets."
+    },
+    "/otp_rate_limits/{limitId}": {
+      "schema": { "$ref": "#/entities/OtpRateLimit" },
+      "description": "Tracks 3 wrong OTP attempts and 10-minute OTP lockouts for signed-in members."
+    },
+    "/forgot_otp_slots/{phoneId}": {
+      "schema": { "$ref": "#/entities/ForgotOtpSlot" },
+      "description": "Admin-issued 3-minute pre-login forgot-password OTP slot keyed by normalized phone."
     },
     "/password_reset_tokens/{tokenId}": {
       "description": "Short-lived tokens generated upon OTP verification to authorize password updates."

@@ -11,6 +11,8 @@ import {
   Globe,
   Trash2,
 } from 'lucide-react';
+import { signInWithCustomToken } from 'firebase/auth';
+import { auth } from '../firebase.ts';
 import { apiFetch, setCustomerToken } from '../api.ts';
 import {
   enrollLegacyFirebaseMember,
@@ -234,7 +236,12 @@ export function AuthViews({
         // Proceed cleanly to server verification; never lose legacy SQLite login access
       }
 
-      const res = await apiFetch<{ token: string; user: UserProfile; firebaseAuthEmail?: string | null }>(
+      const res = await apiFetch<{
+        token: string;
+        user: UserProfile;
+        firebaseAuthEmail?: string | null;
+        firebaseCustomToken?: string | null;
+      }>(
         '/api/auth/login',
         {
           method: 'POST',
@@ -252,6 +259,12 @@ export function AuthViews({
       );
 
       let activeUid = fbRes.uid;
+      if (!activeUid && res.firebaseCustomToken && res.user.role === 'member') {
+        const customCred = await signInWithCustomToken(auth, res.firebaseCustomToken).catch(() => null);
+        if (customCred?.user?.uid) {
+          activeUid = customCred.user.uid;
+        }
+      }
       if (!activeUid && fbRes.needsEnroll && res.user.role === 'member' && res.firebaseAuthEmail) {
         const retryFb = await signInFirebaseMember(res.user.phone || normPhone, loginPassword, res.firebaseAuthEmail).catch(
           () => null

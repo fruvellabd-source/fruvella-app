@@ -1,5 +1,7 @@
 import {
+  EmailAuthProvider,
   createUserWithEmailAndPassword,
+  reauthenticateWithCredential,
   signInWithEmailAndPassword,
   signOut,
   updatePassword,
@@ -595,6 +597,306 @@ async function loadSortedProducts(forceRefresh = false): Promise<Product[]> {
   return sorted;
 }
 
+function normalizeNameClient(name: unknown): string {
+  return String(name || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+async function computePhoneNameHash(phone: string, name: string): Promise<string> {
+  return sha256Hex(`${phone}:${normalizeNameClient(name)}`);
+}
+
+async function checkFirestoreOtpRateBlock(uid: string): Promise<{
+  blocked: boolean;
+  error?: string;
+}> {
+  if (!uid) return { blocked: false };
+  try {
+    const snap = await getDoc(doc(db, 'otp_rate_limits', uid));
+    if (!snap.exists()) return { blocked: false };
+    const data = snap.data() as Record<string, any>;
+    const blockedUntilMs = data.blocked_until ? new Date(String(data.blocked_until)).getTime() : 0;
+    if (Number.isFinite(blockedUntilMs) && blockedUntilMs > Date.now()) {
+      const remainingMinutes = Math.max(1, Math.ceil((blockedUntilMs - Date.now()) / 60000));
+      return {
+        blocked: true,
+        error: `পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${remainingMinutes} মিনিট পর আবার চেষ্টা করুন।`,
+      };
+    }
+  } catch {
+    // ignore read error cleanly
+  }
+  return { blocked: false };
+}
+
+async function recordFirestoreOtpFailure(uid: string, phone: string): Promise<{
+  consecutiveFailures: number;
+  remainingAttempts: number;
+  blocked: boolean;
+}> {
+  const ref = doc(db, 'otp_rate_limits', uid);
+  const nowIso = new Date().toISOString();
+  try {
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Record<string, any>) : null;
+    const prevBlockedMs = prev?.blocked_until ? new Date(String(prev.blocked_until)).getTime() : 0;
+    const expired = prevBlockedMs > 0 && prevBlockedMs <= Date.now();
+    const nextFailures = Math.min(3, (expired ? 0 : Number(prev?.consecutive_failures || 0)) + 1);
+    const blocked = nextFailures >= 3;
+    const blockedUntil = blocked ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+    await setDoc(ref, {
+      uid,
+      phone,
+      consecutive_failures: nextFailures,
+      blocked_until: blockedUntil,
+      updated_at: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      consecutiveFailures: nextFailures,
+      remainingAttempts: Math.max(0, 3 - nextFailures),
+      blocked,
+    };
+  } catch {
+    return { consecutiveFailures: 1, remainingAttempts: 2, blocked: false };
+  }
+}
+
+async function clearFirestoreOtpRateBlock(uid: string, phone: string): Promise<void> {
+  if (!uid) return;
+  try {
+    await setDoc(doc(db, 'otp_rate_limits', uid), {
+      uid,
+      phone,
+      consecutive_failures: 0,
+      blocked_until: null,
+      updated_at: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+async function issueFirestoreSingleUseOtp(opts: {
+  uid: string;
+  phone: string;
+  memberCode?: string;
+  memberName?: string;
+  purpose: 'payment_account_change' | 'password_change' | 'admin_password_reset';
+  approvalStatus: 'admin_issued' | 'ai_issued';
+  userId?: number;
+}): Promise<
+  | { otpId: string; otpCode: string; expiresAt: string; expiryMinutes: number; blockedError?: undefined }
+  | { blockedError: string }
+> {
+  const rateStatus = await checkFirestoreOtpRateBlock(opts.uid);
+  if (rateStatus.blocked && rateStatus.error) {
+    return { blockedError: rateStatus.error };
+  }
+
+  if (opts.purpose === 'admin_password_reset') {
+    try {
+      const slotSnap = await getDoc(doc(db, 'forgot_otp_slots', opts.phone));
+      if (slotSnap.exists()) {
+        const blockedUntilMs = slotSnap.data().blocked_until
+          ? new Date(String(slotSnap.data().blocked_until)).getTime()
+          : 0;
+        if (Number.isFinite(blockedUntilMs) && blockedUntilMs > Date.now()) {
+          const remainingMinutes = Math.max(1, Math.ceil((blockedUntilMs - Date.now()) / 60000));
+          return {
+            blockedError: `পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${remainingMinutes} মিনিট পর আবার চেষ্টা করুন।`,
+          };
+        }
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  const expiryMinutes = opts.purpose === 'admin_password_reset' ? 3 : 2;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + expiryMinutes * 60 * 1000).toISOString();
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  const otpCode = String(100000 + (arr[0] % 900000));
+  const codeHash = await sha256Hex(otpCode);
+  const otpId = `otp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  // Revoke prior active OTPs of the same purpose for this member
+  try {
+    const existingSnap = await getDocs(
+      query(collection(db, 'otps'), where('uid', '==', opts.uid), limit(25))
+    );
+    for (const d of existingSnap.docs) {
+      const dData = d.data();
+      if (dData.purpose === opts.purpose && !dData.used_at && !dData.revoked_at) {
+        await updateDoc(d.ref, { revoked_at: nowIso }).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore prior revoke error
+  }
+
+  await setDoc(doc(db, 'otps', otpId), {
+    otpId,
+    uid: opts.uid,
+    userId: opts.userId ?? 1,
+    phone: opts.phone,
+    ...(opts.memberCode ? { member_code: opts.memberCode } : {}),
+    ...(opts.memberName ? { member_name: opts.memberName } : {}),
+    purpose: opts.purpose,
+    code_hash: codeHash,
+    used_at: null,
+    failed_attempts: 0,
+    max_attempts: 3,
+    revoked_at: null,
+    expires_at: expiresAt,
+    approval_status: opts.approvalStatus,
+    created_at: nowIso,
+    createdAt: serverTimestamp(),
+  });
+
+  if (opts.purpose === 'admin_password_reset') {
+    const nameHash = await computePhoneNameHash(opts.phone, opts.memberName || '');
+    await setDoc(doc(db, 'forgot_otp_slots', opts.phone), {
+      otpId,
+      uid: opts.uid,
+      phone: opts.phone,
+      name_hash: nameHash,
+      code_hash: codeHash,
+      purpose: 'admin_password_reset',
+      expires_at: expiresAt,
+      used_at: null,
+      revoked_at: null,
+      failed_attempts: 0,
+      max_attempts: 3,
+      blocked_until: null,
+      updated_at: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+    // Ensure phone_index carries zero-PII name_hash for pre-login name verification
+    await updateDoc(doc(db, 'phone_index', opts.phone), {
+      name_hash: nameHash,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  return { otpId, otpCode, expiresAt, expiryMinutes };
+}
+
+async function verifyAndConsumeFirestoreOtp(opts: {
+  uid: string;
+  phone: string;
+  rawOtpCode: unknown;
+  purpose: 'payment_account_change' | 'password_change';
+}): Promise<{ otpId: string }> {
+  const rateStatus = await checkFirestoreOtpRateBlock(opts.uid);
+  if (rateStatus.blocked) {
+    throw Object.assign(new Error(rateStatus.error || '১০ মিনিটের জন্য OTP ব্লক করা হয়েছে।'), { status: 429 });
+  }
+
+  const otpCode = String(opts.rawOtpCode || '').trim();
+  if (!/^\d{6}$/.test(otpCode)) {
+    throw Object.assign(new Error('অ্যাডমিন বা AI থেকে প্রাপ্ত ৬ সংখ্যার সঠিক OTP কোড লিখুন।'), { status: 400 });
+  }
+
+  const snap = await getDocs(query(collection(db, 'otps'), where('uid', '==', opts.uid), limit(30)));
+  const candidates = snap.docs
+    .filter((d) => {
+      const data = d.data();
+      return data.phone === opts.phone && data.purpose === opts.purpose;
+    })
+    .sort((a, b) => {
+      const aTs = String(a.data().created_at || '');
+      const bTs = String(b.data().created_at || '');
+      return bTs.localeCompare(aTs);
+    });
+
+  const otpDoc = candidates[0];
+  if (!otpDoc) {
+    throw Object.assign(
+      new Error('আপনার এই অ্যাকাউন্টের জন্য কোনো সক্রিয় OTP পাওয়া যায়নি। আগে ২ মিনিটের একবারের OTP গ্রহণ করুন।'),
+      { status: 400 }
+    );
+  }
+
+  const otpData = otpDoc.data() as Record<string, any>;
+  if (otpData.revoked_at) {
+    throw Object.assign(new Error('এই OTP কোডটি বাতিল হয়ে গেছে। নতুন OTP গ্রহণ করুন।'), { status: 400 });
+  }
+  if (otpData.used_at) {
+    throw Object.assign(
+      new Error('এই OTP কোডটি ইতিমধ্যে একবার ব্যবহৃত হয়েছে—পুনরায় ব্যবহার করা যাবে না। নতুন OTP নিন।'),
+      { status: 400 }
+    );
+  }
+  const expiresAtMs = otpData.expires_at ? new Date(String(otpData.expires_at)).getTime() : 0;
+  if (!expiresAtMs || expiresAtMs <= Date.now()) {
+    throw Object.assign(new Error('OTP-এর ২ মিনিটের সময়সীমা শেষ হয়ে গেছে। নতুন OTP গ্রহণ করুন।'), { status: 400 });
+  }
+  const maxAttempts = Number(otpData.max_attempts || 3);
+  if (Number(otpData.failed_attempts || 0) >= maxAttempts) {
+    throw Object.assign(
+      new Error('পরপর ৩ বার ভুল OTP দেওয়ায় এই কোডটি বাতিল হয়েছে। ১০ মিনিট পর আবার চেষ্টা করুন।'),
+      { status: 429 }
+    );
+  }
+
+  const codeHash = await sha256Hex(otpCode);
+  if (codeHash !== otpData.code_hash) {
+    const nextAttempts = Math.min(3, Number(otpData.failed_attempts || 0) + 1);
+    const nowIso = new Date().toISOString();
+    const rate = await recordFirestoreOtpFailure(opts.uid, opts.phone);
+    if (nextAttempts >= maxAttempts || rate.blocked) {
+      await updateDoc(otpDoc.ref, { failed_attempts: nextAttempts, revoked_at: nowIso }).catch(() => {});
+      throw Object.assign(
+        new Error('পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে ১০ মিনিট পর আবার চেষ্টা করুন।'),
+        { status: 429 }
+      );
+    }
+    await updateDoc(otpDoc.ref, { failed_attempts: nextAttempts }).catch(() => {});
+    const remaining = Math.min(Math.max(0, maxAttempts - nextAttempts), rate.remainingAttempts);
+    throw Object.assign(
+      new Error(`ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন (৩ বার ভুল হলে ১০ মিনিট ব্লক হবে)।`),
+      { status: 400 }
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  await runTransaction(db, async (tx) => {
+    const freshSnap = await tx.get(otpDoc.ref);
+    if (!freshSnap.exists()) throw Object.assign(new Error('OTP পাওয়া যায়নি।'), { status: 404 });
+    const fresh = freshSnap.data() as Record<string, any>;
+    if (fresh.used_at || fresh.revoked_at) {
+      throw Object.assign(new Error('এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP গ্রহণ করুন।'), { status: 409 });
+    }
+    tx.update(otpDoc.ref, { used_at: nowIso });
+  });
+
+  await clearFirestoreOtpRateBlock(opts.uid, opts.phone);
+  return { otpId: otpDoc.id };
+}
+
+async function resolveExpressSyncBaseUrls(): Promise<string[]> {
+  const candidates: string[] = [];
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    if (host !== 'fruvella.xyz' && !host.endsWith('.fruvella.xyz') && !host.endsWith('.web.app') && !host.endsWith('.firebaseapp.com')) {
+      candidates.push(window.location.origin);
+    }
+  }
+  const envBase = (import.meta as any)?.env?.VITE_API_BASE_URL;
+  if (envBase && typeof envBase === 'string') {
+    candidates.push(envBase.replace(/\/+$/, ''));
+  }
+  candidates.push('https://fruvella-app.onrender.com');
+  return Array.from(new Set(candidates));
+}
+
 export async function handleFirebaseApiRequest(
   path: string,
   options: RequestInit = {}
@@ -850,12 +1152,14 @@ export async function handleFirebaseApiRequest(
     };
 
     // Atomic write conforming strictly to firestore.rules isValidMemberProfile (NO phone PII in public referral index!)
+    const phoneNameHash = await computePhoneNameHash(cleanPhone, userProfile.name);
     const regBatch = writeBatch(db);
     regBatch.set(doc(db, 'phone_index', cleanPhone), {
       uid,
       phone: cleanPhone,
       member_code: memberCode,
       auth_email: userCred.authEmail,
+      name_hash: phoneNameHash,
       status: 'active',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -977,12 +1281,14 @@ export async function handleFirebaseApiRequest(
             created_at: new Date().toISOString(),
           };
 
+          const legNameHash = await computePhoneNameHash(cleanPhone, userProfile.name);
           const legBatch = writeBatch(db);
           legBatch.set(doc(db, 'phone_index', cleanPhone), {
             uid,
             phone: cleanPhone,
             member_code: userProfile.member_code,
             auth_email: email,
+            name_hash: legNameHash,
             status: 'active',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -1024,9 +1330,19 @@ export async function handleFirebaseApiRequest(
       );
     }
 
+    const loadedProfile = firestoreMemberToUserProfile(uid, memSnap.data() as Record<string, any>);
+    computePhoneNameHash(cleanPhone, loadedProfile.name)
+      .then((nh) =>
+        updateDoc(doc(db, 'phone_index', cleanPhone), {
+          name_hash: nh,
+          updatedAt: serverTimestamp(),
+        })
+      )
+      .catch(() => {});
+
     return {
       ok: true,
-      user: firestoreMemberToUserProfile(uid, memSnap.data() as Record<string, any>),
+      user: loadedProfile,
       token,
     };
   }
@@ -1055,132 +1371,375 @@ export async function handleFirebaseApiRequest(
     return { ok: true };
   }
 
-  // 10. /api/auth/change-password
+  // 10. /api/auth/change-password (Strictly requires 2-min single-use account-bound OTP)
   if (cleanPath === '/api/auth/change-password' && method === 'POST') {
-    const { newPassword } = body;
-    if (!newPassword || newPassword.length < 6) {
-      throw Object.assign(new Error('নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'), { status: 400 });
+    const cur = auth.currentUser;
+    if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অনুগ্রহ করে প্রথমে সদস্য অ্যাকাউন্টে লগইন করুন।'), { status: 401 });
     }
-    if (auth.currentUser) {
-      await updatePassword(auth.currentUser, newPassword);
+    const { currentPassword, newPassword, otpCode } = body || {};
+    if (!currentPassword || !newPassword || String(newPassword).length < 6) {
+      throw Object.assign(new Error('বর্তমান পাসওয়ার্ড ও কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।'), { status: 400 });
     }
-    return { ok: true, message: 'পাসওয়ার্ড সফলভাবে পরিবর্তিত হয়েছে।' };
+    if (!cur.email) {
+      throw Object.assign(new Error('সদস্য ইমেইল পাওয়া যায়নি।'), { status: 400 });
+    }
+
+    // Verify current password first so wrong password never consumes OTP
+    try {
+      await reauthenticateWithCredential(cur, EmailAuthProvider.credential(cur.email, String(currentPassword)));
+    } catch {
+      throw Object.assign(new Error('বর্তমান পাসওয়ার্ড সঠিক নয়।'), { status: 400 });
+    }
+
+    const memSnap = await getDoc(doc(db, 'members', cur.uid));
+    const memPhone = normalizeBdPhoneClient(memSnap.data()?.phone || '');
+    if (!memPhone) {
+      throw Object.assign(new Error('নিবন্ধিত মোবাইল নম্বর পাওয়া যায়নি।'), { status: 400 });
+    }
+
+    await verifyAndConsumeFirestoreOtp({
+      uid: cur.uid,
+      phone: memPhone,
+      rawOtpCode: otpCode,
+      purpose: 'password_change',
+    });
+
+    await updatePassword(cur, String(newPassword));
+    await setDoc(doc(db, 'notifications', `notif_${Date.now()}_${Math.floor(Math.random() * 1000)}`), {
+      uid: cur.uid,
+      title_bn: 'পাসওয়ার্ড পরিবর্তন সম্পন্ন',
+      body_bn: 'একবারের ২ মিনিটের OTP যাচাইয়ের মাধ্যমে আপনার অ্যাকাউন্টের পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে।',
+      category: 'notice',
+      created_at: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+
+    return { ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে এবং ব্যবহৃত OTP সাথে সাথে বাতিল হয়েছে।' };
   }
 
-  // 11. Forgot Password Flow
-  if (cleanPath === '/api/auth/forgot-password/check-phone' && method === 'POST') {
-    const { phone } = body;
-    const cleanPhone = normalizeBdPhoneClient(phone);
-    if (!cleanPhone) throw Object.assign(new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।'), { status: 400 });
-
-    let memberCode = '';
-    let name = '';
-    const pSnap = await getDoc(doc(db, 'phone_index', cleanPhone));
-    if (pSnap.exists()) {
-      memberCode = pSnap.data().member_code;
-      const memSnap = await getDoc(doc(db, 'members', pSnap.data().uid));
-      name = memSnap.data()?.name || '';
-    } else {
-      const legSnap = await getDoc(doc(db, 'legacy_accounts', cleanPhone));
-      if (legSnap.exists()) {
-        memberCode = legSnap.data().member_code;
-        name = legSnap.data().name;
-      }
+  // 10b. /api/auth/otp/ai-issue (Post-login self-service verified AI OTP: 2 minutes ONLY, NEVER Forgot Password)
+  if (cleanPath === '/api/auth/otp/ai-issue' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অনুগ্রহ করে প্রথমে সদস্য অ্যাকাউন্টে লগইন করুন।'), { status: 401 });
+    }
+    const { purpose: rawPurpose, proof } = body || {};
+    const purpose: 'payment_account_change' | 'password_change' | null =
+      rawPurpose === 'payment_account_change'
+        ? 'payment_account_change'
+        : rawPurpose === 'password_change'
+        ? 'password_change'
+        : null;
+    if (!purpose) {
+      throw Object.assign(
+        new Error('AI শুধুমাত্র লগইনের পর পাসওয়ার্ড পরিবর্তন অথবা বিকাশ/নগদ পরিবর্তনের জন্য ২ মিনিটের OTP দিতে পারে।'),
+        { status: 400 }
+      );
     }
 
-    if (!memberCode) {
-      throw Object.assign(new Error('এই মোবাইল নম্বরে কোনো অ্যাকাউন্ট পাওয়া যায়নি।'), { status: 404 });
+    const memSnap = await getDoc(doc(db, 'members', cur.uid));
+    if (!memSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const mData = memSnap.data() as Record<string, any>;
+    const memPhone = normalizeBdPhoneClient(mData.phone || '');
+    const memCode = String(mData.member_code || '').trim().toUpperCase();
+    const memName = String(mData.name || '').trim();
+    if (!memPhone) {
+      throw Object.assign(new Error('নিবন্ধিত মোবাইল নম্বর পাওয়া যায়নি।'), { status: 400 });
+    }
+
+    const cleanProof = String(proof || '').trim();
+    if (!cleanProof) {
+      throw Object.assign(new Error('পরিচয় যাচাইয়ের জন্য আপনার নিবন্ধিত নাম্বার, FRV আইডি অথবা পুরো নাম দিন।'), { status: 400 });
+    }
+
+    const phoneInProof = normalizeBdPhoneClient(cleanProof);
+    const codeMatch = cleanProof.toUpperCase().match(/\bFRV-\d{3,10}\b/);
+    if ((phoneInProof && phoneInProof !== memPhone) || (codeMatch && memCode && codeMatch[0] !== memCode)) {
+      throw Object.assign(new Error('দুঃখিত, অন্য কোনো সদস্যের তথ্য দিয়ে আপনার অ্যাকাউন্টের OTP নেওয়া যাবে না।'), { status: 403 });
+    }
+
+    const verified =
+      phoneInProof === memPhone ||
+      (codeMatch && codeMatch[0] === memCode) ||
+      normalizeNameClient(cleanProof) === normalizeNameClient(memName);
+    if (!verified) {
+      throw Object.assign(new Error('প্রদত্ত তথ্য (নাম্বার / FRV আইডি / পুরো নাম) আপনার অ্যাকাউন্টের সাথে মেলেনি।'), { status: 400 });
+    }
+
+    const issued = await issueFirestoreSingleUseOtp({
+      uid: cur.uid,
+      phone: memPhone,
+      memberCode: memCode,
+      memberName: memName,
+      purpose,
+      approvalStatus: 'ai_issued',
+    });
+    if ('blockedError' in issued) {
+      throw Object.assign(new Error(issued.blockedError), { status: 429 });
     }
 
     return {
       ok: true,
+      otpCode: issued.otpCode,
+      expiresAt: issued.expiresAt,
+      expiryMinutes: issued.expiryMinutes,
+      purpose,
+      message: `পরিচয় যাচাই হয়েছে। আপনার ৬ সংখ্যার একবারের OTP: ${issued.otpCode} (মেয়াদ ২ মিনিট)।`,
+    };
+  }
+
+  // 11. Forgot Password Flow (Pre-login: Phone + Account Name -> Admin-Only 3-Min OTP, 3 wrong -> 10m block)
+  if (cleanPath === '/api/auth/forgot-password/check-phone' && method === 'POST') {
+    const { phone, accountName } = body || {};
+    const cleanPhone = normalizeBdPhoneClient(phone);
+    const cleanName = String(accountName || '').trim();
+    if (!cleanPhone) throw Object.assign(new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।'), { status: 400 });
+    if (!cleanName || cleanName.length < 2) {
+      throw Object.assign(new Error('যাচাইয়ের জন্য আপনার অ্যাকাউন্টের পুরো নাম দিন।'), { status: 400 });
+    }
+
+    const [pSnap, slotSnap, legSnap] = await Promise.all([
+      getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+      getDoc(doc(db, 'forgot_otp_slots', cleanPhone)).catch(() => null),
+      getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
+    ]);
+
+    if (slotSnap?.exists()) {
+      const sData = slotSnap.data() as Record<string, any>;
+      const blockedMs = sData.blocked_until ? new Date(String(sData.blocked_until)).getTime() : 0;
+      if (Number.isFinite(blockedMs) && blockedMs > Date.now()) {
+        const mins = Math.max(1, Math.ceil((blockedMs - Date.now()) / 60000));
+        throw Object.assign(
+          new Error(`পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${mins} মিনিট পর আবার চেষ্টা করুন।`),
+          { status: 429 }
+        );
+      }
+    }
+
+    const pData = pSnap?.exists() ? (pSnap.data() as Record<string, any>) : null;
+    const legData = legSnap?.exists() ? (legSnap.data() as Record<string, any>) : null;
+    const memberCode = String(pData?.member_code || legData?.member_code || '');
+    if (!memberCode) {
+      throw Object.assign(new Error('এই মোবাইল নম্বরে কোনো নিবন্ধিত সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+
+    const enteredNameHash = await computePhoneNameHash(cleanPhone, cleanName);
+    const expectedNameHash = String(
+      (slotSnap?.exists() ? slotSnap.data().name_hash : '') || pData?.name_hash || ''
+    );
+    if (expectedNameHash) {
+      if (enteredNameHash !== expectedNameHash) {
+        throw Object.assign(
+          new Error('মোবাইল নম্বর এবং অ্যাকাউন্টের নাম মেলেনি। অনুগ্রহ করে সঠিক নাম লিখুন।'),
+          { status: 400 }
+        );
+      }
+    } else if (legData?.name && normalizeNameClient(legData.name) !== normalizeNameClient(cleanName)) {
+      throw Object.assign(
+        new Error('মোবাইল নম্বর এবং অ্যাকাউন্টের নাম মেলেনি। অনুগ্রহ করে সঠিক নাম লিখুন।'),
+        { status: 400 }
+      );
+    }
+
+    const slotData = slotSnap?.exists() ? (slotSnap.data() as Record<string, any>) : null;
+    const hasActiveOtp = Boolean(
+      slotData &&
+        !slotData.used_at &&
+        !slotData.revoked_at &&
+        new Date(String(slotData.expires_at || 0)).getTime() > Date.now() &&
+        Number(slotData.failed_attempts || 0) < Number(slotData.max_attempts || 3)
+    );
+
+    return {
+      ok: true,
+      phone: cleanPhone,
       memberCode,
-      memberHint: `${name.slice(0, 3)}*** (${memberCode})`,
-      message: 'অ্যাকাউন্ট পাওয়া গেছে। ওটিপি গ্রহণ করুন।',
+      memberHint: `${cleanName.slice(0, 2)}*** (${memberCode})`,
+      hasActiveOtp,
+      message: hasActiveOtp
+        ? 'নাম্বার ও নাম যাচাই হয়েছে এবং অ্যাডমিনের দেওয়া ৩ মিনিটের একবারের OTP সক্রিয় আছে। নিচে OTP দিন।'
+        : 'নাম্বার ও নাম যাচাই হয়েছে। পাসওয়ার্ড ভুলে যাওয়ার OTP শুধুমাত্র অ্যাডমিন দিবেন (AI দিবে না), মেয়াদ ৩ মিনিট। অ্যাডমিনের কাছ থেকে OTP নিয়ে নিচে লিখুন।',
     };
   }
 
   if (cleanPath === '/api/auth/forgot-password/verify-otp' && method === 'POST') {
-    const { phone, otpCode } = body;
+    const { phone, accountName, otpCode } = body || {};
     const cleanPhone = normalizeBdPhoneClient(phone);
     const cleanOtp = String(otpCode || '').trim();
     if (!cleanPhone || !cleanOtp) {
-      throw Object.assign(new Error('মোবাইল নম্বর ও OTP কোড দিন।'), { status: 400 });
+      throw Object.assign(new Error('মোবাইল নম্বর এবং অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার OTP কোড দিন।'), { status: 400 });
+    }
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      throw Object.assign(new Error('অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার সঠিক OTP কোড লিখুন।'), { status: 400 });
     }
 
-    // Lookup OTP in /otps
+    const slotRef = doc(db, 'forgot_otp_slots', cleanPhone);
+    const slotSnap = await getDoc(slotRef);
+    if (!slotSnap.exists()) {
+      throw Object.assign(
+        new Error('আপনার জন্য অ্যাডমিনের তৈরি কোনো সক্রিয় ৩ মিনিটের OTP পাওয়া যায়নি। পাসওয়ার্ড ভুলে যাওয়ার OTP শুধু অ্যাডমিনই দেন।'),
+        { status: 400 }
+      );
+    }
+
+    const slot = slotSnap.data() as Record<string, any>;
+    const blockedMs = slot.blocked_until ? new Date(String(slot.blocked_until)).getTime() : 0;
+    if (Number.isFinite(blockedMs) && blockedMs > Date.now()) {
+      const mins = Math.max(1, Math.ceil((blockedMs - Date.now()) / 60000));
+      throw Object.assign(
+        new Error(`পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${mins} মিনিট পর আবার চেষ্টা করুন।`),
+        { status: 429 }
+      );
+    }
+
+    if (accountName && slot.name_hash) {
+      const enteredNameHash = await computePhoneNameHash(cleanPhone, String(accountName));
+      if (enteredNameHash !== slot.name_hash) {
+        throw Object.assign(new Error('মোবাইল নম্বর ও অ্যাকাউন্টের নাম মেলেনি।'), { status: 400 });
+      }
+    }
+
+    if (slot.revoked_at) {
+      throw Object.assign(new Error('এই OTP কোডটি বাতিল করা হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।'), { status: 400 });
+    }
+    if (slot.used_at) {
+      throw Object.assign(new Error('এই OTP কোডটি ইতিমধ্যে একবার ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।'), { status: 400 });
+    }
+    const expiresMs = slot.expires_at ? new Date(String(slot.expires_at)).getTime() : 0;
+    if (!expiresMs || expiresMs <= Date.now()) {
+      throw Object.assign(new Error('OTP-এর ৩ মিনিটের সময়সীমা শেষ হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।'), { status: 400 });
+    }
+    const maxAttempts = Number(slot.max_attempts || 3);
+    if (Number(slot.failed_attempts || 0) >= maxAttempts) {
+      throw Object.assign(new Error('পরপর ৩ বার ভুল OTP দেওয়ায় এই OTP বাতিল হয়েছে। ১০ মিনিট পর আবার চেষ্টা করুন।'), { status: 429 });
+    }
+
     const otpHash = await sha256Hex(cleanOtp);
-    const qSnap = await getDocs(
-      query(
-        collection(db, 'otps'),
-        where('phone', '==', cleanPhone),
-        where('code_hash', '==', otpHash),
-        limit(1)
-      )
-    );
-
-    if (qSnap.empty) {
-      throw Object.assign(new Error('OTP কোড সঠিক নয়।'), { status: 400 });
+    if (otpHash !== slot.code_hash) {
+      const nextAttempts = Math.min(3, Number(slot.failed_attempts || 0) + 1);
+      const nowIso = new Date().toISOString();
+      const willBlock = nextAttempts >= maxAttempts;
+      const blockedUntil = willBlock ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+      await updateDoc(slotRef, {
+        used_at: null,
+        failed_attempts: nextAttempts,
+        ...(willBlock ? { revoked_at: nowIso, blocked_until: blockedUntil } : {}),
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+      if (willBlock) {
+        throw Object.assign(
+          new Error('পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে ১০ মিনিট পর আবার চেষ্টা করুন।'),
+          { status: 429 }
+        );
+      }
+      const remaining = Math.max(0, maxAttempts - nextAttempts);
+      throw Object.assign(
+        new Error(`ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন (৩ বার ভুল হলে ১০ মিনিট ব্লক হবে)।`),
+        { status: 400 }
+      );
     }
 
-    const otpDoc = qSnap.docs[0];
-    const otpData = otpDoc.data();
-    if (otpData.used_at) {
-      throw Object.assign(new Error('এই OTP ইতিমধ্যে ব্যবহৃত হয়েছে।'), { status: 400 });
-    }
-    const ageMs = Date.now() - new Date(otpData.createdAt?.toDate?.() || Date.now()).getTime();
-    if (ageMs > 5 * 60 * 1000) {
-      throw Object.assign(new Error('OTP-এর মেয়াদ শেষ হয়েছে (সর্বোচ্চ ৫ মিনিট)।'), { status: 400 });
-    }
+    const nowIso = new Date().toISOString();
+    await runTransaction(db, async (tx) => {
+      const freshSlotSnap = await tx.get(slotRef);
+      if (!freshSlotSnap.exists()) throw Object.assign(new Error('OTP স্লট পাওয়া যায়নি।'), { status: 404 });
+      const fresh = freshSlotSnap.data() as Record<string, any>;
+      if (fresh.used_at || fresh.revoked_at) {
+        throw Object.assign(new Error('এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।'), { status: 409 });
+      }
+      tx.update(slotRef, {
+        used_at: nowIso,
+        failed_attempts: 0,
+        blocked_until: null,
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+    });
 
-    // Mark used
-    await updateDoc(otpDoc.ref, { used_at: serverTimestamp() });
-
-    // Mint short-lived resetToken
-    const resetToken = `rst_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    // Mint single-use short-lived resetToken gated by the slot's otpId in firestore.rules
+    const resetToken = `rst_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     await setDoc(doc(db, 'password_reset_tokens', resetToken), {
       tokenId: resetToken,
-      uid: auth.currentUser?.uid || null,
+      uid: slot.uid || null,
       phone: cleanPhone,
+      otpId: String(slot.otpId),
+      expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
       used_at: null,
       createdAt: serverTimestamp(),
     });
 
-    return { ok: true, resetToken, message: 'OTP যাচাই সম্পন্ন হয়েছে।' };
+    return { ok: true, resetToken, message: 'OTP যাচাই সফল হয়েছে ও কোডটি বাতিল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড দিন।' };
   }
 
   if (cleanPath === '/api/auth/forgot-password/complete' && method === 'POST') {
-    const { phone, resetToken, newPassword } = body;
+    const { phone, resetToken, newPassword, confirmPassword } = body || {};
     const cleanPhone = normalizeBdPhoneClient(phone);
-    if (!cleanPhone || !resetToken || !newPassword || newPassword.length < 6) {
-      throw Object.assign(new Error('সঠিক তথ্য ও কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।'), { status: 400 });
+    if (!cleanPhone || !resetToken || !newPassword || String(newPassword).length < 6) {
+      throw Object.assign(new Error('সঠিক তথ্য ও কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।'), { status: 400 });
+    }
+    if (confirmPassword !== undefined && String(newPassword) !== String(confirmPassword)) {
+      throw Object.assign(new Error('নতুন পাসওয়ার্ড এবং নিশ্চিত পাসওয়ার্ড মেলেনি।'), { status: 400 });
     }
 
-    const tokSnap = await getDoc(doc(db, 'password_reset_tokens', resetToken));
-    if (!tokSnap.exists() || tokSnap.data().used_at) {
-      throw Object.assign(new Error('পাসওয়ার্ড রিসেট টোকেন অবৈধ বা ব্যবহৃত।'), { status: 400 });
+    const tokRef = doc(db, 'password_reset_tokens', String(resetToken));
+    const tokSnap = await getDoc(tokRef);
+    if (!tokSnap.exists()) {
+      throw Object.assign(new Error('পাসওয়ার্ড রিসেট সেশন পাওয়া যায়নি। আবার OTP যাচাই করুন।'), { status: 401 });
     }
-    await updateDoc(tokSnap.ref, { used_at: serverTimestamp() });
+    const tokData = tokSnap.data() as Record<string, any>;
+    if (tokData.used_at || tokData.phone !== cleanPhone) {
+      throw Object.assign(new Error('পাসওয়ার্ড রিসেট টোকেন অবৈধ বা ইতিমধ্যে ব্যবহৃত হয়েছে।'), { status: 400 });
+    }
+    if (tokData.expires_at && new Date(String(tokData.expires_at)).getTime() <= Date.now()) {
+      throw Object.assign(new Error('পাসওয়ার্ড রিসেট সেশনের মেয়াদ শেষ হয়েছে। নতুন অ্যাডমিন OTP নিন।'), { status: 401 });
+    }
 
-    // Update password in Firebase Auth
-    const email = await resolveMemberAuthEmail(cleanPhone);
-    try {
-      if (auth.currentUser) {
-        await updatePassword(auth.currentUser, newPassword);
-      } else {
-        // Sign in or recreate
-        try {
-          const cred = await signInWithEmailAndPassword(auth, email, newPassword);
-          await updatePassword(cred.user, newPassword);
-        } catch {
-          await createUserWithEmailAndPassword(auth, email, newPassword);
+    const nowIso = new Date().toISOString();
+    await updateDoc(tokRef, { used_at: nowIso });
+
+    // Sync Firebase Auth password securely via backend Admin SDK endpoint
+    let synced = false;
+    const bases = await resolveExpressSyncBaseUrls();
+    for (const base of bases) {
+      try {
+        const resp = await fetch(`${base}/api/auth/forgot-password/sync-firebase`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: cleanPhone, resetToken, newPassword: String(newPassword) }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data?.ok && data?.synced) {
+            synced = true;
+            break;
+          }
         }
+      } catch {
+        // try next origin
       }
-    } catch {
-      // Continue
     }
 
-    return { ok: true, message: 'পাসওয়ার্ড সফলভাবে রিসেট হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।' };
+    if (!synced && auth.currentUser) {
+      try {
+        await updatePassword(auth.currentUser, String(newPassword));
+        synced = true;
+      } catch {
+        // leave synced false
+      }
+    }
+
+    if (!synced) {
+      throw Object.assign(
+        new Error('পাসওয়ার্ড পরিবর্তন সার্ভারে সংরক্ষণ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।'),
+        { status: 503 }
+      );
+    }
+
+    return { ok: true, message: 'পাসওয়ার্ড সফলভাবে রিসেট হয়েছে ও OTP বাতিল হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।' };
   }
 
   // 12. /api/me
@@ -1205,6 +1764,16 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('আপনার অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401 });
     }
     const user: UserProfile = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
+    if (user.phone && user.name) {
+      computePhoneNameHash(user.phone, user.name)
+        .then((nh) =>
+          updateDoc(doc(db, 'phone_index', user.phone), {
+            name_hash: nh,
+            updatedAt: serverTimestamp(),
+          })
+        )
+        .catch(() => {});
+    }
 
     // Orders
     let orders: OrderRecord[] = [];
@@ -1803,11 +2372,13 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // 17. Payment Accounts (bKash/Nagad)
+  // 17. Payment Accounts (bKash/Nagad — strictly requires 2-min single-use OTP on BOTH add & update)
   if (cleanPath === '/api/payment-accounts' && method === 'POST') {
     const cur = auth.currentUser;
-    if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
-    const { method: payMethod, accountNumber, accountHolder } = body;
+    if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
+    }
+    const { method: payMethod, accountNumber, accountHolder, otpCode } = body || {};
     const cleanMethod: 'bkash' | 'nagad' = payMethod === 'nagad' ? 'nagad' : 'bkash';
     const cleanNum = normalizeBdPhoneClient(accountNumber);
     const cleanHolder = String(accountHolder || '').trim().slice(0, 120);
@@ -1815,7 +2386,19 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অ্যাকাউন্টধারীর নাম ও সঠিক ১১ সংখ্যার নম্বর দিন।'), { status: 400 });
     }
 
-    const liveSettings = await loadMergedAppSettings();
+    const memSnap = await getDoc(doc(db, 'members', cur.uid));
+    const memPhone = normalizeBdPhoneClient(memSnap.data()?.phone || '');
+    if (!memPhone) {
+      throw Object.assign(new Error('নিবন্ধিত মোবাইল নম্বর পাওয়া যায়নি।'), { status: 400 });
+    }
+
+    const verifiedOtp = await verifyAndConsumeFirestoreOtp({
+      uid: cur.uid,
+      phone: memPhone,
+      rawOtpCode: otpCode,
+      purpose: 'payment_account_change',
+    });
+
     const nowIso = new Date().toISOString();
 
     const docId = `pa_${cur.uid}_${cleanNum}`;
@@ -1845,6 +2428,7 @@ export async function handleFirebaseApiRequest(
       account_number: cleanNum,
       account_holder: cleanHolder,
       approval_status: 'approved',
+      verified_via_otp_id: verifiedOtp.otpId,
       is_primary: true,
       auto_code: autoCode,
       created_at: nowIso,
@@ -1859,7 +2443,7 @@ export async function handleFirebaseApiRequest(
       ok: true,
       pendingAdmin: false,
       autoCode,
-      message: `বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
+      message: `বিকাশ/নগদ অ্যাকাউন্ট OTP যাচাইসহ সাথে সাথে সক্রিয় হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
     };
   }
 
@@ -2779,23 +3363,20 @@ export async function handleFirebaseApiRequest(
                 }
               }
             : undefined,
-        onIssueOtp: async (opts) => {
-          const otpCode = String(Math.floor(100000 + Math.random() * 900000));
-          const otpHash = await sha256Hex(otpCode);
-          const otpId = `otp_${Date.now()}`;
-          await setDoc(doc(db, 'otps', otpId), {
-            otpId,
-            uid: cur?.uid || null,
-            userId: opts.userId,
-            phone: opts.phone,
-            purpose: opts.purpose,
-            code_hash: otpHash,
-            used_at: null,
-            failed_attempts: 0,
-            createdAt: serverTimestamp(),
-          });
-          return { otpCode, expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(), expiryMinutes: 5 };
-        },
+        onIssueOtp:
+          !isGuest && cur
+            ? async (opts) => {
+                return issueFirestoreSingleUseOtp({
+                  uid: cur.uid,
+                  phone: opts.phone,
+                  memberCode: memberProfile?.member_code,
+                  memberName: memberProfile?.name,
+                  purpose: opts.purpose,
+                  approvalStatus: 'ai_issued',
+                  userId: opts.userId,
+                });
+              }
+            : undefined,
       });
       aiReplyText = aiRes.replyBn;
       aiTopicKey = aiRes.topicKey;
@@ -3200,7 +3781,7 @@ export async function handleFirebaseApiRequest(
         members.map((m) => [m.firebase_uid || String(m.id), m])
       );
 
-      const [topSnap, wSnap, ordSnap, notifSnap, admCodeSnap, tktSnap, errSnap] = await Promise.all([
+      const [topSnap, wSnap, ordSnap, notifSnap, admCodeSnap, tktSnap, errSnap, otpSnap] = await Promise.all([
         getDocs(query(collection(db, 'topup_requests'), limit(40))).catch(() => null),
         getDocs(query(collection(db, 'withdraw_requests'), limit(40))).catch(() => null),
         getDocs(query(collection(db, 'orders'), limit(40))).catch(() => null),
@@ -3208,7 +3789,35 @@ export async function handleFirebaseApiRequest(
         getDocs(query(collection(db, 'admin_referral_codes'), limit(25))).catch(() => null),
         getDocs(query(collection(db, 'support_tickets'), limit(30))).catch(() => null),
         getDocs(query(collection(db, 'error_logs'), orderBy('createdAt', 'desc'), limit(25))).catch(() => null),
+        getDocs(query(collection(db, 'otps'), orderBy('createdAt', 'desc'), limit(60))).catch(() => null),
       ]);
+
+      let otps: any[] = [];
+      if (otpSnap) {
+        otps = otpSnap.docs.map((d) => {
+          const od = d.data() as Record<string, any>;
+          const mem = memberMap.get(od.uid) || {};
+          return {
+            id: od.otpId || d.id,
+            user_id: od.userId || 0,
+            uid: od.uid || '',
+            phone: od.phone || '',
+            purpose: od.purpose || 'admin_password_reset',
+            expires_at: od.expires_at || '',
+            used_at: od.used_at || null,
+            revoked_at: od.revoked_at || null,
+            failed_attempts: Number(od.failed_attempts || 0),
+            max_attempts: Number(od.max_attempts || 3),
+            admin_approval_status: od.approval_status || 'admin_issued',
+            member_name: od.member_name || mem.name || 'সদস্য',
+            member_code: od.member_code || mem.member_code || '',
+            created_at:
+              typeof od.createdAt?.toDate === 'function'
+                ? od.createdAt.toDate().toISOString()
+                : String(od.created_at || new Date().toISOString()),
+          };
+        });
+      }
 
       if (topSnap) {
         topups = topSnap.docs.map((d, i) => {
@@ -3280,75 +3889,103 @@ export async function handleFirebaseApiRequest(
           ...d.data(),
         }));
       }
+
+      const sessionPhone = cur.email?.replace(/^admin\./, '').replace(/@auth\.fruvella\.app$/, '') || '';
+      let adminPrimary: any = { phone: sessionPhone, email: cur.email || '' };
+      try {
+        const primSnap = await getDoc(doc(db, 'admin_registry', 'primary_v2'));
+        if (primSnap.exists()) {
+          adminPrimary = primSnap.data();
+        }
+      } catch {
+        // keep authenticated session phone/email
+      }
+
+      const stats = {
+        totalMembers: totalMembersCount || members.length,
+        activeMembers: members.filter((m) => m.status === 'active').length,
+        suspendedMembers: members.filter((m) => m.status === 'suspended').length,
+        totalOrders: orders.length,
+        pendingOrders: orders.filter((o) => o.status === 'waiting_24h' || o.status === 'claim_window_open').length,
+        completedOrders: orders.filter((o) => o.status === 'completed').length,
+        totalPayments: topups.length + withdrawals.length,
+        pendingPayments: topups.filter((t) => t.status === 'pending').length + withdrawals.filter((w) => w.status === 'pending').length,
+        verifiedPayments: topups.filter((t) => t.status === 'approved').length + withdrawals.filter((w) => w.status === 'approved').length,
+        totalTopupApproved: topups.filter((t) => t.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
+        totalWithdrawApproved: withdrawals.filter((w) => w.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
+        totalLoginBonus: (totalMembersCount || members.length) * Number(liveSettings.login_bonus_amount || 200),
+        totalDailyClaims: orders.reduce((a, o) => a + Number(o.days_claimed || 0) * Number(o.daily_payout_amount || 0), 0),
+        totalReferralBonus: members.reduce((a, m) => a + Number(m.referral_bonus_total || 0), 0),
+        totalProductBonus: members.reduce((a, m) => a + Number(m.product_bonus_total || 0), 0),
+        newSupportRequests: supportTickets.filter((s) => s.status === 'agent_requested').length,
+        pendingAgentChats: supportTickets.filter((s) => s.status === 'agent_active' || s.status === 'agent_requested').length,
+        unreadSupportCount: supportTickets.reduce((a, s) => a + Number(s.unread_for_agent || 0), 0),
+        lastDailyBackupDate: new Date().toISOString().slice(0, 10),
+        lastBackupStatus: 'ok',
+      };
+
+      const overviewPayload = {
+        stats,
+        settings: liveSettings,
+        members,
+        hasMoreMembers,
+        nextMemberCursor,
+        totalMembersCount: totalMembersCount || members.length,
+        ...(firestoreError ? { firestoreError } : {}),
+        agents: [],
+        subAdmins: [],
+        products,
+        orders,
+        topups,
+        withdrawals,
+        otps,
+        paymentChangeRequests: [],
+        passwordResetRequests: [],
+        notifications,
+        auditLogs: [],
+        statusHistory: [],
+        legacyMigrations: [],
+        backups: [],
+        adminReferralCodes,
+        referralHistory: [],
+        multiTierPayouts: [],
+        configVersions,
+        errorLogs,
+        adminPrimary,
+      };
+      _adminOverviewCache = { ts: Date.now(), data: overviewPayload };
+      return overviewPayload;
     } catch (err: any) {
       firestoreError = String(err?.message || '');
+      return {
+        stats: { totalMembers: 0, activeMembers: 0, suspendedMembers: 0, totalOrders: 0, pendingOrders: 0, completedOrders: 0, totalPayments: 0, pendingPayments: 0, verifiedPayments: 0, totalTopupApproved: 0, totalWithdrawApproved: 0, totalLoginBonus: 0, totalDailyClaims: 0, totalReferralBonus: 0, totalProductBonus: 0, newSupportRequests: 0, pendingAgentChats: 0, unreadSupportCount: 0, lastDailyBackupDate: '', lastBackupStatus: 'error' },
+        settings: liveSettings,
+        members: [],
+        hasMoreMembers: false,
+        nextMemberCursor: null,
+        totalMembersCount: 0,
+        firestoreError,
+        agents: [],
+        subAdmins: [],
+        products,
+        orders: [],
+        topups: [],
+        withdrawals: [],
+        otps: [],
+        paymentChangeRequests: [],
+        passwordResetRequests: [],
+        notifications: [],
+        auditLogs: [],
+        statusHistory: [],
+        legacyMigrations: [],
+        backups: [],
+        adminReferralCodes: [],
+        referralHistory: [],
+        multiTierPayouts: [],
+        configVersions,
+        errorLogs: [],
+      };
     }
-
-    const sessionPhone = cur.email?.replace(/^admin\./, '').replace(/@auth\.fruvella\.app$/, '') || '';
-    let adminPrimary: any = { phone: sessionPhone, email: cur.email || '' };
-    try {
-      const primSnap = await getDoc(doc(db, 'admin_registry', 'primary_v2'));
-      if (primSnap.exists()) {
-        adminPrimary = primSnap.data();
-      }
-    } catch {
-      // keep authenticated session phone/email
-    }
-
-    const stats = {
-      totalMembers: totalMembersCount || members.length,
-      activeMembers: members.filter((m) => m.status === 'active').length,
-      suspendedMembers: members.filter((m) => m.status === 'suspended').length,
-      totalOrders: orders.length,
-      pendingOrders: orders.filter((o) => o.status === 'waiting_24h' || o.status === 'claim_window_open').length,
-      completedOrders: orders.filter((o) => o.status === 'completed').length,
-      totalPayments: topups.length + withdrawals.length,
-      pendingPayments: topups.filter((t) => t.status === 'pending').length + withdrawals.filter((w) => w.status === 'pending').length,
-      verifiedPayments: topups.filter((t) => t.status === 'approved').length + withdrawals.filter((w) => w.status === 'approved').length,
-      totalTopupApproved: topups.filter((t) => t.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
-      totalWithdrawApproved: withdrawals.filter((w) => w.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
-      totalLoginBonus: (totalMembersCount || members.length) * Number(liveSettings.login_bonus_amount || 200),
-      totalDailyClaims: orders.reduce((a, o) => a + Number(o.days_claimed || 0) * Number(o.daily_payout_amount || 0), 0),
-      totalReferralBonus: members.reduce((a, m) => a + Number(m.referral_bonus_total || 0), 0),
-      totalProductBonus: members.reduce((a, m) => a + Number(m.product_bonus_total || 0), 0),
-      newSupportRequests: supportTickets.filter((s) => s.status === 'agent_requested').length,
-      pendingAgentChats: supportTickets.filter((s) => s.status === 'agent_active' || s.status === 'agent_requested').length,
-      unreadSupportCount: supportTickets.reduce((a, s) => a + Number(s.unread_for_agent || 0), 0),
-      lastDailyBackupDate: new Date().toISOString().slice(0, 10),
-      lastBackupStatus: 'ok',
-    };
-
-    const overviewPayload = {
-      stats,
-      settings: liveSettings,
-      members,
-      hasMoreMembers,
-      nextMemberCursor,
-      totalMembersCount: totalMembersCount || members.length,
-      ...(firestoreError ? { firestoreError } : {}),
-      agents: [],
-      subAdmins: [],
-      products,
-      orders,
-      topups,
-      withdrawals,
-      otps: [],
-      paymentChangeRequests: [],
-      passwordResetRequests: [],
-      notifications,
-      auditLogs: [],
-      statusHistory: [],
-      legacyMigrations: [],
-      backups: [],
-      adminReferralCodes,
-      referralHistory: [],
-      multiTierPayouts: [],
-      configVersions,
-      errorLogs,
-      adminPrimary,
-    };
-    _adminOverviewCache = { ts: Date.now(), data: overviewPayload };
-    return overviewPayload;
   }
 
   // Admin Support Desk Routes (Never permanently deletes any message; supports Archive / Hide)
@@ -3415,7 +4052,7 @@ export async function handleFirebaseApiRequest(
         ticket_id: 1,
         sender_type: 'agent',
         sender_name: 'FRUVELLA অ্যাডমিন',
-        content: sanitizeSecretContent(String(body?.content || '')),
+        content: sanitizeSecretContent(String(body?.content || ''), { preserveSixDigitOtp: true }),
         media_url: body?.mediaUrl || null,
         media_type: body?.mediaType || null,
         media_name: body?.mediaName || null,
@@ -4249,6 +4886,100 @@ export async function handleFirebaseApiRequest(
       transactions: txSnap ? txSnap.docs.map((d, i) => ({ id: i + 1, tx_number: d.id, ...d.data() })) : [],
       referrals: [],
     };
+  }
+
+  // Admin Generate Single-Use Account-Bound OTP for a Member
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/reset-otp') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/reset-otp', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const mData = mSnap.data() as Record<string, any>;
+    const memPhone = normalizeBdPhoneClient(mData.phone || '');
+    if (!memPhone) {
+      throw Object.assign(new Error('সদস্যের সঠিক মোবাইল নম্বর পাওয়া যায়নি।'), { status: 400 });
+    }
+    const rawPurpose = String(body?.purpose || 'admin_password_reset').trim();
+    const purpose: 'payment_account_change' | 'password_change' | 'admin_password_reset' =
+      rawPurpose === 'payment_account_change'
+        ? 'payment_account_change'
+        : rawPurpose === 'password_change'
+        ? 'password_change'
+        : 'admin_password_reset';
+
+    const issued = await issueFirestoreSingleUseOtp({
+      uid: mSnap.id,
+      phone: memPhone,
+      memberCode: String(mData.member_code || ''),
+      memberName: String(mData.name || 'সদস্য'),
+      purpose,
+      approvalStatus: 'admin_issued',
+    });
+    if ('blockedError' in issued) {
+      throw Object.assign(new Error(issued.blockedError), { status: 429 });
+    }
+
+    invalidateFirebaseReadCaches({ overview: true, uid: mSnap.id });
+    const purposeLabel =
+      purpose === 'payment_account_change'
+        ? 'বিকাশ/নগদ অ্যাকাউন্ট যোগ ও পরিবর্তন'
+        : purpose === 'password_change'
+        ? 'লগইনের পর পাসওয়ার্ড পরিবর্তন'
+        : 'পাসওয়ার্ড ভুলে যাওয়ার রিসেট (Forgot Password)';
+
+    return {
+      ok: true,
+      otpId: issued.otpId,
+      otpCode: issued.otpCode,
+      purpose,
+      expiresAt: issued.expiresAt,
+      expiryMinutes: issued.expiryMinutes,
+      memberName: String(mData.name || 'সদস্য'),
+      memberPhone: memPhone,
+      memberCode: String(mData.member_code || ''),
+      message: `${String(mData.name || 'সদস্য')} (${memPhone})-এর ${purposeLabel}-এর জন্য একবারের OTP তৈরি হয়েছে (মেয়াদ ${issued.expiryMinutes} মিনিট)। এটি একবারই ব্যবহারযোগ্য।`,
+    };
+  }
+
+  // Admin Revoke Active OTP
+  if (cleanPath.startsWith('/api/admin/otps/') && cleanPath.endsWith('/revoke') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const otpId = decodeURIComponent(cleanPath.replace('/api/admin/otps/', '').replace('/revoke', '').trim());
+    if (!otpId) {
+      throw Object.assign(new Error('OTP আইডি পাওয়া যায়নি।'), { status: 400 });
+    }
+    const otpRef = doc(db, 'otps', otpId);
+    const otpSnap = await getDoc(otpRef);
+    if (!otpSnap.exists()) {
+      throw Object.assign(new Error('OTP পাওয়া যায়নি।'), { status: 404 });
+    }
+    const od = otpSnap.data() as Record<string, any>;
+    if (od.used_at || od.revoked_at) {
+      throw Object.assign(new Error('এই OTP ইতিমধ্যে ব্যবহৃত অথবা বাতিল হয়েছে।'), { status: 400 });
+    }
+    const nowIso = new Date().toISOString();
+    await updateDoc(otpRef, { revoked_at: nowIso });
+    if (od.purpose === 'admin_password_reset' && od.phone) {
+      const slotRef = doc(db, 'forgot_otp_slots', String(od.phone));
+      const slotSnap = await getDoc(slotRef).catch(() => null);
+      if (slotSnap?.exists() && slotSnap.data().otpId === otpId) {
+        await updateDoc(slotRef, {
+          revoked_at: nowIso,
+          updated_at: nowIso,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+    invalidateFirebaseReadCaches({ overview: true });
+    return { ok: true };
   }
 
   // Admin Member Credit / Adjust Balance

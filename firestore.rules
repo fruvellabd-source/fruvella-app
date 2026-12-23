@@ -147,7 +147,7 @@ service cloud.firestore {
 
     function isValidPhoneIndex(data, phoneId) {
       return data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         isValidPhone(data.phone) &&
         data.phone == phoneId &&
@@ -156,6 +156,7 @@ service cloud.firestore {
         data.member_code.size() <= 32 &&
         data.member_code.matches('^[A-Z0-9_\\-]+$') &&
         (!('auth_email' in data) || data.auth_email == null || (data.auth_email is string && data.auth_email.size() <= 160)) &&
+        (!('name_hash' in data) || data.name_hash == null || (data.name_hash is string && data.name_hash.size() == 64)) &&
         data.status in ['active', 'suspended'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -757,7 +758,7 @@ service cloud.firestore {
             incoming().createdAt == existing().createdAt &&
             existing().status == 'active' &&
             incoming().status == existing().status &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'auth_email', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'auth_email', 'name_hash', 'updatedAt'])
           ) ||
           (
             // Safe reclaim ONLY when previous member profile was already permanently deleted
@@ -1133,17 +1134,54 @@ service cloud.firestore {
           ('userId' in resource.data && resource.data.userId == request.auth.uid)
         ))
       );
-      allow list: if isAdmin();
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.uid == request.auth.uid ||
+        resource.data.userId == request.auth.uid
+      );
       allow create: if isValidId(otpId) && isSignedIn() &&
-        incoming().keys().hasOnly(['otpId', 'uid', 'userId', 'phone', 'purpose', 'code_hash', 'used_at', 'failed_attempts', 'revoked_at', 'expires_at', 'createdAt']) &&
-        (!('code_hash' in incoming()) || (incoming().code_hash is string && incoming().code_hash.size() <= 128)) &&
-        (!('purpose' in incoming()) || (incoming().purpose is string && incoming().purpose.size() <= 64)) &&
-        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 20)) &&
+        incoming().keys().hasAll(['otpId', 'uid', 'phone', 'purpose', 'code_hash', 'expires_at', 'failed_attempts', 'max_attempts', 'createdAt']) &&
+        incoming().keys().hasOnly([
+          'otpId',
+          'uid',
+          'userId',
+          'phone',
+          'member_code',
+          'member_name',
+          'purpose',
+          'code_hash',
+          'used_at',
+          'failed_attempts',
+          'max_attempts',
+          'revoked_at',
+          'expires_at',
+          'approval_status',
+          'created_at',
+          'createdAt'
+        ]) &&
+        incoming().otpId == otpId &&
+        isValidId(incoming().uid) &&
+        isValidPhone(incoming().phone) &&
+        incoming().purpose in ['payment_account_change', 'password_change', 'admin_password_reset'] &&
+        incoming().code_hash is string &&
+        incoming().code_hash.size() == 64 &&
+        incoming().expires_at is string &&
+        incoming().expires_at.size() >= 10 &&
+        incoming().expires_at.size() <= 64 &&
+        incoming().failed_attempts == 0 &&
+        incoming().max_attempts == 3 &&
         (!('used_at' in incoming()) || incoming().used_at == null) &&
+        (!('revoked_at' in incoming()) || incoming().revoked_at == null) &&
+        (!('member_code' in incoming()) || (incoming().member_code is string && incoming().member_code.size() <= 32)) &&
+        (!('member_name' in incoming()) || (incoming().member_name is string && incoming().member_name.size() <= 120)) &&
+        (!('approval_status' in incoming()) || incoming().approval_status in ['admin_issued', 'ai_issued']) &&
         incoming().createdAt == request.time && (
           isAdmin() ||
-          ('uid' in incoming() && incoming().uid == request.auth.uid) ||
-          ('userId' in incoming() && incoming().userId == request.auth.uid)
+          (
+            incoming().uid == request.auth.uid &&
+            incoming().purpose in ['payment_account_change', 'password_change'] &&
+            (!('approval_status' in incoming()) || incoming().approval_status == 'ai_issued')
+          )
         );
       allow update: if isValidId(otpId) && isSignedIn() && (
         isAdmin() ||
@@ -1152,38 +1190,111 @@ service cloud.firestore {
            ('userId' in existing() && existing().userId == request.auth.uid)) &&
           existing().used_at == null &&
           existing().revoked_at == null &&
-          (!('failed_attempts' in incoming()) || (incoming().failed_attempts is number && incoming().failed_attempts >= 0 && incoming().failed_attempts <= 20)) &&
+          (!('failed_attempts' in incoming()) || (incoming().failed_attempts is number && incoming().failed_attempts >= 0 && incoming().failed_attempts <= 3)) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
         )
       );
       allow delete: if isAdmin();
     }
 
-    // --- Collection: /password_reset_tokens/{tokenId} ---
-    match /password_reset_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && isSignedIn() && (
+    // --- Collection: /otp_rate_limits/{limitId} (3 wrong attempts -> 10 min block for signed-in members) ---
+    match /otp_rate_limits/{limitId} {
+      allow get: if isValidId(limitId) && isSignedIn() && (
         isAdmin() ||
-        (resource != null && (
-          ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
-          ('userId' in resource.data && resource.data.userId == request.auth.uid)
-        ))
+        isOwner(limitId)
       );
       allow list: if isAdmin();
-      allow create: if isValidId(tokenId) && isSignedIn() &&
-        incoming().keys().hasOnly(['tokenId', 'uid', 'userId', 'phone', 'used_at', 'createdAt']) &&
-        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 20)) &&
-        (!('used_at' in incoming()) || incoming().used_at == null) &&
-        incoming().createdAt == request.time && (
-          isAdmin() ||
-          ('uid' in incoming() && incoming().uid == request.auth.uid) ||
-          ('userId' in incoming() && incoming().userId == request.auth.uid)
-        );
-      allow update: if isValidId(tokenId) && isSignedIn() && (
+      allow create, update: if isValidId(limitId) && isSignedIn() && (
         isAdmin() ||
         (
-          (('uid' in existing() && existing().uid == request.auth.uid) ||
-           ('userId' in existing() && existing().userId == request.auth.uid)) &&
+          isOwner(limitId) &&
+          incoming().uid == request.auth.uid &&
+          incoming().keys().hasAll(['uid', 'consecutive_failures', 'updatedAt']) &&
+          incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          incoming().consecutive_failures is number &&
+          incoming().consecutive_failures >= 0 &&
+          incoming().consecutive_failures <= 3 &&
+          (!('phone' in incoming()) || incoming().phone == null || isValidPhone(incoming().phone)) &&
+          (!('blocked_until' in incoming()) || incoming().blocked_until == null || (incoming().blocked_until is string && incoming().blocked_until.size() <= 64)) &&
+          incoming().updatedAt == request.time
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Collection: /forgot_otp_slots/{phoneId} (Admin-issued 3-min Forgot Password OTP slot; zero plaintext OTP/PII) ---
+    match /forgot_otp_slots/{phoneId} {
+      allow get: if isValidPhone(phoneId);
+      allow list: if isAdmin();
+      allow create: if isValidPhone(phoneId) &&
+        isAdmin() &&
+        incoming().keys().hasAll(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'failed_attempts', 'max_attempts', 'updatedAt']) &&
+        incoming().keys().hasOnly(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'used_at', 'revoked_at', 'failed_attempts', 'max_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
+        incoming().phone == phoneId &&
+        incoming().purpose == 'admin_password_reset' &&
+        incoming().code_hash is string && incoming().code_hash.size() == 64 &&
+        incoming().name_hash is string && incoming().name_hash.size() == 64 &&
+        incoming().max_attempts == 3 &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidPhone(phoneId) && (
+        isAdmin() ||
+        (
+          incoming().keys().hasOnly(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'used_at', 'revoked_at', 'failed_attempts', 'max_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          incoming().otpId == existing().otpId &&
+          incoming().uid == existing().uid &&
+          incoming().phone == existing().phone &&
+          incoming().name_hash == existing().name_hash &&
+          incoming().code_hash == existing().code_hash &&
+          incoming().purpose == 'admin_password_reset' &&
+          incoming().expires_at == existing().expires_at &&
+          incoming().max_attempts == 3 &&
           existing().used_at == null &&
+          existing().revoked_at == null &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'revoked_at', 'failed_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          incoming().updatedAt == request.time &&
+          (
+            (
+              incoming().used_at == null &&
+              incoming().failed_attempts == existing().failed_attempts + 1 &&
+              incoming().failed_attempts <= 3
+            ) ||
+            (
+              incoming().used_at is string &&
+              incoming().used_at.size() >= 10 &&
+              incoming().failed_attempts == 0 &&
+              (!('blocked_until' in incoming()) || incoming().blocked_until == null)
+            )
+          )
+        )
+      );
+      allow delete: if isValidPhone(phoneId) && isAdmin();
+    }
+
+    // --- Collection: /password_reset_tokens/{tokenId} ---
+    match /password_reset_tokens/{tokenId} {
+      allow get: if isValidId(tokenId);
+      allow list: if isAdmin();
+      allow create: if isValidId(tokenId) &&
+        incoming().keys().hasAll(['tokenId', 'phone', 'otpId', 'used_at', 'createdAt']) &&
+        incoming().keys().hasOnly(['tokenId', 'uid', 'userId', 'phone', 'otpId', 'expires_at', 'used_at', 'createdAt']) &&
+        incoming().tokenId == tokenId &&
+        isValidPhone(incoming().phone) &&
+        incoming().otpId is string &&
+        incoming().otpId.size() >= 4 &&
+        incoming().used_at == null &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)) &&
+            get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data.otpId == incoming().otpId
+          )
+        );
+      allow update: if isValidId(tokenId) && (
+        isAdmin() ||
+        (
+          existing().used_at == null &&
+          incoming().used_at is string &&
+          incoming().used_at.size() >= 10 &&
           incoming().diff(existing()).affectedKeys().hasOnly(['used_at'])
         )
       );

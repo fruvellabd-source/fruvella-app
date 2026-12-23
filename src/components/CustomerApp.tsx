@@ -231,10 +231,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [passOtpCode, setPassOtpCode] = useState('');
 
   const [busy, setBusy] = useState(false);
+  const [aiOtpBusy, setAiOtpBusy] = useState(false);
   const inFlightActionRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{
-    scope: 'order' | 'topup' | 'withdraw' | 'target' | 'weekly' | 'claim';
+    scope: 'order' | 'topup' | 'withdraw' | 'target' | 'weekly' | 'claim' | 'payment_account' | 'password';
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
@@ -1211,69 +1212,154 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     }
   }
 
+  async function handleRequestAiOtp(
+    purpose: 'payment_account_change' | 'password_change',
+    proof: string
+  ): Promise<{ ok: boolean; otpCode?: string; message: string } | null> {
+    if (aiOtpBusy || busy || inFlightActionRef.current) return null;
+    const scope = purpose === 'payment_account_change' ? 'payment_account' : 'password';
+    setAiOtpBusy(true);
+    setActionFeedback(null);
+    try {
+      const res = await withActionTimeout(
+        apiFetch<{ ok: boolean; otpCode: string; message: string }>('/api/auth/otp/ai-issue', {
+          method: 'POST',
+          body: JSON.stringify({ purpose, proof }),
+        })
+      );
+      showToast('ok', res.message || '৬ সংখ্যার ২ মিনিটের OTP তৈরি হয়েছে।');
+      return { ok: true, otpCode: res.otpCode, message: res.message };
+    } catch (err: any) {
+      const msg = String(err?.message || 'AI OTP তৈরি করা যায়নি।');
+      setActionFeedback({ scope, type: 'err', text: msg });
+      showToast('err', msg);
+      return { ok: false, message: msg };
+    } finally {
+      setAiOtpBusy(false);
+    }
+  }
+
   async function handleSavePaymentAccount(e: React.FormEvent) {
     e.preventDefault();
+    if (busy || inFlightActionRef.current) return;
+    setActionFeedback(null);
+    const cleanHolder = payHolder.trim();
+    const cleanNumber = payNumber.replace(/\D/g, '');
+    const cleanOtp = payOtpCode.trim();
+    if (cleanHolder.length < 2) {
+      const msg = 'সঠিক অ্যাকাউন্টধারীর নাম লিখুন।';
+      setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (cleanNumber.length < 10) {
+      const msg = 'সঠিক ১১ সংখ্যার bKash বা Nagad নম্বর লিখুন।';
+      setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      const msg = '৬ সংখ্যার বৈধ OTP কোড লিখুন।';
+      setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
-      const res = await apiFetch<{
-        message: string;
-        paymentAccount?: {
-          method: string;
-          account_holder: string;
-          account_number: string;
-          is_primary?: number | boolean;
-          updated_at?: string;
-        };
-      }>('/api/payment-accounts', {
-        method: 'POST',
-        body: JSON.stringify({
-          method: payMethod,
-          accountHolder: payHolder,
-          accountNumber: payNumber,
-          otpCode: payOtpCode.trim(),
-        }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{
+          message: string;
+          paymentAccount?: {
+            method: string;
+            account_holder: string;
+            account_number: string;
+            is_primary?: number | boolean;
+            updated_at?: string;
+          };
+        }>('/api/payment-accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            method: payMethod,
+            accountHolder: cleanHolder,
+            accountNumber: payNumber.trim(),
+            otpCode: cleanOtp,
+          }),
+        })
+      );
       if (!isFirebaseDirectMode() && auth.currentUser && res.paymentAccount) {
-        await syncMemberPaymentAccountToFirestore(auth.currentUser.uid, res.paymentAccount);
+        await withActionTimeout(syncMemberPaymentAccountToFirestore(auth.currentUser.uid, res.paymentAccount));
       }
-      showToast('ok', res.message);
+      setActionFeedback({ scope: 'payment_account', type: 'ok', text: res.message || 'সম্পন্ন হয়েছে।' });
+      showToast('ok', res.message || 'সম্পন্ন হয়েছে।');
       setPayOtpCode('');
       setSubPage(null);
       setTab('profile');
       await loadMe();
     } catch (err: any) {
-      showToast('err', err.message);
+      const msg = String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
+      showToast('err', msg);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
+    if (busy || inFlightActionRef.current) return;
+    setActionFeedback(null);
+    const cleanOtp = passOtpCode.trim();
+    if (!curPass) {
+      const msg = 'বর্তমান পাসওয়ার্ড লিখুন।';
+      setActionFeedback({ scope: 'password', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (newPass.length < 6) {
+      const msg = 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
+      setActionFeedback({ scope: 'password', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      const msg = '৬ সংখ্যার বৈধ OTP কোড লিখুন।';
+      setActionFeedback({ scope: 'password', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    inFlightActionRef.current = true;
     setBusy(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({
-          currentPassword: curPass,
-          newPassword: newPass,
-          otpCode: passOtpCode.trim(),
-        }),
-      });
+      const res = await withActionTimeout(
+        apiFetch<{ message: string }>('/api/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword: curPass,
+            newPassword: newPass,
+            otpCode: cleanOtp,
+          }),
+        })
+      );
       const saved = readSavedMemberCreds();
       if (saved && saved.phone === user.phone) {
         saveMemberCreds(user.phone);
       }
       await syncFirebasePassword(newPass);
-      showToast('ok', res.message);
+      setActionFeedback({ scope: 'password', type: 'ok', text: res.message || 'সম্পন্ন হয়েছে।' });
+      showToast('ok', res.message || 'সম্পন্ন হয়েছে।');
       setCurPass('');
       setNewPass('');
       setPassOtpCode('');
       setSubPage(null);
       setTab('profile');
     } catch (err: any) {
-      showToast('err', err.message);
+      const msg = String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      setActionFeedback({ scope: 'password', type: 'err', text: msg });
+      showToast('err', msg);
     } finally {
+      inFlightActionRef.current = false;
       setBusy(false);
     }
   }
@@ -1703,10 +1789,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             payOtpCode={payOtpCode}
             setPayOtpCode={setPayOtpCode}
             onNavigateSupport={() => setSubPage('live_chat')}
+            onRequestAiOtp={(proof) => handleRequestAiOtp('payment_account_change', proof)}
+            aiOtpBusy={aiOtpBusy}
+            feedback={actionFeedback?.scope === 'payment_account' ? actionFeedback : null}
             pendingRequests={paymentChangeRequests}
             busy={busy}
             onSubmit={handleSavePaymentAccount}
             onBack={() => {
+              setActionFeedback(null);
               setSubPage(null);
               setTab('profile');
             }}
@@ -1723,9 +1813,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             passOtpCode={passOtpCode}
             setPassOtpCode={setPassOtpCode}
             onNavigateSupport={() => setSubPage('live_chat')}
+            onRequestAiOtp={(proof) => handleRequestAiOtp('password_change', proof)}
+            aiOtpBusy={aiOtpBusy}
+            feedback={actionFeedback?.scope === 'password' ? actionFeedback : null}
             busy={busy}
             onSubmit={handleChangePassword}
             onBack={() => {
+              setActionFeedback(null);
               setSubPage(null);
               setTab('profile');
             }}

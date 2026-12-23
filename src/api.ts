@@ -1,4 +1,6 @@
 import { handleFirebaseApiRequest } from './lib/firebaseBackend.ts';
+import { auth } from './firebase.ts';
+import { isFirebaseAdminSessionEmail } from './lib/firebaseAdminSync.ts';
 
 // Persistent Bearer token store paired with persistent HttpOnly cookies so reloads/restarts never log out members
 const CUSTOMER_TOKEN_KEY = 'fruvella_customer_token';
@@ -272,6 +274,15 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
   if (!cleanPath.startsWith('/api/')) return false;
   if (cleanPath === '/api/me') return true;
+  if (cleanPath === '/api/auth/change-password') return true;
+  if (cleanPath === '/api/auth/otp/ai-issue') return true;
+  if (
+    cleanPath === '/api/auth/forgot-password/check-phone' ||
+    cleanPath === '/api/auth/forgot-password/verify-otp' ||
+    cleanPath === '/api/auth/forgot-password/complete'
+  ) {
+    return true;
+  }
   if (cleanPath === '/api/topups' || cleanPath.startsWith('/api/topups/')) return true;
   if (cleanPath === '/api/withdrawals' || cleanPath.startsWith('/api/withdrawals/')) return true;
   if (cleanPath === '/api/payment-accounts' || cleanPath.startsWith('/api/payment-accounts/')) return true;
@@ -279,11 +290,19 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   if (cleanPath === '/api/weekly-salary/claim') return true;
   if (cleanPath === '/api/target/status' || cleanPath === '/api/target/claim') return true;
   if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') return true;
+  if (cleanPath === '/api/support' || cleanPath.startsWith('/api/support/')) return true;
+  if (
+    (cleanPath === '/api/support-desk' || cleanPath.startsWith('/api/support-desk/')) &&
+    Boolean(auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email))
+  ) {
+    return true;
+  }
   if (
     cleanPath === '/api/admin/overview' ||
     cleanPath === '/api/admin/target/backfill' ||
     cleanPath.startsWith('/api/admin/topups/') ||
     cleanPath.startsWith('/api/admin/withdrawals/') ||
+    cleanPath.startsWith('/api/admin/otps/') ||
     cleanPath === '/api/admin/members/page' ||
     cleanPath === '/api/admin/members/search' ||
     cleanPath === '/api/admin/members/wipe-all' ||
@@ -292,6 +311,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
       (cleanPath.endsWith('/credit') ||
         cleanPath.endsWith('/status') ||
         cleanPath.endsWith('/unlock-login') ||
+        cleanPath.endsWith('/reset-otp') ||
         cleanPath.endsWith('/details') ||
         cleanPath.endsWith('/delete')))
   ) {
@@ -327,7 +347,7 @@ export async function apiStreamFetch(
     throw offlineErr;
   }
 
-  if (shouldUseFirebaseDirectNow()) {
+  if (shouldUseFirebaseDirectNow() || isFirestoreAuthoritativePath(path)) {
     return handleClientStreamingResponse(path, { ...options, headers: builtHeaders }, tokenOverride);
   }
 

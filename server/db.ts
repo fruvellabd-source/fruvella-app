@@ -125,12 +125,20 @@ export function initDatabase() {
       expires_at TEXT NOT NULL,
       used_at TEXT,
       failed_attempts INTEGER NOT NULL DEFAULT 0,
-      max_attempts INTEGER NOT NULL DEFAULT 5,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
       issued_by_admin_id INTEGER,
       revoked_at TEXT,
       admin_approval_status TEXT NOT NULL DEFAULT 'admin_issued',
       approved_by INTEGER,
+      reset_token_used_at TEXT,
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS otp_rate_limits (
+      limit_key TEXT PRIMARY KEY,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      blocked_until TEXT,
+      updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS products (
@@ -521,9 +529,10 @@ function ensureMigrations() {
   } catch {}
 
   ensureColumn('otps', 'failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('otps', 'max_attempts', 'INTEGER NOT NULL DEFAULT 5');
+  ensureColumn('otps', 'max_attempts', 'INTEGER NOT NULL DEFAULT 3');
   ensureColumn('otps', 'issued_by_admin_id', 'INTEGER');
   ensureColumn('otps', 'revoked_at', 'TEXT');
+  ensureColumn('otps', 'reset_token_used_at', 'TEXT');
 
   ensureColumn('payment_accounts', 'approval_status', "TEXT NOT NULL DEFAULT 'approved'");
 

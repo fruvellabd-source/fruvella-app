@@ -179,7 +179,7 @@ export function AdminPortal({
   const [memberPage, setMemberPage] = useState(1);
   const [loadingMoreMembers, setLoadingMoreMembers] = useState(false);
   const membersLoadMoreRef = useRef<HTMLDivElement | null>(null);
-  const [otpExpiryMinutes, setOtpExpiryMinutes] = useState('5');
+  const [otpExpiryMinutes, setOtpExpiryMinutes] = useState('3');
   const [otpPurpose, setOtpPurpose] = useState<
     'admin_password_reset' | 'payment_account_change' | 'password_change'
   >('admin_password_reset');
@@ -1397,16 +1397,19 @@ export function AdminPortal({
       : [];
   }
 
-  async function handleGenerateMemberResetOtp(memberId: number) {
+  async function handleGenerateMemberResetOtp(memberId: string | number) {
     const token = getAdminToken();
+    const actionKey = `otp-${memberId}`;
+    const strictExpiry = otpPurpose === 'admin_password_reset' ? 3 : 2;
     setBusy(true);
+    setBusyActionKey(actionKey);
     try {
       const res = await apiFetch<any>(
-        `/api/admin/members/${memberId}/reset-otp`,
+        `/api/admin/members/${encodeURIComponent(String(memberId))}/reset-otp`,
         {
           method: 'POST',
           body: JSON.stringify({
-            expiryMinutes: Number(otpExpiryMinutes || 5),
+            expiryMinutes: strictExpiry,
             purpose: otpPurpose,
           }),
         },
@@ -1421,12 +1424,13 @@ export function AdminPortal({
         memberPhone: res.memberPhone,
         memberCode: res.memberCode,
       });
-      notify(res.message);
+      notify(res.message, 'ok');
       await loadData();
     } catch (err: any) {
-      notify(err.message);
+      notify(err.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।', 'err');
     } finally {
       setBusy(false);
+      setBusyActionKey(null);
     }
   }
 
@@ -2163,7 +2167,8 @@ export function AdminPortal({
                     </button>
                   </div>
                   <p className="text-[11px] text-amber-200">
-                    নিরাপত্তা নিয়ম: এই OTP কেবল একবার ব্যবহারযোগ্য, ৫ বার ভুল চেষ্টায় লক হবে এবং এই পপআপ বন্ধ করলে পুনরায় প্লেইনটেক্সট কোড দেখা যাবে না।
+                    নিরাপত্তা নিয়ম: ৬ সংখ্যার এই OTP শুধুমাত্র নির্দিষ্ট অ্যাকাউন্ট ও নম্বরে একবার ব্যবহারযোগ্য (মেয়াদ{' '}
+                    {generatedOtpOnce.purpose === 'admin_password_reset' ? '৩ মিনিট' : '২ মিনিট'}), পরপর ৩ বার ভুল দিলে ১০ মিনিটের জন্য ব্লক হবে।
                   </p>
                 </div>
               )}
@@ -2371,30 +2376,24 @@ export function AdminPortal({
                     </select>
                     <select
                       value={otpPurpose}
-                      onChange={(e) =>
-                        setOtpPurpose(
-                          e.target.value as
-                            | 'admin_password_reset'
-                            | 'payment_account_change'
-                            | 'password_change'
-                        )
-                      }
+                      onChange={(e) => {
+                        const nextPurpose = e.target.value as
+                          | 'admin_password_reset'
+                          | 'payment_account_change'
+                          | 'password_change';
+                        setOtpPurpose(nextPurpose);
+                        setOtpExpiryMinutes(nextPurpose === 'admin_password_reset' ? '3' : '2');
+                      }}
                       className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
                       title="OTP উদ্দেশ্য"
                     >
-                      <option value="admin_password_reset">উদ্দেশ্য: পাসওয়ার্ড রিসেট</option>
-                      <option value="password_change">উদ্দেশ্য: পাসওয়ার্ড পরিবর্তন</option>
-                      <option value="payment_account_change">উদ্দেশ্য: বিকাশ/নগদ যোগ/পরিবর্তন</option>
+                      <option value="admin_password_reset">উদ্দেশ্য: পাসওয়ার্ড ভুলে যাওয়া (৩ মিনিট · শুধু অ্যাডমিন)</option>
+                      <option value="password_change">উদ্দেশ্য: লগইন-পরবর্তী পাসওয়ার্ড পরিবর্তন (২ মিনিট)</option>
+                      <option value="payment_account_change">উদ্দেশ্য: বিকাশ/নগদ যোগ/পরিবর্তন (২ মিনিট)</option>
                     </select>
-                    <select
-                      value={otpExpiryMinutes}
-                      onChange={(e) => setOtpExpiryMinutes(e.target.value)}
-                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
-                      title="OTP মেয়াদ"
-                    >
-                      <option value="4">OTP মেয়াদ: ৪ মিনিট</option>
-                      <option value="5">OTP মেয়াদ: ৫ মিনিট</option>
-                    </select>
+                    <span className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 text-xs font-bold">
+                      OTP মেয়াদ: {otpExpiryMinutes} মিনিট ({otpPurpose === 'admin_password_reset' ? 'শুধু অ্যাডমিন' : 'লগইন-পরবর্তী'})
+                    </span>
                 </div>
 
                 <div className="overflow-x-auto">
@@ -2450,11 +2449,11 @@ export function AdminPortal({
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => handleGenerateMemberResetOtp(m.id)}
-                                className="px-2.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold inline-flex items-center gap-1"
+                                onClick={() => handleGenerateMemberResetOtp(m.firebase_uid || m.id)}
+                                className="px-2.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1"
                               >
                                 <KeyRound className="w-3 h-3" />
-                                রিসেট OTP তৈরি
+                                {busyActionKey === `otp-${m.firebase_uid || m.id}` ? 'অপেক্ষা করুন...' : 'OTP তৈরি'}
                               </button>
                               <button
                                 type="button"
@@ -5101,7 +5100,7 @@ export function AdminPortal({
                             <span className="font-mono-num font-bold">{o.phone}</span> ·{' '}
                             <span className="text-emerald-800 font-semibold">{o.purpose}</span> ·{' '}
                             <span className="text-slate-500">
-                              ভুল চেষ্টা: {o.failed_attempts || 0}/{o.max_attempts || 5}
+                              ভুল চেষ্টা: {o.failed_attempts || 0}/{o.max_attempts || 3}
                             </span>{' '}
                             · <span className="text-slate-500">মেয়াদ: {formatDateTimeBn(o.expires_at)}</span>
                           </div>
@@ -5128,17 +5127,19 @@ export function AdminPortal({
                             {canRevoke && (
                               <button
                                 type="button"
+                                disabled={busy}
                                 onClick={() =>
                                   adminAction(
                                     `/api/admin/otps/${o.id}/revoke`,
                                     'POST',
                                     undefined,
-                                    'OTP বাতিল (Revoke) করা হয়েছে।'
+                                    'OTP বাতিল (Revoke) করা হয়েছে।',
+                                    { actionKey: `revoke-otp-${o.id}` }
                                   )
                                 }
-                                className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold"
+                                className="px-2.5 py-1 rounded-lg bg-red-600 disabled:opacity-60 text-white text-[11px] font-bold"
                               >
-                                বাতিল করুন
+                                {busyActionKey === `revoke-otp-${o.id}` ? 'অপেক্ষা করুন...' : 'বাতিল করুন'}
                               </button>
                             )}
                           </div>

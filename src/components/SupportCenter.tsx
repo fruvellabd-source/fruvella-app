@@ -164,9 +164,10 @@ export function SupportCenter({
   const streamingRef = useRef(false);
   const flushingOutboxRef = useRef(false);
 
-  // 8-Step Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP)
+  // Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP — Admin-only 3 min, never AI)
   const [resetStep, setResetStep] = useState<number>(2);
   const [resetPhone, setResetPhone] = useState(defaultPhone);
+  const [resetAccountName, setResetAccountName] = useState('');
   const [memberCheckInfo, setMemberCheckInfo] = useState<{
     memberCode: string;
     memberHint: string;
@@ -734,10 +735,20 @@ export function SupportCenter({
     }
   }
 
-  // Step 2: Verify registered phone exists
+  // Step 2: Verify registered phone + account name match, then open OTP box directly
   async function handleCheckPhone(e: React.FormEvent) {
     e.preventDefault();
     setResetError('');
+    const cleanPhone = resetPhone.trim();
+    const cleanName = resetAccountName.trim();
+    if (cleanPhone.replace(/\D/g, '').length < 10) {
+      setResetError('সঠিক ১১ সংখ্যার মোবাইল নম্বর লিখুন।');
+      return;
+    }
+    if (cleanName.length < 2) {
+      setResetError('যাচাইয়ের জন্য আপনার অ্যাকাউন্টের পুরো নাম লিখুন।');
+      return;
+    }
     setResetBusy(true);
     try {
       const res = await apiFetch<{
@@ -751,32 +762,32 @@ export function SupportCenter({
         '/api/auth/forgot-password/check-phone',
         {
           method: 'POST',
-          body: JSON.stringify({ phone: resetPhone }),
+          body: JSON.stringify({ phone: cleanPhone, accountName: cleanName }),
         },
         null
       );
       setResetPhone(res.phone);
       setGuestPhoneInput(res.phone);
       setMemberCheckInfo(res);
-      setResetStep(res.hasActiveOtp ? 5 : 3);
+      setResetStep(5);
     } catch (err: any) {
-      setResetError(err.message);
+      setResetError(err.message || 'মোবাইল নম্বর ও অ্যাকাউন্টের নাম যাচাই করা যায়নি।');
     } finally {
       setResetBusy(false);
     }
   }
 
-  // Step 3: Notify Agent/Admin in unified thread to obtain Admin-generated OTP
+  // Request Admin-only 3-minute OTP via Agent thread without leaving OTP entry step
   async function handleRequestResetFromAgent() {
     setResetError('');
     setResetBusy(true);
     try {
       await handleRequestAgent(
-        `পাসওয়ার্ড রিসেট OTP (${resetPhone})`
+        `পাসওয়ার্ড রিসেট OTP (${resetPhone} · ${resetAccountName.trim()})`
       );
       setOtpRequestedToAgent(true);
       setViewMode('password');
-      setResetStep(4);
+      setResetStep(5);
     } catch (err: any) {
       setResetError(err.message);
     } finally {
@@ -784,17 +795,26 @@ export function SupportCenter({
     }
   }
 
-  // Step 5: Verify Admin-provided OTP
+  // Step 5: Verify Admin-provided 6-digit single-use 3-minute OTP
   async function handleVerifyAdminOtp(e: React.FormEvent) {
     e.preventDefault();
     setResetError('');
+    const cleanOtp = adminOtpInput.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setResetError('অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার সঠিক OTP কোড লিখুন।');
+      return;
+    }
     setResetBusy(true);
     try {
       const res = await apiFetch<{ ok: boolean; resetToken: string; message: string }>(
         '/api/auth/forgot-password/verify-otp',
         {
           method: 'POST',
-          body: JSON.stringify({ phone: resetPhone, otpCode: adminOtpInput }),
+          body: JSON.stringify({
+            phone: resetPhone,
+            accountName: resetAccountName.trim(),
+            otpCode: cleanOtp,
+          }),
         },
         null
       );
@@ -1194,17 +1214,17 @@ export function SupportCenter({
       )}
 
       {/* ================================================================ */}
-      {/* 8-STEP ADMIN-OTP PASSWORD RESET (OPENED VIA MESSAGE OR LOGIN LINK) */}
+      {/* ADMIN-ONLY OTP PASSWORD RESET (PHONE + ACCOUNT NAME -> OTP BOX)  */}
       {/* ================================================================ */}
       {viewMode === 'password' && !hidePasswordResetTab && (
         <div className="flex-1 overflow-y-auto p-5 sm:p-6 bg-[#F7FAF7] space-y-5">
           <div className="bg-white rounded-2xl border border-emerald-100 p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-bold text-emerald-800">
-                ধাপ {resetStep} / ৮ · এককালীন OTP ভিত্তিক নিরাপদ পাসওয়ার্ড রিসেট
+                পাসওয়ার্ড ভুলে গেলে নিরাপদ রিসেট (শুধুমাত্র অ্যাডমিন OTP)
               </p>
               <p className="text-xs text-slate-600 mt-0.5">
-                অ্যাডমিন বা AI থেকে OTP গ্রহণ করুন। নিরাপত্তা OTP শুধু একবার ব্যবহারযোগ্য (মেয়াদ ৪–৫ মিনিট)।
+                পাসওয়ার্ড ভুলে যাওয়ার OTP শুধুমাত্র অ্যাডমিন দিবেন (AI কখনো এই OTP দিবে না) · মেয়াদ ৩ মিনিট · একবার ব্যবহারযোগ্য · ৩ বার ভুল দিলে ১০ মিনিট ব্লক।
               </p>
             </div>
             <button
@@ -1222,20 +1242,21 @@ export function SupportCenter({
             </div>
           )}
 
-          {/* Step 2: Check Registered Phone */}
+          {/* Step 2: Check Registered Phone + Account Name */}
           {resetStep === 2 && (
             <form
               onSubmit={handleCheckPhone}
+              noValidate
               className="bg-white rounded-3xl border border-emerald-100 p-6 space-y-4 shadow-sm max-w-xl mx-auto"
             >
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-100">
-                <Bot className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                 <p className="text-xs sm:text-sm text-emerald-950 leading-relaxed">
-                  ধাপ ২: আপনার FRUVELLA অ্যাকাউন্টে নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর লিখুন। আমরা নম্বরটি যাচাই করব।
+                  আপনার নিবন্ধিত মোবাইল নম্বর এবং অ্যাকাউন্টের পুরো নাম দিন। যাচাই সফল হলে সরাসরি OTP দেওয়ার বক্স চালু হবে।
                 </p>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">নিবন্ধিত মোবাইল নম্বর</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">নিবন্ধিত মোবাইল নম্বর *</label>
                 <input
                   type="tel"
                   required
@@ -1245,17 +1266,28 @@ export function SupportCenter({
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-emerald-600"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">অ্যাকাউন্টের পুরো নাম *</label>
+                <input
+                  type="text"
+                  required
+                  value={resetAccountName}
+                  onChange={(e) => setResetAccountName(e.target.value)}
+                  placeholder="অ্যাকাউন্টে নিবন্ধিত আপনার পুরো নাম"
+                  className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
+                />
+              </div>
               <button
                 type="submit"
-                disabled={resetBusy || resetPhone.trim().length < 10}
+                disabled={resetBusy}
                 className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm"
               >
-                {resetBusy ? 'নম্বর যাচাই হচ্ছে...' : 'মোবাইল নম্বর যাচাই করুন'}
+                {resetBusy ? 'অপেক্ষা করুন...' : 'নম্বর ও নাম যাচাই করে এগিয়ে যান'}
               </button>
             </form>
           )}
 
-          {/* Step 3 & 4: Request Admin OTP via Agent / Wait or Enter if already issued */}
+          {/* Step 3 & 4 (Fallback if navigated manually) */}
           {(resetStep === 3 || resetStep === 4) && (
             <div className="bg-white rounded-3xl border border-emerald-100 p-6 space-y-4 shadow-sm max-w-xl mx-auto">
               <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-100 text-xs sm:text-sm text-emerald-950 space-y-1">
@@ -1264,9 +1296,7 @@ export function SupportCenter({
                   {memberCheckInfo?.memberCode})
                 </p>
                 <p>
-                  {resetStep === 3
-                    ? 'ধাপ ৩: আপনার এই নম্বরের জন্য সক্রিয় কোনো অ্যাডমিন OTP নেই। নিচের বাটনে ক্লিক করে এজেন্টের মাধ্যমে অনুমোদিত অ্যাডমিনের কাছে OTP অনুরোধ পাঠান।'
-                    : 'ধাপ ৪: আপনার অনুরোধ এজেন্ট চ্যাটে পাঠানো হয়েছে। অ্যাডমিন আপনার জন্য এককালীন OTP তৈরি করলে সেটি এজেন্ট চ্যাট থেকে সংগ্রহ করে নিচে পরবর্তী ধাপে দিন।'}
+                  অ্যাডমিনের কাছ থেকে ৩ মিনিটের একবারের OTP নিয়ে নিচের বাটনে চাপ দিয়ে OTP বক্স খুলুন (AI এই OTP দিবে না)।
                 </p>
               </div>
 
@@ -1278,7 +1308,7 @@ export function SupportCenter({
                   className="w-full py-3 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
                 >
                   <Headphones className="w-4 h-4" />
-                  এজেন্টের মাধ্যমে অ্যাডমিন OTP অনুরোধ পাঠান
+                  {resetBusy ? 'অপেক্ষা করুন...' : 'অ্যাডমিন / এজেন্টের কাছে OTP অনুরোধ পাঠান'}
                 </button>
               )}
 
@@ -1288,7 +1318,7 @@ export function SupportCenter({
                   onClick={() => setResetStep(5)}
                   className="flex-1 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm"
                 >
-                  আমার কাছে অ্যাডমিন OTP আছে → ধাপ ৫-এ যান
+                  অ্যাডমিন OTP লিখুন →
                 </button>
                 <button
                   type="button"
@@ -1303,48 +1333,87 @@ export function SupportCenter({
                 onClick={() => setResetStep(2)}
                 className="text-xs font-bold text-slate-500 hover:text-slate-700"
               >
-                ← নম্বর পরিবর্তন করুন
+                ← নম্বর ও নাম পরিবর্তন করুন
               </button>
             </div>
           )}
 
-          {/* Step 5: Verify Admin-Generated OTP */}
+          {/* Step 5: Direct OTP Input Box (Opened immediately after Phone + Name check) */}
           {resetStep === 5 && (
             <form
               onSubmit={handleVerifyAdminOtp}
+              noValidate
               className="bg-white rounded-3xl border border-emerald-100 p-6 space-y-4 shadow-sm max-w-xl mx-auto"
             >
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-amber-50 border border-amber-200">
                 <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-                <p className="text-xs sm:text-sm text-emerald-950 leading-relaxed">
-                  ধাপ ৫: অনুমোদিত অ্যাডমিন প্রদত্ত এককালীন ৬ সংখ্যার OTP কোডটি নিচে লিখুন (<span className="font-mono-num font-bold">{resetPhone}</span>)।
-                </p>
+                <div className="text-xs sm:text-sm text-emerald-950 leading-relaxed space-y-1">
+                  <p className="font-bold">
+                    যাচাইকৃত অ্যাকাউন্ট: <span className="font-mono-num">{resetPhone}</span> ({memberCheckInfo?.memberHint || resetAccountName})
+                  </p>
+                  <p>
+                    শুধুমাত্র অ্যাডমিন প্রদত্ত ৬ সংখ্যার এককালীন OTP লিখুন (মেয়াদ ৩ মিনিট · AI দিবে না · ৩ বার ভুল হলে ১০ মিনিট ব্লক)।
+                  </p>
+                </div>
               </div>
+
+              {!memberCheckInfo?.hasActiveOtp && (
+                <div className="p-3 rounded-2xl bg-orange-50 border border-orange-200 space-y-2 text-xs text-orange-950">
+                  <p className="font-semibold">
+                    {otpRequestedToAgent
+                      ? 'অ্যাডমিন/এজেন্টের কাছে অনুরোধ পাঠানো হয়েছে। অ্যাডমিন ৩ মিনিটের OTP দিলে সেটি নিচে লিখুন।'
+                      : 'আপনার কাছে এখনো অ্যাডমিন OTP না থাকলে নিচের বাটনে ক্লিক করে এজেন্ট চ্যাটে অনুরোধ পাঠাতে পারেন।'}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {!otpRequestedToAgent && (
+                      <button
+                        type="button"
+                        disabled={resetBusy}
+                        onClick={handleRequestResetFromAgent}
+                        className="px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                      >
+                        <Headphones className="w-3.5 h-3.5" />
+                        {resetBusy ? 'অপেক্ষা করুন...' : 'অ্যাডমিন OTP অনুরোধ পাঠান'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('chat')}
+                      className="px-3 py-1.5 rounded-xl bg-white border border-orange-300 text-orange-900 text-xs font-bold hover:bg-orange-100"
+                    >
+                      এজেন্ট চ্যাট খুলুন
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">অ্যাডমিন প্রদত্ত OTP কোড</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">অ্যাডমিন প্রদত্ত ৬ সংখ্যার OTP কোড *</label>
                 <input
                   type="text"
+                  inputMode="numeric"
+                  maxLength={6}
                   required
                   value={adminOtpInput}
                   onChange={(e) => setAdminOtpInput(e.target.value)}
-                  placeholder="৬ সংখ্যার OTP কোড লিখুন"
+                  placeholder="৬ সংখ্যার OTP কোড লিখুন (মেয়াদ ৩ মিনিট)"
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-emerald-600"
                 />
               </div>
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setResetStep(3)}
+                  onClick={() => setResetStep(2)}
                   className="px-4 py-3 rounded-xl bg-slate-100 text-slate-700 font-bold text-sm"
                 >
                   পিছনে
                 </button>
                 <button
                   type="submit"
-                  disabled={resetBusy || adminOtpInput.trim().length < 4}
+                  disabled={resetBusy}
                   className="flex-1 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm"
                 >
-                  {resetBusy ? 'OTP যাচাই হচ্ছে...' : 'OTP যাচাই করুন (ধাপ ৫)'}
+                  {resetBusy ? 'অপেক্ষা করুন...' : 'OTP যাচাই করুন'}
                 </button>
               </div>
             </form>
@@ -1354,12 +1423,13 @@ export function SupportCenter({
           {resetStep === 6 && (
             <form
               onSubmit={handleCompleteReset}
+              noValidate
               className="bg-white rounded-3xl border border-emerald-100 p-6 space-y-4 shadow-sm max-w-xl mx-auto"
             >
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200">
                 <Lock className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                 <p className="text-xs sm:text-sm text-emerald-950 leading-relaxed">
-                  ধাপ ৬–৭: আপনার OTP যাচাই সফল হয়েছে! এখন আপনার নিজের পছন্দের নতুন পাসওয়ার্ড লিখুন ও সংরক্ষণ করুন।
+                  OTP যাচাই সফল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড লিখে সংরক্ষণ করুন।
                 </p>
               </div>
               <div>
@@ -1391,7 +1461,7 @@ export function SupportCenter({
                 disabled={resetBusy}
                 className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm"
               >
-                {resetBusy ? 'সংরক্ষণ হচ্ছে...' : 'নতুন পাসওয়ার্ড সংরক্ষণ করুন (ধাপ ৭)'}
+                {resetBusy ? 'অপেক্ষা করুন...' : 'নতুন পাসওয়ার্ড সংরক্ষণ করুন'}
               </button>
             </form>
           )}

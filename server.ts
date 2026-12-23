@@ -43,6 +43,8 @@ import {
   deleteFirebaseAuthUsers,
   isTrustedOriginUrl,
   verifySessionToken,
+  syncFirebaseMemberPasswordAdmin,
+  createFirebaseMemberCustomToken,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
@@ -588,6 +590,81 @@ app.post('/api/otp/request', (_req, res) => {
   });
 });
 
+function normalizeNameForCompare(name: unknown): string {
+  return String(name || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function getOtpBlockStatus(limitKey: string): {
+  blocked: boolean;
+  blockedUntil: string | null;
+  remainingMinutes: number;
+  error?: string;
+} {
+  const key = String(limitKey || '').trim();
+  if (!key) return { blocked: false, blockedUntil: null, remainingMinutes: 0 };
+  const row = db
+    .prepare(`SELECT consecutive_failures, blocked_until FROM otp_rate_limits WHERE limit_key = ?`)
+    .get(key) as { consecutive_failures: number; blocked_until: string | null } | undefined;
+  if (!row || !row.blocked_until) {
+    return { blocked: false, blockedUntil: null, remainingMinutes: 0 };
+  }
+  const blockedUntilMs = new Date(row.blocked_until).getTime();
+  if (Number.isFinite(blockedUntilMs) && blockedUntilMs > Date.now()) {
+    const remainingMinutes = Math.max(1, Math.ceil((blockedUntilMs - Date.now()) / 60000));
+    return {
+      blocked: true,
+      blockedUntil: row.blocked_until,
+      remainingMinutes,
+      error: `পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${remainingMinutes} মিনিট পর আবার চেষ্টা করুন।`,
+    };
+  }
+  db.prepare(
+    `UPDATE otp_rate_limits SET consecutive_failures = 0, blocked_until = NULL, updated_at = ? WHERE limit_key = ?`
+  ).run(new Date().toISOString(), key);
+  return { blocked: false, blockedUntil: null, remainingMinutes: 0 };
+}
+
+function recordOtpFailureAttempt(limitKey: string): {
+  consecutiveFailures: number;
+  remainingAttempts: number;
+  blocked: boolean;
+  blockedUntil: string | null;
+} {
+  const key = String(limitKey || '').trim();
+  const nowIso = new Date().toISOString();
+  const existing = db
+    .prepare(`SELECT consecutive_failures, blocked_until FROM otp_rate_limits WHERE limit_key = ?`)
+    .get(key) as { consecutive_failures: number; blocked_until: string | null } | undefined;
+  const expiredBlock =
+    existing?.blocked_until && new Date(existing.blocked_until).getTime() <= Date.now();
+  const nextFailures = (expiredBlock ? 0 : Number(existing?.consecutive_failures || 0)) + 1;
+  const blocked = nextFailures >= 3;
+  const blockedUntil = blocked ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+  db.prepare(
+    `INSERT INTO otp_rate_limits (limit_key, consecutive_failures, blocked_until, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(limit_key) DO UPDATE SET
+       consecutive_failures = excluded.consecutive_failures,
+       blocked_until = excluded.blocked_until,
+       updated_at = excluded.updated_at`
+  ).run(key, nextFailures, blockedUntil, nowIso);
+  return {
+    consecutiveFailures: nextFailures,
+    remainingAttempts: Math.max(0, 3 - nextFailures),
+    blocked,
+    blockedUntil,
+  };
+}
+
+function clearOtpRateLimit(limitKey: string) {
+  const key = String(limitKey || '').trim();
+  if (!key) return;
+  db.prepare(`DELETE FROM otp_rate_limits WHERE limit_key = ?`).run(key);
+}
+
 function issueSingleUseOtp(opts: {
   userId: number;
   phone: string;
@@ -595,17 +672,29 @@ function issueSingleUseOtp(opts: {
   expiryMinutes?: number;
   issuedByAdminId?: number | null;
   approvalStatus?: 'admin_issued' | 'ai_issued';
-}): { otpId: number; otpCode: string; expiresAt: string; expiryMinutes: number } {
-  const ttlMin = Math.max(4, Math.min(5, Math.round(Number(opts.expiryMinutes || 5))));
+}):
+  | { otpId: number; otpCode: string; expiresAt: string; expiryMinutes: number; blockedError?: undefined }
+  | { blockedError: string } {
+  const blockStatus = getOtpBlockStatus(opts.phone);
+  if (blockStatus.blocked && blockStatus.error) {
+    return { blockedError: blockStatus.error };
+  }
+
+  // Strict mandatory expiry rules:
+  // Post-login password change & bKash/Nagad change => 2 minutes
+  // Pre-login Forgot Password (Admin-only) => 3 minutes
+  const ttlMin = opts.purpose === 'admin_password_reset' ? 3 : 2;
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresAt = new Date(now.getTime() + ttlMin * 60 * 1000).toISOString();
-  const otpCode = String(crypto.randomInt(100000, 999999));
+  const otpCode = String(crypto.randomInt(100000, 1000000));
 
   const revokePurposes =
     opts.purpose === 'payment_account_change'
       ? ['payment_account_change']
-      : ['password_change', 'admin_password_reset'];
+      : opts.purpose === 'password_change'
+      ? ['password_change']
+      : ['admin_password_reset'];
 
   db.prepare(
     `UPDATE otps SET revoked_at = ?
@@ -616,7 +705,7 @@ function issueSingleUseOtp(opts: {
   const info = db
     .prepare(
       `INSERT INTO otps (user_id, phone, purpose, code_hash, expires_at, failed_attempts, max_attempts, issued_by_admin_id, admin_approval_status, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, 0, 5, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, 0, 3, ?, ?, ?, ?)`
     )
     .run(
       opts.userId,
@@ -643,6 +732,22 @@ function verifyAndConsumeSingleUseOtp(
   rawOtpCode: string,
   allowedPurposes: Array<'payment_account_change' | 'password_change' | 'admin_password_reset'>
 ): { ok: true; otpId: number } | { ok: false; status: number; error: string } {
+  const userRow = db.prepare(`SELECT id, phone FROM users WHERE id = ?`).get(userId) as
+    | { id: number; phone: string }
+    | undefined;
+  if (!userRow || !userRow.phone) {
+    return { ok: false, status: 404, error: 'সদস্য অ্যাকাউন্ট পাওয়া যায়নি।' };
+  }
+
+  const blockStatus = getOtpBlockStatus(userRow.phone);
+  if (blockStatus.blocked) {
+    return {
+      ok: false,
+      status: 429,
+      error: blockStatus.error || '১০ মিনিটের জন্য OTP ব্লক করা হয়েছে।',
+    };
+  }
+
   const otpCode = String(rawOtpCode || '').trim();
   if (!/^\d{6}$/.test(otpCode)) {
     return {
@@ -656,23 +761,24 @@ function verifyAndConsumeSingleUseOtp(
   const otpRow = db
     .prepare(
       `SELECT * FROM otps
-       WHERE user_id = ? AND purpose IN (${placeholders})
+       WHERE user_id = ? AND phone = ? AND purpose IN (${placeholders})
        ORDER BY id DESC LIMIT 1`
     )
-    .get(userId, ...allowedPurposes) as any;
+    .get(userId, userRow.phone, ...allowedPurposes) as any;
 
+  const expectedMin = allowedPurposes.includes('admin_password_reset') && allowedPurposes.length === 1 ? 3 : 2;
   if (!otpRow) {
     return {
       ok: false,
       status: 400,
-      error: 'আপনার জন্য কোনো সক্রিয় OTP পাওয়া যায়নি। অ্যাডমিন বা AI থেকে ৪–৫ মিনিটের OTP গ্রহণ করুন।',
+      error: `আপনার এই অ্যাকাউন্টের জন্য কোনো সক্রিয় OTP পাওয়া যায়নি। ${expectedMin} মিনিটের একবারের OTP গ্রহণ করুন।`,
     };
   }
   if (otpRow.revoked_at) {
     return {
       ok: false,
       status: 400,
-      error: 'এই OTP কোডটি বাতিল হয়ে গেছে। অ্যাডমিন বা AI থেকে নতুন OTP গ্রহণ করুন।',
+      error: 'এই OTP কোডটি বাতিল হয়ে গেছে। নতুন OTP গ্রহণ করুন।',
     };
   }
   if (otpRow.used_at) {
@@ -686,38 +792,40 @@ function verifyAndConsumeSingleUseOtp(
     return {
       ok: false,
       status: 400,
-      error: 'OTP-এর ৪–৫ মিনিটের সময়সীমা শেষ হয়ে গেছে। অনুগ্রহ করে নতুন OTP গ্রহণ করুন।',
+      error: `OTP-এর ${expectedMin} মিনিটের সময়সীমা শেষ হয়ে গেছে। অনুগ্রহ করে নতুন OTP গ্রহণ করুন।`,
     };
   }
-  const maxAttempts = Number(otpRow.max_attempts || 5);
+  const maxAttempts = Number(otpRow.max_attempts || 3);
   if (Number(otpRow.failed_attempts || 0) >= maxAttempts) {
     return {
       ok: false,
       status: 429,
-      error: 'ভুল OTP দেওয়ার সীমা পূর্ণ হওয়ায় এই কোডটি বাতিল হয়েছে। নতুন OTP গ্রহণ করুন।',
+      error: 'পরপর ৩ বার ভুল OTP দেওয়ায় এই কোডটি বাতিল হয়েছে। ১০ মিনিট পর নতুন OTP নিন।',
     };
   }
 
   if (otpRow.code_hash !== hashOtp(otpCode)) {
     const nextAttempts = Number(otpRow.failed_attempts || 0) + 1;
     const nowIso = new Date().toISOString();
-    if (nextAttempts >= maxAttempts) {
+    const rate = recordOtpFailureAttempt(userRow.phone);
+    if (nextAttempts >= maxAttempts || rate.blocked) {
       db.prepare(`UPDATE otps SET failed_attempts = ?, revoked_at = ? WHERE id = ?`).run(
         nextAttempts,
         nowIso,
         otpRow.id
       );
-    } else {
-      db.prepare(`UPDATE otps SET failed_attempts = ? WHERE id = ?`).run(nextAttempts, otpRow.id);
+      return {
+        ok: false,
+        status: 429,
+        error: 'পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে ১০ মিনিট পর আবার চেষ্টা করুন।',
+      };
     }
-    const remaining = Math.max(0, maxAttempts - nextAttempts);
+    db.prepare(`UPDATE otps SET failed_attempts = ? WHERE id = ?`).run(nextAttempts, otpRow.id);
+    const remaining = Math.min(Math.max(0, maxAttempts - nextAttempts), rate.remainingAttempts);
     return {
       ok: false,
       status: 400,
-      error:
-        remaining > 0
-          ? `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন।`
-          : 'ভুল OTP দেওয়ার সীমা শেষ হওয়ায় এই কোডটি বাতিল হয়েছে। নতুন OTP গ্রহণ করুন।',
+      error: `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন (৩ বার ভুল হলে ১০ মিনিট ব্লক হবে)।`,
     };
   }
 
@@ -734,6 +842,7 @@ function verifyAndConsumeSingleUseOtp(
     };
   }
 
+  clearOtpRateLimit(userRow.phone);
   return { ok: true, otpId: Number(otpRow.id) };
 }
 
@@ -1303,11 +1412,17 @@ app.post('/api/auth/login', async (req, res) => {
   });
   setSessionCookie(res, 'fruvella_session', token);
 
+  let firebaseCustomToken: string | null = null;
+  if (freshUser.role === 'member' && freshUser.firebase_uid && !decodedFirebase) {
+    firebaseCustomToken = await createFirebaseMemberCustomToken(String(freshUser.firebase_uid));
+  }
+
   res.json({
     ok: true,
     token,
     user: sanitizeUser(freshUser),
     firebaseAuthEmail: freshUser.firebase_auth_email || null,
+    firebaseCustomToken,
     loginBonusAwardedNow: awardedNow ? loginBonusAmount : 0,
   });
 });
@@ -1638,7 +1753,7 @@ app.post('/api/auth/logout', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
   const { currentPassword, newPassword, otpCode } = req.body || {};
   if (!currentPassword || !newPassword || String(newPassword).length < 6) {
     return res.status(400).json({ error: 'বর্তমান পাসওয়ার্ড ও কমপক্ষে ৬ অক্ষরের নতুন পাসওয়ার্ড দিন।' });
@@ -1654,10 +1769,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
     error: 'OTP যাচাই ব্যর্থ হয়েছে।',
   };
   const trx = db.transaction(() => {
-    otpResult = verifyAndConsumeSingleUseOtp(user.id, String(otpCode || ''), [
-      'password_change',
-      'admin_password_reset',
-    ]);
+    otpResult = verifyAndConsumeSingleUseOtp(user.id, String(otpCode || ''), ['password_change']);
     if (!otpResult.ok) return;
     db.prepare(
       `UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`
@@ -1667,7 +1779,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
     ).run(
       user.id,
       'পাসওয়ার্ড পরিবর্তন সম্পন্ন',
-      'একবারের OTP যাচাইয়ের মাধ্যমে আপনার অ্যাকাউন্টের পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে।',
+      'একবারের ২ মিনিটের OTP যাচাইয়ের মাধ্যমে আপনার অ্যাকাউন্টের পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে।',
       new Date().toISOString()
     );
   });
@@ -1676,36 +1788,132 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
   if (!otpResult.ok) {
     return res.status(otpResult.status).json({ error: otpResult.error });
   }
-  res.json({ ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে।' });
+  if (user.role === 'member') {
+    await syncFirebaseMemberPasswordAdmin({
+      uid: user.firebase_uid,
+      phone: user.phone,
+      email: user.firebase_auth_email,
+      newPassword: String(newPassword),
+    }).catch(() => {});
+  }
+  res.json({ ok: true, message: 'পাসওয়ার্ড নিরাপদে পরিবর্তন করা হয়েছে এবং ব্যবহৃত OTP সাথে সাথে বাতিল হয়েছে।' });
+});
+
+app.post('/api/auth/otp/ai-issue', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const { purpose: rawPurpose, proof } = req.body || {};
+  const purpose: 'payment_account_change' | 'password_change' | null =
+    rawPurpose === 'payment_account_change'
+      ? 'payment_account_change'
+      : rawPurpose === 'password_change'
+      ? 'password_change'
+      : null;
+  if (!purpose) {
+    return res.status(400).json({
+      error: 'AI শুধুমাত্র লগইনের পর পাসওয়ার্ড পরিবর্তন অথবা বিকাশ/নগদ নাম্বার পরিবর্তনের জন্য ২ মিনিটের OTP দিতে পারে।',
+    });
+  }
+
+  const user = db.prepare(`SELECT id, name, phone, member_code FROM users WHERE id = ?`).get(req.authUser!.id) as any;
+  if (!user || !user.phone) {
+    return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
+  }
+
+  const cleanProof = String(proof || '').trim();
+  if (!cleanProof) {
+    return res.status(400).json({ error: 'পরিচয় যাচাইয়ের জন্য আপনার নিবন্ধিত নাম্বার, FRV আইডি অথবা পুরো নাম দিন।' });
+  }
+
+  const phoneInProof = normalizeBdPhone(cleanProof);
+  const codeMatch = cleanProof.toUpperCase().match(/\bFRV-\d{3,10}\b/);
+  const ownCode = String(user.member_code || '').trim().toUpperCase();
+  if ((phoneInProof && phoneInProof !== user.phone) || (codeMatch && ownCode && codeMatch[0] !== ownCode)) {
+    return res.status(403).json({
+      error: 'দুঃখিত, অন্য কোনো সদস্যের তথ্য দিয়ে আপনার অ্যাকাউন্টের OTP নেওয়া যাবে না।',
+    });
+  }
+
+  const verified =
+    phoneInProof === user.phone ||
+    (codeMatch && codeMatch[0] === ownCode) ||
+    normalizeNameForCompare(cleanProof) === normalizeNameForCompare(user.name);
+  if (!verified) {
+    return res.status(400).json({
+      error: 'প্রদত্ত তথ্য (নাম্বার / FRV আইডি / পুরো নাম) আপনার অ্যাকাউন্টের সাথে মেলেনি।',
+    });
+  }
+
+  const issued = issueSingleUseOtp({
+    userId: user.id,
+    phone: user.phone,
+    purpose,
+    expiryMinutes: 2,
+    issuedByAdminId: 0,
+    approvalStatus: 'ai_issued',
+  });
+  if ('blockedError' in issued) {
+    return res.status(429).json({ error: issued.blockedError });
+  }
+
+  logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
+    userId: user.id,
+    purpose,
+    expiryMinutes: issued.expiryMinutes,
+  });
+
+  return res.json({
+    ok: true,
+    otpCode: issued.otpCode,
+    expiresAt: issued.expiresAt,
+    expiryMinutes: issued.expiryMinutes,
+    purpose,
+    message: `পরিচয় যাচাই হয়েছে। আপনার ৬ সংখ্যার একবারের OTP: ${issued.otpCode} (মেয়াদ ২ মিনিট)।`,
+  });
 });
 
 // ============================================================================
-// 8-STEP ADMIN/AI-OTP FORGOT PASSWORD (NO SMS OTP, NO TEMP PASSWORD)
+// ADMIN-ONLY 3-MIN SINGLE-USE OTP FORGOT PASSWORD (AI NEVER ISSUES THIS OTP)
 // ============================================================================
 
 app.post('/api/auth/forgot-password/check-phone', (req, res) => {
   const phone = normalizeBdPhone(req.body?.phone);
+  const accountName = String(req.body?.accountName || '').trim();
   if (!phone) {
     return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর দিন।' });
   }
+  if (!accountName || accountName.length < 2) {
+    return res.status(400).json({ error: 'যাচাইয়ের জন্য আপনার অ্যাকাউন্টের পুরো নাম দিন।' });
+  }
+
+  const blockStatus = getOtpBlockStatus(phone);
+  if (blockStatus.blocked) {
+    return res.status(429).json({ error: blockStatus.error });
+  }
+
   const user = db
     .prepare(`SELECT id, name, member_code, status FROM users WHERE phone = ? AND role = 'member'`)
     .get(phone) as any;
   if (!user) {
     return res.status(404).json({ error: 'এই মোবাইল নম্বরে কোনো নিবন্ধিত সদস্য পাওয়া যায়নি।' });
   }
+
+  if (normalizeNameForCompare(accountName) !== normalizeNameForCompare(user.name)) {
+    return res.status(400).json({
+      error: 'মোবাইল নম্বর এবং অ্যাকাউন্টের নাম মেলেনি। অনুগ্রহ করে সঠিক নাম লিখুন।',
+    });
+  }
+
   const activeOtp = db
     .prepare(
       `SELECT id, expires_at, failed_attempts, max_attempts FROM otps
-       WHERE user_id = ? AND purpose IN ('admin_password_reset', 'password_change') AND used_at IS NULL AND revoked_at IS NULL
+       WHERE user_id = ? AND phone = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL
        ORDER BY id DESC LIMIT 1`
     )
-    .get(user.id) as any;
+    .get(user.id, phone) as any;
 
   const hasValidAdminOtp = Boolean(
     activeOtp &&
       new Date(activeOtp.expires_at).getTime() > Date.now() &&
-      Number(activeOtp.failed_attempts || 0) < Number(activeOtp.max_attempts || 5)
+      Number(activeOtp.failed_attempts || 0) < Number(activeOtp.max_attempts || 3)
   );
 
   return res.json({
@@ -1715,73 +1923,108 @@ app.post('/api/auth/forgot-password/check-phone', (req, res) => {
     memberHint: `${String(user.name).slice(0, 2)}***`,
     hasActiveOtp: hasValidAdminOtp,
     message: hasValidAdminOtp
-      ? 'আপনার অ্যাকাউন্ট খুঁজে পাওয়া গেছে এবং একবারের ৪–৫ মিনিটের OTP সক্রিয় আছে। নিচে OTP দিন।'
-      : 'অ্যাকাউন্ট পাওয়া গেছে। অ্যাডমিন বা AI থেকে ৪–৫ মিনিটের একবারের OTP গ্রহণ করুন।',
+      ? 'নাম্বার ও নাম মিলেছে এবং অ্যাডমিন প্রদত্ত ৩ মিনিটের একবারের OTP সক্রিয় আছে। নিচে OTP দিন।'
+      : 'নাম্বার ও নাম যাচাই হয়েছে। পাসওয়ার্ড ভুলে যাওয়ার OTP শুধুমাত্র অ্যাডমিন দিবেন (AI দিবে না), মেয়াদ ৩ মিনিট। অ্যাডমিনের কাছ থেকে OTP নিয়ে নিচে লিখুন।',
   });
 });
 
 app.post('/api/auth/forgot-password/verify-otp', (req, res) => {
   const phone = normalizeBdPhone(req.body?.phone);
+  const accountName = String(req.body?.accountName || '').trim();
   const otpCode = String(req.body?.otpCode || '').trim();
   if (!phone || !otpCode) {
-    return res.status(400).json({ error: 'মোবাইল নম্বর এবং অ্যাডমিন বা AI থেকে প্রাপ্ত ৬ সংখ্যার OTP লিখুন।' });
+    return res.status(400).json({ error: 'মোবাইল নম্বর এবং অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার OTP লিখুন।' });
+  }
+
+  const blockStatus = getOtpBlockStatus(phone);
+  if (blockStatus.blocked) {
+    return res.status(429).json({ error: blockStatus.error });
+  }
+
+  if (!/^\d{6}$/.test(otpCode)) {
+    return res.status(400).json({ error: 'অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার সঠিক OTP কোড লিখুন।' });
   }
 
   const user = db
-    .prepare(`SELECT id, member_code FROM users WHERE phone = ? AND role = 'member'`)
+    .prepare(`SELECT id, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
     .get(phone) as any;
   if (!user) {
     return res.status(404).json({ error: 'সদস্য অ্যাকাউন্ট পাওয়া যায়নি।' });
   }
 
+  if (accountName && normalizeNameForCompare(accountName) !== normalizeNameForCompare(user.name)) {
+    return res.status(400).json({ error: 'মোবাইল নম্বর ও অ্যাকাউন্টের নাম মেলেনি।' });
+  }
+
   const otpRow = db
     .prepare(
       `SELECT * FROM otps
-       WHERE user_id = ? AND purpose IN ('admin_password_reset', 'password_change')
+       WHERE user_id = ? AND phone = ? AND purpose = 'admin_password_reset'
        ORDER BY id DESC LIMIT 1`
     )
-    .get(user.id) as any;
+    .get(user.id, phone) as any;
 
   if (!otpRow) {
-    return res.status(400).json({ error: 'আপনার জন্য এখনো কোনো একবারের OTP তৈরি করা হয়নি। অ্যাডমিন বা AI থেকে OTP নিন।' });
+    return res.status(400).json({
+      error: 'আপনার জন্য অ্যাডমিনের তৈরি কোনো সক্রিয় ৩ মিনিটের OTP পাওয়া যায়নি। পাসওয়ার্ড ভুলে যাওয়ার OTP শুধু অ্যাডমিনই দেন।',
+    });
   }
   if (otpRow.revoked_at) {
-    return res.status(400).json({ error: 'এই OTP কোডটি বাতিল করা হয়েছে। নতুন OTP গ্রহণ করুন।' });
+    return res.status(400).json({ error: 'এই OTP কোডটি বাতিল করা হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।' });
   }
   if (otpRow.used_at) {
-    return res.status(400).json({ error: 'এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।' });
+    return res.status(400).json({ error: 'এই OTP কোডটি ইতিমধ্যে একবার ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।' });
   }
-  if (new Date(otpRow.expires_at).getTime() < Date.now()) {
-    return res.status(400).json({ error: 'OTP-এর ৪–৫ মিনিটের সময়সীমা শেষ হয়েছে। নতুন OTP গ্রহণ করুন।' });
+  if (new Date(otpRow.expires_at).getTime() <= Date.now()) {
+    return res.status(400).json({ error: 'OTP-এর ৩ মিনিটের সময়সীমা শেষ হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।' });
   }
-  const maxAttempts = Number(otpRow.max_attempts || 5);
+  const maxAttempts = Number(otpRow.max_attempts || 3);
   if (Number(otpRow.failed_attempts || 0) >= maxAttempts) {
     return res.status(429).json({
-      error: 'ভুল OTP দেওয়ার সর্বোচ্চ সীমা পূর্ণ হওয়ায় এই OTP বাতিল হয়েছে। নতুন OTP গ্রহণ করুন।',
+      error: 'পরপর ৩ বার ভুল OTP দেওয়ায় এই কোডটি বাতিল হয়েছে। ১০ মিনিট পর আবার চেষ্টা করুন।',
     });
   }
 
   if (otpRow.code_hash !== hashOtp(otpCode)) {
     const nextAttempts = Number(otpRow.failed_attempts || 0) + 1;
+    const nowIso = new Date().toISOString();
+    const rate = recordOtpFailureAttempt(phone);
+    if (nextAttempts >= maxAttempts || rate.blocked) {
+      db.prepare(`UPDATE otps SET failed_attempts = ?, revoked_at = ? WHERE id = ?`).run(
+        nextAttempts,
+        nowIso,
+        otpRow.id
+      );
+      return res.status(429).json({
+        error: 'পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে ১০ মিনিট পর আবার চেষ্টা করুন।',
+      });
+    }
     db.prepare(`UPDATE otps SET failed_attempts = ? WHERE id = ?`).run(nextAttempts, otpRow.id);
-    const remaining = Math.max(0, maxAttempts - nextAttempts);
+    const remaining = Math.min(Math.max(0, maxAttempts - nextAttempts), rate.remainingAttempts);
     return res.status(400).json({
-      error:
-        remaining > 0
-          ? `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন।`
-          : 'ভুল OTP দেওয়ার সীমা শেষ হয়েছে। নতুন OTP গ্রহণ করুন।',
+      error: `ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন (৩ বার ভুল হলে ১০ মিনিট ব্লক হবে)।`,
     });
   }
+
+  // Immediately consume OTP on successful verification so plaintext code can never be replayed
+  const nowIso = new Date().toISOString();
+  const consume = db
+    .prepare(`UPDATE otps SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`)
+    .run(nowIso, otpRow.id);
+  if (consume.changes === 0) {
+    return res.status(409).json({ error: 'এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।' });
+  }
+  clearOtpRateLimit(phone);
 
   const resetToken = signResetToken(user.id, otpRow.id);
   return res.json({
     ok: true,
     resetToken,
-    message: 'OTP যাচাই সফল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড ও নিশ্চিত পাসওয়ার্ড দিন।',
+    message: 'OTP যাচাই সফল হয়েছে ও কোডটি বাতিল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড দিন।',
   });
 });
 
-app.post('/api/auth/forgot-password/complete', (req, res) => {
+app.post('/api/auth/forgot-password/complete', async (req, res) => {
   const { phone: rawPhone, resetToken, newPassword, confirmPassword } = req.body || {};
   const phone = normalizeBdPhone(rawPhone);
   if (!phone) {
@@ -1799,23 +2042,31 @@ app.post('/api/auth/forgot-password/complete', (req, res) => {
     return res.status(401).json({ error: 'OTP যাচাই সেশনের মেয়াদ শেষ হয়েছে। আবার OTP যাচাই করুন।' });
   }
 
-  const user = db.prepare(`SELECT id FROM users WHERE id = ? AND phone = ?`).get(verified.userId, phone) as any;
+  const user = db.prepare(`SELECT id, phone, firebase_uid, firebase_auth_email FROM users WHERE id = ? AND phone = ?`).get(verified.userId, phone) as any;
   if (!user) {
     return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
   }
 
-  const otpRow = db.prepare(`SELECT * FROM otps WHERE id = ? AND user_id = ?`).get(verified.otpId, user.id) as any;
-  if (!otpRow || otpRow.used_at || otpRow.revoked_at || new Date(otpRow.expires_at).getTime() < Date.now()) {
-    return res.status(400).json({ error: 'এই OTP কোডটি আর বৈধ নয়।' });
+  const otpRow = db
+    .prepare(`SELECT * FROM otps WHERE id = ? AND user_id = ? AND phone = ? AND purpose = 'admin_password_reset'`)
+    .get(verified.otpId, user.id, phone) as any;
+  if (
+    !otpRow ||
+    !otpRow.used_at ||
+    otpRow.revoked_at ||
+    otpRow.reset_token_used_at ||
+    new Date(otpRow.expires_at).getTime() + 10 * 60 * 1000 < Date.now()
+  ) {
+    return res.status(400).json({ error: 'এই OTP/রিসেট সেশনটি আর বৈধ নয়। নতুন অ্যাডমিন OTP নিন।' });
   }
 
   const now = new Date().toISOString();
   const trx = db.transaction(() => {
     const consumeRes = db
-      .prepare(`UPDATE otps SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`)
+      .prepare(`UPDATE otps SET reset_token_used_at = ? WHERE id = ? AND reset_token_used_at IS NULL AND revoked_at IS NULL`)
       .run(now, otpRow.id);
     if (consumeRes.changes === 0) {
-      throw new Error('OTP ইতিমধ্যে ব্যবহৃত হয়েছে।');
+      throw new Error('এই রিসেট সেশনটি ইতিমধ্যে ব্যবহৃত হয়েছে।');
     }
     db.prepare(
       `UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`
@@ -1827,7 +2078,7 @@ app.post('/api/auth/forgot-password/complete', (req, res) => {
     ).run(
       user.id,
       'পাসওয়ার্ড রিসেট সম্পন্ন হয়েছে',
-      'একবারের OTP যাচাইয়ের মাধ্যমে আপনার পাসওয়ার্ড সফলভাবে আপডেট করা হয়েছে।',
+      'অ্যাডমিনের একবারের OTP যাচাইয়ের মাধ্যমে আপনার পাসওয়ার্ড সফলভাবে আপডেট করা হয়েছে।',
       now
     );
   });
@@ -1838,10 +2089,107 @@ app.post('/api/auth/forgot-password/complete', (req, res) => {
     return res.status(400).json({ error: err?.message || 'পাসওয়ার্ড পরিবর্তন সম্পন্ন হয়নি।' });
   }
 
+  await syncFirebaseMemberPasswordAdmin({
+    uid: user.firebase_uid,
+    phone: user.phone,
+    email: user.firebase_auth_email,
+    newPassword: String(newPassword),
+  }).catch(() => {});
+
   return res.json({
     ok: true,
     message: 'নতুন পাসওয়ার্ড সফলভাবে সেট হয়েছে এবং একবারের OTP বাতিল করা হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।',
   });
+});
+
+const syncedFirestoreResetTokens = new Set<string>();
+app.post('/api/auth/forgot-password/sync-firebase', async (req, res) => {
+  const { phone: rawPhone, resetToken, newPassword } = req.body || {};
+  const phone = normalizeBdPhone(rawPhone);
+  const cleanToken = String(resetToken || '').trim();
+  if (!phone || !cleanToken || !newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'সঠিক তথ্য দিন।' });
+  }
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(cleanToken)) {
+    return res.status(400).json({ error: 'অবৈধ রিসেট টোকেন।' });
+  }
+  if (syncedFirestoreResetTokens.has(cleanToken)) {
+    return res.status(409).json({ error: 'এই রিসেট টোকেন ইতিমধ্যে ব্যবহৃত হয়েছে।' });
+  }
+
+  try {
+    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) {
+      return res.status(503).json({ error: 'Firebase কনফিগ পাওয়া যায়নি।' });
+    }
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (!cfg?.projectId || !cfg?.firestoreDatabaseId) {
+      return res.status(503).json({ error: 'Firebase কনফিগ অসম্পূর্ণ।' });
+    }
+    const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      String(cfg.projectId)
+    )}/databases/${encodeURIComponent(String(cfg.firestoreDatabaseId))}/documents`;
+
+    const [tokResp, slotResp, idxResp] = await Promise.all([
+      fetch(`${baseDocUrl}/password_reset_tokens/${encodeURIComponent(cleanToken)}`, {
+        signal: AbortSignal.timeout(4000),
+      }),
+      fetch(`${baseDocUrl}/forgot_otp_slots/${encodeURIComponent(phone)}`, {
+        signal: AbortSignal.timeout(4000),
+      }),
+      fetch(`${baseDocUrl}/phone_index/${encodeURIComponent(phone)}`, {
+        signal: AbortSignal.timeout(4000),
+      }),
+    ]);
+    if (tokResp.status !== 200 || slotResp.status !== 200) {
+      return res.status(401).json({ error: 'যাচাইকৃত রিসেট টোকেন পাওয়া যায়নি।' });
+    }
+    const tokDoc: any = await tokResp.json();
+    const slotDoc: any = await slotResp.json();
+    const idxDoc: any = idxResp.status === 200 ? await idxResp.json() : null;
+
+    const tokPhone = tokDoc?.fields?.phone?.stringValue || '';
+    const tokOtpId = tokDoc?.fields?.otpId?.stringValue || '';
+    const tokUsedAt = tokDoc?.fields?.used_at?.stringValue || '';
+    const slotOtpId = slotDoc?.fields?.otpId?.stringValue || '';
+    const slotUid = slotDoc?.fields?.uid?.stringValue || idxDoc?.fields?.uid?.stringValue || '';
+    const slotUsedAt = slotDoc?.fields?.used_at?.stringValue || '';
+    const slotRevoked = slotDoc?.fields?.revoked_at?.stringValue || null;
+    const authEmail = idxDoc?.fields?.auth_email?.stringValue || null;
+
+    if (tokPhone !== phone || !tokOtpId || tokOtpId !== slotOtpId || slotRevoked || !slotUsedAt) {
+      return res.status(403).json({ error: 'রিসেট সেশন যাচাই মেলেনি।' });
+    }
+    const slotUsedMs = new Date(slotUsedAt).getTime();
+    if (!Number.isFinite(slotUsedMs) || Date.now() - slotUsedMs > 15 * 60 * 1000) {
+      return res.status(401).json({ error: 'রিসেট সেশনের মেয়াদ শেষ হয়েছে।' });
+    }
+    if (tokUsedAt) {
+      const tokUsedMs = new Date(tokUsedAt).getTime();
+      if (!Number.isFinite(tokUsedMs) || Date.now() - tokUsedMs > 120 * 1000) {
+        return res.status(401).json({ error: 'টোকেন ইতিমধ্যে মেয়াদোত্তীর্ণ।' });
+      }
+    }
+
+    syncedFirestoreResetTokens.add(cleanToken);
+    const localUser = db.prepare(`SELECT id, firebase_uid, firebase_auth_email FROM users WHERE phone = ?`).get(phone) as any;
+    if (localUser) {
+      db.prepare(`UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`).run(
+        hashPassword(String(newPassword)),
+        localUser.id
+      );
+    }
+
+    const synced = await syncFirebaseMemberPasswordAdmin({
+      uid: slotUid || localUser?.firebase_uid || null,
+      phone,
+      email: authEmail || localUser?.firebase_auth_email || null,
+      newPassword: String(newPassword),
+    });
+    return res.json({ ok: true, synced });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'পাসওয়ার্ড সিঙ্ক করা যায়নি।' });
+  }
 });
 
 // ============================================================================
@@ -4138,13 +4486,23 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
               issuedByAdminId: 0,
               approvalStatus: 'ai_issued',
             });
+            if ('blockedError' in issued && issued.blockedError) {
+              return { blockedError: String(issued.blockedError) };
+            }
+            if (!('otpCode' in issued)) {
+              return null;
+            }
             logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
               userId: opts.userId,
               purpose: opts.purpose,
               expiryMinutes: issued.expiryMinutes,
               ticketNumber: ticket.ticket_number,
             });
-            return issued;
+            return {
+              otpCode: issued.otpCode,
+              expiresAt: issued.expiresAt,
+              expiryMinutes: issued.expiryMinutes,
+            };
           },
         });
 
@@ -4371,13 +4729,23 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
               issuedByAdminId: 0,
               approvalStatus: 'ai_issued',
             });
+            if ('blockedError' in issued && issued.blockedError) {
+              return { blockedError: String(issued.blockedError) };
+            }
+            if (!('otpCode' in issued)) {
+              return null;
+            }
             logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
               userId: opts.userId,
               purpose: opts.purpose,
               expiryMinutes: issued.expiryMinutes,
               ticketNumber: ticket.ticket_number,
             });
-            return issued;
+            return {
+              otpCode: issued.otpCode,
+              expiresAt: issued.expiresAt,
+              expiryMinutes: issued.expiryMinutes,
+            };
           },
         },
         (accumulated) => sendEvent('delta', { text: accumulated })
@@ -4712,23 +5080,6 @@ app.post('/api/support/guest/message', async (req, res) => {
         (db
           .prepare(`SELECT id, phone, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
           .get(p) as { id: number; phone: string; name: string; member_code: string } | undefined) || null,
-      onIssueOtp: (opts) => {
-        const issued = issueSingleUseOtp({
-          userId: opts.userId,
-          phone: opts.phone,
-          purpose: opts.purpose,
-          expiryMinutes: opts.expiryMinutes,
-          issuedByAdminId: 0,
-          approvalStatus: 'ai_issued',
-        });
-        logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
-          userId: opts.userId,
-          purpose: opts.purpose,
-          expiryMinutes: issued.expiryMinutes,
-          ticketNumber: ticket.ticket_number,
-        });
-        return issued;
-      },
     });
 
     if (aiRes.referralCodeIssued) {
@@ -4919,23 +5270,6 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
           (db
             .prepare(`SELECT id, phone, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
             .get(p) as { id: number; phone: string; name: string; member_code: string } | undefined) || null,
-        onIssueOtp: (opts) => {
-          const issued = issueSingleUseOtp({
-            userId: opts.userId,
-            phone: opts.phone,
-            purpose: opts.purpose,
-            expiryMinutes: opts.expiryMinutes,
-            issuedByAdminId: 0,
-            approvalStatus: 'ai_issued',
-          });
-          logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_OTP_ISSUED', 'otp', String(issued.otpId), {
-            userId: opts.userId,
-            purpose: opts.purpose,
-            expiryMinutes: issued.expiryMinutes,
-            ticketNumber: ticket.ticket_number,
-          });
-          return issued;
-        },
       },
       (accumulated) => sendEvent('delta', { text: accumulated })
     );
@@ -5791,7 +6125,7 @@ app.post(
       ).run(now, ticketId);
     }
 
-    const safeContent = rawText ? sanitizeSecretContent(rawText) : '';
+    const safeContent = rawText ? sanitizeSecretContent(rawText, { preserveSixDigitOtp: true }) : '';
     db.prepare(
       `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
        VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?)`
@@ -6154,8 +6488,8 @@ app.post(
   requireAdmin,
   requireAdminPermission('otp_reset'),
   (req: AuthenticatedRequest, res) => {
-    const userId = Number(req.params.id);
-    const expiryMinutes = Math.max(4, Math.min(5, Math.round(Number(req.body?.expiryMinutes || 5))));
+    const rawId = String(req.params.id || '').trim();
+    const numericId = /^\d+$/.test(rawId) ? Number(rawId) : -1;
     const rawPurpose = String(req.body?.purpose || 'admin_password_reset').trim();
     const purpose: 'payment_account_change' | 'password_change' | 'admin_password_reset' =
       rawPurpose === 'payment_account_change'
@@ -6163,10 +6497,15 @@ app.post(
         : rawPurpose === 'password_change'
         ? 'password_change'
         : 'admin_password_reset';
+    // Enforce exact TTL: 3 minutes for Forgot Password, 2 minutes for post-login password/bKash/Nagad
+    const expiryMinutes = purpose === 'admin_password_reset' ? 3 : 2;
 
     const member = db
-      .prepare(`SELECT id, member_code, name, phone FROM users WHERE id = ? AND role = 'member'`)
-      .get(userId) as any;
+      .prepare(
+        `SELECT id, member_code, name, phone FROM users
+         WHERE (id = ? OR firebase_uid = ? OR phone = ?) AND role = 'member'`
+      )
+      .get(numericId, rawId, rawId) as any;
     if (!member) {
       return res.status(404).json({ error: 'সদস্য পাওয়া যায়নি।' });
     }
@@ -6179,6 +6518,9 @@ app.post(
       issuedByAdminId: req.authUser!.id,
       approvalStatus: 'admin_issued',
     });
+    if ('blockedError' in issued) {
+      return res.status(429).json({ error: issued.blockedError });
+    }
 
     // NEVER write the plaintext OTP into audit logs or notifications
     logAdminAudit(req.authUser!.id, req.authUser!.name, 'ADMIN_RESET_OTP_ISSUED', 'user', member.member_code, {
@@ -6191,7 +6533,9 @@ app.post(
     const purposeLabel =
       purpose === 'payment_account_change'
         ? 'বিকাশ/নগদ অ্যাকাউন্ট যোগ ও পরিবর্তন'
-        : 'পাসওয়ার্ড পরিবর্তন / রিসেট';
+        : purpose === 'password_change'
+        ? 'লগইনের পর পাসওয়ার্ড পরিবর্তন'
+        : 'পাসওয়ার্ড ভুলে যাওয়ার রিসেট (Forgot Password)';
 
     return res.json({
       ok: true,

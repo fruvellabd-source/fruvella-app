@@ -49,6 +49,20 @@ export function toFreshMemberAuthEmail(phone: string): string {
   return `member.${norm}.r${suffix}@auth.fruvella.app`;
 }
 
+async function computePhoneNameHashSync(phone: string, name: string): Promise<string> {
+  const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').trim();
+  const cleanName = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  const raw = `${cleanPhone}:${cleanName}`;
+  const data = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 export async function isDeletedMemberInFirestore(
   uid?: string | null,
   phone?: string | null,
@@ -608,11 +622,13 @@ export async function syncMemberSnapshotToFirestore(
         return;
       }
       try {
+        const nameHash = await computePhoneNameHashSync(payload.phone, payload.name).catch(() => '');
         const phoneDocData: Record<string, any> = {
           uid,
           phone: payload.phone,
           member_code: payload.member_code,
           status: 'active',
+          ...(nameHash ? { name_hash: nameHash } : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -647,6 +663,32 @@ export async function syncMemberSnapshotToFirestore(
           name: payload.name,
           updatedAt: serverTimestamp(),
         }).catch(() => {});
+      }
+      if (payload.name && VALID_PHONE_RE.test(payload.phone)) {
+        const expectedHash = await computePhoneNameHashSync(payload.phone, payload.name).catch(() => '');
+        if (expectedHash) {
+          const pIdxSnap = await getDoc(phoneRef).catch(() => null);
+          if (pIdxSnap?.exists()) {
+            const pData = pIdxSnap.data() as Record<string, any>;
+            if (String(pData.uid || '') === uid && pData.name_hash !== expectedHash) {
+              await updateDoc(phoneRef, {
+                name_hash: expectedHash,
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          } else if (pIdxSnap && !pIdxSnap.exists()) {
+            await setDoc(phoneRef, {
+              uid,
+              phone: payload.phone,
+              member_code: payload.member_code,
+              status: existingData?.status || 'active',
+              name_hash: expectedHash,
+              ...(authEmail && authEmail.includes('@') ? { auth_email: authEmail } : {}),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+        }
       }
       lastMemberFingerprintMap.set(uid, fingerprint);
       memberDocReady = true;
