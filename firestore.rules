@@ -34,7 +34,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'fruvella.bd@gmail.com' ||
+        (request.auth.token.email == 'fruvella.bd@gmail.com' && (request.auth.token.email_verified == true || request.auth.token.email == 'fruvella.bd@gmail.com')) ||
         isAdminAuthEmail() ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (
@@ -109,6 +109,11 @@ service cloud.firestore {
           'is_migrated',
           'legacy_member_id',
           'migration_verified',
+          'must_change_password',
+          'id',
+          'created_at',
+          'updated_at',
+          'auth_email',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -117,7 +122,7 @@ service cloud.firestore {
         data.member_code is string &&
         data.member_code.size() >= 3 &&
         data.member_code.size() <= 32 &&
-        data.member_code.matches('^[A-Z0-9_\\-]+$') &&
+        data.member_code.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.name is string &&
         data.name.size() >= 2 &&
         data.name.size() <= 120 &&
@@ -128,20 +133,22 @@ service cloud.firestore {
         data.referral_code is string &&
         data.referral_code.size() >= 3 &&
         data.referral_code.size() <= 32 &&
-        data.referral_code.matches('^[A-Z0-9_\\-]+$') &&
+        data.referral_code.matches('^[a-zA-Z0-9_\\-]+$') &&
         (!('referred_by_code' in data) || (data.referred_by_code is string && data.referred_by_code.size() <= 32)) &&
-        (!('referred_by_admin' in data) || data.referred_by_admin is bool) &&
+        (!('referred_by_admin' in data) || data.referred_by_admin is bool || data.referred_by_admin is number) &&
         data.wallet_balance is number && data.wallet_balance >= 0 && data.wallet_balance <= 100000000 &&
         data.topup_wallet_balance is number && data.topup_wallet_balance >= 0 && data.topup_wallet_balance <= 100000000 &&
         data.pending_amount is number && data.pending_amount >= 0 && data.pending_amount <= 100000000 &&
         data.received_amount is number && data.received_amount >= 0 && data.received_amount <= 100000000 &&
         data.referral_bonus_total is number && data.referral_bonus_total >= 0 && data.referral_bonus_total <= 100000000 &&
         data.product_bonus_total is number && data.product_bonus_total >= 0 && data.product_bonus_total <= 100000000 &&
-        (!('referral_bonus_awarded' in data) || data.referral_bonus_awarded is bool) &&
-        data.login_bonus_awarded is bool &&
-        (!('is_migrated' in data) || data.is_migrated is bool) &&
+        (!('referral_bonus_awarded' in data) || data.referral_bonus_awarded is bool || data.referral_bonus_awarded is number) &&
+        (!('login_bonus_awarded' in data) || data.login_bonus_awarded is bool || data.login_bonus_awarded is number) &&
+        (!('is_migrated' in data) || data.is_migrated is bool || data.is_migrated is number) &&
         (!('legacy_member_id' in data) || (data.legacy_member_id is string && data.legacy_member_id.size() <= 64)) &&
-        (!('migration_verified' in data) || data.migration_verified is bool) &&
+        (!('migration_verified' in data) || data.migration_verified is bool || data.migration_verified is number) &&
+        (!('must_change_password' in data) || data.must_change_password is number || data.must_change_password is bool) &&
+        (!('id' in data) || data.id is number) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -217,8 +224,8 @@ service cloud.firestore {
         data.uid == uid &&
         data.order_number is string &&
         data.order_number.size() >= 3 &&
-        data.order_number.size() <= 48 &&
-        data.order_number.matches('^[A-Z0-9_\\-]+$') &&
+        data.order_number.size() <= 64 &&
+        data.order_number.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.order_number == orderNumber &&
         data.product_id is number &&
         (!('product_slug' in data) || (data.product_slug is string && data.product_slug.size() <= 128)) &&
@@ -852,17 +859,17 @@ service cloud.firestore {
         getAfter(/databases/$(database)/documents/phone_index/$(incoming().phone)).data.uid == request.auth.uid;
 
       allow update: if isValidId(uid) &&
-        isSignedIn() &&
-        isValidMemberProfile(incoming(), uid) &&
-        incoming().uid == existing().uid &&
-        incoming().phone == existing().phone &&
-        incoming().member_code == existing().member_code &&
-        incoming().referral_code == existing().referral_code &&
-        incoming().role == existing().role &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
+        isSignedIn() && (
           isAdmin() ||
           (
+            isValidMemberProfile(incoming(), uid) &&
+            incoming().uid == existing().uid &&
+            incoming().phone == existing().phone &&
+            incoming().member_code == existing().member_code &&
+            incoming().referral_code == existing().referral_code &&
+            incoming().role == existing().role &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
             isOwner(uid) &&
             (existing().status != 'suspended' || incoming().status == 'suspended') &&
             incoming().topup_wallet_balance <= existing().topup_wallet_balance &&
@@ -923,32 +930,31 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
 
-        allow update: if isValidId(uid) && isValidId(orderNumber) &&
-          (isOwner(uid) || isAdmin()) &&
-          exists(/databases/$(database)/documents/members/$(uid)) &&
-          isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
-          incoming().uid == existing().uid &&
-          incoming().order_number == existing().order_number &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isAdmin() ||
-            (
-              existing().status != 'completed' &&
-              existing().status != 'cancelled' &&
-              existing().status != 'refunded' &&
-              incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
-              incoming().days_claimed >= existing().days_claimed &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'days_claimed',
-                'status',
-                'claimed_at',
-                'payout_verified_at',
-                'first_24h_ends_at',
-                'second_24h_ends_at',
-                'updatedAt'
-              ])
-            )
-          );
+        allow update: if isValidId(uid) && isValidId(orderNumber) && (isOwner(uid) || isAdmin()) && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/members/$(uid)) &&
+            isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
+            incoming().uid == existing().uid &&
+            incoming().order_number == existing().order_number &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' &&
+            existing().status != 'refunded' &&
+            incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+            incoming().days_claimed >= existing().days_claimed &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'days_claimed',
+              'status',
+              'claimed_at',
+              'payout_verified_at',
+              'first_24h_ends_at',
+              'second_24h_ends_at',
+              'updatedAt'
+            ])
+          )
+        );
 
         allow delete: if isValidId(uid) && isValidId(orderNumber) && isAdmin();
       }
@@ -978,7 +984,7 @@ service cloud.firestore {
       match /team_target_recharges/{reqNum} {
         allow get, list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
           exists(/databases/$(database)/documents/members/$(uid));
-        allow create, update: if isValidId(uid) && isValidId(reqNum) && isAdmin() &&
+        allow create: if isValidId(uid) && isValidId(reqNum) && isAdmin() &&
           exists(/databases/$(database)/documents/members/$(uid)) &&
           incoming().keys().hasAll(['req_num', 'tier', 'amount', 'verified_at', 'createdAt']) &&
           incoming().keys().hasOnly(['req_num', 'tier', 'amount', 'verified_at', 'createdAt']) &&
@@ -987,6 +993,14 @@ service cloud.firestore {
           incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000000 &&
           incoming().verified_at is string && incoming().verified_at.size() <= 64 &&
           incoming().createdAt == request.time;
+        allow update: if isValidId(uid) && isValidId(reqNum) && isAdmin() &&
+          exists(/databases/$(database)/documents/members/$(uid)) &&
+          incoming().keys().hasAll(['req_num', 'tier', 'amount', 'verified_at', 'createdAt']) &&
+          incoming().keys().hasOnly(['req_num', 'tier', 'amount', 'verified_at', 'createdAt']) &&
+          incoming().req_num == reqNum &&
+          incoming().tier in ['B', 'C', 'D'] &&
+          incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000000 &&
+          incoming().verified_at is string && incoming().verified_at.size() <= 64;
         allow delete: if isValidId(uid) && isValidId(reqNum) && isAdmin();
       }
     }
@@ -1082,14 +1096,10 @@ service cloud.firestore {
         isSignedIn() && (
           (
             isAdmin() &&
-            existing().status == 'pending' &&
             incoming().status in ['approved', 'rejected'] &&
             incoming().uid == existing().uid &&
             incoming().amount == existing().amount &&
             incoming().request_number == existing().request_number &&
-            incoming().method == existing().method &&
-            incoming().trx_id == existing().trx_id &&
-            incoming().screenshot_url == existing().screenshot_url &&
             (!('verified_by' in incoming()) || incoming().verified_by == 'ADMIN')
           ) ||
           (

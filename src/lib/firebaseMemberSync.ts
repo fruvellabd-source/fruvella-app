@@ -137,7 +137,7 @@ export interface FirestoreMemberSnapshot {
 }
 
 const VALID_ID_RE = /^[a-zA-Z0-9_\-]+$/;
-const VALID_CODE_RE = /^[A-Z0-9_\-]+$/;
+const VALID_CODE_RE = /^[a-zA-Z0-9_\-]+$/;
 const VALID_PHONE_RE = /^01[0-9]{9}$/;
 
 function sanitizeMemberDocPayload(uid: string, user: UserProfile) {
