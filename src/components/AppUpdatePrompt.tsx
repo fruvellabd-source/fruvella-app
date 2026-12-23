@@ -28,18 +28,32 @@ export function AppUpdatePrompt() {
     const local = getLocalInstalledApkInfo();
     setLocalInfo(local);
 
-    fetchRemoteApkStatus()
-      .then((status) => {
-        if (!active || !status) return;
-        if (isNewerApkAvailable(status, local)) {
-          setRemoteStatus(status);
-          setVisible(true);
-        }
-      })
-      .catch(() => {});
+    const checkForUpdate = () => {
+      const currentLocal = getLocalInstalledApkInfo();
+      if (active) setLocalInfo(currentLocal);
+      fetchRemoteApkStatus()
+        .then((status) => {
+          if (!active || !status) return;
+          if (isNewerApkAvailable(status, currentLocal)) {
+            setRemoteStatus(status);
+            setVisible(true);
+          }
+        })
+        .catch(() => {});
+    };
+
+    checkForUpdate();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        checkForUpdate();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 

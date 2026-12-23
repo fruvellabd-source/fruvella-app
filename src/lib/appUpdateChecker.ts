@@ -28,7 +28,11 @@ declare global {
   }
 }
 
-const DIRECT_APK_URL = 'https://fruvella.xyz/download/client/fruvella-client.apk';
+const DIRECT_APK_URL =
+  'https://github.com/fruvellabd-source/fruvella-app/releases/latest/download/fruvella-client.apk';
+const DOWNLOAD_PAGE_SHORT_URL = 'https://tinyurl.com/fruvella-app3';
+const GITHUB_LATEST_RELEASE_API =
+  'https://api.github.com/repos/fruvellabd-source/fruvella-app/releases/latest';
 const R2_WORKER_BASE = String(
   (typeof import.meta !== 'undefined' && (import.meta as any)?.env?.VITE_R2_APK_WORKER_URL) || ''
 ).replace(/\/+$/, '');
@@ -218,6 +222,44 @@ async function fetchStatusUrl(url: string): Promise<RemoteApkStatus | null> {
   }
 }
 
+async function fetchGithubLatestReleaseStatus(): Promise<RemoteApkStatus | null> {
+  try {
+    const res = await fetch(GITHUB_LATEST_RELEASE_API, {
+      cache: 'no-store',
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, any>;
+    if (!data || data.draft === true || data.prerelease === true) return null;
+    const assets = Array.isArray(data.assets) ? data.assets : [];
+    const apkAsset =
+      assets.find((a: any) => String(a?.name || '').toLowerCase() === 'fruvella-client.apk') ||
+      assets.find((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'));
+    if (!apkAsset || Number(apkAsset.size || 0) < 1024) return null;
+
+    const rawTag = String(data.tag_name || '').trim().replace(/^v/i, '');
+    const codeMatch = /(?:versionCode|Code)\s*[:#]?\s*(\d+)/i.exec(
+      `${String(data.name || '')} ${String(data.body || '')}`
+    );
+    const parsedCode = codeMatch ? parseInt(codeMatch[1], 10) : null;
+
+    return {
+      available: true,
+      storage: 'github-release',
+      url: DIRECT_APK_URL,
+      downloadPageUrl: DOWNLOAD_PAGE_SHORT_URL,
+      fileName: String(apkAsset.name || 'fruvella-client.apk'),
+      versionLabel: rawTag || null,
+      versionCode: parsedCode && Number.isFinite(parsedCode) && parsedCode > 0 ? parsedCode : null,
+      sizeBytes: Number(apkAsset.size || 0),
+      sha256: null,
+      updatedAt: String(apkAsset.updated_at || data.published_at || '') || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchRemoteApkStatus(): Promise<RemoteApkStatus | null> {
   const candidates = ['/api/apk/status'];
   if (R2_WORKER_BASE) {
@@ -227,12 +269,17 @@ export async function fetchRemoteApkStatus(): Promise<RemoteApkStatus | null> {
     candidates.push('https://fruvella.xyz/api/apk/status');
   }
 
+  let lastStatus: RemoteApkStatus | null = null;
   for (const url of candidates) {
     const data = await fetchStatusUrl(url);
     if (data && data.available) return data;
-    if (data && candidates.length === 1) return data;
+    if (data) lastStatus = data;
   }
-  return fetchStatusUrl('/api/apk/status');
+
+  const ghStatus = await fetchGithubLatestReleaseStatus();
+  if (ghStatus && ghStatus.available) return ghStatus;
+
+  return lastStatus;
 }
 
 export function buildApkDownloadUrl(status?: RemoteApkStatus | null): string {
