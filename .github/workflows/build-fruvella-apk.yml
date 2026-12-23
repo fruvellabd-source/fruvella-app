@@ -49,6 +49,7 @@ jobs:
           rm -rf app settings.gradle build.gradle gradle.properties gradlew gradlew.bat gradle
           mkdir -p app/src/main/java/com/fruvella/app
           mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -125,6 +126,24 @@ jobs:
           </paths>
           EOF
 
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.Fruvella" parent="Theme.AppCompat.Light">
+                  <item name="android:windowFullscreen">false</item>
+                  <item name="android:windowTranslucentStatus">false</item>
+                  <item name="android:windowTranslucentNavigation">false</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+                  <item name="android:statusBarColor">#C8102E</item>
+                  <item name="android:navigationBarColor">#FFFFFF</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="colorPrimary">#C8102E</item>
+                  <item name="colorPrimaryDark">#A30D25</item>
+                  <item name="colorAccent">#C8102E</item>
+              </style>
+          </resources>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -138,7 +157,7 @@ jobs:
                   android:label="Fruvella"
                   android:roundIcon="@mipmap/ic_launcher_round"
                   android:supportsRtl="true"
-                  android:theme="@style/Theme.AppCompat.NoActionBar"
+                  android:theme="@style/Theme.Fruvella"
                   android:usesCleartextTraffic="false">
                   <provider
                       android:name="androidx.core.content.FileProvider"
@@ -151,6 +170,7 @@ jobs:
                   </provider>
                   <activity
                       android:name=".MainActivity"
+                      android:theme="@style/Theme.Fruvella"
                       android:configChanges="orientation|screenSize|keyboardHidden"
                       android:exported="true">
                       <intent-filter>
@@ -177,8 +197,8 @@ jobs:
           import android.os.Bundle
           import android.os.Environment
           import android.provider.Settings
+          import android.view.View
           import android.view.ViewGroup
-          import android.view.Window
           import android.view.WindowManager
           import android.webkit.CookieManager
           import android.webkit.GeolocationPermissions
@@ -285,13 +305,20 @@ jobs:
               }
               private fun showSystemBars() {
                   @Suppress("DEPRECATION")
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+                  @Suppress("DEPRECATION")
                   window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                  @Suppress("DEPRECATION")
+                  window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+                  @Suppress("DEPRECATION")
+                  window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
                   window.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
                   window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
                   WindowCompat.setDecorFitsSystemWindows(window, true)
                   window.statusBarColor = Color.parseColor("#C8102E")
                   window.navigationBarColor = Color.WHITE
                   WindowInsetsControllerCompat(window, window.decorView).apply {
+                      systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
                       isAppearanceLightStatusBars = false
                       isAppearanceLightNavigationBars = true
                       show(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
@@ -300,7 +327,6 @@ jobs:
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
                   supportActionBar?.hide()
                   showSystemBars()
                   try {
@@ -386,6 +412,10 @@ jobs:
                           if (webView.canGoBack()) { webView.goBack() } else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
                       }
                   })
+              }
+              override fun onResume() {
+                  super.onResume()
+                  showSystemBars()
               }
               override fun onWindowFocusChanged(hasFocus: Boolean) {
                   super.onWindowFocusChanged(hasFocus)
