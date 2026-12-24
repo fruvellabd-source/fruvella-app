@@ -104,7 +104,10 @@ import {
   backfillProductPurchaseCountsByAdmin,
   backfillTeamTargetRechargesByAdmin,
   auditAndRecoverMembersFromFirestoreByAdmin,
+  checkCurrentAdminRegistrationStatus,
+  safelyRegisterCurrentAdminBeforeRollout,
   syncTargetEligibilityByAdmin,
+  type AdminRegistrationStatus,
   type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
 import { FruvellaApkManager } from './FruvellaApkManager.tsx';
@@ -295,6 +298,13 @@ export function AdminPortal({
   const [backfillStatus, setBackfillStatus] = useState<string>('');
   const [eligibilitySyncRunning, setEligibilitySyncRunning] = useState(false);
   const [eligibilitySyncStatus, setEligibilitySyncStatus] = useState<string>('');
+  const [adminRegStatus, setAdminRegStatus] = useState<AdminRegistrationStatus | null>(null);
+  const [adminRegChecking, setAdminRegChecking] = useState(false);
+  const [adminRegBusy, setAdminRegBusy] = useState(false);
+  const [adminRegFormOpen, setAdminRegFormOpen] = useState(false);
+  const [adminRegPhone, setAdminRegPhone] = useState('');
+  const [adminRegPassword, setAdminRegPassword] = useState('');
+  const [adminRegMsg, setAdminRegMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [newChannelNumber, setNewChannelNumber] = useState<{
     bkash: string;
     nagad: string;
@@ -428,12 +438,25 @@ export function AdminPortal({
     return `ব্যাকফিল সম্পন্ন: ${parts.join(', ')}।${diag}`;
   };
 
+  const refreshAdminRegStatus = useCallback(async () => {
+    setAdminRegChecking(true);
+    try {
+      const s = await checkCurrentAdminRegistrationStatus();
+      setAdminRegStatus(s);
+    } catch {
+      setAdminRegStatus(null);
+    } finally {
+      setAdminRegChecking(false);
+    }
+  }, []);
+
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       const ok = Boolean(fbUser && isFirebaseAdminSessionEmail(fbUser.email));
       setFbAdminConnected(ok);
       if (ok) {
         setFirestoreSyncError('');
+        void refreshAdminRegStatus();
         try {
           if (localStorage.getItem('fruvella_bcd_backfill_v2_done') !== '1') {
             setBackfillRunning(true);
@@ -1953,6 +1976,209 @@ export function AdminPortal({
           </div>
         </header>
 
+        {authed && fbAdminConnected && (
+          <div
+            className={`mx-6 mt-4 p-3.5 rounded-xl border text-xs space-y-2 ${
+              adminRegStatus?.isRegisteredForNewRules
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : adminRegStatus
+                ? 'bg-red-50 border-red-300 text-red-950'
+                : 'bg-slate-50 border-slate-200 text-slate-800'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {adminRegStatus?.isRegisteredForNewRules ? (
+                  <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+                )}
+                <span className="font-bold">
+                  নতুন Rules অ্যাডমিন নিবন্ধন:{' '}
+                  {adminRegChecking && !adminRegStatus
+                    ? 'যাচাই চলছে…'
+                    : adminRegStatus?.isRegisteredForNewRules
+                    ? 'নিবন্ধিত (নিরাপদ)'
+                    : adminRegStatus
+                    ? 'নিবন্ধিত নয় — নতুন Rules চালু করলে আটকে যাবে!'
+                    : 'যাচাই করা যায়নি'}
+                </span>
+                {adminRegStatus?.maskedPhone && (
+                  <span className="font-mono font-semibold opacity-90">
+                    ফোন: {adminRegStatus.maskedPhone}
+                  </span>
+                )}
+                {adminRegStatus?.uidShort && (
+                  <span className="font-mono opacity-80">UID: {adminRegStatus.uidShort}</span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={adminRegChecking || adminRegBusy}
+                onClick={() => {
+                  setAdminRegMsg(null);
+                  void refreshAdminRegStatus();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white/80 hover:bg-white border border-current/20 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${adminRegChecking ? 'animate-spin' : ''}`} />
+                আবার যাচাই করুন
+              </button>
+            </div>
+
+            {adminRegStatus && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-semibold">
+                <span>
+                  /admins/&#123;uid&#125;:{' '}
+                  <strong>{adminRegStatus.inAdminsCollection ? 'আছে ✓' : 'নেই ✗'}</strong>
+                </span>
+                <span>
+                  /admin_registry/primary_v2:{' '}
+                  <strong>
+                    {adminRegStatus.matchesPrimaryUid
+                      ? 'UID মিলছে ✓'
+                      : adminRegStatus.primaryExists
+                      ? 'অন্য UID ✗'
+                      : 'নেই ✗'}
+                  </strong>
+                </span>
+                {adminRegStatus.isVerifiedOwnerEmail && (
+                  <span>Owner Gmail: <strong>ভেরিফায়েড ✓</strong></span>
+                )}
+              </div>
+            )}
+
+            {adminRegStatus?.checkError && (
+              <p className="text-[11px] text-amber-900 font-medium">{adminRegStatus.checkError}</p>
+            )}
+
+            {adminRegStatus?.canSelfRegisterCase === 'add_admin_doc_same_uid' && (
+              <div className="pt-1 flex flex-wrap items-center gap-2">
+                <span className="text-[11px]">
+                  আপনার UID ইতিমধ্যে <code>primary_v2</code>-এর সাথে মিলে গেছে; অতিরিক্ত নিরাপত্তার জন্য <code>/admins/&#123;uid&#125;</code> ডকুমেন্টটিও বসিয়ে রাখতে পারেন।
+                </span>
+                <button
+                  type="button"
+                  disabled={adminRegBusy}
+                  onClick={async () => {
+                    setAdminRegBusy(true);
+                    setAdminRegMsg(null);
+                    try {
+                      const res = await safelyRegisterCurrentAdminBeforeRollout();
+                      if (!res.ok) {
+                        setAdminRegMsg({ kind: 'err', text: res.error || 'নিবন্ধন ব্যর্থ হয়েছে।' });
+                      } else {
+                        setAdminRegMsg({ kind: 'ok', text: '/admins/{uid} সফলভাবে যোগ করা হয়েছে।' });
+                        await refreshAdminRegStatus();
+                      }
+                    } finally {
+                      setAdminRegBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold disabled:opacity-50"
+                >
+                  {adminRegBusy ? 'যোগ হচ্ছে…' : '/admins/{uid} এ যোগ করুন'}
+                </button>
+              </div>
+            )}
+
+            {adminRegStatus?.canSelfRegisterCase === 'bootstrap_unlocked' && (
+              <div className="pt-1 space-y-2">
+                {!adminRegFormOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminRegMsg(null);
+                      setAdminRegFormOpen(true);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-[11px] font-bold"
+                  >
+                    লাইভে তোলার আগে নিরাপদে প্রধান অ্যাডমিন নিবন্ধন করুন
+                  </button>
+                ) : (
+                  <div className="p-3 rounded-lg bg-white border border-red-200 space-y-2 max-w-md">
+                    <p className="text-[11px] text-slate-700 font-semibold">
+                      নিবন্ধন করলে এই অ্যাকাউন্টটিই প্রধান অ্যাডমিন হিসেবে লক হবে; অন্য কোনো ফোন নম্বরের অ্যাকাউন্ট অ্যাডমিন হতে পারবে না।
+                    </p>
+                    <input
+                      type="tel"
+                      value={adminRegPhone}
+                      onChange={(e) => setAdminRegPhone(e.target.value)}
+                      placeholder="আপনার অ্যাডমিন মোবাইল নম্বর (১১ সংখ্যা)"
+                      className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                    />
+                    <input
+                      type="password"
+                      value={adminRegPassword}
+                      onChange={(e) => setAdminRegPassword(e.target.value)}
+                      placeholder="বর্তমান অ্যাডমিন পাসওয়ার্ড"
+                      className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={adminRegBusy}
+                        onClick={async () => {
+                          setAdminRegBusy(true);
+                          setAdminRegMsg(null);
+                          try {
+                            const res = await safelyRegisterCurrentAdminBeforeRollout({
+                              phone: adminRegPhone,
+                              password: adminRegPassword,
+                            });
+                            if (!res.ok) {
+                              setAdminRegMsg({ kind: 'err', text: res.error || 'নিবন্ধন ব্যর্থ হয়েছে।' });
+                            } else {
+                              setAdminRegPassword('');
+                              setAdminRegPhone('');
+                              setAdminRegFormOpen(false);
+                              setAdminRegMsg({
+                                kind: 'ok',
+                                text: 'অভিনন্দন! আপনার অ্যাডমিন অ্যাকাউন্ট নিরাপদে নিবন্ধিত ও লক হয়েছে।',
+                              });
+                              await refreshAdminRegStatus();
+                            }
+                          } finally {
+                            setAdminRegBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold disabled:opacity-50"
+                      >
+                        {adminRegBusy ? 'নিবন্ধন হচ্ছে…' : 'নিশ্চিত করে নিবন্ধন ও লক করুন'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdminRegFormOpen(false);
+                          setAdminRegPassword('');
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 text-[11px] font-bold"
+                      >
+                        বাতিল
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {adminRegStatus?.canSelfRegisterCase === 'blocked_other_admin' && (
+              <p className="text-[11px] font-bold text-red-900">
+                সতর্কতা: অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে লক করা আছে। নিরাপত্তার কারণে এই অ্যাকাউন্টটিকে এখান থেকে অ্যাডমিন বানানো যাবে না। প্রয়োজনে ভেরিফায়েড owner অ্যাকাউন্ট (fruvella.bd@gmail.com) অথবা Firebase Console থেকে শুধুমাত্র নির্দিষ্ট UID যোগ করুন।
+              </p>
+            )}
+
+            {adminRegMsg && (
+              <p
+                className={`text-[11px] font-bold ${
+                  adminRegMsg.kind === 'ok' ? 'text-emerald-800' : 'text-red-800'
+                }`}
+              >
+                {adminRegMsg.text}
+              </p>
+            )}
+          </div>
+        )}
         {authed && (!fbAdminConnected || firestoreSyncError) && (
           <div className="mx-6 mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
             <span>

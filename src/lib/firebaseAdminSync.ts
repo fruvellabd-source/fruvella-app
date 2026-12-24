@@ -89,6 +89,226 @@ export async function verifyRegisteredAdminInFirestore(
   }
 }
 
+export interface AdminRegistrationStatus {
+  checked: boolean;
+  hasUser: boolean;
+  authMode: 'phone' | 'email' | 'other';
+  maskedPhone: string;
+  uidShort: string;
+  inAdminsCollection: boolean;
+  primaryExists: boolean;
+  matchesPrimaryUid: boolean;
+  lockExists: boolean;
+  locked: boolean;
+  isVerifiedOwnerEmail: boolean;
+  isRegisteredForNewRules: boolean;
+  canSelfRegisterCase: 'none' | 'add_admin_doc_same_uid' | 'bootstrap_unlocked' | 'blocked_other_admin';
+  checkError?: string;
+}
+
+function maskPhoneToLast3(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length < 3) return '';
+  return `${'*'.repeat(Math.max(4, digits.length - 3))}${digits.slice(-3)}`;
+}
+
+function extractPhoneDigitsFromAdminEmail(email?: string | null): string {
+  const e = String(email || '').trim().toLowerCase();
+  const m = e.match(/^admin\.(\d{6,15})@auth\.fruvella\.app$/);
+  return m ? m[1] : '';
+}
+
+function shortenUid(uid: string): string {
+  if (!uid) return '';
+  if (uid.length <= 12) return uid;
+  return `${uid.slice(0, 6)}…${uid.slice(-4)}`;
+}
+
+/**
+ * Checks whether the currently signed-in admin user passes the new firestore.rules isAdmin()
+ * predicate (verified owner email OR /admins/{uid} OR /admin_registry/primary_v2.uid == uid).
+ * Never exposes the full phone number (only last 3 digits).
+ */
+export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegistrationStatus> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user?.uid) {
+    return {
+      checked: true,
+      hasUser: false,
+      authMode: 'other',
+      maskedPhone: '',
+      uidShort: '',
+      inAdminsCollection: false,
+      primaryExists: false,
+      matchesPrimaryUid: false,
+      lockExists: false,
+      locked: false,
+      isVerifiedOwnerEmail: false,
+      isRegisteredForNewRules: false,
+      canSelfRegisterCase: 'none',
+    };
+  }
+
+  const emailLower = String(user.email || '').trim().toLowerCase();
+  const isVerifiedOwnerEmail = emailLower === 'fruvella.bd@gmail.com' && user.emailVerified === true;
+  const emailPhoneDigits = extractPhoneDigitsFromAdminEmail(user.email);
+  const authMode: 'phone' | 'email' | 'other' = emailPhoneDigits
+    ? 'phone'
+    : emailLower.includes('@')
+    ? 'email'
+    : 'other';
+
+  let inAdminsCollection = false;
+  let primaryExists = false;
+  let matchesPrimaryUid = false;
+  let primaryPhoneDigits = '';
+  let lockExists = false;
+  let locked = false;
+  let checkError: string | undefined;
+
+  try {
+    const [admRes, primaryRes, lockRes] = await Promise.allSettled([
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'admin_registry', 'primary_v2')),
+      getDoc(doc(db, 'admin_registry', 'lock_v2')),
+    ]);
+
+    if (admRes.status === 'fulfilled') {
+      inAdminsCollection = admRes.value.exists();
+    } else if ((admRes.reason as any)?.code !== 'permission-denied') {
+      checkError = (admRes.reason as any)?.message || 'যাচাই করতে সমস্যা হয়েছে।';
+    }
+
+    if (primaryRes.status === 'fulfilled' && primaryRes.value.exists()) {
+      primaryExists = true;
+      const pData = primaryRes.value.data() as Record<string, any>;
+      matchesPrimaryUid = String(pData?.uid || '') === user.uid;
+      primaryPhoneDigits = String(pData?.phone || '');
+    } else if (primaryRes.status === 'rejected' && (primaryRes.reason as any)?.code !== 'permission-denied') {
+      checkError = checkError || (primaryRes.reason as any)?.message || 'যাচাই করতে সমস্যা হয়েছে।';
+    }
+
+    if (lockRes.status === 'fulfilled' && lockRes.value.exists()) {
+      lockExists = true;
+      locked = Boolean(lockRes.value.data()?.locked);
+    }
+  } catch (err: any) {
+    checkError = err?.message || 'যাচাই করতে সমস্যা হয়েছে।';
+  }
+
+  const isRegisteredForNewRules = isVerifiedOwnerEmail || inAdminsCollection || matchesPrimaryUid;
+  let canSelfRegisterCase: AdminRegistrationStatus['canSelfRegisterCase'] = 'none';
+  if (!isRegisteredForNewRules) {
+    if (primaryExists && !matchesPrimaryUid) {
+      canSelfRegisterCase = 'blocked_other_admin';
+    } else if (!primaryExists && locked) {
+      canSelfRegisterCase = 'blocked_other_admin';
+    } else if (!primaryExists && !lockExists) {
+      canSelfRegisterCase = 'bootstrap_unlocked';
+    }
+  } else if (matchesPrimaryUid && !inAdminsCollection) {
+    canSelfRegisterCase = 'add_admin_doc_same_uid';
+  }
+
+  const maskedPhone = maskPhoneToLast3(primaryPhoneDigits || emailPhoneDigits);
+
+  return {
+    checked: true,
+    hasUser: true,
+    authMode,
+    maskedPhone,
+    uidShort: shortenUid(user.uid),
+    inAdminsCollection,
+    primaryExists,
+    matchesPrimaryUid,
+    lockExists,
+    locked,
+    isVerifiedOwnerEmail,
+    isRegisteredForNewRules,
+    canSelfRegisterCase,
+    checkError,
+  };
+}
+
+/**
+ * Safely registers the currently signed-in legitimate admin account BEFORE new rules go live.
+ * - Strictly refuses if primary_v2/lock_v2 already belongs to a DIFFERENT UID (no other number can become admin).
+ * - If primary_v2 already matches this UID and only /admins/{uid} is missing, writes /admins/{uid} only.
+ * - If neither lock_v2 nor primary_v2 exists yet, requires re-authentication with the account's phone + password,
+ *   then atomically writes /admins/{uid}, /admin_registry/primary_v2, and /admin_registry/lock_v2 (locked: true).
+ */
+export async function safelyRegisterCurrentAdminBeforeRollout(params?: {
+  phone?: string;
+  password?: string;
+}): Promise<FirestoreSyncResult> {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user?.uid || !user.email) {
+    return { ok: false, error: 'আগে Firebase অ্যাডমিন সেশনসহ লগইন করুন।' };
+  }
+  if (!isFirebaseAdminSessionEmail(user.email)) {
+    return { ok: false, error: 'এই অ্যাকাউন্টটি অনুমোদিত অ্যাডমিন অ্যাকাউন্ট নয়।' };
+  }
+
+  const status = await checkCurrentAdminRegistrationStatus();
+  if (status.canSelfRegisterCase === 'blocked_other_admin') {
+    return {
+      ok: false,
+      error:
+        'অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে লক করা আছে। নিরাপত্তার কারণে এই অ্যাকাউন্টটি অ্যাডমিন হতে পারবে না।',
+    };
+  }
+
+  try {
+    if (status.canSelfRegisterCase === 'add_admin_doc_same_uid') {
+      await setDoc(doc(db, 'admins', user.uid), {
+        uid: user.uid,
+        email: user.email,
+        createdAt: serverTimestamp(),
+      });
+      return { ok: true };
+    }
+
+    if (status.canSelfRegisterCase === 'bootstrap_unlocked') {
+      const emailDigits = extractPhoneDigitsFromAdminEmail(user.email);
+      const cleanPhone = normalizeBdPhoneClient(params?.phone || emailDigits || '');
+      const password = String(params?.password || '');
+      if (!cleanPhone) {
+        return { ok: false, error: 'সঠিক ১১ সংখ্যার অ্যাডমিন মোবাইল নম্বর দিন।' };
+      }
+      if (emailDigits && cleanPhone !== emailDigits) {
+        return {
+          ok: false,
+          error: 'দেওয়া মোবাইল নম্বরটি বর্তমানে লগইন করা অ্যাডমিন অ্যাকাউন্টের সাথে মিলছে না।',
+        };
+      }
+      if (!password) {
+        return { ok: false, error: 'নিশ্চিতকরণের জন্য বর্তমান অ্যাডমিন পাসওয়ার্ড দিন।' };
+      }
+      const cred = EmailAuthProvider.credential(user.email, password);
+      await reauthenticateWithCredential(user, cred);
+      await lockPrimaryAdminInFirestore(user.uid, cleanPhone, user.email);
+      return { ok: true };
+    }
+
+    return { ok: true };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      return { ok: false, error: 'পাসওয়ার্ড সঠিক নয়। আবার চেষ্টা করুন।' };
+    }
+    if (code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
+      return {
+        ok: false,
+        error:
+          'বর্তমান Firestore Rules এই অ্যাকাউন্টকে নিবন্ধন করার অনুমতি দেয়নি। লাইভে নতুন Rules তোলার আগে Firebase Console বা ভেরিফায়েড fruvella.bd@gmail.com থেকে UID যোগ করুন।',
+      };
+    }
+    return { ok: false, error: err?.message || 'অ্যাডমিন নিবন্ধন সম্পন্ন হয়নি।' };
+  }
+}
+
 export async function checkAdminLockInFirestore(): Promise<{ locked: boolean }> {
   try {
     const snap = await getDoc(doc(db, 'admin_registry', 'lock_v2'));
