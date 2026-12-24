@@ -2629,3 +2629,262 @@ export async function syncTargetEligibilityByAdmin(options?: {
     };
   }
 }
+
+export interface OrderRuleIssue {
+  scope: 'member' | 'product' | 'counter';
+  label: string;
+  issues: string[];
+}
+
+export interface OrderRuleAuditResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  scannedProducts: number;
+  scannedCounters: number;
+  memberIssueCount: number;
+  productIssueCount: number;
+  counterIssueCount: number;
+  issues: OrderRuleIssue[];
+}
+
+/**
+ * Strictly READ-ONLY diagnostic helper mirroring firestore.rules order creation predicates:
+ * - /members/{uid} against isValidMemberProfile + deleted_members
+ * - /products/{slug} against orderMatchesCatalogProduct + isValidId(slug)
+ * - /members/{uid}/product_purchase_counts/{slug} against counter create/update rules
+ * Never writes, updates, or deletes any document. Masks phone numbers to last 3 digits.
+ */
+export async function auditOrderRuleReadinessByAdmin(): Promise<OrderRuleAuditResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !(await verifyRegisteredAdminInFirestore(adminUser))) {
+    return {
+      ok: false,
+      error: 'যাচাইয়ের জন্য নিবন্ধিত Firebase অ্যাডমিন সেশন প্রয়োজন।',
+      scannedMembers: 0,
+      scannedProducts: 0,
+      scannedCounters: 0,
+      memberIssueCount: 0,
+      productIssueCount: 0,
+      counterIssueCount: 0,
+      issues: [],
+    };
+  }
+
+  const validIdRe = /^[a-zA-Z0-9_-]+$/;
+  const validPhoneRe = /^01[0-9]{9}$/;
+  const isValidId = (v: any) => typeof v === 'string' && v.length >= 1 && v.length <= 128 && validIdRe.test(v);
+  const isTs = (v: any) => Boolean(v && typeof v?.toDate === 'function');
+  const isFinNum = (v: any) => typeof v === 'number' && Number.isFinite(v);
+
+  const reqMemberKeys = [
+    'uid', 'member_code', 'name', 'phone', 'role', 'status', 'referral_code',
+    'wallet_balance', 'topup_wallet_balance', 'pending_amount', 'received_amount',
+    'referral_bonus_total', 'product_bonus_total', 'login_bonus_awarded', 'createdAt', 'updatedAt',
+  ];
+  const allowedMemberKeys = new Set([
+    ...reqMemberKeys,
+    'suspension_reason', 'referred_by_code', 'referred_by_admin', 'referral_bonus_awarded',
+    'is_migrated', 'legacy_member_id', 'migration_verified', 'must_change_password',
+    'id', 'created_at', 'updated_at', 'auth_email', 'last_order_num', 'last_claim_order_num',
+    'last_weekly_claim_id', 'last_target_claim_id',
+  ]);
+  const counterKeys = ['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt'];
+  const allowedCounterKeys = new Set(counterKeys);
+
+  try {
+    const [membersSnap, productsSnap, deletedSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(2000))),
+      getDocs(query(collection(db, 'products'), limit(500))),
+      getDocs(query(collection(db, 'deleted_members'), limit(2000))).catch(() => null),
+    ]);
+
+    const deletedIds = new Set<string>();
+    if (deletedSnap) {
+      for (const d of deletedSnap.docs) deletedIds.add(d.id);
+    }
+
+    const issues: OrderRuleIssue[] = [];
+    let memberIssueCount = 0;
+    let productIssueCount = 0;
+    let counterIssueCount = 0;
+    let scannedCounters = 0;
+
+    // 1. Inspect every /products/{slug}
+    const productsBySlug = new Map<string, Record<string, any>>();
+    for (const pDoc of productsSnap.docs) {
+      const slug = pDoc.id;
+      const p = pDoc.data() as Record<string, any>;
+      productsBySlug.set(slug, p);
+      const pIssues: string[] = [];
+
+      if (!isValidId(slug)) pIssues.push(`slug অবৈধ অক্ষর/দৈর্ঘ্য: "${slug}"`);
+      if (!isFinNum(p.price) || p.price < 0) pIssues.push(`price নাম্বার নয় বা ঋণাত্মক (type: ${typeof p.price}, val: ${String(p.price)})`);
+      if (!isFinNum(p.max_per_user) || p.max_per_user < 1) {
+        pIssues.push(`max_per_user নাম্বার >= 1 নয় (type: ${typeof p.max_per_user}, val: ${String(p.max_per_user)})`);
+      } else if (!Number.isInteger(p.max_per_user)) {
+        pIssues.push(`max_per_user পূর্ণসংখ্যা নয় (${String(p.max_per_user)})`);
+      }
+      if (!isFinNum(p.cycle_days) || p.cycle_days < 1) {
+        pIssues.push(`cycle_days নাম্বার >= 1 নয় (type: ${typeof p.cycle_days}, val: ${String(p.cycle_days)})`);
+      }
+      if (!isFinNum(p.daily_return) || p.daily_return < 0) {
+        pIssues.push(`daily_return নাম্বার নয় বা ঋণাত্মক (type: ${typeof p.daily_return}, val: ${String(p.daily_return)})`);
+      }
+      if (!isFinNum(p.total_return) || p.total_return < 0) {
+        pIssues.push(`total_return নাম্বার নয় (type: ${typeof p.total_return}, val: ${String(p.total_return)})`);
+      }
+      if (isFinNum(p.total_return) && isFinNum(p.daily_return) && isFinNum(p.cycle_days) && p.daily_return > 0) {
+        const cap = p.daily_return * p.cycle_days + 0.02;
+        if (p.total_return > cap) {
+          pIssues.push(
+            `total_return (${p.total_return}) > daily_return × cycle_days (${Math.round(p.daily_return * p.cycle_days * 100) / 100}) — /members/{uid} আপডেট আটকাবে!`
+          );
+        }
+      }
+      if (!('upload_bonus' in p) || !isFinNum(p.upload_bonus) || p.upload_bonus < 0) {
+        pIssues.push(`upload_bonus অনুপস্থিত বা নাম্বার নয় (type: ${typeof p.upload_bonus}, val: ${String(p.upload_bonus)})`);
+      }
+      if (typeof p.name_bn !== 'string' || p.name_bn.length < 1 || p.name_bn.length > 160) {
+        pIssues.push(`name_bn স্ট্রিং ১–১৬০ অক্ষরের মধ্যে নয়`);
+      }
+      if ('name_en' in p && (typeof p.name_en !== 'string' || p.name_en.length > 160)) {
+        pIssues.push(`name_en স্ট্রিং <=১৬০ অক্ষরের মধ্যে নয়`);
+      }
+      if ('id' in p && !isFinNum(p.id)) {
+        pIssues.push(`id নাম্বার নয় (type: ${typeof p.id})`);
+      }
+
+      if (pIssues.length > 0) {
+        productIssueCount++;
+        issues.push({
+          scope: 'product',
+          label: `পণ্য: ${slug}`,
+          issues: pIssues,
+        });
+      }
+    }
+
+    // 2. Inspect every /members/{uid} and its /product_purchase_counts/{slug}
+    for (const mDoc of membersSnap.docs) {
+      const uid = mDoc.id;
+      const m = mDoc.data() as Record<string, any>;
+      const masked = maskPhoneToLast3(m.phone);
+      const label = `সদস্য ${shortenUid(uid)}${masked ? ` (ফোন ${masked})` : ''}`;
+      const mIssues: string[] = [];
+
+      if (!isValidId(uid)) mIssues.push(`doc uid অবৈধ`);
+      if (deletedIds.has(`del_uid_${uid}`)) mIssues.push(`deleted_members-এ del_uid_${shortenUid(uid)} আছে (কেনা ব্লক থাকবে)`);
+
+      const missing = reqMemberKeys.filter((k) => !(k in m));
+      if (missing.length > 0) mIssues.push(`অনুপস্থিত ঘর (hasAll): [${missing.join(', ')}]`);
+
+      const extra = Object.keys(m).filter((k) => !allowedMemberKeys.has(k));
+      if (extra.length > 0) mIssues.push(`বাড়তি অননুমোদিত ঘর (hasOnly): [${extra.join(', ')}]`);
+
+      if (m.uid !== uid) mIssues.push(`uid ফিল্ড ডক আইডির সাথে মিলছে না`);
+      if (typeof m.phone !== 'string' || !validPhoneRe.test(m.phone)) mIssues.push(`phone ফরম্যাট সঠিক নয়`);
+      if (typeof m.member_code !== 'string' || !validIdRe.test(m.member_code) || m.member_code.length < 3 || m.member_code.length > 32) {
+        mIssues.push(`member_code অবৈধ`);
+      }
+      if (typeof m.referral_code !== 'string' || !validIdRe.test(m.referral_code) || m.referral_code.length < 3 || m.referral_code.length > 32) {
+        mIssues.push(`referral_code অবৈধ`);
+      }
+      if (typeof m.name !== 'string' || m.name.length < 2 || m.name.length > 120) {
+        mIssues.push(`name দৈর্ঘ্য ২–১২০ অক্ষরের মধ্যে নয়`);
+      }
+      if (m.role !== 'member') mIssues.push(`role 'member' নয় (${String(m.role)})`);
+      if (!['active', 'suspended'].includes(String(m.status))) mIssues.push(`status অবৈধ (${String(m.status)})`);
+
+      for (const bk of [
+        'wallet_balance', 'topup_wallet_balance', 'pending_amount',
+        'received_amount', 'referral_bonus_total', 'product_bonus_total',
+      ]) {
+        if (bk in m && (!isFinNum(m[bk]) || m[bk] < 0 || m[bk] > 100000000)) {
+          mIssues.push(`${bk} অবৈধ মান/টাইপ (type: ${typeof m[bk]}, val: ${String(m[bk])})`);
+        }
+      }
+      if ('login_bonus_awarded' in m && typeof m.login_bonus_awarded !== 'boolean' && typeof m.login_bonus_awarded !== 'number') {
+        mIssues.push(`login_bonus_awarded টাইপ bool/number নয় (${typeof m.login_bonus_awarded})`);
+      }
+      if ('referral_bonus_awarded' in m && typeof m.referral_bonus_awarded !== 'boolean' && typeof m.referral_bonus_awarded !== 'number') {
+        mIssues.push(`referral_bonus_awarded টাইপ bool/number নয় (${typeof m.referral_bonus_awarded})`);
+      }
+      if ('createdAt' in m && !isTs(m.createdAt)) mIssues.push(`createdAt Firestore Timestamp নয় (type: ${typeof m.createdAt})`);
+      if ('updatedAt' in m && !isTs(m.updatedAt)) mIssues.push(`updatedAt Firestore Timestamp নয় (type: ${typeof m.updatedAt})`);
+
+      for (const idk of ['last_order_num', 'last_claim_order_num', 'last_weekly_claim_id', 'last_target_claim_id']) {
+        if (idk in m && !isValidId(m[idk])) mIssues.push(`${idk} অবৈধ ID (${String(m[idk])})`);
+      }
+
+      if (mIssues.length > 0) {
+        memberIssueCount++;
+        issues.push({ scope: 'member', label, issues: mIssues });
+      }
+
+      // 3. Inspect /members/{uid}/product_purchase_counts/{slug}
+      const cSnap = await getDocs(collection(db, 'members', uid, 'product_purchase_counts')).catch(() => null);
+      if (cSnap) {
+        for (const cd of cSnap.docs) {
+          scannedCounters++;
+          const slug = cd.id;
+          const c = cd.data() as Record<string, any>;
+          const cIssues: string[] = [];
+
+          if (!isValidId(slug)) cIssues.push(`কাউন্টার slug অবৈধ: "${slug}"`);
+          const cMissing = counterKeys.filter((k) => !(k in c));
+          if (cMissing.length > 0) cIssues.push(`অনুপস্থিত ঘর: [${cMissing.join(', ')}]`);
+          const cExtra = Object.keys(c).filter((k) => !allowedCounterKeys.has(k));
+          if (cExtra.length > 0) cIssues.push(`বাড়তি ঘর: [${cExtra.join(', ')}]`);
+          if (c.uid !== uid) cIssues.push(`uid মিলছে না`);
+          if (c.product_slug !== slug) cIssues.push(`product_slug ডক আইডির সাথে মিলছে না`);
+          if (typeof c.count !== 'number' || !Number.isInteger(c.count) || c.count < 1) {
+            cIssues.push(`count পূর্ণসংখ্যা >= 1 নয় (type: ${typeof c.count}, val: ${String(c.count)})`);
+          }
+          if (!isValidId(c.last_order_num)) cIssues.push(`last_order_num অবৈধ (${String(c.last_order_num)})`);
+          if (!isTs(c.updatedAt)) cIssues.push(`updatedAt Firestore Timestamp নয়`);
+          const pData = productsBySlug.get(slug);
+          if (!pData) {
+            cIssues.push(`/products/${slug} ডকুমেন্ট পাওয়া যায়নি`);
+          } else if (isFinNum(pData.max_per_user) && typeof c.count === 'number' && c.count >= pData.max_per_user) {
+            cIssues.push(`সীমা পূর্ণ: count (${c.count}) >= max_per_user (${pData.max_per_user})`);
+          }
+
+          if (cIssues.length > 0) {
+            counterIssueCount++;
+            issues.push({
+              scope: 'counter',
+              label: `কাউন্টার ${shortenUid(uid)} / ${slug}`,
+              issues: cIssues,
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      scannedMembers: membersSnap.size,
+      scannedProducts: productsSnap.size,
+      scannedCounters,
+      memberIssueCount,
+      productIssueCount,
+      counterIssueCount,
+      issues,
+    };
+  } catch (err: any) {
+    console.error('[FRUVELLA Order Rule Audit Error]', err);
+    return {
+      ok: false,
+      error: err?.message || 'যাচাই ব্যর্থ হয়েছে।',
+      scannedMembers: 0,
+      scannedProducts: 0,
+      scannedCounters: 0,
+      memberIssueCount: 0,
+      productIssueCount: 0,
+      counterIssueCount: 0,
+      issues: [],
+    };
+  }
+}

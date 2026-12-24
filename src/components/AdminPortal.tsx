@@ -104,11 +104,13 @@ import {
   backfillProductPurchaseCountsByAdmin,
   backfillTeamTargetRechargesByAdmin,
   auditAndRecoverMembersFromFirestoreByAdmin,
+  auditOrderRuleReadinessByAdmin,
   checkCurrentAdminRegistrationStatus,
   safelyRegisterCurrentAdminBeforeRollout,
   syncTargetEligibilityByAdmin,
   type AdminRegistrationStatus,
   type FirestoreSyncResult,
+  type OrderRuleAuditResult,
 } from '../lib/firebaseAdminSync.ts';
 import { FruvellaApkManager } from './FruvellaApkManager.tsx';
 import {
@@ -305,6 +307,8 @@ export function AdminPortal({
   const [adminRegPhone, setAdminRegPhone] = useState('');
   const [adminRegPassword, setAdminRegPassword] = useState('');
   const [adminRegMsg, setAdminRegMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [orderAuditBusy, setOrderAuditBusy] = useState(false);
+  const [orderAuditResult, setOrderAuditResult] = useState<OrderRuleAuditResult | null>(null);
   const [newChannelNumber, setNewChannelNumber] = useState<{
     bkash: string;
     nagad: string;
@@ -2551,6 +2555,39 @@ export function AdminPortal({
                     {authed && (
                       <button
                         type="button"
+                        disabled={orderAuditBusy || busy}
+                        onClick={async () => {
+                          setOrderAuditBusy(true);
+                          try {
+                            const res = await auditOrderRuleReadinessByAdmin();
+                            setOrderAuditResult(res);
+                            if (!res.ok) {
+                              notify(res.error || 'অর্ডার রুলস যাচাই ব্যর্থ হয়েছে।', 'err');
+                            } else if (res.issues.length === 0) {
+                              notify(
+                                `কোনো গরমিল পাওয়া যায়নি (${res.scannedMembers} সদস্য, ${res.scannedProducts} পণ্য, ${res.scannedCounters} কাউন্টার)।`,
+                                'ok'
+                              );
+                            } else {
+                              notify(
+                                `গরমিল পাওয়া গেছে: সদস্য ${res.memberIssueCount}, পণ্য ${res.productIssueCount}, কাউন্টার ${res.counterIssueCount}।`,
+                                'err'
+                              );
+                            }
+                          } finally {
+                            setOrderAuditBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        title="কোনো ডাটা না বদলে প্রতিটি সদস্য, পণ্য ও কাউন্টারের সাথে firestore.rules মিলিয়ে দেখুন"
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        {orderAuditBusy ? 'যাচাই চলছে…' : 'অর্ডার রুলস গরমিল যাচাই (শুধু পড়া)'}
+                      </button>
+                    )}
+                    {authed && (
+                      <button
+                        type="button"
                         onClick={() => {
                           setWipeAllOpen((prev) => !prev);
                           setWipeAllConfirmText('');
@@ -2564,6 +2601,45 @@ export function AdminPortal({
                     )}
                   </div>
                 </div>
+                {orderAuditResult && (
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-amber-300 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-bold text-slate-900">
+                        অর্ডার রুলস যাচাই ফলাফল (কোনো ডাটা বদলানো হয়নি): সদস্য {orderAuditResult.scannedMembers}, পণ্য {orderAuditResult.scannedProducts}, কাউন্টার {orderAuditResult.scannedCounters} — গরমিল: সদস্য {orderAuditResult.memberIssueCount}, পণ্য {orderAuditResult.productIssueCount}, কাউন্টার {orderAuditResult.counterIssueCount}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setOrderAuditResult(null)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 text-white text-[11px] font-bold"
+                      >
+                        বন্ধ করুন
+                      </button>
+                    </div>
+                    {!orderAuditResult.ok ? (
+                      <p className="text-red-700 font-bold">{orderAuditResult.error}</p>
+                    ) : orderAuditResult.issues.length === 0 ? (
+                      <p className="text-emerald-800 font-bold">
+                        সব সদস্য, পণ্য ও কাউন্টার ডকুমেন্ট firestore.rules-এর শর্তের সাথে হুবহু মিলছে।
+                      </p>
+                    ) : (
+                      <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                        {orderAuditResult.issues.map((item, idx) => (
+                          <div
+                            key={`${item.scope}_${idx}`}
+                            className="p-2.5 rounded-xl bg-white border border-amber-200 space-y-1"
+                          >
+                            <p className="font-bold text-slate-900">{item.label}</p>
+                            <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-red-800">
+                              {item.issues.map((msg, i) => (
+                                <li key={i} className="break-words">{msg}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {wipeAllOpen && authed && (
                   <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-3">
                     <p className="text-xs font-bold text-red-900">
