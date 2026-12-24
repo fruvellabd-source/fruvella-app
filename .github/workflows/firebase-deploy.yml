@@ -42,9 +42,7 @@ jobs:
           VITE_APP_VERSION: ${{ github.sha }}
         run: npm run build
 
-      # Auto-deploy intentionally disabled until explicitly approved by the project owner.
-      - name: Deploy Hosting and Firestore Rules (DISABLED)
-        if: ${{ false }}
+      - name: Deploy Hosting and Firestore Rules
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
