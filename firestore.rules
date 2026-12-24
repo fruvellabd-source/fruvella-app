@@ -32,22 +32,23 @@ service cloud.firestore {
       return phone is string && phone.size() >= 11 && phone.size() <= 15 && phone.matches('^01[0-9]{9}$');
     }
 
+    function isVerifiedOwnerAdminEmail() {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email == 'fruvella.bd@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
     function isAdmin() {
       return isSignedIn() && (
-        (request.auth.token.email == 'fruvella.bd@gmail.com' && request.auth.token.email_verified == true) ||
-        isAdminAuthEmail() ||
+        isVerifiedOwnerAdminEmail() ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (
           exists(/databases/$(database)/documents/admin_registry/primary_v2) &&
           get(/databases/$(database)/documents/admin_registry/primary_v2).data.uid == request.auth.uid
         )
       );
-    }
-
-    function isAdminAuthEmail() {
-      return isSignedIn() &&
-        request.auth.token.email is string &&
-        request.auth.token.email.matches('^admin\\.01[0-9]{9}@auth\\.fruvella\\.app$');
     }
 
     function deletedUidDocId(uid) {
@@ -269,10 +270,36 @@ service cloud.firestore {
         );
     }
 
+    function memberProductCounterRef(uid, slug) {
+      return /databases/$(database)/documents/members/$(uid)/product_purchase_counts/$(slug);
+    }
+
+    function isValidMemberProductPurchaseCounterForOrder(uid, ord, orderNumber) {
+      let cRef = memberProductCounterRef(uid, ord.product_slug);
+      let afterData = getAfter(cRef).data;
+      let maxQty = get(/databases/$(database)/documents/products/$(ord.product_slug)).data.max_per_user;
+      return ('product_slug' in ord) &&
+        isValidId(ord.product_slug) &&
+        existsAfter(cRef) &&
+        afterData.last_order_num == orderNumber &&
+        afterData.count <= maxQty &&
+        (
+          (!exists(cRef) && afterData.count >= ord.quantity) ||
+          (exists(cRef) && afterData.count == get(cRef).data.count + ord.quantity)
+        );
+    }
+
+    function orderClaimWindowElapsed(ord) {
+      return ord.createdAt is timestamp &&
+        request.time >= ord.createdAt + duration.value(int(ord.days_claimed + 1) * 24, 'h');
+    }
+
     function isValidDailyClaimDelta(inc, ex, preOrd, postOrd) {
       return preOrd.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
         preOrd.days_claimed < preOrd.total_days &&
         postOrd.days_claimed == preOrd.days_claimed + 1 &&
+        orderClaimWindowElapsed(preOrd) &&
+        postOrd.updatedAt == request.time &&
         inc.wallet_balance >= ex.wallet_balance &&
         inc.wallet_balance <= ex.wallet_balance + preOrd.daily_payout_amount + 0.02 &&
         inc.received_amount >= ex.received_amount &&
@@ -347,6 +374,11 @@ service cloud.firestore {
         isValidId(inc.last_target_claim_id) &&
         !exists(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)) &&
         existsAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)) &&
+        exists(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id)) &&
+        get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id)).data.eligible == true &&
+        getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.cycleIndex is int &&
+        inc.last_target_claim_id == string(getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.cycleIndex - 1) &&
+        getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.reward <= get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id)).data.reward + 0.01 &&
         inc.wallet_balance >= ex.wallet_balance &&
         inc.wallet_balance <= ex.wallet_balance + getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.reward + 0.02;
     }
@@ -820,7 +852,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             isOwner(uid) &&
-            isAdminAuthEmail() &&
+            isVerifiedOwnerAdminEmail() &&
             !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
             !exists(/databases/$(database)/documents/admin_registry/primary_v2) &&
             existsAfter(/databases/$(database)/documents/admin_registry/lock_v2) &&
@@ -848,7 +880,7 @@ service cloud.firestore {
       allow get: if true;
       allow list: if false;
       allow create: if isSignedIn() &&
-        isAdminAuthEmail() &&
+        isVerifiedOwnerAdminEmail() &&
         isValidAdminLock(incoming()) &&
         incoming().lockedAt == request.time &&
         !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
@@ -866,11 +898,10 @@ service cloud.firestore {
       allow get: if isSignedIn() && (isOwner(existing().uid) || isAdmin());
       allow list: if false;
       allow create: if isSignedIn() &&
-        isAdminAuthEmail() &&
+        isVerifiedOwnerAdminEmail() &&
         isValidAdminPrimary(incoming()) &&
         incoming().uid == request.auth.uid &&
         incoming().email == request.auth.token.email &&
-        request.auth.token.email == ('admin.' + incoming().phone + '@auth.fruvella.app') &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
@@ -1012,7 +1043,19 @@ service cloud.firestore {
 
     // --- Collection: /legacy_accounts/{phoneId} ---
     match /legacy_accounts/{phoneId} {
-      allow get: if isValidPhone(phoneId);
+      allow get: if isValidPhone(phoneId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          resource != null && (
+            ('migrated_uid' in resource.data && resource.data.migrated_uid == request.auth.uid) ||
+            ('uid' in resource.data && resource.data.uid == request.auth.uid)
+          )
+        ) ||
+        (
+          exists(/databases/$(database)/documents/phone_index/$(phoneId)) &&
+          get(/databases/$(database)/documents/phone_index/$(phoneId)).data.uid == request.auth.uid
+        )
+      );
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) && isAdmin();
       allow update: if isValidPhone(phoneId) && (
@@ -1082,6 +1125,12 @@ service cloud.firestore {
         isValidMemberProfile(incoming(), uid) &&
         !isDeletedPhoneSameUid(incoming().phone, uid) &&
         incoming().status == 'active' &&
+        incoming().wallet_balance == 0 &&
+        incoming().topup_wallet_balance == 0 &&
+        incoming().pending_amount == 0 &&
+        incoming().received_amount == 0 &&
+        incoming().referral_bonus_total == 0 &&
+        incoming().product_bonus_total == 0 &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/phone_index/$(incoming().phone)) &&
@@ -1175,7 +1224,8 @@ service cloud.firestore {
           (
             (
               incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-              isValidCatalogOrderForMember(incoming())
+              isValidCatalogOrderForMember(incoming()) &&
+              isValidMemberProductPurchaseCounterForOrder(uid, incoming(), orderNumber)
             ) ||
             isAdmin()
           ) &&
@@ -1195,6 +1245,8 @@ service cloud.firestore {
             incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
             existing().days_claimed < existing().total_days &&
             incoming().days_claimed == existing().days_claimed + 1 &&
+            (incoming().days_claimed < existing().total_days || incoming().status == 'completed') &&
+            orderClaimWindowElapsed(existing()) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'days_claimed',
               'status',
@@ -1210,6 +1262,75 @@ service cloud.firestore {
         allow delete: if isValidId(uid) && isValidId(orderNumber) && isAdmin();
       }
 
+      // --- Subcollection: /members/{uid}/product_purchase_counts/{productSlug} (Cumulative max_per_user lock) ---
+      match /product_purchase_counts/{productSlug} {
+        allow get: if isValidId(uid) && isValidId(productSlug) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create: if isValidId(uid) && isValidId(productSlug) &&
+          (isOwner(uid) || isAdmin()) &&
+          (
+            isAdmin() ||
+            (
+              !isUidDeleted(uid) &&
+              exists(/databases/$(database)/documents/members/$(uid)) &&
+              exists(/databases/$(database)/documents/products/$(productSlug)) &&
+              incoming().keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+              incoming().keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+              incoming().uid == uid &&
+              incoming().product_slug == productSlug &&
+              incoming().count is int &&
+              incoming().count >= 1 &&
+              incoming().count <= get(/databases/$(database)/documents/products/$(productSlug)).data.max_per_user &&
+              isValidId(incoming().last_order_num) &&
+              !exists(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
+              existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
+              getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)).data.product_slug == productSlug &&
+              incoming().count >= getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)).data.quantity &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow update: if isValidId(uid) && isValidId(productSlug) &&
+          (isOwner(uid) || isAdmin()) &&
+          (
+            isAdmin() ||
+            (
+              !isUidDeleted(uid) &&
+              exists(/databases/$(database)/documents/members/$(uid)) &&
+              exists(/databases/$(database)/documents/products/$(productSlug)) &&
+              incoming().keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+              incoming().keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+              incoming().uid == existing().uid &&
+              incoming().product_slug == existing().product_slug &&
+              incoming().count is int &&
+              incoming().count > existing().count &&
+              incoming().count <= get(/databases/$(database)/documents/products/$(productSlug)).data.max_per_user &&
+              isValidId(incoming().last_order_num) &&
+              !exists(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
+              existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
+              getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)).data.product_slug == productSlug &&
+              incoming().count == existing().count + getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)).data.quantity &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow delete: if isValidId(uid) && isValidId(productSlug) && isAdmin();
+      }
+
+      // --- Subcollection: /members/{uid}/target_eligibility/{cycleId} (Admin-verified eligibility proof) ---
+      match /target_eligibility/{cycleId} {
+        allow get: if isValidId(uid) && isValidId(cycleId) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create, update: if isValidId(uid) && isValidId(cycleId) && isAdmin() &&
+          incoming().keys().hasAll(['cycleIndex', 'eligible', 'reward', 'updatedAt']) &&
+          incoming().keys().hasOnly(['cycleIndex', 'eligible', 'reward', 'verified_recharge', 'updatedAt']) &&
+          incoming().cycleIndex is int && incoming().cycleIndex >= 1 && incoming().cycleIndex <= 10000 &&
+          cycleId == string(incoming().cycleIndex - 1) &&
+          incoming().eligible is bool &&
+          incoming().reward is number && incoming().reward >= 0 && incoming().reward <= 10000000 &&
+          (!('verified_recharge' in incoming()) || (incoming().verified_recharge is number && incoming().verified_recharge >= 0)) &&
+          incoming().updatedAt == request.time;
+        allow delete: if isValidId(uid) && isValidId(cycleId) && isAdmin();
+      }
+
       // --- Subcollection: /members/{uid}/target_claims/{cycleId} (Master Gate) ---
       match /target_claims/{cycleId} {
         allow get: if isValidId(uid) && isValidId(cycleId) && (isOwner(uid) || isAdmin()) &&
@@ -1223,8 +1344,17 @@ service cloud.firestore {
           !exists(/databases/$(database)/documents/members/$(uid)/target_claims/$(cycleId)) &&
           incoming().keys().hasAll(['cycleIndex', 'reward', 'createdAt']) &&
           incoming().keys().hasOnly(['cycleIndex', 'reward', 'createdAt']) &&
-          incoming().cycleIndex is number && incoming().cycleIndex >= 1 && incoming().cycleIndex <= 10000 &&
-          (isAdmin() || isValidTargetBonusReward(incoming().reward)) &&
+          incoming().cycleIndex is int && incoming().cycleIndex >= 1 && incoming().cycleIndex <= 10000 &&
+          cycleId == string(incoming().cycleIndex - 1) &&
+          (
+            isAdmin() ||
+            (
+              exists(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(cycleId)) &&
+              get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(cycleId)).data.eligible == true &&
+              incoming().reward <= get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(cycleId)).data.reward + 0.01 &&
+              isValidTargetBonusReward(incoming().reward)
+            )
+          ) &&
           incoming().createdAt == request.time;
 
         allow update: if false;
@@ -1617,7 +1747,13 @@ service cloud.firestore {
           !isUidDeleted(request.auth.uid) &&
           isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
           incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-          isValidCatalogOrderForMember(incoming())
+          isValidCatalogOrderForMember(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            exists(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(orderNumber)) ||
+            existsAfter(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(orderNumber))
+          )
         ) ||
         isAdmin()
       );
@@ -1626,11 +1762,16 @@ service cloud.firestore {
         (
           existing().uid == request.auth.uid &&
           incoming().uid == existing().uid &&
+          incoming().order_number == existing().order_number &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
           isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
           existing().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
           incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
           existing().days_claimed < existing().total_days &&
           incoming().days_claimed == existing().days_claimed + 1 &&
+          (incoming().days_claimed < existing().total_days || incoming().status == 'completed') &&
+          orderClaimWindowElapsed(existing()) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'days_claimed',
             'status',

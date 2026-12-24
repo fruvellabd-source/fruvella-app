@@ -638,6 +638,12 @@
       "schema": { "$ref": "#/entities/AdminPrimaryDoc" },
       "description": "Primary v2 Admin identity document linked atomically with /admin_registry/lock_v2."
     },
+    "/members/{uid}/product_purchase_counts/{productSlug}": {
+      "description": "Atomic cumulative per-member per-product purchase counter enforcing max_per_user across repeated orders."
+    },
+    "/members/{uid}/target_eligibility/{cycleId}": {
+      "description": "Admin-verified target bonus eligibility record required before a member can claim a cycle reward once."
+    },
     "/public_config/payment_channels": {
       "schema": { "$ref": "#/entities/PaymentChannelsConfig" },
       "description": "Live bKash & Nagad deposit channel configuration readable by signed-in members and writable only by Admin."

@@ -1231,8 +1231,9 @@ export async function handleFirebaseApiRequest(
     const memberCode = `FRV-${Math.floor(200000 + Math.random() * 800000)}`;
     const refCode = await allocateUniqueReferralCode();
     const token = userCred.idToken;
-    const loginBonusEnabled = liveSettings.login_bonus_enabled !== 'false';
-    const loginBonusAmt = loginBonusEnabled ? Number(liveSettings.login_bonus_amount || 200) : 0;
+    // Tightened security rule requires all new member balance/bonus totals to start strictly at 0 on create.
+    // Self-credited login bonuses are blocked by firestore.rules; login bonuses require Admin/server credit.
+    const loginBonusAmt = 0;
 
     const userProfile: UserProfile = {
       id: Math.floor(100 + Math.random() * 900),
@@ -1245,7 +1246,7 @@ export async function handleFirebaseApiRequest(
       referral_code: refCode,
       referred_by_admin: isAdminRef ? 1 : 0,
       referred_by_code: resolvedRefCode || rawInvite || '',
-      wallet_balance: loginBonusAmt,
+      wallet_balance: 0,
       topup_wallet_balance: 0,
       pending_amount: 0,
       received_amount: 0,
@@ -1253,7 +1254,7 @@ export async function handleFirebaseApiRequest(
       product_bonus_total: 0,
       is_migrated: 0,
       migration_verified: 0,
-      login_bonus_awarded: loginBonusEnabled ? 1 : 0,
+      login_bonus_awarded: 0,
       created_at: new Date().toISOString(),
     };
 
@@ -2797,10 +2798,12 @@ export async function handleFirebaseApiRequest(
         const ordRef = doc(db, 'members', cur.uid, 'orders', orderNum);
         const memRef = doc(db, 'members', cur.uid);
         const prodRef = doc(db, 'products', String(prod!.slug));
-        const [existingOrd, mSnap, pSnap] = await Promise.all([
+        const counterRef = doc(db, 'members', cur.uid, 'product_purchase_counts', String(prod!.slug));
+        const [existingOrd, mSnap, pSnap, cSnap] = await Promise.all([
           tx.get(ordRef),
           tx.get(memRef),
           tx.get(prodRef),
+          tx.get(counterRef),
         ]);
         if (existingOrd.exists()) {
           return; // Idempotent replay on reconnect retry
@@ -2815,12 +2818,22 @@ export async function handleFirebaseApiRequest(
           throw new Error(`পণ্যের Status বন্ধ আছে (${String(pData.name_bn || prod!.name_bn)})।`);
         }
         const liveMaxPerUser = Math.max(1, Number(pData.max_per_user ?? prod!.max_per_user ?? 1));
-        if (alreadyBoughtQty >= liveMaxPerUser) {
+        const existingCounterCount = cSnap.exists() ? Number(cSnap.data()?.count || 0) : 0;
+        const effectiveBoughtQty = cSnap.exists()
+          ? Math.max(existingCounterCount, alreadyBoughtQty)
+          : alreadyBoughtQty;
+        if (effectiveBoughtQty >= liveMaxPerUser) {
           throw new Error('আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না');
         }
-        if (alreadyBoughtQty + qty > liveMaxPerUser) {
-          const remainingAllowed = Math.max(0, liveMaxPerUser - alreadyBoughtQty);
+        if (effectiveBoughtQty + qty > liveMaxPerUser) {
+          const remainingAllowed = Math.max(0, liveMaxPerUser - effectiveBoughtQty);
           throw new Error(`এই পণ্যটি সর্বোচ্চ ${liveMaxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`);
+        }
+        const nextCounterCount = cSnap.exists()
+          ? existingCounterCount + qty
+          : Math.max(qty, alreadyBoughtQty + qty);
+        if (nextCounterCount > liveMaxPerUser) {
+          throw new Error('আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না');
         }
         if (
           String(pData.availability_status || prod!.availability_status) === 'out_of_stock' ||
@@ -2917,6 +2930,13 @@ export async function handleFirebaseApiRequest(
 
         tx.update(memRef, memberUpdate);
         tx.set(ordRef, orderPayload);
+        tx.set(counterRef, {
+          uid: cur.uid,
+          product_slug: String(prod!.slug),
+          count: Math.floor(nextCounterCount),
+          last_order_num: orderNum,
+          updatedAt: serverTimestamp(),
+        });
       });
     } catch (err: any) {
       const errCode = err?.code ? String(err.code) : '';
