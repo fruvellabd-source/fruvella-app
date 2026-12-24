@@ -579,6 +579,19 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     missed_window_policy: String(settings.missed_window_policy || '').slice(0, 600),
     ai_custom_instructions: String(settings.ai_custom_instructions || '').slice(0, 600),
     support_quick_topics: quickTopics,
+    apk_version: String(settings.apk_version || '1.7').trim().slice(0, 32) || '1.7',
+    apk_version_code:
+      /^\d+$/.test(String(settings.apk_version_code || '').trim()) &&
+      Number(settings.apk_version_code) >= 1 &&
+      Number(settings.apk_version_code) <= 1000000
+        ? Math.floor(Number(settings.apk_version_code))
+        : 8,
+    apk_download_enabled: settings.apk_download_enabled !== 'false',
+    apk_disable_reason: String(settings.apk_disable_reason || '').trim().slice(0, 1000),
+    apk_disable_logo:
+      String(settings.apk_disable_logo || '').trim().length <= 700000
+        ? String(settings.apk_disable_logo || '').trim()
+        : '',
     config_version: String(settings.config_version || '1').slice(0, 48) || '1',
     updatedByUid: user.uid,
     updatedAt: serverTimestamp(),

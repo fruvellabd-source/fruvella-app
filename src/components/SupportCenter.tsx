@@ -32,6 +32,7 @@ import {
   PendingMediaThumb,
   uploadMediaDataUrlToFirestore,
 } from '../lib/firebaseMedia';
+import { localizeMessage, translateTicketStatus, useLang } from '../lib/i18n.tsx';
 
 interface SupportCenterProps {
   mode?: 'customer' | 'guest' | 'guest_reset';
@@ -44,29 +45,21 @@ interface SupportCenterProps {
 
 type SupportViewMode = 'chat' | 'password';
 
-const DEFAULT_QUICK_TOPICS = ['বিকাশ / নগদ পেমেন্ট নিয়ম', '২৪ ঘণ্টা লভ্যাংশ নিয়ম'];
+const DEFAULT_QUICK_TOPICS_BN = ['বিকাশ / নগদ পেমেন্ট নিয়ম', '২৪ ঘণ্টা লভ্যাংশ নিয়ম'];
+const DEFAULT_QUICK_TOPICS_EN = ['bKash / Nagad Payment Rules', '24h Profit Schedule Rules'];
 
-const TICKET_STATUS_LABEL: Record<string, string> = {
-  ai_active: 'সক্রিয় AI সহায়তা',
-  new_request: 'নতুন অনুরোধ',
-  agent_requested: 'অপেক্ষমাণ (এজেন্ট)',
-  agent_active: 'এজেন্ট উত্তর দিয়েছেন',
-  waiting_member: 'সদস্যের উত্তর প্রয়োজন',
-  resolution_proposed: 'সমাধান প্রস্তাবিত',
-  resolved: 'সমাধান হয়েছে',
-};
-
-function parseQuickTopicsSetting(raw: unknown): string[] {
+function parseQuickTopicsSetting(raw: unknown, isBn: boolean): string[] {
+  const defaults = isBn ? DEFAULT_QUICK_TOPICS_BN : DEFAULT_QUICK_TOPICS_EN;
   if (Array.isArray(raw)) {
     const clean = raw.map((x) => String(x || '').trim()).filter(Boolean);
-    return clean.length > 0 ? clean : DEFAULT_QUICK_TOPICS;
+    return clean.length > 0 ? clean : defaults;
   }
   if (typeof raw === 'string' && raw.trim()) {
     try {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         const clean = parsed.map((x) => String(x || '').trim()).filter(Boolean);
-        return clean.length > 0 ? clean : DEFAULT_QUICK_TOPICS;
+        return clean.length > 0 ? clean : defaults;
       }
     } catch {
       const split = raw
@@ -76,7 +69,7 @@ function parseQuickTopicsSetting(raw: unknown): string[] {
       if (split.length > 0) return split;
     }
   }
-  return DEFAULT_QUICK_TOPICS;
+  return defaults;
 }
 
 export function SupportCenter({
@@ -87,6 +80,7 @@ export function SupportCenter({
   defaultPhone = '',
   onBackToLogin,
 }: SupportCenterProps) {
+  const { isBn } = useLang();
   const isGuest = mode !== 'customer';
   const [viewMode, setViewMode] = useState<SupportViewMode>(
     !hidePasswordResetTab && (initialSubMode === 'password' || mode === 'guest_reset')
@@ -146,7 +140,7 @@ export function SupportCenter({
   const [messages, setMessages] = useState<SupportMessage[]>(() =>
     mergeWithQueued(readLocalMessages(cacheStorageKey))
   );
-  const [liveQuickTopics, setLiveQuickTopics] = useState<string[]>(DEFAULT_QUICK_TOPICS);
+  const [liveQuickTopics, setLiveQuickTopics] = useState<string[] | null>(null);
   const [liveSupportEnabled, setLiveSupportEnabled] = useState(true);
   const [guestPhoneInput, setGuestPhoneInput] = useState(defaultPhone);
   const [input, setInput] = useState('');
@@ -161,6 +155,7 @@ export function SupportCenter({
   const [error, setError] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mediaDataUrlCacheRef = useRef<Map<string, string>>(new Map());
   const streamingRef = useRef(false);
   const flushingOutboxRef = useRef(false);
 
@@ -227,7 +222,12 @@ export function SupportCenter({
       if (quickTopicsProp && quickTopicsProp.length > 0) {
         setLiveQuickTopics(quickTopicsProp);
       } else {
-        setLiveQuickTopics(parseQuickTopicsSetting(cfg.settings?.support_quick_topics));
+        const raw = cfg.settings?.support_quick_topics;
+        if (raw && String(raw).trim()) {
+          setLiveQuickTopics(parseQuickTopicsSetting(raw, isBn));
+        } else {
+          setLiveQuickTopics(null);
+        }
       }
     } catch {
       if (quickTopicsProp && quickTopicsProp.length > 0) {
@@ -255,6 +255,9 @@ export function SupportCenter({
                   mediaUrl: item.media_url,
                   mediaType: item.media_type,
                   mediaName: item.media_name,
+                  ...(mediaDataUrlCacheRef.current.get(item.media_url)
+                    ? { mediaDataUrl: mediaDataUrlCacheRef.current.get(item.media_url) }
+                    : {}),
                 }
               : {}),
             ...(isGuest
@@ -322,15 +325,23 @@ export function SupportCenter({
       mime.startsWith('video/') ||
       /\.(mp4|webm|mov|m4v|3gp)$/i.test(lowerName);
     if (!isImage && !isVideo) {
-      setError('সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF, HEIC ছবি অথবা MP4, WEBM, MOV ভিডিও।');
+      setError(
+        isBn
+          ? 'সমর্থিত ফরম্যাট: JPG, PNG, WEBP, GIF, HEIC ছবি অথবা MP4, WEBM, MOV ভিডিও।'
+          : 'Supported formats: JPG, PNG, WEBP, GIF, HEIC images or MP4, WEBM, MOV videos.'
+      );
       return;
     }
     const maxBytes = isImage ? 15 * 1024 * 1024 : 20 * 1024 * 1024;
     if (file.size > maxBytes) {
       setError(
         isImage
-          ? 'ছবির আকার সর্বোচ্চ ১৫ মেগাবাইট হতে পারবে।'
-          : 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
+          ? isBn
+            ? 'ছবির আকার সর্বোচ্চ ১৫ মেগাবাইট হতে পারবে।'
+            : 'Image size cannot exceed 15 MB.'
+          : isBn
+          ? 'ভিডিওর আকার সর্বোচ্চ ২০ মেগাবাইট হতে পারবে।'
+          : 'Video size cannot exceed 20 MB.'
       );
       return;
     }
@@ -432,6 +443,10 @@ export function SupportCenter({
         }
       }
 
+      if (uploaded.mediaUrl && isImage && dataUrl.startsWith('data:image/')) {
+        mediaDataUrlCacheRef.current.set(uploaded.mediaUrl, dataUrl);
+      }
+
       setPendingMedia({
         mediaUrl: uploaded.mediaUrl,
         mediaType: uploaded.mediaType,
@@ -463,7 +478,7 @@ export function SupportCenter({
       client_id: clientMsgId,
       ticket_id: ticket?.id || 0,
       sender_type: 'member',
-      sender_name: isGuest ? 'Member (অতিথি)' : 'Member (সদস্য)',
+      sender_name: isGuest ? (isBn ? 'Member (অতিথি)' : 'Member (Guest)') : isBn ? 'Member (সদস্য)' : 'Member',
       content: clean,
       media_url: activeMedia?.mediaUrl || null,
       media_type: activeMedia?.mediaType || null,
@@ -473,6 +488,20 @@ export function SupportCenter({
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimisticMsg]);
+    if (activeMedia?.mediaType === 'image') {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: -999999,
+          ticket_id: ticket?.id || 0,
+          sender_type: 'ai',
+          sender_name: isBn ? 'FRUVELLA AI সহায়ক' : 'FRUVELLA AI Support',
+          content: isBn ? 'ছবি পাইছি, দেখতেছি একটু...' : 'Image received, checking it now...',
+          is_unanswered_by_ai: 0,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    }
     if (!mediaOverride) setPendingMedia(null);
     setSending(true);
     streamingRef.current = true;
@@ -481,6 +510,10 @@ export function SupportCenter({
         ? '/api/support/guest/message/stream'
         : '/api/support/message/stream';
       const fallbackEndpoint = isGuest ? '/api/support/guest/message' : '/api/support/message';
+      const cachedMediaDataUrl =
+        activeMedia?.mediaType === 'image' && activeMedia.mediaUrl
+          ? mediaDataUrlCacheRef.current.get(activeMedia.mediaUrl)
+          : undefined;
       const basePayload: Record<string, any> = {
         content: clean,
         clientId: clientMsgId,
@@ -489,6 +522,7 @@ export function SupportCenter({
               mediaUrl: activeMedia.mediaUrl,
               mediaType: activeMedia.mediaType,
               mediaName: activeMedia.mediaName,
+              ...(cachedMediaDataUrl ? { mediaDataUrl: cachedMediaDataUrl } : {}),
             }
           : {}),
       };
@@ -866,8 +900,15 @@ export function SupportCenter({
   const isAgentAccepted = ticket?.ai_paused === 1;
   const isAgentRequested = ticket?.status === 'agent_requested' && ticket?.ai_paused === 0;
   const isResolutionProposed = ticket?.status === 'resolution_proposed';
-  const statusTextBn = TICKET_STATUS_LABEL[ticket?.status || 'ai_active'] || 'সক্রিয়';
-  const quickTopics = quickTopicsProp && quickTopicsProp.length > 0 ? quickTopicsProp : liveQuickTopics;
+  const statusText = translateTicketStatus(ticket?.status || 'ai_active', isBn);
+  const quickTopics =
+    quickTopicsProp && quickTopicsProp.length > 0
+      ? quickTopicsProp
+      : liveQuickTopics && liveQuickTopics.length > 0
+      ? liveQuickTopics
+      : isBn
+      ? DEFAULT_QUICK_TOPICS_BN
+      : DEFAULT_QUICK_TOPICS_EN;
 
   return (
     <div className="bg-white rounded-3xl border border-emerald-100 shadow-sm overflow-hidden flex flex-col min-h-[540px] max-h-[820px]">
@@ -883,7 +924,7 @@ export function SupportCenter({
               type="button"
               onClick={() => onBackToLogin(resetPhone || guestPhoneInput)}
               className="p-2 rounded-xl bg-white/15 hover:bg-white/25 text-white shrink-0"
-              title="ফিরে যান"
+              title={isBn ? 'ফিরে যান' : 'Go back'}
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
@@ -898,15 +939,25 @@ export function SupportCenter({
             )}
           </div>
           <div className="min-w-0">
-            <h2 className="font-bold text-sm truncate">FRUVELLA গ্রাহক সেবা</h2>
+            <h2 className="font-bold text-sm truncate">
+              {isBn ? 'FRUVELLA গ্রাহক সেবা' : 'FRUVELLA Customer Support'}
+            </h2>
             <p className="text-[11px] text-white/90 truncate">
               {viewMode === 'password'
-                ? 'নিরাপদ পাসওয়ার্ড রিসেট সহায়তা'
+                ? isBn
+                  ? 'নিরাপদ পাসওয়ার্ড রিসেট সহায়তা'
+                  : 'Secure Password Reset Support'
                 : isAgentAccepted
-                ? `লাইভ এজেন্ট যুক্ত (${ticket?.assigned_agent_name || 'Agent Support'}) · ${statusTextBn}`
+                ? isBn
+                  ? `লাইভ এজেন্ট যুক্ত (${ticket?.assigned_agent_name || 'Agent Support'}) · ${statusText}`
+                  : `Live Agent Connected (${ticket?.assigned_agent_name || 'Agent Support'}) · ${statusText}`
                 : isAgentRequested
-                ? `এজেন্টের অনুরোধ অপেক্ষমাণ${ticket?.queue_position ? ` · সিরিয়াল #${ticket.queue_position}` : ''}`
-                : 'তাৎক্ষণিক সহায়তা কেন্দ্র'}
+                ? isBn
+                  ? `এজেন্টের অনুরোধ অপেক্ষমাণ${ticket?.queue_position ? ` · সিরিয়াল #${ticket.queue_position}` : ''}`
+                  : `Waiting for Agent${ticket?.queue_position ? ` · Queue #${ticket.queue_position}` : ''}`
+                : isBn
+                ? 'তাৎক্ষণিক সহায়তা কেন্দ্র'
+                : 'Instant Help Desk'}
             </p>
           </div>
         </div>
@@ -926,13 +977,15 @@ export function SupportCenter({
           {isGuest && (
             <div className="px-3.5 py-2.5 bg-emerald-50/70 border-b border-emerald-100 flex flex-col gap-1.5 text-xs">
               <span className="text-emerald-900 font-medium text-[11px]">
-                যাচাই ও দ্রুত সহায়তার জন্য আপনার মোবাইল নম্বর দিন:
+                {isBn
+                  ? 'যাচাই ও দ্রুত সহায়তার জন্য আপনার মোবাইল নম্বর দিন:'
+                  : 'Enter your mobile number for verification and faster help:'}
               </span>
               <input
                 type="tel"
                 value={guestPhoneInput}
                 onChange={(e) => setGuestPhoneInput(e.target.value)}
-                placeholder="আপনার মোবাইল নম্বর (যেমন: 01XXXXXXXXX)"
+                placeholder={isBn ? 'আপনার মোবাইল নম্বর (যেমন: 01XXXXXXXXX)' : 'Your mobile number (e.g. 01XXXXXXXXX)'}
                 className="px-3 py-1.5 rounded-xl border border-emerald-200 bg-white font-mono-num text-xs w-full focus:outline-none focus:border-emerald-600"
               />
             </div>
@@ -943,10 +996,16 @@ export function SupportCenter({
               <Headphones className="w-4 h-4 text-orange-600 shrink-0" />
               <span>
                 {isAgentAccepted
-                  ? `লাইভ এজেন্ট (${ticket?.assigned_agent_name || 'Agent Support'}) এই চ্যাটে যুক্ত আছেন`
-                  : `এজেন্টের জন্য অনুরোধ অপেক্ষমাণ${
+                  ? isBn
+                    ? `লাইভ এজেন্ট (${ticket?.assigned_agent_name || 'Agent Support'}) এই চ্যাটে যুক্ত আছেন`
+                    : `Live agent (${ticket?.assigned_agent_name || 'Agent Support'}) is active in this chat`
+                  : isBn
+                  ? `এজেন্টের জন্য অনুরোধ অপেক্ষমাণ${
                       ticket?.queue_position ? ` (সিরিয়াল #${ticket.queue_position})` : ''
-                    } — অপেক্ষার সময় নিচে AI সহায়ক সক্রিয় আছে`}
+                    } — অপেক্ষার সময় নিচে AI সহায়ক সক্রিয় আছে`
+                  : `Agent request queued${
+                      ticket?.queue_position ? ` (Queue #${ticket.queue_position})` : ''
+                    } — AI support remains active while you wait`}
               </span>
             </div>
           )}
@@ -954,7 +1013,9 @@ export function SupportCenter({
           {isResolutionProposed && (
             <div className="px-5 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs sm:text-sm font-medium text-amber-950">
-                এজেন্ট সমস্যার সমাধান প্রস্তাব করেছেন। সমাধান হলে নিশ্চিত করুন:
+                {isBn
+                  ? 'এজেন্ট সমস্যার সমাধান প্রস্তাব করেছেন। সমাধান হলে নিশ্চিত করুন:'
+                  : 'Agent proposed a resolution. Confirm if your issue is resolved:'}
               </p>
               <button
                 type="button"
@@ -963,7 +1024,7 @@ export function SupportCenter({
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold min-h-[40px]"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                সমস্যা সমাধান হয়েছে (নিশ্চিত করুন)
+                {isBn ? 'সমস্যা সমাধান হয়েছে (নিশ্চিত করুন)' : 'Issue Resolved (Confirm)'}
               </button>
             </div>
           )}
@@ -973,7 +1034,13 @@ export function SupportCenter({
             {!isGuest && (
               <button
                 type="button"
-                onClick={() => sendChatMessage('আমার অ্যাকাউন্টের জন্য এককালীন OTP দিন')}
+                onClick={() =>
+                  sendChatMessage(
+                    isBn
+                      ? 'আমার অ্যাকাউন্টের জন্য এককালীন OTP দিন'
+                      : 'Please issue a one-time OTP for my account'
+                  )
+                }
                 disabled={sending}
                 className="px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-slate-900 font-bold whitespace-nowrap hover:bg-amber-200"
               >
@@ -999,7 +1066,7 @@ export function SupportCenter({
                 return (
                   <div key={m.id} className="text-center">
                     <span className="inline-block px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-700">
-                      {m.content}
+                      {localizeMessage(m.content, isBn)}
                     </span>
                   </div>
                 );
@@ -1017,7 +1084,6 @@ export function SupportCenter({
                     ? 'escalate_agent'
                     : null
                   : null);
-              const resolvedMediaUrl = m.media_url ? resolveApiUrl(m.media_url) : '';
 
               return (
                 <div key={m.id} className={`flex flex-col ${isMember ? 'items-end' : 'items-start'}`}>
@@ -1041,7 +1107,7 @@ export function SupportCenter({
                     </span>
                     <span className="font-semibold text-slate-600">{m.sender_name}</span>
                     <span>·</span>
-                    <span>{formatDateTimeBn(m.created_at)}</span>
+                    <span>{formatDateTimeBn(m.created_at, isBn)}</span>
                   </div>
                   <div
                     className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap space-y-2 ${
@@ -1062,13 +1128,17 @@ export function SupportCenter({
 
                     {isMember && (m.delivery_status === 'queued' || m.delivery_status === 'failed') && (
                       <div className="pt-1.5 mt-1 border-t border-white/25 flex items-center justify-between gap-2 text-[10px] text-amber-100">
-                        <span>অফলাইনে সংরক্ষিত · সংযোগ হলে পাঠানো হবে</span>
+                        <span>
+                          {isBn
+                            ? 'অফলাইনে সংরক্ষিত · সংযোগ হলে পাঠানো হবে'
+                            : 'Saved offline · Will send when reconnected'}
+                        </span>
                         <button
                           type="button"
                           onClick={() => flushQueuedMessages()}
                           className="underline font-bold text-white hover:text-amber-200 shrink-0"
                         >
-                          এখনই পাঠান
+                          {isBn ? 'এখনই পাঠান' : 'Send Now'}
                         </button>
                       </div>
                     )}
@@ -1082,7 +1152,7 @@ export function SupportCenter({
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-500 text-slate-950 text-xs font-bold shadow-xs"
                           >
                             <KeyRound className="w-3.5 h-3.5" />
-                            পাসওয়ার্ড রিসেট শুরু করুন
+                            {isBn ? 'পাসওয়ার্ড রিসেট শুরু করুন' : 'Start Password Reset'}
                           </button>
                         )}
 
@@ -1095,7 +1165,9 @@ export function SupportCenter({
                               onClick={() =>
                                 handleRequestAgent(
                                   actionType === 'forgot_password'
-                                    ? 'পাসওয়ার্ড রিসেট OTP সহায়তা'
+                                    ? isBn
+                                      ? 'পাসওয়ার্ড রিসেট OTP সহায়তা'
+                                      : 'Password Reset OTP Support'
                                     : undefined
                                 )
                               }
@@ -1103,7 +1175,7 @@ export function SupportCenter({
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold shadow-xs"
                             >
                               <UserCheck className="w-3.5 h-3.5" />
-                              এজেন্টের সাথে কথা বলুন
+                              {isBn ? 'এজেন্টের সাথে কথা বলুন' : 'Talk to Live Agent'}
                             </button>
                           )}
                       </div>
@@ -1115,14 +1187,16 @@ export function SupportCenter({
             {sending && !messages.some((m) => m.id === -999999) && (
               <div className="flex items-center gap-2 text-xs text-emerald-800 px-2">
                 <Clock className="w-3.5 h-3.5 animate-spin" />
-                <span>তাৎক্ষণিক উত্তর আসছে...</span>
+                <span>{isBn ? 'তাৎক্ষণিক উত্তর আসছে...' : 'Typing reply...'}</span>
               </div>
             )}
             <div ref={bottomRef} />
           </div>
 
           {error && (
-            <div className="px-4 py-2 bg-red-50 border-t border-red-200 text-xs text-red-700">{error}</div>
+            <div className="px-4 py-2 bg-red-50 border-t border-red-200 text-xs text-red-700">
+              {localizeMessage(error, isBn)}
+            </div>
           )}
 
           {pendingMedia && (
@@ -1144,7 +1218,7 @@ export function SupportCenter({
                 type="button"
                 onClick={() => setPendingMedia(null)}
                 className="p-1 rounded-lg hover:bg-red-100 text-red-700"
-                title="সরান"
+                title={isBn ? 'সরান' : 'Remove'}
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1154,8 +1228,8 @@ export function SupportCenter({
           <div className="p-3 sm:p-4 bg-white border-t border-slate-100">
             <form onSubmit={handleSend} className="flex items-center gap-2">
               <label
-                title="ছবি বা ভিডিও যুক্ত করুন"
-                aria-label="ছবি বা ভিডিও যুক্ত করুন"
+                title={isBn ? 'ছবি বা ভিডিও যুক্ত করুন' : 'Attach image or video'}
+                aria-label={isBn ? 'ছবি বা ভিডিও যুক্ত করুন' : 'Attach image or video'}
                 className={`relative px-3 py-3 rounded-2xl bg-slate-100 hover:bg-emerald-50 active:bg-emerald-100 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 min-h-[46px] min-w-[46px] shrink-0 cursor-pointer select-none transition-colors ${
                   uploadingMedia || sending ? 'opacity-60 pointer-events-none' : ''
                 }`}
@@ -1174,7 +1248,7 @@ export function SupportCenter({
                   <ImagePlus className="w-4 h-4 text-emerald-700" />
                 )}
                 <span className="text-[11px] font-bold">
-                  {uploadingMedia ? 'আপলোড...' : 'ছবি'}
+                  {uploadingMedia ? (isBn ? 'আপলোড...' : 'Uploading...') : isBn ? 'ছবি' : 'Photo'}
                 </span>
               </label>
               <input
@@ -1182,9 +1256,17 @@ export function SupportCenter({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={
-                  isAgentAccepted
-                    ? 'এজেন্টকে আপনার বার্তা লিখুন (বাংলা বা বাংলিশ)...'
-                    : 'সহজ বাংলা বা বাংলিশে প্রশ্ন লিখুন...'
+                  pendingMedia?.mediaType === 'image'
+                    ? isBn
+                      ? 'ছবির সাথে কিছু লিখুন অথবা সরাসরি পাঠান...'
+                      : 'Add a caption or send photo...'
+                    : isAgentAccepted
+                    ? isBn
+                      ? 'এজেন্টকে আপনার বার্তা লিখুন (বাংলা বা বাংলিশ)...'
+                      : 'Write a message to live agent...'
+                    : isBn
+                    ? 'সহজ বাংলা বা বাংলিশে প্রশ্ন লিখুন বা ছবি পাঠান...'
+                    : 'Ask your question or attach a photo...'
                 }
                 className="flex-1 px-4 py-3 rounded-2xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
               />
@@ -1194,7 +1276,7 @@ export function SupportCenter({
                 className="px-4 sm:px-5 py-3 rounded-2xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center gap-1.5 min-h-[46px] shrink-0"
               >
                 <Send className="w-4 h-4" />
-                পাঠান
+                {isBn ? 'পাঠান' : 'Send'}
               </button>
             </form>
           </div>
@@ -1205,7 +1287,7 @@ export function SupportCenter({
             >
               <img
                 src={lightboxImageUrl}
-                alt="ছবি প্রিভিউ"
+                alt={isBn ? 'ছবি প্রিভিউ' : 'Image Preview'}
                 className="max-h-[85vh] max-w-[95vw] rounded-2xl object-contain shadow-2xl"
               />
             </div>
@@ -1221,10 +1303,14 @@ export function SupportCenter({
           <div className="bg-white rounded-2xl border border-emerald-100 p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-bold text-emerald-800">
-                পাসওয়ার্ড ভুলে গেলে নিরাপদ রিসেট (শুধুমাত্র অ্যাডমিন OTP)
+                {isBn
+                  ? 'পাসওয়ার্ড ভুলে গেলে নিরাপদ রিসেট (শুধুমাত্র অ্যাডমিন OTP)'
+                  : 'Secure Password Reset (Admin OTP Only)'}
               </p>
               <p className="text-xs text-slate-600 mt-0.5">
-                পাসওয়ার্ড ভুলে যাওয়ার OTP শুধুমাত্র অ্যাডমিন দিবেন (AI কখনো এই OTP দিবে না) · মেয়াদ ৩ মিনিট · একবার ব্যবহারযোগ্য · ৩ বার ভুল দিলে ১০ মিনিট ব্লক।
+                {isBn
+                  ? 'পাসওয়ার্ড ভুলে যাওয়ার OTP শুধুমাত্র অ্যাডমিন দিবেন (AI কখনো এই OTP দিবে না) · মেয়াদ ৩ মিনিট · একবার ব্যবহারযোগ্য · ৩ বার ভুল দিলে ১০ মিনিট ব্লক।'
+                  : 'Forgot-password OTP is issued exclusively by Admin (never AI) · Valid 3 min · Single-use · 3 wrong attempts block for 10 min.'}
               </p>
             </div>
             <button
@@ -1232,13 +1318,13 @@ export function SupportCenter({
               onClick={() => setViewMode('chat')}
               className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold hover:bg-emerald-100"
             >
-              ← চ্যাটে ফিরে যান
+              {isBn ? '← চ্যাটে ফিরে যান' : '← Back to Chat'}
             </button>
           </div>
 
           {resetError && (
             <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-800 font-medium">
-              {resetError}
+              {localizeMessage(resetError, isBn)}
             </div>
           )}
 
@@ -1252,11 +1338,15 @@ export function SupportCenter({
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-100">
                 <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                 <p className="text-xs sm:text-sm text-emerald-950 leading-relaxed">
-                  আপনার নিবন্ধিত মোবাইল নম্বর এবং অ্যাকাউন্টের পুরো নাম দিন। যাচাই সফল হলে সরাসরি OTP দেওয়ার বক্স চালু হবে।
+                  {isBn
+                    ? 'আপনার নিবন্ধিত মোবাইল নম্বর এবং অ্যাকাউন্টের পুরো নাম দিন। যাচাই সফল হলে সরাসরি OTP দেওয়ার বক্স চালু হবে।'
+                    : 'Enter your registered mobile number and full account name. Once verified, the OTP entry box will open.'}
                 </p>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">নিবন্ধিত মোবাইল নম্বর *</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isBn ? 'নিবন্ধিত মোবাইল নম্বর *' : 'Registered Mobile Number *'}
+                </label>
                 <input
                   type="tel"
                   required
@@ -1267,13 +1357,15 @@ export function SupportCenter({
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">অ্যাকাউন্টের পুরো নাম *</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isBn ? 'অ্যাকাউন্টের পুরো নাম *' : 'Full Account Name *'}
+                </label>
                 <input
                   type="text"
                   required
                   value={resetAccountName}
                   onChange={(e) => setResetAccountName(e.target.value)}
-                  placeholder="অ্যাকাউন্টে নিবন্ধিত আপনার পুরো নাম"
+                  placeholder={isBn ? 'অ্যাকাউন্টে নিবন্ধিত আপনার পুরো নাম' : 'Your registered full name'}
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
                 />
               </div>
@@ -1282,7 +1374,13 @@ export function SupportCenter({
                 disabled={resetBusy}
                 className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm"
               >
-                {resetBusy ? 'অপেক্ষা করুন...' : 'নম্বর ও নাম যাচাই করে এগিয়ে যান'}
+                {resetBusy
+                  ? isBn
+                    ? 'অপেক্ষা করুন...'
+                    : 'Please wait...'
+                  : isBn
+                  ? 'নম্বর ও নাম যাচাই করে এগিয়ে যান'
+                  : 'Verify & Continue'}
               </button>
             </form>
           )}
@@ -1292,11 +1390,14 @@ export function SupportCenter({
             <div className="bg-white rounded-3xl border border-emerald-100 p-6 space-y-4 shadow-sm max-w-xl mx-auto">
               <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-100 text-xs sm:text-sm text-emerald-950 space-y-1">
                 <p className="font-bold">
-                  যাচাইকৃত নম্বর: <span className="font-mono-num">{resetPhone}</span> ({memberCheckInfo?.memberHint} ·{' '}
+                  {isBn ? 'যাচাইকৃত নম্বর:' : 'Verified number:'}{' '}
+                  <span className="font-mono-num">{resetPhone}</span> ({memberCheckInfo?.memberHint} ·{' '}
                   {memberCheckInfo?.memberCode})
                 </p>
                 <p>
-                  অ্যাডমিনের কাছ থেকে ৩ মিনিটের একবারের OTP নিয়ে নিচের বাটনে চাপ দিয়ে OTP বক্স খুলুন (AI এই OTP দিবে না)।
+                  {isBn
+                    ? 'অ্যাডমিনের কাছ থেকে ৩ মিনিটের একবারের OTP নিয়ে নিচের বাটনে চাপ দিয়ে OTP বক্স খুলুন (AI এই OTP দিবে না)।'
+                    : 'Obtain a 3-minute one-time OTP from Admin and tap below to enter it (AI cannot issue this OTP).'}
                 </p>
               </div>
 
@@ -1308,7 +1409,13 @@ export function SupportCenter({
                   className="w-full py-3 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
                 >
                   <Headphones className="w-4 h-4" />
-                  {resetBusy ? 'অপেক্ষা করুন...' : 'অ্যাডমিন / এজেন্টের কাছে OTP অনুরোধ পাঠান'}
+                  {resetBusy
+                    ? isBn
+                      ? 'অপেক্ষা করুন...'
+                      : 'Please wait...'
+                    : isBn
+                    ? 'অ্যাডমিন / এজেন্টের কাছে OTP অনুরোধ পাঠান'
+                    : 'Request OTP from Admin / Agent'}
                 </button>
               )}
 
@@ -1318,14 +1425,14 @@ export function SupportCenter({
                   onClick={() => setResetStep(5)}
                   className="flex-1 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm"
                 >
-                  অ্যাডমিন OTP লিখুন →
+                  {isBn ? 'অ্যাডমিন OTP লিখুন →' : 'Enter Admin OTP →'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setViewMode('chat')}
                   className="px-4 py-3 rounded-xl bg-amber-100 hover:bg-amber-200 text-emerald-950 font-bold text-xs"
                 >
-                  এজেন্ট চ্যাট দেখুন
+                  {isBn ? 'এজেন্ট চ্যাট দেখুন' : 'View Agent Chat'}
                 </button>
               </div>
               <button
@@ -1333,7 +1440,7 @@ export function SupportCenter({
                 onClick={() => setResetStep(2)}
                 className="text-xs font-bold text-slate-500 hover:text-slate-700"
               >
-                ← নম্বর ও নাম পরিবর্তন করুন
+                {isBn ? '← নম্বর ও নাম পরিবর্তন করুন' : '← Change Number & Name'}
               </button>
             </div>
           )}
@@ -1349,10 +1456,13 @@ export function SupportCenter({
                 <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                 <div className="text-xs sm:text-sm text-emerald-950 leading-relaxed space-y-1">
                   <p className="font-bold">
-                    যাচাইকৃত অ্যাকাউন্ট: <span className="font-mono-num">{resetPhone}</span> ({memberCheckInfo?.memberHint || resetAccountName})
+                    {isBn ? 'যাচাইকৃত অ্যাকাউন্ট:' : 'Verified Account:'}{' '}
+                    <span className="font-mono-num">{resetPhone}</span> ({memberCheckInfo?.memberHint || resetAccountName})
                   </p>
                   <p>
-                    শুধুমাত্র অ্যাডমিন প্রদত্ত ৬ সংখ্যার এককালীন OTP লিখুন (মেয়াদ ৩ মিনিট · AI দিবে না · ৩ বার ভুল হলে ১০ মিনিট ব্লক)।
+                    {isBn
+                      ? 'শুধুমাত্র অ্যাডমিন প্রদত্ত ৬ সংখ্যার এককালীন OTP লিখুন (মেয়াদ ৩ মিনিট · AI দিবে না · ৩ বার ভুল হলে ১০ মিনিট ব্লক)।'
+                      : 'Enter the 6-digit single-use OTP provided by Admin (valid 3 min · never AI · 3 wrong tries block 10 min).'}
                   </p>
                 </div>
               </div>
@@ -1361,8 +1471,12 @@ export function SupportCenter({
                 <div className="p-3 rounded-2xl bg-orange-50 border border-orange-200 space-y-2 text-xs text-orange-950">
                   <p className="font-semibold">
                     {otpRequestedToAgent
-                      ? 'অ্যাডমিন/এজেন্টের কাছে অনুরোধ পাঠানো হয়েছে। অ্যাডমিন ৩ মিনিটের OTP দিলে সেটি নিচে লিখুন।'
-                      : 'আপনার কাছে এখনো অ্যাডমিন OTP না থাকলে নিচের বাটনে ক্লিক করে এজেন্ট চ্যাটে অনুরোধ পাঠাতে পারেন।'}
+                      ? isBn
+                        ? 'অ্যাডমিন/এজেন্টের কাছে অনুরোধ পাঠানো হয়েছে। অ্যাডমিন ৩ মিনিটের OTP দিলে সেটি নিচে লিখুন।'
+                        : 'Request sent to Admin/Agent. Once Admin provides your 3-minute OTP, enter it below.'
+                      : isBn
+                      ? 'আপনার কাছে এখনো অ্যাডমিন OTP না থাকলে নিচের বাটনে ক্লিক করে এজেন্ট চ্যাটে অনুরোধ পাঠাতে পারেন।'
+                      : 'If you do not have an Admin OTP yet, click below to send a request in Agent Chat.'}
                   </p>
                   <div className="flex flex-wrap gap-2">
                     {!otpRequestedToAgent && (
@@ -1373,7 +1487,13 @@ export function SupportCenter({
                         className="px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
                       >
                         <Headphones className="w-3.5 h-3.5" />
-                        {resetBusy ? 'অপেক্ষা করুন...' : 'অ্যাডমিন OTP অনুরোধ পাঠান'}
+                        {resetBusy
+                          ? isBn
+                            ? 'অপেক্ষা করুন...'
+                            : 'Please wait...'
+                          : isBn
+                          ? 'অ্যাডমিন OTP অনুরোধ পাঠান'
+                          : 'Request Admin OTP'}
                       </button>
                     )}
                     <button
@@ -1381,14 +1501,16 @@ export function SupportCenter({
                       onClick={() => setViewMode('chat')}
                       className="px-3 py-1.5 rounded-xl bg-white border border-orange-300 text-orange-900 text-xs font-bold hover:bg-orange-100"
                     >
-                      এজেন্ট চ্যাট খুলুন
+                      {isBn ? 'এজেন্ট চ্যাট খুলুন' : 'Open Agent Chat'}
                     </button>
                   </div>
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">অ্যাডমিন প্রদত্ত ৬ সংখ্যার OTP কোড *</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isBn ? 'অ্যাডমিন প্রদত্ত ৬ সংখ্যার OTP কোড *' : 'Admin-Issued 6-Digit OTP Code *'}
+                </label>
                 <input
                   type="text"
                   inputMode="numeric"
@@ -1396,7 +1518,7 @@ export function SupportCenter({
                   required
                   value={adminOtpInput}
                   onChange={(e) => setAdminOtpInput(e.target.value)}
-                  placeholder="৬ সংখ্যার OTP কোড লিখুন (মেয়াদ ৩ মিনিট)"
+                  placeholder={isBn ? '৬ সংখ্যার OTP কোড লিখুন (মেয়াদ ৩ মিনিট)' : 'Enter 6-digit OTP (valid 3 min)'}
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-emerald-600"
                 />
               </div>
@@ -1406,14 +1528,20 @@ export function SupportCenter({
                   onClick={() => setResetStep(2)}
                   className="px-4 py-3 rounded-xl bg-slate-100 text-slate-700 font-bold text-sm"
                 >
-                  পিছনে
+                  {isBn ? 'পিছনে' : 'Back'}
                 </button>
                 <button
                   type="submit"
                   disabled={resetBusy}
                   className="flex-1 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm"
                 >
-                  {resetBusy ? 'অপেক্ষা করুন...' : 'OTP যাচাই করুন'}
+                  {resetBusy
+                    ? isBn
+                      ? 'অপেক্ষা করুন...'
+                      : 'Please wait...'
+                    : isBn
+                    ? 'OTP যাচাই করুন'
+                    : 'Verify OTP'}
                 </button>
               </div>
             </form>
@@ -1429,30 +1557,36 @@ export function SupportCenter({
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200">
                 <Lock className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                 <p className="text-xs sm:text-sm text-emerald-950 leading-relaxed">
-                  OTP যাচাই সফল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড লিখে সংরক্ষণ করুন।
+                  {isBn
+                    ? 'OTP যাচাই সফল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড লিখে সংরক্ষণ করুন।'
+                    : 'OTP verified! Now enter and save your new password.'}
                 </p>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isBn ? 'নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)' : 'New Password (min 6 characters)'}
+                </label>
                 <input
                   type="password"
                   required
                   minLength={6}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="নতুন পাসওয়ার্ড লিখুন"
+                  placeholder={isBn ? 'নতুন পাসওয়ার্ড লিখুন' : 'Enter new password'}
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">নতুন পাসওয়ার্ড নিশ্চিত করুন</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isBn ? 'নতুন পাসওয়ার্ড নিশ্চিত করুন' : 'Confirm New Password'}
+                </label>
                 <input
                   type="password"
                   required
                   minLength={6}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="আবার নতুন পাসওয়ার্ড লিখুন"
+                  placeholder={isBn ? 'আবার নতুন পাসওয়ার্ড লিখুন' : 'Re-enter new password'}
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
                 />
               </div>
@@ -1461,7 +1595,13 @@ export function SupportCenter({
                 disabled={resetBusy}
                 className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-sm"
               >
-                {resetBusy ? 'অপেক্ষা করুন...' : 'নতুন পাসওয়ার্ড সংরক্ষণ করুন'}
+                {resetBusy
+                  ? isBn
+                    ? 'অপেক্ষা করুন...'
+                    : 'Please wait...'
+                  : isBn
+                  ? 'নতুন পাসওয়ার্ড সংরক্ষণ করুন'
+                  : 'Save New Password'}
               </button>
             </form>
           )}
@@ -1472,15 +1612,17 @@ export function SupportCenter({
               <div className="w-12 h-12 rounded-2xl bg-emerald-50 flex items-center justify-center mx-auto">
                 <CheckCircle2 className="w-7 h-7 text-emerald-700" />
               </div>
-              <h3 className="font-bold text-base text-slate-900">পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে!</h3>
-              <p className="text-sm text-slate-700">{resetDoneMsg}</p>
+              <h3 className="font-bold text-base text-slate-900">
+                {isBn ? 'পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে!' : 'Password Changed Successfully!'}
+              </h3>
+              <p className="text-sm text-slate-700">{localizeMessage(resetDoneMsg, isBn)}</p>
               {onBackToLogin && (
                 <button
                   type="button"
                   onClick={() => onBackToLogin(resetPhone)}
                   className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm"
                 >
-                  ধাপ ৮: নতুন পাসওয়ার্ড দিয়ে লগইন করুন
+                  {isBn ? 'নতুন পাসওয়ার্ড দিয়ে লগইন করুন' : 'Sign In with New Password'}
                 </button>
               )}
             </div>

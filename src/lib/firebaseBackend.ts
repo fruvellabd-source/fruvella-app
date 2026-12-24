@@ -41,9 +41,11 @@ import {
 } from './clientSupportAi.ts';
 import {
   getMediaHashFromUrl,
+  resolveMediaUrl,
   uploadMediaDataUrlToFirestore,
   uploadMediaToFirestore,
 } from './firebaseMedia';
+import { callServerSupportVision } from '../api.ts';
 import {
   advanceRechargeFlow,
   type RechargeFlowState,
@@ -91,14 +93,14 @@ const STATIC_PRODUCTS: Product[] = [
       'অ্যান্টিঅক্সিডেন্ট সমৃদ্ধ ভিয়েতনামি লাল ড্রাগন ফল ও নিউজিল্যান্ড জেসপ্রি গোল্ডেন কিউইয়ের স্বাস্থ্যকর কম্বো প্যাক।',
     weight_label: '১ কেজি কম্বো প্যাক',
     price: 1080,
-    daily_return: 1180,
-    total_return: 1180,
-    cycle_days: 1,
-    max_per_user: 10,
-    invite_bonus: 80,
-    upload_bonus: 50,
+    daily_return: 47.5,
+    total_return: 2375,
+    cycle_days: 50,
+    max_per_user: 1,
+    invite_bonus: 120,
+    upload_bonus: 0,
     logo_badge: 'ড্রাগন ও কিউই',
-    stock_qty: 45,
+    stock_qty: 1499,
     availability_status: 'available',
     image_key: 'dragon_kiwi',
     custom_image_url: '/src/assets/images/fruit_dragon_kiwi_1796899499502.jpg',
@@ -107,31 +109,6 @@ const STATIC_PRODUCTS: Product[] = [
   },
   {
     id: 2,
-    slug: 'okayama-emerald-muscat',
-    name_bn: 'ওকায়ামা এমারেল্ড মাসকাট আঙুর',
-    name_en: 'Okayama Emerald Muscat',
-    origin_country: 'জাপান (ওকায়ামা)',
-    category: 'জাপানি প্রিমিয়াম',
-    description_bn:
-      'বীজহীন পান্না-সবুজ ওকায়ামা শাইন মাসকাট আঙুর। মচমচে খোসা ও মধুসদৃশ ফ্লোরাল ঘ্রাণে ভরপুর।',
-    weight_label: '১ গুচ্ছ (প্রায় ৭৫০ গ্রাম)',
-    price: 1950,
-    daily_return: 2100,
-    total_return: 2100,
-    cycle_days: 1,
-    max_per_user: 8,
-    invite_bonus: 110,
-    upload_bonus: 70,
-    logo_badge: 'শাইন মাসকাট',
-    stock_qty: 35,
-    availability_status: 'available',
-    image_key: 'shine_muscat',
-    custom_image_url: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
-    is_active: 1,
-    sort_order: 2,
-  },
-  {
-    id: 3,
     slug: 'white-jewel-strawberry',
     name_bn: 'সাগা হোয়াইট জুয়েল স্ট্রবেরি',
     name_en: 'White Jewel Strawberry',
@@ -140,18 +117,43 @@ const STATIC_PRODUCTS: Product[] = [
     description_bn:
       'বিরল সাদা-গোলাপি রঙের সাগা হোয়াইট জুয়েল স্ট্রবেরি। কম অ্যাসিড ও ক্রিমি ফ্লোরাল সুবাসযুক্ত রসালো স্বাদ।',
     weight_label: '১২ পিস ট্রে (৪০০ গ্রাম)',
-    price: 3600,
-    daily_return: 3880,
-    total_return: 3880,
-    cycle_days: 1,
-    max_per_user: 6,
+    price: 3950,
+    daily_return: 161.5,
+    total_return: 8236.5,
+    cycle_days: 51,
+    max_per_user: 1,
     invite_bonus: 150,
-    upload_bonus: 100,
+    upload_bonus: 90,
     logo_badge: 'হোয়াইট জুয়েল',
-    stock_qty: 30,
+    stock_qty: 1000,
     availability_status: 'available',
     image_key: 'white_strawberry',
     custom_image_url: '/src/assets/images/fruit_white_strawberry_1796899499116.jpg',
+    is_active: 1,
+    sort_order: 2,
+  },
+  {
+    id: 3,
+    slug: 'okayama-emerald-muscat',
+    name_bn: 'ওকায়ামা এমারেল্ড মাসকাট আঙুর',
+    name_en: 'Okayama Emerald Muscat',
+    origin_country: 'জাপান (ওকায়ামা)',
+    category: 'জাপানি প্রিমিয়াম',
+    description_bn:
+      'বীজহীন পান্না-সবুজ ওকায়ামা শাইন মাসকাট আঙুর। মচমচে খোসা ও মধুসদৃশ ফ্লোরাল ঘ্রাণে ভরপুর।',
+    weight_label: '১ গুচ্ছ (প্রায় ৭৫০ গ্রাম)',
+    price: 5900,
+    daily_return: 244,
+    total_return: 12200,
+    cycle_days: 50,
+    max_per_user: 1,
+    invite_bonus: 210,
+    upload_bonus: 130,
+    logo_badge: 'শাইন মাসকাট',
+    stock_qty: 999,
+    availability_status: 'available',
+    image_key: 'shine_muscat',
+    custom_image_url: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
     is_active: 1,
     sort_order: 3,
   },
@@ -165,15 +167,15 @@ const STATIC_PRODUCTS: Product[] = [
     description_bn:
       'সূর্যের ডিম খ্যাত লাল-সোনালি মিয়াজাকি আম। সম্পূর্ণ আঁশবিহীন, মখমলি নরম শাঁস ও চমৎকার প্রাকৃতিক সুবাস।',
     weight_label: '১ পিস (প্রায় ৫০০ গ্রাম)',
-    price: 6400,
-    daily_return: 6880,
-    total_return: 6880,
-    cycle_days: 1,
-    max_per_user: 5,
-    invite_bonus: 220,
-    upload_bonus: 140,
+    price: 9880,
+    daily_return: 404.2,
+    total_return: 20210,
+    cycle_days: 50,
+    max_per_user: 1,
+    invite_bonus: 290,
+    upload_bonus: 180,
     logo_badge: 'মিয়াজাকি আম',
-    stock_qty: 28,
+    stock_qty: 1000,
     availability_status: 'available',
     image_key: 'miyazaki_mango',
     custom_image_url: '/src/assets/images/fruit_miyazaki_mango_1796899497250.jpg',
@@ -190,15 +192,15 @@ const STATIC_PRODUCTS: Product[] = [
     description_bn:
       'বীজহীন বড় আকারের জাপানি সুমো ডেকোপন কমলা। সহজে খোসা ছাড়ানো যায় এবং প্রতিটি কোয়া অত্যন্ত রসালো ও মিষ্টি।',
     weight_label: '৪ পিস বক্স (প্রায় ১.২ কেজি)',
-    price: 12800,
-    daily_return: 13700,
-    total_return: 13700,
-    cycle_days: 1,
-    max_per_user: 5,
-    invite_bonus: 320,
-    upload_bonus: 200,
+    price: 16800,
+    daily_return: 681,
+    total_return: 34050,
+    cycle_days: 51,
+    max_per_user: 1,
+    invite_bonus: 360,
+    upload_bonus: 240,
     logo_badge: 'সুমো কমলা',
-    stock_qty: 24,
+    stock_qty: 1000,
     availability_status: 'available',
     image_key: 'sumo_citrus',
     custom_image_url: '/src/assets/images/fruit_sumo_citrus_1797237942270.jpg',
@@ -215,15 +217,15 @@ const STATIC_PRODUCTS: Product[] = [
     description_bn:
       'বিশেষ গ্রিনহাউজে চাষকৃত সোনালি কুইন আনারস। কোমল আঁশবিহীন সোনালি শাঁস ও সুগন্ধি মিষ্টতার জন্য সমাদৃত।',
     weight_label: '১ পিস (প্রায় ১.৪ কেজি)',
-    price: 24500,
-    daily_return: 26200,
-    total_return: 26200,
-    cycle_days: 1,
-    max_per_user: 4,
-    invite_bonus: 550,
-    upload_bonus: 350,
+    price: 24670,
+    daily_return: 1015.69,
+    total_return: 51800.19,
+    cycle_days: 51,
+    max_per_user: 1,
+    invite_bonus: 650,
+    upload_bonus: 480,
     logo_badge: 'গোল্ডেন কুইন',
-    stock_qty: 20,
+    stock_qty: 1000,
     availability_status: 'available',
     image_key: 'gold_pineapple',
     custom_image_url: '/src/assets/images/fruit_gold_pineapple_1797237943144.jpg',
@@ -241,14 +243,14 @@ const STATIC_PRODUCTS: Product[] = [
       'পৃথিবীর সেরা হিসেবে খ্যাত বৃহৎ আকারের আওমোরি সেকাই ইচি আপেল। মচমচে ক্রিমি শাঁস ও পরিমিত মধুসদৃশ স্বাদ।',
     weight_label: '১ পিস (প্রায় ৯৫০ গ্রাম)',
     price: 42000,
-    daily_return: 44800,
-    total_return: 44800,
-    cycle_days: 1,
-    max_per_user: 4,
-    invite_bonus: 850,
-    upload_bonus: 500,
+    daily_return: 1780.86,
+    total_return: 89043,
+    cycle_days: 50,
+    max_per_user: 1,
+    invite_bonus: 980,
+    upload_bonus: 720,
     logo_badge: 'সেকাই ইচি',
-    stock_qty: 16,
+    stock_qty: 1000,
     availability_status: 'available',
     image_key: 'sekai_apple',
     custom_image_url: '/src/assets/images/fruit_sekai_apple_1797237942553.jpg',
@@ -266,14 +268,14 @@ const STATIC_PRODUCTS: Product[] = [
       'বিরল চকচকে কালো খোলসের জাপানি ডেনসুকে তরমুজ। ভেতরে গাঢ় লাল খসখসে শাঁস ও সতেজ মিষ্টি রস।',
     weight_label: '১ পিস (প্রায় ৭ কেজি)',
     price: 68000,
-    daily_return: 72200,
-    total_return: 72200,
-    cycle_days: 1,
-    max_per_user: 3,
-    invite_bonus: 1200,
-    upload_bonus: 750,
+    daily_return: 2750,
+    total_return: 143000,
+    cycle_days: 52,
+    max_per_user: 1,
+    invite_bonus: 1410,
+    upload_bonus: 1000,
     logo_badge: 'ডেনসুকে ব্ল্যাক',
-    stock_qty: 12,
+    stock_qty: 1000,
     availability_status: 'available',
     image_key: 'densuke_melon',
     custom_image_url: '/src/assets/images/fruit_densuke_melon_1797237940857.jpg',
@@ -291,15 +293,15 @@ const STATIC_PRODUCTS: Product[] = [
       'বিশ্বের অন্যতম বিরল ও বড় দানার গভীর লাল রুবি রোমান আঙুর। মধুর মতো প্রাকৃতিক মিষ্টতা ও রসালো স্বাদে অতুলনীয়।',
     weight_label: '১ গুচ্ছ (প্রায় ৮৫০ গ্রাম)',
     price: 98500,
-    daily_return: 104500,
-    total_return: 104500,
-    cycle_days: 1,
-    max_per_user: 3,
-    invite_bonus: 1800,
-    upload_bonus: 1100,
+    daily_return: 4230,
+    total_return: 211500,
+    cycle_days: 50,
+    max_per_user: 1,
+    invite_bonus: 2800,
+    upload_bonus: 1700,
     logo_badge: 'রুবি রোমান',
-    stock_qty: 10,
-    availability_status: 'limited',
+    stock_qty: 1000,
+    availability_status: 'available',
     image_key: 'ruby_roman',
     custom_image_url: '/src/assets/images/fruit_ruby_roman_1797237942414.jpg',
     is_active: 1,
@@ -316,14 +318,14 @@ const STATIC_PRODUCTS: Product[] = [
       'জাপানের হোক্কাইডোর বিখ্যাত নিখুঁত জালিকাকার খোলসযুক্ত ইউবারি কিং মেলন। উজ্জ্বল কমলা রসালো শাঁস ও রাজকীয় সুঘ্রাণে অনন্য।',
     weight_label: '১ পিস (প্রায় ১.৮ কেজি)',
     price: 134000,
-    daily_return: 142000,
-    total_return: 142000,
-    cycle_days: 1,
-    max_per_user: 2,
-    invite_bonus: 2500,
-    upload_bonus: 1500,
+    daily_return: 5435.65,
+    total_return: 288089.45,
+    cycle_days: 53,
+    max_per_user: 1,
+    invite_bonus: 4500,
+    upload_bonus: 2980,
     logo_badge: 'ইউবারি কিং',
-    stock_qty: 8,
+    stock_qty: 500,
     availability_status: 'limited',
     image_key: 'yubari_melon',
     custom_image_url: '/src/assets/images/fruit_yubari_melon_1797237943008.jpg',
@@ -391,6 +393,11 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   nagad_merchants_config: JSON.stringify([
     { id: 'ng1', number: '01750060973', label: 'মূল নগদ', enabled: true, isPrimary: true },
   ]),
+  apk_version: '1.7',
+  apk_version_code: '8',
+  apk_download_enabled: 'true',
+  apk_disable_reason: '',
+  apk_disable_logo: '',
 };
 
 function generateUniqueId(prefix = 'FRV'): string {
@@ -2687,7 +2694,7 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    const totalAmount = Math.round(prod.price * qty * 100) / 100;
+    let finalTotalAmount = Math.round(prod.price * qty * 100) / 100;
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
     const orderNum = cleanClientReqId ? `FRV_${cleanClientReqId}` : generateUniqueId('FRV');
     const now = new Date();
@@ -2698,33 +2705,90 @@ export async function handleFirebaseApiRequest(
     const secondEndsIso = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
     // Permanent Upgrade Bonus rule: 1st product unit gives NO bonus; 2nd product unit onward gives upgrade bonus
     const eligibleUpgradeBonusQty = priorValidUnits >= 1 ? qty : Math.max(0, qty - 1);
-    const uploadBonusAmt = Math.round(Number(prod.upload_bonus || 0) * eligibleUpgradeBonusQty * 100) / 100;
-    const oneTimeInviteAmt = Math.round(Number(prod.invite_bonus || 0) * 100) / 100;
+    let finalUploadBonusAmt = Math.round(Number(prod.upload_bonus || 0) * eligibleUpgradeBonusQty * 100) / 100;
+    let finalInviteAmt = Math.round(Number(prod.invite_bonus || 0) * 100) / 100;
+    let finalProdPrice = Number(prod.price || 0);
+    let finalProdNameBn = String(prod.name_bn || 'FRUVELLA Product').slice(0, 160);
+    let finalProdNameEn = String(prod.name_en || prod.name_bn || 'Product').slice(0, 160);
+    let finalProdId = Number(prod.id || 1);
     let buyerNameForRef = 'সদস্য';
     let buyerRefCode = '';
     let buyerAlreadyAwardedRef = false;
+    let postTxWalletBalance = 0;
+    let postTxAfterBonusWallet = 0;
+    const diagRef: {
+      current: {
+        uid: string;
+        mData: Record<string, any>;
+        pData: Record<string, any>;
+        memberUpdate: Record<string, any>;
+        orderPayload: Record<string, any>;
+      } | null;
+    } = { current: null };
 
     try {
       await runTransaction(db, async (tx) => {
         const ordRef = doc(db, 'members', cur.uid, 'orders', orderNum);
-        const globalOrdRef = doc(db, 'orders', orderNum);
         const memRef = doc(db, 'members', cur.uid);
-        const [existingOrd, mSnap] = await Promise.all([tx.get(ordRef), tx.get(memRef)]);
+        const prodRef = doc(db, 'products', String(prod!.slug));
+        const [existingOrd, mSnap, pSnap] = await Promise.all([
+          tx.get(ordRef),
+          tx.get(memRef),
+          tx.get(prodRef),
+        ]);
         if (existingOrd.exists()) {
           return; // Idempotent replay on reconnect retry
         }
         if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
+        if (!pSnap.exists()) {
+          throw new Error(`Firestore /products/${String(prod!.slug)} পাওয়া যায়নি।`);
+        }
+
+        const pData = pSnap.data() as Record<string, any>;
+        if (normalizeProductActiveFlag({ ...prod!, ...pData }) !== 1) {
+          throw new Error(`পণ্যের Status বন্ধ আছে (${String(pData.name_bn || prod!.name_bn)})।`);
+        }
+        const liveMaxPerUser = Math.max(1, Number(pData.max_per_user ?? prod!.max_per_user ?? 1));
+        if (alreadyBoughtQty + qty > liveMaxPerUser) {
+          throw new Error(`এই পণ্যটি সর্বোচ্চ ${liveMaxPerUser}টি করে কেনা যাবে।`);
+        }
+        if (
+          String(pData.availability_status || prod!.availability_status) === 'out_of_stock' ||
+          Number(pData.stock_qty ?? prod!.stock_qty ?? 0) < qty
+        ) {
+          throw new Error(`দুঃখিত, ${String(pData.name_bn || prod!.name_bn)} পণ্যটি বর্তমানে স্টক শেষ।`);
+        }
+
+        finalProdPrice = Number(pData.price ?? prod!.price ?? 0);
+        const pDailyReturn = Number(pData.daily_return ?? prod!.daily_return ?? 0);
+        const pTotalReturn = Number(pData.total_return ?? prod!.total_return ?? 0);
+        const pCycleDays = Math.max(1, Math.floor(Number(pData.cycle_days ?? prod!.cycle_days ?? 1)));
+        const pUploadBonus = Math.max(0, Number(pData.upload_bonus ?? prod!.upload_bonus ?? 0));
+        finalInviteAmt = Math.max(0, Math.round(Number(pData.invite_bonus ?? prod!.invite_bonus ?? 0) * 100) / 100);
+        finalProdNameBn = String(pData.name_bn || prod!.name_bn || 'FRUVELLA Product').slice(0, 160);
+        finalProdNameEn = String(pData.name_en || prod!.name_en || finalProdNameBn).slice(0, 160);
+        const rawProdId = Number(pData.sort_order ?? pData.id ?? prod!.id ?? 1);
+        finalProdId = Number.isFinite(rawProdId) && rawProdId >= 0 ? rawProdId : Number(prod!.id || 1);
+
+        finalTotalAmount = Math.round(finalProdPrice * qty * 100) / 100;
+        finalUploadBonusAmt = Math.round(pUploadBonus * eligibleUpgradeBonusQty * 100) / 100;
+        const dailyPayout = Math.round((pDailyReturn > 0 ? pDailyReturn : finalProdPrice) * qty * 100) / 100;
+        const totalReturnExpected =
+          pTotalReturn > 0
+            ? Math.round(pTotalReturn * qty * 100) / 100
+            : Math.round(dailyPayout * pCycleDays * 100) / 100;
+
         const mData = mSnap.data();
         buyerNameForRef = String(mData.name || 'সদস্য').trim();
         buyerRefCode = String(mData.referred_by_code || '').trim().toUpperCase();
         buyerAlreadyAwardedRef = Boolean(mData.referral_bonus_awarded);
         let curTopup = Number(mData.topup_wallet_balance || 0);
         let curWallet = Number(mData.wallet_balance || 0);
-        if (curTopup + curWallet < totalAmount) {
+        if (curTopup + curWallet < finalTotalAmount) {
           throw new Error('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই। অনুগ্রহ করে প্রথমে টপ-আপ করুন।');
         }
 
-        let remaining = totalAmount;
+        let remaining = finalTotalAmount;
         if (curTopup >= remaining) {
           curTopup = Math.round((curTopup - remaining) * 100) / 100;
           remaining = 0;
@@ -2734,39 +2798,33 @@ export async function handleFirebaseApiRequest(
           curWallet = Math.round((curWallet - remaining) * 100) / 100;
         }
 
-        const finalWallet = Math.round((curWallet + uploadBonusAmt) * 100) / 100;
-        const nextProdBonusTotal = Math.round((Number(mData.product_bonus_total || 0) + uploadBonusAmt) * 100) / 100;
-        const dailyPayout = Math.round(Number(prod.daily_return || prod.price) * qty * 100) / 100;
-        const totalDays = Math.max(1, Math.floor(Number(prod.cycle_days || 1)));
-        const totalReturnExpected =
-          Number(prod.total_return || 0) > 0
-            ? Math.round(Number(prod.total_return) * qty * 100) / 100
-            : Math.round(dailyPayout * totalDays * 100) / 100;
+        const finalWallet = Math.round((curWallet + finalUploadBonusAmt) * 100) / 100;
+        const nextProdBonusTotal = Math.round((Number(mData.product_bonus_total || 0) + finalUploadBonusAmt) * 100) / 100;
+        postTxWalletBalance = Math.round((curTopup + curWallet) * 100) / 100;
+        postTxAfterBonusWallet = finalWallet;
 
-        tx.update(memRef, {
+        const memberUpdate: Record<string, any> = {
           topup_wallet_balance: curTopup,
           wallet_balance: finalWallet,
           product_bonus_total: nextProdBonusTotal,
           pending_amount: Math.round((Number(mData.pending_amount || 0) + totalReturnExpected) * 100) / 100,
           last_order_num: orderNum,
           updatedAt: serverTimestamp(),
-        });
+        };
 
-        const orderPayload = {
+        const orderPayload: Record<string, any> = {
           uid: cur.uid,
           order_number: orderNum,
-          product_id: Number(prod.id || 1),
-          product_slug: String(prod.slug || ''),
-          product_name_bn: String(prod.name_bn || 'FRUVELLA Product').slice(0, 160),
-          product_name_en: String(prod.name_en || prod.name_bn || 'Product').slice(0, 160),
-          product_price: Number(prod.price || 0),
+          product_id: finalProdId,
+          product_slug: String(prod!.slug || ''),
+          product_name_bn: finalProdNameBn,
+          product_name_en: finalProdNameEn,
+          product_price: finalProdPrice,
           quantity: qty,
-          total_amount: totalAmount,
+          total_amount: finalTotalAmount,
           daily_payout_amount: dailyPayout,
-          total_days: totalDays,
+          total_days: pCycleDays,
           days_claimed: 0,
-          product_bonus_amount: uploadBonusAmt,
-          bonus_eligible: uploadBonusAmt > 0 ? 1 : 0,
           status: 'waiting_24h',
           ordered_at: orderedAtIso,
           first_24h_ends_at: firstEndsIso,
@@ -2774,56 +2832,129 @@ export async function handleFirebaseApiRequest(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
-
-        tx.set(ordRef, orderPayload);
-        tx.set(globalOrdRef, orderPayload);
-
-        const txPurchaseNum = `TXP_${orderNum}`;
-        tx.set(doc(db, 'transactions', txPurchaseNum), {
-          tx_number: txPurchaseNum,
-          uid: cur.uid,
-          type: 'order_purchase',
-          amount: -totalAmount,
-          balance_after: Math.round((curTopup + curWallet) * 100) / 100,
-          status: 'completed',
-          reference_id: orderNum,
-          description_bn: `${prod.name_bn} (${qty}টি) পণ্য সংগ্রহ`,
-          created_at: orderedAtIso,
-          createdAt: serverTimestamp(),
-        });
-
-        if (uploadBonusAmt > 0) {
-          const txBonusNum = `PBN_${orderNum}`;
-          tx.set(doc(db, 'transactions', txBonusNum), {
-            tx_number: txBonusNum,
-            uid: cur.uid,
-            type: 'product_bonus',
-            amount: uploadBonusAmt,
-            balance_after: finalWallet,
-            status: 'completed',
-            reference_id: orderNum,
-            description_bn: `${prod.name_bn} আপগ্রেড/আপলোড বোনাস যুক্ত (#${orderNum})`,
-            created_at: orderedAtIso,
-            createdAt: serverTimestamp(),
-          });
+        if (finalUploadBonusAmt > 0) {
+          orderPayload.product_bonus_amount = finalUploadBonusAmt;
+          orderPayload.bonus_eligible = 1;
         }
+
+        diagRef.current = {
+          uid: cur.uid,
+          mData,
+          pData,
+          memberUpdate,
+          orderPayload,
+        };
+
+        tx.update(memRef, memberUpdate);
+        tx.set(ordRef, orderPayload);
       });
     } catch (err: any) {
+      const errCode = err?.code ? String(err.code) : '';
+      let diagDetail = '';
+      if (errCode === 'permission-denied' && diagRef.current) {
+        const { uid: dUid, mData: ex, pData: pd, memberUpdate: mu, orderPayload: ord } = diagRef.current;
+        const inc = { ...ex, ...mu };
+        const failures: string[] = [];
+        const reqMemberKeys = [
+          'uid', 'member_code', 'name', 'phone', 'role', 'status', 'referral_code',
+          'wallet_balance', 'topup_wallet_balance', 'pending_amount', 'received_amount',
+          'referral_bonus_total', 'product_bonus_total', 'login_bonus_awarded', 'createdAt', 'updatedAt',
+        ];
+        const allowedMemberKeys = new Set([
+          ...reqMemberKeys,
+          'suspension_reason', 'referred_by_code', 'referred_by_admin', 'referral_bonus_awarded',
+          'is_migrated', 'legacy_member_id', 'migration_verified', 'must_change_password',
+          'id', 'created_at', 'updated_at', 'auth_email', 'last_order_num', 'last_claim_order_num',
+          'last_weekly_claim_id', 'last_target_claim_id',
+        ]);
+        const missingMemKeys = reqMemberKeys.filter((k) => !(k in inc));
+        const extraMemKeys = Object.keys(inc).filter((k) => !allowedMemberKeys.has(k));
+        if (missingMemKeys.length) failures.push(`isValidMemberProfile: missing [${missingMemKeys.join(', ')}]`);
+        if (extraMemKeys.length) failures.push(`isValidMemberProfile: unexpected [${extraMemKeys.join(', ')}]`);
+        if (inc.uid !== dUid) failures.push(`isValidMemberProfile: uid (${String(inc.uid)}) != auth.uid (${dUid})`);
+        if (!/^01[0-9]{9}$/.test(String(inc.phone || ''))) failures.push(`isValidMemberProfile: phone (${String(inc.phone)})`);
+        if (inc.role !== 'member') failures.push(`isValidMemberProfile: role (${String(inc.role)})`);
+        if (!ex.createdAt || typeof ex.createdAt?.toDate !== 'function') failures.push(`isValidMemberProfile: createdAt type (${typeof ex.createdAt})`);
+        if (ex.last_claim_order_num !== undefined && !/^[a-zA-Z0-9_\-]+$/.test(String(ex.last_claim_order_num || ''))) {
+          failures.push(`isValidMemberProfile: last_claim_order_num (${String(ex.last_claim_order_num)})`);
+        }
+        if (Number(ord.product_price) !== Number(pd.price)) {
+          failures.push(`orderMatchesCatalogProduct: product_price (${ord.product_price}) != prod.price (${pd.price})`);
+        }
+        if (Number(ord.quantity) > Number(pd.max_per_user)) {
+          failures.push(`orderMatchesCatalogProduct: quantity (${ord.quantity}) > prod.max_per_user (${pd.max_per_user})`);
+        }
+        if (Number(ord.total_days) > Number(pd.cycle_days)) {
+          failures.push(`orderMatchesCatalogProduct: total_days (${ord.total_days}) > prod.cycle_days (${pd.cycle_days})`);
+        }
+        if (Number(pd.total_return) > 0 && Number(inc.pending_amount) > Number(ex.pending_amount || 0) + Number(pd.total_return) * Number(ord.quantity) + 0.02) {
+          failures.push(`memberOrderPendingOk: pending_amount delta exceeds prod.total_return * qty`);
+        }
+        diagDetail = failures.length
+          ? failures.join('; ')
+          : 'All local firestore.rules predicates match (members/{uid} + members/{uid}/orders OK — deployed rules may differ)';
+        console.error('[FRUVELLA Order Rule Diagnostic]', diagDetail);
+      }
+
       console.error('[FRUVELLA Firestore Error] order_create:', err);
-      await logErrorToFirestore({
+      logErrorToFirestore({
         source: 'firebaseBackend',
         action: 'order_create',
         severity: 'critical',
-        message: err?.message || 'Order create failed',
-        details: { productId, qty, totalAmount },
+        message: err?.code ? `[${err.code}] ${err?.message || 'Order create failed'}` : err?.message || 'Order create failed',
+        details: {
+          productId,
+          productSlug: prod.slug,
+          qty,
+          totalAmount: finalTotalAmount,
+          code: err?.code || null,
+          diagnostic: diagDetail || null,
+        },
+      }).catch(() => {});
+      const rawMsg = String(err?.message || 'অর্ডার সংরক্ষণ ব্যর্থ হয়েছে।');
+      const baseMsg = errCode && !rawMsg.includes(errCode) ? `[${errCode}] ${rawMsg}` : rawMsg;
+      const fullMsg = diagDetail ? `${baseMsg} (${diagDetail})` : baseMsg;
+      throw Object.assign(new Error(fullMsg), {
+        status: err?.status || (errCode === 'permission-denied' ? 403 : 400),
+        code: errCode || undefined,
       });
-      throw err;
     }
 
     const checkOrderSnap = await getDoc(doc(db, 'members', cur.uid, 'orders', orderNum));
     if (!checkOrderSnap.exists()) {
       console.error('[FRUVELLA Firestore Error] Order write read-back missing:', orderNum);
       throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
+
+    // Best-effort non-blocking ledger entries outside transaction (never blocks order completion)
+    const txPurchaseNum = `TXP_${orderNum}`;
+    void setDoc(doc(db, 'transactions', txPurchaseNum), {
+      tx_number: txPurchaseNum,
+      uid: cur.uid,
+      type: 'order_purchase',
+      amount: -finalTotalAmount,
+      balance_after: postTxWalletBalance,
+      status: 'completed',
+      reference_id: orderNum,
+      description_bn: `${finalProdNameBn} (${qty}টি) পণ্য সংগ্রহ`,
+      created_at: orderedAtIso,
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+
+    if (finalUploadBonusAmt > 0) {
+      const txBonusNum = `PBN_${orderNum}`;
+      void setDoc(doc(db, 'transactions', txBonusNum), {
+        tx_number: txBonusNum,
+        uid: cur.uid,
+        type: 'product_bonus',
+        amount: finalUploadBonusAmt,
+        balance_after: postTxAfterBonusWallet,
+        status: 'completed',
+        reference_id: orderNum,
+        description_bn: `${finalProdNameBn} আপগ্রেড/আপলোড বোনাস যুক্ত (#${orderNum})`,
+        created_at: orderedAtIso,
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
     }
 
     // Permanent Invite Bonus rule (ALWAYS active):
@@ -2834,9 +2965,9 @@ export async function handleFirebaseApiRequest(
       isFirstProductOrder &&
       !buyerAlreadyAwardedRef &&
       buyerRefCode &&
-      oneTimeInviteAmt > 0 &&
-      oneTimeInviteAmt <= 100000 &&
-      Number(prod.price) >= minProdPrice
+      finalInviteAmt > 0 &&
+      finalInviteAmt <= 100000 &&
+      Number(finalProdPrice) >= minProdPrice
     ) {
       try {
         const claimRef = doc(db, 'invite_bonus_claims', cur.uid);
@@ -2852,8 +2983,8 @@ export async function handleFirebaseApiRequest(
               buyer_uid: cur.uid,
               referrer_uid: refUid,
               order_number: orderNum,
-              product_id: Number(prod.id || 1),
-              amount: oneTimeInviteAmt,
+              product_id: finalProdId,
+              amount: finalInviteAmt,
               createdAt: serverTimestamp(),
             });
             refBatch.update(doc(db, 'members', cur.uid), {
@@ -2861,8 +2992,8 @@ export async function handleFirebaseApiRequest(
               updatedAt: serverTimestamp(),
             });
             refBatch.update(doc(db, 'members', refUid), {
-              wallet_balance: increment(oneTimeInviteAmt),
-              referral_bonus_total: increment(oneTimeInviteAmt),
+              wallet_balance: increment(finalInviteAmt),
+              referral_bonus_total: increment(finalInviteAmt),
               updatedAt: serverTimestamp(),
             });
             const txRefNum = `RFB_FIRST_${cur.uid}`;
@@ -2870,8 +3001,8 @@ export async function handleFirebaseApiRequest(
               tx_number: txRefNum,
               uid: refUid,
               type: 'referral_bonus',
-              amount: oneTimeInviteAmt,
-              balance_after: oneTimeInviteAmt,
+              amount: finalInviteAmt,
+              balance_after: finalInviteAmt,
               status: 'completed',
               reference_id: orderNum,
               description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
@@ -2882,7 +3013,7 @@ export async function handleFirebaseApiRequest(
             refBatch.set(doc(db, 'notifications', notifRefId), {
               uid: refUid,
               title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
-              body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য "${prod.name_bn}" সংগ্রহ করায় এককালীন ৳${oneTimeInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
+              body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য "${finalProdNameBn}" সংগ্রহ করায় এককালীন ৳${finalInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
               category: 'notice',
               created_at: orderedAtIso,
               createdAt: serverTimestamp(),
@@ -2899,11 +3030,11 @@ export async function handleFirebaseApiRequest(
     return {
       ok: true,
       message:
-        uploadBonusAmt > 0
-          ? `${prod.name_bn} সংগ্রহ সম্পন্ন এবং ৳${uploadBonusAmt} আপগ্রেড বোনাস যুক্ত হয়েছে!`
+        finalUploadBonusAmt > 0
+          ? `${finalProdNameBn} সংগ্রহ সম্পন্ন এবং ৳${finalUploadBonusAmt} আপগ্রেড বোনাস যুক্ত হয়েছে!`
           : isFirstProductOrder
-            ? `${prod.name_bn} (১ম পণ্য) সফলভাবে সংগ্রহ করা হয়েছে! ২য় পণ্য কেনা থেকে আপগ্রেড বোনাস পাবেন।`
-            : `${prod.name_bn} সফলভাবে সংগ্রহ করা হয়েছে। ২৪ ঘণ্টা পর পরবর্তী লভ্যাংশ পাবেন।`,
+            ? `${finalProdNameBn} (১ম পণ্য) সফলভাবে সংগ্রহ করা হয়েছে! ২য় পণ্য কেনা থেকে আপগ্রেড বোনাস পাবেন।`
+            : `${finalProdNameBn} সফলভাবে সংগ্রহ করা হয়েছে। ২৪ ঘণ্টা পর পরবর্তী লভ্যাংশ পাবেন।`,
     };
   }
 
@@ -2942,10 +3073,12 @@ export async function handleFirebaseApiRequest(
         const mData = mSnap.data();
         const orderedAtMs = new Date(oData.ordered_at || Date.now()).getTime();
         const firstEndsIso = oData.first_24h_ends_at || new Date(orderedAtMs + firstHours * 3600 * 1000).toISOString();
+        const firstEndsMs = new Date(firstEndsIso).getTime();
         const now = new Date();
+        const nowMs = now.getTime();
         const nowIso = now.toISOString();
 
-        if (nowIso < firstEndsIso) {
+        if (!Number.isFinite(firstEndsMs) || nowMs < firstEndsMs) {
           throw new Error('২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না।');
         }
         if (['completed', 'cancelled', 'refunded', 'missed_window'].includes(String(oData.status))) {
@@ -2972,6 +3105,16 @@ export async function handleFirebaseApiRequest(
           updatedAt: serverTimestamp(),
         });
 
+        // Fixed-schedule 24h progression: anchor next cycle to scheduled boundary (first_24h_ends_at + 24h)
+        // rather than claim time, so late claims preserve the original clock schedule.
+        const firstIntervalMs = firstHours * 3600 * 1000;
+        const secondIntervalMs = secondHours * 3600 * 1000;
+        let nextFirstEndsMs = firstEndsMs + firstIntervalMs;
+        while (nextFirstEndsMs <= nowMs) {
+          nextFirstEndsMs += firstIntervalMs;
+        }
+        const nextSecondEndsMs = nextFirstEndsMs + secondIntervalMs;
+
         const nextOrderPatch: Record<string, any> = isFinalDay
           ? {
               status: 'completed',
@@ -2984,8 +3127,8 @@ export async function handleFirebaseApiRequest(
               status: 'waiting_24h',
               days_claimed: nextDaysClaimed,
               claimed_at: nowIso,
-              first_24h_ends_at: new Date(now.getTime() + firstHours * 3600 * 1000).toISOString(),
-              second_24h_ends_at: new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString(),
+              first_24h_ends_at: new Date(nextFirstEndsMs).toISOString(),
+              second_24h_ends_at: new Date(nextSecondEndsMs).toISOString(),
               updatedAt: serverTimestamp(),
             };
 
@@ -3013,14 +3156,20 @@ export async function handleFirebaseApiRequest(
           : `৳${payoutAmt} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর পাবেন।`;
       });
     } catch (err: any) {
-      await logErrorToFirestore({
+      logErrorToFirestore({
         source: 'firebaseBackend',
         action: 'order_claim',
         severity: 'error',
-        message: err?.message || 'Order claim failed',
-        details: { orderNum },
+        message: err?.code ? `[${err.code}] ${err?.message || 'Order claim failed'}` : err?.message || 'Order claim failed',
+        details: { orderNum, code: err?.code || null },
+      }).catch(() => {});
+      const errCode = err?.code ? String(err.code) : '';
+      const rawMsg = String(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।');
+      const fullMsg = errCode && !rawMsg.includes(errCode) ? `[${errCode}] ${rawMsg}` : rawMsg;
+      throw Object.assign(new Error(fullMsg), {
+        status: err?.status || (errCode === 'permission-denied' ? 403 : 400),
+        code: errCode || undefined,
       });
-      throw Object.assign(new Error(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।'), { status: 400 });
     }
 
     invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
@@ -3247,7 +3396,7 @@ export async function handleFirebaseApiRequest(
     }
     const guestId = isGuest ? resolveGuestSupportSessionId() : null;
     const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
-    const { content, mediaUrl, mediaType, mediaName, clientId, guestPhone } = body || {};
+    const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId, guestPhone } = body || {};
 
     const cleanGuestPhone = guestPhone ? normalizeBdPhoneClient(String(guestPhone)) : null;
     const senderName = isGuest
@@ -3383,20 +3532,28 @@ export async function handleFirebaseApiRequest(
       imageHash = await getMediaHashFromUrl(mediaUrl);
     }
 
-    const rechargeFlowOut = advanceRechargeFlow({
-      state: ticketDocData.recharge_flow as RechargeFlowState,
-      isGuest: isGuest || !cur,
-      memberRegisteredPhone: memberProfile?.phone,
-      userMessage: content || '',
-      media: {
-        mediaUrl,
-        mediaType,
-        imageHash,
-      },
-    });
+    const activeRechargeStage = String((ticketDocData.recharge_flow as RechargeFlowState | undefined)?.stage || 'idle');
+    const isImageMessage = Boolean(mediaUrl && mediaType === 'image');
+    const shouldSkipRechargeForImage = isImageMessage && activeRechargeStage === 'idle';
+
+    const rechargeFlowOut = shouldSkipRechargeForImage
+      ? { handled: false, nextState: (ticketDocData.recharge_flow as RechargeFlowState) || { stage: 'idle' } }
+      : advanceRechargeFlow({
+          state: ticketDocData.recharge_flow as RechargeFlowState,
+          isGuest: isGuest || !cur,
+          memberRegisteredPhone: memberProfile?.phone,
+          userMessage: content || '',
+          media: {
+            mediaUrl,
+            mediaType,
+            imageHash,
+          },
+        });
 
     let aiReplyText = '';
     let aiTopicKey = 'general';
+    let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | null = null;
+    let aiUnanswered = 0;
 
     if (rechargeFlowOut.handled) {
       if (!rechargeFlowOut.readyToVerify) {
@@ -3499,72 +3656,148 @@ export async function handleFirebaseApiRequest(
           // ignore read error; keep 0
         }
       }
-      const aiRes = await generateClientSupportReply({
-        isGuest,
-        verifiedMemberId: isGuest ? null : cur ? 1 : null,
-        verifiedMemberPhone: isGuest ? null : memberProfile?.phone || null,
-        memberName: isGuest ? 'লগইন-পূর্ব গ্রাহক' : memberProfile?.name || senderName,
-        memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
-        walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
-        pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
-        receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
-        activeOrdersCount,
-        claimableOrdersCount,
-        ownRechargesCount,
-        ownRechargesTotal,
-        productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
-        referralBonusAmount: '120',
-        productBonusAmount: '80',
-        unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
-        conversationHistory: priorMsgs.slice(-10).map((m) => ({
-          sender_type: m.sender_type,
-          sender_name: m.sender_name,
-          content: m.content,
-        })),
-        userMessage: content || '',
-        aiReferralShareEnabled: false,
-        activeAdminReferralCode: null,
-        verifiedGuestPhone: isGuest ? cleanGuestPhone : null,
-        checkRealAccountExistsByPhone:
-          !isGuest && cur
-            ? async (phone: string) => {
-                const clean = normalizeBdPhoneClient(phone);
-                if (!clean) return false;
-                // 1) Authenticated in-memory match against the signed-in member's own verified profile (no unauthenticated phone_index read)
-                const ownCleanPhone = normalizeBdPhoneClient(memberProfile?.phone || '');
-                if (ownCleanPhone && ownCleanPhone === clean) {
-                  return true;
-                }
-                // 2) Zero-PII check against server endpoint instead of direct Firestore phone_index REST read
-                try {
-                  const resp = await fetch(
-                    `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(clean)}`
-                  );
-                  if (!resp.ok) return false;
-                  const data = await resp.json().catch(() => null);
-                  return Boolean(data?.exists);
-                } catch {
-                  return false;
-                }
-              }
-            : undefined,
-        onIssueOtp:
-          !isGuest && cur
-            ? async (opts) => {
-                return issueFirestoreSingleUseOtp({
-                  uid: cur.uid,
-                  phone: opts.phone,
-                  memberCode: memberProfile?.member_code,
-                  memberName: memberProfile?.name,
-                  purpose: opts.purpose,
-                  approvalStatus: 'ai_issued',
-                  userId: opts.userId,
+
+      if (isImageMessage) {
+        let resolvedImageDataUrl =
+          typeof mediaDataUrl === 'string' && mediaDataUrl.startsWith('data:image/')
+            ? mediaDataUrl
+            : '';
+        if (!resolvedImageDataUrl && mediaUrl) {
+          const resolvedUrl = await resolveMediaUrl(String(mediaUrl)).catch(() => '');
+          if (resolvedUrl.startsWith('data:image/')) {
+            resolvedImageDataUrl = resolvedUrl;
+          } else if (resolvedUrl) {
+            try {
+              const imgResp = await fetch(resolvedUrl);
+              if (imgResp.ok) {
+                const blob = await imgResp.blob();
+                resolvedImageDataUrl = await new Promise<string>((resolve) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+                  reader.onerror = () => resolve('');
+                  reader.readAsDataURL(blob);
                 });
               }
-            : undefined,
-      });
-      aiReplyText = aiRes.replyBn;
-      aiTopicKey = aiRes.topicKey;
+            } catch {
+              // handled below
+            }
+          }
+        }
+
+        if (!resolvedImageDataUrl.startsWith('data:image/')) {
+          aiReplyText =
+            'ছবিটি লোড করে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন অথবা নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।';
+          aiTopicKey = 'vision_image_missing';
+          aiSuggestedAction = 'escalate_agent';
+          aiUnanswered = 1;
+        } else {
+          try {
+            const firebaseIdToken = cur ? await cur.getIdToken().catch(() => null) : null;
+            const visionRes = await callServerSupportVision({
+              imageDataUrl: resolvedImageDataUrl,
+              userMessage: String(content || ''),
+              isGuest,
+              firebaseIdToken,
+              memberPhone: isGuest ? null : memberProfile?.phone || null,
+              memberName: isGuest ? 'লগইন-পূর্ব গ্রাহক' : memberProfile?.name || senderName,
+              memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
+              walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
+              pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
+              receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
+              activeOrdersCount,
+              claimableOrdersCount,
+              ownRechargesCount,
+              ownRechargesTotal,
+              conversationHistory: priorMsgs.slice(-6).map((m) => ({
+                sender_type: m.sender_type,
+                sender_name: m.sender_name,
+                content: m.content,
+              })),
+            });
+            aiReplyText = visionRes.replyBn;
+            aiTopicKey = visionRes.topicKey || 'image_analyzed';
+            aiSuggestedAction =
+              visionRes.suggestedAction === 'forgot_password' || visionRes.suggestedAction === 'escalate_agent'
+                ? visionRes.suggestedAction
+                : null;
+          } catch (visErr: any) {
+            // Never reply with canned text-only fallback when an image was uploaded!
+            aiReplyText =
+              typeof visErr?.message === 'string' && visErr.message.trim()
+                ? visErr.message.trim()
+                : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন অথবা নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।';
+            aiTopicKey = 'vision_error';
+            aiSuggestedAction = 'escalate_agent';
+            aiUnanswered = 1;
+          }
+        }
+      } else {
+        const aiRes = await generateClientSupportReply({
+          isGuest,
+          verifiedMemberId: isGuest ? null : cur ? 1 : null,
+          verifiedMemberPhone: isGuest ? null : memberProfile?.phone || null,
+          memberName: isGuest ? 'লগইন-পূর্ব গ্রাহক' : memberProfile?.name || senderName,
+          memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
+          walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
+          pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
+          receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
+          activeOrdersCount,
+          claimableOrdersCount,
+          ownRechargesCount,
+          ownRechargesTotal,
+          productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+          referralBonusAmount: '120',
+          productBonusAmount: '80',
+          unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
+          conversationHistory: priorMsgs.slice(-10).map((m) => ({
+            sender_type: m.sender_type,
+            sender_name: m.sender_name,
+            content: m.content,
+          })),
+          userMessage: content || '',
+          aiReferralShareEnabled: false,
+          activeAdminReferralCode: null,
+          verifiedGuestPhone: isGuest ? cleanGuestPhone : null,
+          checkRealAccountExistsByPhone:
+            !isGuest && cur
+              ? async (phone: string) => {
+                  const clean = normalizeBdPhoneClient(phone);
+                  if (!clean) return false;
+                  const ownCleanPhone = normalizeBdPhoneClient(memberProfile?.phone || '');
+                  if (ownCleanPhone && ownCleanPhone === clean) {
+                    return true;
+                  }
+                  try {
+                    const resp = await fetch(
+                      `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(clean)}`
+                    );
+                    if (!resp.ok) return false;
+                    const data = await resp.json().catch(() => null);
+                    return Boolean(data?.exists);
+                  } catch {
+                    return false;
+                  }
+                }
+              : undefined,
+          onIssueOtp:
+            !isGuest && cur
+              ? async (opts) => {
+                  return issueFirestoreSingleUseOtp({
+                    uid: cur.uid,
+                    phone: opts.phone,
+                    memberCode: memberProfile?.member_code,
+                    memberName: memberProfile?.name,
+                    purpose: opts.purpose,
+                    approvalStatus: 'ai_issued',
+                    userId: opts.userId,
+                  });
+                }
+              : undefined,
+        });
+        aiReplyText = aiRes.replyBn;
+        aiTopicKey = aiRes.topicKey;
+        aiSuggestedAction = aiRes.suggestedAction || null;
+      }
     }
 
     const aiTs = Math.max(Date.now(), msgTs + 2);
@@ -3577,7 +3810,8 @@ export async function handleFirebaseApiRequest(
       sender_type: 'ai',
       sender_name: 'FRUVELLA AI সহায়ক',
       content: aiReplyText,
-      is_unanswered_by_ai: 0,
+      is_unanswered_by_ai: aiUnanswered,
+      ...(aiSuggestedAction ? { action_type: aiSuggestedAction } : {}),
       is_archived: 0,
       is_hidden: 0,
       created_at: aiIso,
@@ -4621,6 +4855,46 @@ export async function handleFirebaseApiRequest(
     for (const [k, v] of Object.entries(body || {})) {
       if (v === undefined || v === null) continue;
       mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+    if ('apk_version' in (body || {})) {
+      const cleanVer = String(mergedSettings.apk_version || '').trim();
+      if (!cleanVer || cleanVer.length > 32) {
+        throw Object.assign(new Error('সঠিক APK ভার্সন নম্বর লিখুন (যেমন 1.7)।'), { status: 400 });
+      }
+      mergedSettings.apk_version = cleanVer;
+    }
+    if ('apk_version_code' in (body || {})) {
+      const rawCode = String(mergedSettings.apk_version_code || '').trim();
+      const parsedCode = Number(rawCode);
+      if (!/^\d+$/.test(rawCode) || !Number.isInteger(parsedCode) || parsedCode < 1 || parsedCode > 1000000) {
+        throw Object.assign(new Error('Version Code অবশ্যই ১ বা তার বেশি একটি পূর্ণ সংখ্যা (integer) হতে হবে।'), { status: 400 });
+      }
+      mergedSettings.apk_version_code = String(parsedCode);
+    }
+    if (mergedSettings.apk_download_enabled === 'false') {
+      const reason = String(mergedSettings.apk_disable_reason || '').trim();
+      if (!reason) {
+        throw Object.assign(
+          new Error('ডাউনলোড বন্ধ করার জন্য কারণ লেখা বাধ্যতামূলক। শুধু ফাঁকা জায়গা গ্রহণযোগ্য নয়।'),
+          { status: 400 }
+        );
+      }
+      mergedSettings.apk_disable_reason = reason.slice(0, 1000);
+    }
+    if ('apk_disable_logo' in (body || {})) {
+      const cleanDisableLogo = String(mergedSettings.apk_disable_logo || '').trim();
+      if (
+        cleanDisableLogo &&
+        (cleanDisableLogo.length > 700000 ||
+          (!/^https?:\/\/[^\s<>"']+$/i.test(cleanDisableLogo) &&
+            !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(cleanDisableLogo)))
+      ) {
+        throw Object.assign(
+          new Error('কারণের লোগোটি সঠিক PNG/JPG/WEBP ছবি বা https:// লিংক হতে হবে (৭০০ KB এর কম)।'),
+          { status: 400 }
+        );
+      }
+      mergedSettings.apk_disable_logo = cleanDisableLogo;
     }
     mergedSettings.config_version = String(Date.now());
     const products = await loadSortedProducts();

@@ -45,11 +45,14 @@ import {
   verifySessionToken,
   syncFirebaseMemberPasswordAdmin,
   createFirebaseMemberCustomToken,
+  syncOrderToFirestoreAdmin,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
+  analyzeSupportImageWithGemini,
   generateSupportReply,
   generateSupportReplyStream,
+  parseImageDataUrl,
   sanitizeSecretContent,
   verifyRechargeScreenshotsWithGemini,
 } from './server/ai.ts';
@@ -2207,7 +2210,7 @@ app.post('/api/auth/forgot-password/sync-firebase', async (req, res) => {
 // CUSTOMER PROTECTED ROUTES
 // ============================================================================
 
-app.get('/api/me', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/me', requireAuth, async (req: AuthenticatedRequest, res) => {
   if (req.authUser!.role === 'admin' && req.authUser!.id === 0) {
     return res.json({ user: req.authUser });
   }
@@ -2327,8 +2330,15 @@ app.get('/api/me', requireAuth, (req: AuthenticatedRequest, res) => {
     .prepare(`SELECT COALESCE(SUM(unread_for_member), 0) as cnt FROM support_tickets WHERE user_id = ?`)
     .get(user.id) as { cnt: number } | undefined;
 
+  let firebaseCustomToken: string | undefined;
+  if (req.query.withFirebaseToken === '1' && user.firebase_uid) {
+    const customTok = await createFirebaseMemberCustomToken(String(user.firebase_uid)).catch(() => null);
+    if (customTok) firebaseCustomToken = customTok;
+  }
+
   res.json({
     user: sanitizeUser(user),
+    ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
     paymentAccounts,
     paymentChangeRequests,
     orders,
@@ -3399,7 +3409,7 @@ app.post('/api/withdrawals', requireAuth, requireActiveMember, (req: Authenticat
   res.json(payload);
 });
 
-app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+app.post('/api/orders', requireAuth, requireActiveMember, async (req: AuthenticatedRequest, res) => {
   const idemKey = extractIdempotencyKey(req);
   const replay = getIdempotentReplay('order_create', req.authUser!.id, idemKey);
   if (replay) return res.status(replay.statusCode).json(replay.payload);
@@ -3716,8 +3726,23 @@ app.post('/api/orders', requireAuth, requireActiveMember, (req: AuthenticatedReq
       severity: 'critical',
       extra: { productId: product.id, qty, totalCost },
     });
-    throw err;
+    return res.status(500).json({ error: err?.message || 'অর্ডার প্রক্রিয়া সম্পন্ন করা যায়নি।' });
   }
+
+  const createdOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as any;
+  if (createdOrder && createdOrder.order_number) {
+    try {
+      await syncOrderToFirestoreAdmin(user.id, createdOrder.order_number);
+    } catch (syncErr: any) {
+      logSystemError('server', 'order_firestore_sync', {
+        userId: req.authUser?.id,
+        message: syncErr?.message || 'Firestore order sync failed',
+        severity: 'critical',
+      });
+      return res.status(500).json({ error: 'ফায়ারস্টোরে অর্ডার ও ব্যালেন্স সংরক্ষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।' });
+    }
+  }
+
   const updatedOrderUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
   const payload = {
     ok: true,
@@ -3938,6 +3963,84 @@ function hasValidSupportUploadCaller(req: express.Request): boolean {
   return Boolean(guestSid && /^[a-zA-Z0-9_-]{12,64}$/.test(guestSid));
 }
 
+app.post('/api/support/ai-vision', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const sessionOk = bearer ? Boolean(verifySessionToken(bearer)) : false;
+    const bodyFbToken = typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
+    const fbToken = bodyFbToken || (!sessionOk && bearer && bearer.includes('.') && !bearer.startsWith('fb_direct_') ? bearer : '');
+    const fbDecoded = fbToken ? await verifyFirebaseIdToken(fbToken) : null;
+    const guestHeader = String(req.headers['x-guest-support-id'] || '').trim();
+    const isGuestAllowed =
+      Boolean(req.body?.isGuest) &&
+      (req.headers['x-requested-with'] === 'FRUVELLA' || /^[a-zA-Z0-9_-]{8,64}$/.test(guestHeader));
+
+    if (!sessionOk && !fbDecoded && !isGuestAllowed) {
+      return res.status(401).json({ error: 'ছবি বিশ্লেষণের জন্য অনুগ্রহ করে লগইন করুন।' });
+    }
+
+    const parsedImg = parseImageDataUrl(req.body?.imageDataUrl);
+    if (!parsedImg) {
+      return res.status(400).json({ error: 'সঠিক ছবি (JPG, PNG বা WEBP) প্রদান করুন।' });
+    }
+
+    const rawHistory = Array.isArray(req.body?.conversationHistory) ? req.body.conversationHistory : [];
+    const cleanHistory = rawHistory.slice(-6).map((m: any) => ({
+      sender_type: String(m?.sender_type || 'member'),
+      sender_name: String(m?.sender_name || 'সদস্য'),
+      content: String(m?.content || '').slice(0, 400),
+    }));
+
+    const aiRes = await analyzeSupportImageWithGemini({
+      isGuest: Boolean(req.body?.isGuest),
+      verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
+      verifiedMemberPhone: typeof req.body?.memberPhone === 'string' ? req.body.memberPhone : null,
+      memberName: String(req.body?.memberName || 'সদস্য'),
+      memberCode: String(req.body?.memberCode || 'MEMBER'),
+      walletBalance: Number(req.body?.walletBalance || 0),
+      pendingAmount: Number(req.body?.pendingAmount || 0),
+      receivedAmount: Number(req.body?.receivedAmount || 0),
+      activeOrdersCount: Number(req.body?.activeOrdersCount || 0),
+      claimableOrdersCount: Number(req.body?.claimableOrdersCount || 0),
+      ownRechargesCount: Number(req.body?.ownRechargesCount || 0),
+      ownRechargesTotal: Number(req.body?.ownRechargesTotal || 0),
+      productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+      productBonusAmount: getSetting('product_bonus_amount', '80'),
+      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      unansweredRepeatCount: 0,
+      conversationHistory: cleanHistory,
+      userMessage: String(req.body?.userMessage || ''),
+      image: parsedImg,
+    });
+
+    if (!aiRes.canAnswer) {
+      return res.status(502).json({
+        ok: false,
+        error: aiRes.replyBn,
+        needsAgent: true,
+        suggestedAction: aiRes.suggestedAction || 'escalate_agent',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      replyBn: aiRes.replyBn,
+      topicKey: aiRes.topicKey,
+      canAnswer: aiRes.canAnswer,
+      needsAgent: aiRes.needsAgent,
+      suggestedAction: aiRes.suggestedAction || null,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'ছবিটি বিশ্লেষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা এজেন্টের সাথে কথা বলুন।',
+    });
+  }
+});
+
 app.post('/api/support/media', (req, res) => {
   if (!hasValidSupportUploadCaller(req)) {
     return res.status(401).json({ error: 'মিডিয়া আপলোডের অনুমতি পাওয়া যায়নি।' });
@@ -4047,6 +4150,11 @@ async function handleMemberSupportRechargeStep(params: {
     } catch {
       curState = { stage: 'idle' };
     }
+  }
+
+  // Any screenshot uploaded outside the active 3-screenshot dispute wizard goes straight to AI Vision
+  if (curState.stage === 'idle' && media.mediaType === 'image') {
+    return { handled: false };
   }
 
   // Do not hijack explicit live-agent or privacy/OTP queries if not waiting for a recharge image
@@ -4446,10 +4554,18 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
       .get(user.id) as { cnt?: number; total?: number } | undefined;
 
+    const supportImage =
+      parseImageDataUrl(req.body?.mediaDataUrl) ||
+      (media.mediaType === 'image' && media.mediaUrl
+        ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : null);
+
     const aiUserPrompt = rawText
-      ? media.mediaUrl
+      ? media.mediaUrl && !supportImage
         ? `${rawText} (সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
         : rawText
+      : supportImage
+      ? ''
       : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
 
     const aiRes = rechargeStep.handled
@@ -4484,6 +4600,7 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
+          image: supportImage,
           checkRealAccountExistsByPhone: async (phone) => {
             const clean = normalizeBdPhone(phone);
             if (!clean) return false;
@@ -4678,10 +4795,18 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
       .get(user.id) as { cnt?: number; total?: number } | undefined;
 
+    const supportImage =
+      parseImageDataUrl(req.body?.mediaDataUrl) ||
+      (media.mediaType === 'image' && media.mediaUrl
+        ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : null);
+
     const aiUserPrompt = rawText
-      ? media.mediaUrl
+      ? media.mediaUrl && !supportImage
         ? `${rawText} (সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
         : rawText
+      : supportImage
+      ? ''
       : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
 
     let aiRes: {
@@ -4727,6 +4852,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
+          image: supportImage,
           checkRealAccountExistsByPhone: async (phone) => {
             const clean = normalizeBdPhone(phone);
             if (!clean) return false;
@@ -5080,10 +5206,18 @@ app.post('/api/support/guest/message', async (req, res) => {
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
       : null;
 
+    const supportImage =
+      parseImageDataUrl(req.body?.mediaDataUrl) ||
+      (media.mediaType === 'image' && media.mediaUrl
+        ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : null);
+
     const aiUserPrompt = rawText
-      ? media.mediaUrl
+      ? media.mediaUrl && !supportImage
         ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
         : rawText
+      : supportImage
+      ? ''
       : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
 
     const aiRes = await generateSupportReply({
@@ -5105,6 +5239,7 @@ app.post('/api/support/guest/message', async (req, res) => {
       unansweredRepeatCount: ticket.unanswered_repeat_count,
       conversationHistory: history.slice(0, -1),
       userMessage: aiUserPrompt,
+      image: supportImage,
       aiReferralShareEnabled: aiShareEnabled,
       activeAdminReferralCode: primaryAdminCode,
       verifiedGuestPhone: candidatePhone,
@@ -5269,10 +5404,18 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
       : null;
 
+    const supportImage =
+      parseImageDataUrl(req.body?.mediaDataUrl) ||
+      (media.mediaType === 'image' && media.mediaUrl
+        ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : null);
+
     const aiUserPrompt = rawText
-      ? media.mediaUrl
+      ? media.mediaUrl && !supportImage
         ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
         : rawText
+      : supportImage
+      ? ''
       : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
 
     const aiRes = await generateSupportReplyStream(
@@ -5295,6 +5438,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
         unansweredRepeatCount: ticket.unanswered_repeat_count,
         conversationHistory: history.slice(0, -1),
         userMessage: aiUserPrompt,
+        image: supportImage,
         aiReferralShareEnabled: aiShareEnabled,
         activeAdminReferralCode: primaryAdminCode,
         verifiedGuestPhone: candidatePhone,
@@ -5652,6 +5796,11 @@ app.post('/api/admin/login', async (req, res) => {
             'target_days',
             'target_recharge_amount',
             'target_bonus_amount',
+            'apk_version',
+            'apk_version_code',
+            'apk_download_enabled',
+            'apk_disable_reason',
+            'apk_disable_logo',
           ];
           for (const rk of rehydrateKeys) {
             if (firestoreAppSettings[rk] !== undefined && firestoreAppSettings[rk] !== null) {
@@ -8170,7 +8319,45 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'target_days',
     'target_recharge_amount',
     'target_bonus_amount',
+    'apk_version',
+    'apk_version_code',
+    'apk_download_enabled',
+    'apk_disable_reason',
+    'apk_disable_logo',
   ];
+
+  if (req.body.apk_version !== undefined) {
+    const cleanVer = String(req.body.apk_version || '').trim();
+    if (!cleanVer || cleanVer.length > 32) {
+      return res.status(400).json({ error: 'সঠিক APK ভার্সন নম্বর লিখুন (যেমন 1.7)।' });
+    }
+    req.body.apk_version = cleanVer;
+  }
+  if (req.body.apk_version_code !== undefined) {
+    const rawCode = String(req.body.apk_version_code || '').trim();
+    const parsedCode = Number(rawCode);
+    if (!/^\d+$/.test(rawCode) || !Number.isInteger(parsedCode) || parsedCode < 1 || parsedCode > 1000000) {
+      return res.status(400).json({ error: 'Version Code অবশ্যই ১ বা তার বেশি একটি পূর্ণ সংখ্যা (integer) হতে হবে।' });
+    }
+    req.body.apk_version_code = String(parsedCode);
+  }
+  if (req.body.apk_download_enabled === 'false' || req.body.apk_download_enabled === false) {
+    const reason = String(req.body.apk_disable_reason ?? getSetting('apk_disable_reason') ?? '').trim();
+    if (!reason) {
+      return res.status(400).json({ error: 'ডাউনলোড বন্ধ করার জন্য কারণ লেখা বাধ্যতামূলক। শুধু ফাঁকা জায়গা গ্রহণযোগ্য নয়।' });
+    }
+    req.body.apk_download_enabled = 'false';
+    req.body.apk_disable_reason = reason.slice(0, 1000);
+  } else if (req.body.apk_download_enabled !== undefined) {
+    req.body.apk_download_enabled = 'true';
+  }
+  if (req.body.apk_disable_logo !== undefined) {
+    const rawLogo = String(req.body.apk_disable_logo || '').trim();
+    if (rawLogo && !isSafeLogoUrl(rawLogo)) {
+      return res.status(400).json({ error: 'অননুমোদিত লোগো ফরম্যাট বা অতিরিক্ত বড় ফাইল।' });
+    }
+    req.body.apk_disable_logo = rawLogo;
+  }
 
   if (req.body.target_days !== undefined) {
     const td = Math.round(Number(req.body.target_days));

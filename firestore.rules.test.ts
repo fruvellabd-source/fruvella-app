@@ -60,6 +60,14 @@ assert.equal(blueprint.entities.MaintenanceConfig.properties.maintenance_message
 assert.ok(blueprint.firestore['/members/{uid}/target_claims/{cycleId}'], 'Blueprint missing /members/{uid}/target_claims/{cycleId}');
 assert.ok(rulesText.includes('match /target_claims/{cycleId}'), 'Missing /members/{uid}/target_claims/{cycleId} match block');
 assert.ok(rulesText.includes("'target_days'") && rulesText.includes("'target_recharge_amount'") && rulesText.includes("'target_bonus_amount'"), 'isValidAppSettingsConfig must allow Target settings fields');
+assert.ok(
+  rulesText.includes("'apk_version'") &&
+    rulesText.includes("'apk_version_code'") &&
+    rulesText.includes("'apk_download_enabled'") &&
+    rulesText.includes("'apk_disable_reason'") &&
+    rulesText.includes("'apk_disable_logo'"),
+  'isValidAppSettingsConfig must allow APK download control & version fields'
+);
 assert.ok(rulesText.includes('(resource == null || resource.data.uid == request.auth.uid)'), 'Idempotent get rules must allow resource == null safely');
 assert.ok(rulesText.includes('!exists(/databases/$(database)/documents/members/$(existing().uid))'), 'Orphaned phone_index reclaim must verify previous member profile was deleted');
 assert.ok(blueprint.firestore['/otp_rate_limits/{limitId}'], 'Blueprint missing /otp_rate_limits/{limitId}');

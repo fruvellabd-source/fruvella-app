@@ -11,6 +11,7 @@ import {
   RemoteApkStatus,
   triggerApkUpdateInstall,
 } from '../lib/appUpdateChecker.ts';
+import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
 
 function formatApkSize(bytes: number): string {
   if (!bytes || bytes <= 0) return '';
@@ -28,6 +29,7 @@ export function AppUpdatePrompt() {
   const [totalBytes, setTotalBytes] = useState<number>(0);
   const [installHint, setInstallHint] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [downloadEnabled, setDownloadEnabled] = useState(true);
   const fallbackTimerRef = useRef<number | null>(null);
   const receivedProgressRef = useRef<boolean>(false);
 
@@ -39,6 +41,12 @@ export function AppUpdatePrompt() {
   };
 
   useEffect(() => {
+    const unsubSettings = subscribeAppSettingsFromFirestore((fs) => {
+      const enabled = fs.apk_download_enabled !== 'false';
+      setDownloadEnabled(enabled);
+      if (!enabled) setVisible(false);
+    });
+
     let active = true;
     const local = getLocalInstalledApkInfo();
     setLocalInfo(local);
@@ -116,6 +124,7 @@ export function AppUpdatePrompt() {
     return () => {
       active = false;
       clearFallbackTimer();
+      unsubSettings();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (window.__fruvellaUpdateProgress) {
         delete window.__fruvellaUpdateProgress;
@@ -123,7 +132,7 @@ export function AppUpdatePrompt() {
     };
   }, []);
 
-  if (!visible || !remoteStatus) return null;
+  if (!visible || !remoteStatus || !downloadEnabled) return null;
 
   function handleUpdateClick() {
     if (!remoteStatus) return;

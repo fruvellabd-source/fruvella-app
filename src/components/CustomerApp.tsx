@@ -30,9 +30,17 @@ import {
   Target,
   Loader2,
 } from 'lucide-react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { apiFetch, formatBdt, isFirebaseDirectMode, isFirestoreAuthoritativePath } from '../api.ts';
-import { auth } from '../firebase.ts';
+import { onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import {
+  apiFetch,
+  fetchServerSessionMe,
+  formatBdt,
+  getCustomerToken,
+  isFirebaseDirectMode,
+  isFirestoreAuthoritativePath,
+  saveCachedMemberProfile,
+} from '../api.ts';
+import { auth, authPersistenceReady } from '../firebase.ts';
 import {
   fetchMemberFromFirestore,
   fetchMemberPaymentAccountsFromFirestore,
@@ -44,8 +52,6 @@ import {
   subscribeMemberFromFirestore,
   subscribeMemberLiveCollections,
   syncCustomerBonusCreditToFirestore,
-  syncCustomerOrderClaimToFirestore,
-  syncCustomerOrderToFirestore,
   syncCustomerWithdrawToFirestore,
   syncFirebasePassword,
   syncMemberPaymentAccountToFirestore,
@@ -85,9 +91,11 @@ import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, setBrandLogoUrl } from '.
 import { readSavedMemberCreds, saveMemberCreds } from './AuthViews.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
 import { OfflineBanner } from './OfflineBanner.tsx';
+import { localizeMessage, translateCategory, useLang } from '../lib/i18n.tsx';
 import {
   AppDownloadView,
   ChangePasswordView,
+  formatShortTransactionTitle,
   FundLedgerView,
   LinkPaymentAccountView,
   MyProductsView,
@@ -138,7 +146,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const loadTargetStatusRef = useRef<() => Promise<void>>(async () => {});
   const [tab, setTab] = useState<CustomerTab>('home');
   const [subPage, setSubPage] = useState<SubPage>(null);
-  const [lang, setLang] = useState<'bn' | 'en'>('bn');
+  const { isBn, toggleLang } = useLang();
 
   const [user, setUser] = useState<UserProfile>(initialUser);
   const [settings, setSettings] = useState<Record<string, string>>({});
@@ -371,6 +379,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   const loadMe = useCallback(async (fresh = false) => {
     try {
+      await authPersistenceReady;
       const data = await apiFetch<any>(fresh ? '/api/me?fresh=1' : '/api/me');
       let effectiveUser: UserProfile = data.user;
       let effectiveOrders: OrderRecord[] = data.orders || [];
@@ -545,6 +554,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
 
       setUser(effectiveUser);
+      saveCachedMemberProfile(effectiveUser);
       setPaymentAccounts(effectivePayAccounts);
       setPaymentChangeRequests(data.paymentChangeRequests || []);
       setOrders(effectiveOrders);
@@ -567,6 +577,41 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
     } catch (err: any) {
       if (err && err.status === 401) {
+        await authPersistenceReady;
+        const fbUser = auth.currentUser;
+        if (fbUser) {
+          const [isDel, fsSnap] = await Promise.all([
+            isDeletedMemberInFirestore(fbUser.uid, null).catch(() => false),
+            fetchMemberFromFirestore(fbUser.uid)
+              .then((p) => ({ checked: true as const, exists: Boolean(p) }))
+              .catch(() => ({ checked: false as const, exists: true })),
+          ]);
+          if (!isDel && (!fsSnap.checked || fsSnap.exists)) {
+            return;
+          }
+        } else {
+          const tok = getCustomerToken();
+          if (tok && !tok.startsWith('fb_direct_')) {
+            try {
+              const serverRes = await fetchServerSessionMe<{
+                user?: UserProfile;
+                firebaseCustomToken?: string;
+              }>(tok, { withFirebaseToken: true });
+              if (serverRes?.user && serverRes.user.role === 'member') {
+                saveCachedMemberProfile(serverRes.user);
+                setUser(serverRes.user);
+                if (serverRes.firebaseCustomToken) {
+                  await signInWithCustomToken(auth, serverRes.firebaseCustomToken).catch(() => {});
+                }
+                return;
+              }
+            } catch (srvErr: any) {
+              if (!srvErr || srvErr.status !== 401) {
+                return;
+              }
+            }
+          }
+        }
         onLogoutRef.current(
           typeof err?.message === 'string' && err.message.trim()
             ? err.message.trim()
@@ -643,19 +688,23 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         unsubFbMember = subscribeMemberFromFirestore(
           nextUid,
           (fbMember) => {
-            setUser((prev) => ({
-              ...prev,
-              name: fbMember.name || prev.name,
-              status: fbMember.status,
-              suspension_reason: fbMember.suspension_reason ?? prev.suspension_reason,
-              wallet_balance: fbMember.wallet_balance,
-              topup_wallet_balance: fbMember.topup_wallet_balance,
-              pending_amount: fbMember.pending_amount,
-              received_amount: fbMember.received_amount,
-              referral_bonus_total: fbMember.referral_bonus_total,
-              product_bonus_total: fbMember.product_bonus_total,
-              login_bonus_awarded: fbMember.login_bonus_awarded ? 1 : 0,
-            }));
+            setUser((prev) => {
+              const nextUser = {
+                ...prev,
+                name: fbMember.name || prev.name,
+                status: fbMember.status,
+                suspension_reason: fbMember.suspension_reason ?? prev.suspension_reason,
+                wallet_balance: fbMember.wallet_balance,
+                topup_wallet_balance: fbMember.topup_wallet_balance,
+                pending_amount: fbMember.pending_amount,
+                received_amount: fbMember.received_amount,
+                referral_bonus_total: fbMember.referral_bonus_total,
+                product_bonus_total: fbMember.product_bonus_total,
+                login_bonus_awarded: fbMember.login_bonus_awarded ? 1 : 0,
+              };
+              saveCachedMemberProfile(nextUser);
+              return nextUser;
+            });
           },
           () => {
             onLogoutRef.current('আপনার অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।');
@@ -688,7 +737,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           loadMe(),
           loadActiveTopupNumbers(false),
         ]);
-        showToast('ok', 'ইন্টারনেট সংযোগ ফিরেছে — ডেটা স্বয়ংক্রিয়ভাবে সিঙ্ক হয়েছে!');
+        showToast(
+          'ok',
+          isBn
+            ? 'ইন্টারনেট সংযোগ ফিরেছে — ডেটা স্বয়ংক্রিয়ভাবে সিঙ্ক হয়েছে!'
+            : 'Internet connection restored — data synced automatically!'
+        );
       } finally {
         setTimeout(() => setSyncingOnReconnect(false), 1200);
       }
@@ -785,21 +839,23 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   function copyValue(val: string) {
     navigator.clipboard?.writeText(val).catch(() => {});
     setCopiedText(val);
-    showToast('ok', 'অনুলিপি (Copy) করা হয়েছে!');
+    showToast('ok', isBn ? 'অনুলিপি (Copy) করা হয়েছে!' : 'Copied to clipboard!');
     setTimeout(() => setCopiedText(''), 2000);
   }
 
   async function handleConfirmOrder(qtyOverride?: number) {
     if (!orderModalProduct) return;
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     const isSoldOut =
       Number(orderModalProduct.stock_qty ?? 0) <= 0 ||
       orderModalProduct.availability_status === 'out_of_stock';
     if (isSoldOut) {
-      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।';
+      const msg = isBn
+        ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।'
+        : 'Failed, please try again — Sorry, this product is sold out.';
       setActionFeedback({ scope: 'order', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -831,20 +887,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           }),
         })
       );
-      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders') && auth.currentUser && res.order) {
-        await withActionTimeout(
-          syncCustomerOrderToFirestore(auth.currentUser.uid, {
-            order: res.order,
-            productSlug: res.productSlug || orderModalProduct.slug,
-            totalCost: Number(res.totalCost ?? res.order.total_amount ?? 0),
-            totalPendingForOrder: Number(res.totalPendingForOrder ?? res.order.daily_payout_amount * res.order.total_days),
-            productBonusAmount: Number(res.productBonusAmount ?? res.order.product_bonus_amount ?? 0),
-            isFirstProductOrder: res.isFirstProductOrder,
-            inviteBonusAmount: res.inviteBonusAmount,
-          })
-        );
-      }
-      const okMsg = `সফল হয়েছে — ${res.message || 'পণ্য অর্ডার সফলভাবে সম্পন্ন হয়েছে।'}`;
+      const okMsg = isBn
+        ? `সফল হয়েছে — ${res.message || 'পণ্য অর্ডার সফলভাবে সম্পন্ন হয়েছে।'}`
+        : `Success — ${localizeMessage(res.message || 'Product order completed successfully.', false)}`;
       setActionFeedback({ scope: 'order', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       setOrderModalProduct(null);
@@ -853,10 +898,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       await Promise.allSettled([loadMe(true), loadLiveConfig()]);
     } catch (err: any) {
       console.error('[FRUVELLA Order Error]', err);
+      const rawCode = err?.code ? String(err.code) : '';
       const rawMsg = String(err?.message || '').trim();
-      const errMsg = rawMsg
-        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
-        : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const baseMsg = rawCode && rawMsg && !rawMsg.includes(rawCode) ? `[${rawCode}] ${rawMsg}` : rawMsg || (rawCode ? `[${rawCode}]` : '');
+      const errMsg = baseMsg
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${baseMsg}`
+          : `Failed, please try again: ${localizeMessage(baseMsg, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'order', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -867,7 +918,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   async function handleClaimOrder(orderId: number | string) {
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     setActionFeedback(null);
@@ -886,25 +937,24 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           body: JSON.stringify({ clientRequestId }),
         })
       );
-      if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/orders/claim') && auth.currentUser && res.order) {
-        await withActionTimeout(
-          syncCustomerOrderClaimToFirestore(auth.currentUser.uid, {
-            order: res.order,
-            payoutAmt: Number(res.payoutAmt ?? res.order.daily_payout_amount ?? 0),
-            claimedDay: Number(res.claimedDay ?? res.order.days_claimed ?? 1),
-          })
-        );
-      }
-      const okMsg = `সফল হয়েছে — ${res.message || 'দৈনিক আয় যুক্ত হয়েছে।'}`;
+      const okMsg = isBn
+        ? `সফল হয়েছে — ${res.message || 'দৈনিক আয় যুক্ত হয়েছে।'}`
+        : `Success — ${localizeMessage(res.message || 'Daily income added to your wallet.', false)}`;
       setActionFeedback({ scope: 'claim', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       await loadMe(true).catch(() => {});
     } catch (err: any) {
       console.error('[FRUVELLA Claim Order Error]', err);
+      const rawCode = err?.code ? String(err.code) : '';
       const rawMsg = String(err?.message || '').trim();
-      const errMsg = rawMsg
-        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
-        : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const baseMsg = rawCode && rawMsg && !rawMsg.includes(rawCode) ? `[${rawCode}] ${rawMsg}` : rawMsg || (rawCode ? `[${rawCode}]` : '');
+      const errMsg = baseMsg
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${baseMsg}`
+          : `Failed, please try again: ${localizeMessage(baseMsg, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'claim', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -915,7 +965,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   async function handleClaimWeeklySalary(tierCount: number) {
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     setActionFeedback(null);
@@ -947,14 +997,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           })
         );
       }
-      const okMsg = `সফল হয়েছে — ${res.message}`;
+      const okMsg = isBn ? `সফল হয়েছে — ${res.message}` : `Success — ${localizeMessage(res.message, false)}`;
       setActionFeedback({ scope: 'weekly', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       await loadMe(true).catch(() => {});
     } catch (err: any) {
       console.error('[FRUVELLA Weekly Claim Error]', err);
       const rawMsg = String(err?.message || '').trim();
-      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const errMsg = rawMsg
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
+          : `Failed, please try again: ${localizeMessage(rawMsg, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'weekly', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -965,7 +1021,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   async function handleClaimTarget(cycleIndex: number) {
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     setActionFeedback(null);
@@ -995,14 +1051,22 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           })
         );
       }
-      const okMsg = `সফল হয়েছে — ${res.message || 'টার্গেট বোনাস যুক্ত হয়েছে।'}`;
+      const okMsg = isBn
+        ? `সফল হয়েছে — ${res.message || 'টার্গেট বোনাস যুক্ত হয়েছে।'}`
+        : `Success — ${localizeMessage(res.message || 'Target bonus added to your wallet.', false)}`;
       setActionFeedback({ scope: 'target', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       await Promise.allSettled([loadTargetStatus(), loadMe(true)]);
     } catch (err: any) {
       console.error('[FRUVELLA Target Claim Error]', err);
       const rawMsg = String(err?.message || '').trim();
-      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const errMsg = rawMsg
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
+          : `Failed, please try again: ${localizeMessage(rawMsg, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'target', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -1014,12 +1078,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   async function handleClaimTimedBonus(e: React.FormEvent) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     const code = (timedBonusCodeInput || timedBonusStatus?.activeCode || '').trim().toUpperCase();
     if (!code) {
-      const msg = 'ব্যর্থ হয়েছে — অনুগ্রহ করে সক্রিয় বোনাস কোড লিখুন।';
+      const msg = isBn
+        ? 'ব্যর্থ হয়েছে — অনুগ্রহ করে সক্রিয় বোনাস কোড লিখুন।'
+        : 'Failed — Please enter an active bonus code.';
       setActionFeedback({ scope: 'timed_bonus', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -1045,14 +1111,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           descriptionBn: `দৈনিক বোনাস কোড (${usedCode})`,
         });
       }
-      const okMsg = `সফল হয়েছে — ${res.message}`;
+      const okMsg = isBn ? `সফল হয়েছে — ${res.message}` : `Success — ${localizeMessage(res.message, false)}`;
       setActionFeedback({ scope: 'timed_bonus', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       setTimedBonusCodeInput('');
       await Promise.allSettled([loadMe(true), loadTimedBonusStatus()]);
     } catch (err: any) {
       console.error('[FRUVELLA Timed Bonus Error]', err);
-      const errMsg = err?.message ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const errMsg = err?.message
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}`
+          : `Failed, please try again: ${localizeMessage(err.message, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'timed_bonus', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -1064,11 +1136,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   async function handleTopupSubmit(e: React.FormEvent, screenshotDataUrl?: string) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     if (!screenshotDataUrl) {
-      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দয়া করে পেমেন্ট স্ক্রিনশট দিন।';
+      const msg = isBn
+        ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দয়া করে পেমেন্ট স্ক্রিনশট দিন।'
+        : 'Failed, please try again — Please attach your payment screenshot.';
       setActionFeedback({ scope: 'topup', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -1099,7 +1173,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/topups') && auth.currentUser) {
         await withActionTimeout(syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup));
       }
-      const okMsg = `সফল হয়েছে — রিচার্জ অনুরোধ (${savedTopup.request_number}) জমা হয়েছে।`;
+      const okMsg = isBn
+        ? `সফল হয়েছে — রিচার্জ অনুরোধ (${savedTopup.request_number}) জমা হয়েছে।`
+        : `Success — Top-up request (${savedTopup.request_number}) submitted.`;
       setActionFeedback({ scope: 'topup', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       setActivePendingTopup(savedTopup);
@@ -1110,7 +1186,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     } catch (err: any) {
       console.error('[FRUVELLA Topup Error]', err);
       const rawMsg = String(err?.message || '').trim();
-      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const errMsg = rawMsg
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
+          : `Failed, please try again: ${localizeMessage(rawMsg, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'topup', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -1141,13 +1223,21 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         );
       }
       setActivePendingTopup(res.topup);
-      const okMsg = 'সফল হয়েছে — ট্রানজ্যাকশন আইডি সংশোধন করা হয়েছে।';
+      const okMsg = isBn
+        ? 'সফল হয়েছে — ট্রানজ্যাকশন আইডি সংশোধন করা হয়েছে।'
+        : 'Success — Transaction ID updated.';
       setActionFeedback({ scope: 'topup', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       await loadMe(true).catch(() => {});
     } catch (err: any) {
       console.error('[FRUVELLA Update Trx Error]', err);
-      const errMsg = err?.message ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const errMsg = err?.message
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${err.message}`
+          : `Failed, please try again: ${localizeMessage(err.message, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'topup', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -1159,31 +1249,38 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   async function handleWithdrawSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) {
-      showToast('err', 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...');
+      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
     if (orders.length === 0) {
-      const msg =
-        'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ';
+      const msg = isBn
+        ? 'এই টাকা উঠাতে হলে আপনাকে আগে পণ্য কিনতে হবে। তারপর থেকে আপনার জন্য উত্তোলন সবসময়ের জন্য চালু হয়ে যাবে। ধন্যবাদ'
+        : 'To withdraw funds, please purchase a product first. Withdrawals will remain enabled permanently afterward. Thank you.';
       setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     if (!primaryPayAccount) {
-      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — প্রথমে আপনার বিকাশ বা নগদ অ্যাকাউন্ট যুক্ত করুন।';
+      const msg = isBn
+        ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — প্রথমে আপনার বিকাশ বা নগদ অ্যাকাউন্ট যুক্ত করুন।'
+        : 'Failed, please try again — Please link your bKash or Nagad account first.';
       setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     const numAmt = Number(withdrawAmount);
     if (!Number.isFinite(numAmt) || numAmt < minWithdraw || numAmt > 50000) {
-      const msg = `ব্যর্থ হয়েছে, আবার চেষ্টা করুন — উত্তোলনের পরিমাণ ৳${minWithdraw} থেকে ৳50,000-এর মধ্যে হতে হবে।`;
+      const msg = isBn
+        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন — উত্তোলনের পরিমাণ ৳${minWithdraw} থেকে ৳50,000-এর মধ্যে হতে হবে।`
+        : `Failed, please try again — Withdrawal amount must be between ৳${minWithdraw} and ৳50,000.`;
       setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     if (numAmt > Number(user.wallet_balance || 0)) {
-      const msg = 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — আপনার মূল ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।';
+      const msg = isBn
+        ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — আপনার মূল ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।'
+        : 'Failed, please try again — Insufficient balance in your main wallet.';
       setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -1211,7 +1308,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/withdrawals') && auth.currentUser && res.withdrawal) {
         await withActionTimeout(syncCustomerWithdrawToFirestore(auth.currentUser.uid, res.withdrawal));
       }
-      const okMsg = `সফল হয়েছে — ${res.message || 'উইথড্র অনুরোধ জমা হয়েছে।'}`;
+      const okMsg = isBn
+        ? `সফল হয়েছে — ${res.message || 'উইথড্র অনুরোধ জমা হয়েছে।'}`
+        : `Success — ${localizeMessage(res.message || 'Withdrawal request submitted.', false)}`;
       setActionFeedback({ scope: 'withdraw', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       setWithdrawAmount('');
@@ -1220,7 +1319,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     } catch (err: any) {
       console.error('[FRUVELLA Withdraw Error]', err);
       const rawMsg = String(err?.message || '').trim();
-      const errMsg = rawMsg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন';
+      const errMsg = rawMsg
+        ? isBn
+          ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${rawMsg}`
+          : `Failed, please try again: ${localizeMessage(rawMsg, false)}`
+        : isBn
+          ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন'
+          : 'Failed, please try again';
       setActionFeedback({ scope: 'withdraw', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
@@ -1244,10 +1349,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           body: JSON.stringify({ purpose, proof }),
         })
       );
-      showToast('ok', res.message || '৬ সংখ্যার ২ মিনিটের OTP তৈরি হয়েছে।');
-      return { ok: true, otpCode: res.otpCode, message: res.message };
+      const localized = localizeMessage(res.message || '৬ সংখ্যার ২ মিনিটের OTP তৈরি হয়েছে।', isBn);
+      showToast('ok', localized);
+      return { ok: true, otpCode: res.otpCode, message: localized };
     } catch (err: any) {
-      const msg = String(err?.message || 'AI OTP তৈরি করা যায়নি।');
+      const msg = localizeMessage(String(err?.message || 'AI OTP তৈরি করা যায়নি।'), isBn);
       setActionFeedback({ scope, type: 'err', text: msg });
       showToast('err', msg);
       return { ok: false, message: msg };
@@ -1264,19 +1370,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     const cleanNumber = payNumber.replace(/\D/g, '');
     const cleanOtp = payOtpCode.trim();
     if (cleanHolder.length < 2) {
-      const msg = 'সঠিক অ্যাকাউন্টধারীর নাম লিখুন।';
+      const msg = isBn ? 'সঠিক অ্যাকাউন্টধারীর নাম লিখুন।' : 'Please enter a valid account holder name.';
       setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     if (cleanNumber.length < 10) {
-      const msg = 'সঠিক ১১ সংখ্যার bKash বা Nagad নম্বর লিখুন।';
+      const msg = isBn ? 'সঠিক ১১ সংখ্যার bKash বা Nagad নম্বর লিখুন।' : 'Please enter a valid 11-digit bKash or Nagad number.';
       setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     if (!/^\d{6}$/.test(cleanOtp)) {
-      const msg = '৬ সংখ্যার বৈধ OTP কোড লিখুন।';
+      const msg = isBn ? '৬ সংখ্যার বৈধ OTP কোড লিখুন।' : 'Please enter a valid 6-digit OTP code.';
       setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -1307,14 +1413,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (!isFirebaseDirectMode() && auth.currentUser && res.paymentAccount) {
         await withActionTimeout(syncMemberPaymentAccountToFirestore(auth.currentUser.uid, res.paymentAccount));
       }
-      setActionFeedback({ scope: 'payment_account', type: 'ok', text: res.message || 'সম্পন্ন হয়েছে।' });
-      showToast('ok', res.message || 'সম্পন্ন হয়েছে।');
+      const localized = localizeMessage(res.message || 'সম্পন্ন হয়েছে।', isBn);
+      setActionFeedback({ scope: 'payment_account', type: 'ok', text: localized });
+      showToast('ok', localized);
       setPayOtpCode('');
       setSubPage(null);
       setTab('profile');
       await loadMe();
     } catch (err: any) {
-      const msg = String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      const msg = localizeMessage(String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), isBn);
       setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
       showToast('err', msg);
     } finally {
@@ -1329,19 +1436,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     setActionFeedback(null);
     const cleanOtp = passOtpCode.trim();
     if (!curPass) {
-      const msg = 'বর্তমান পাসওয়ার্ড লিখুন।';
+      const msg = isBn ? 'বর্তমান পাসওয়ার্ড লিখুন।' : 'Please enter your current password.';
       setActionFeedback({ scope: 'password', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     if (newPass.length < 6) {
-      const msg = 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
+      const msg = isBn ? 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' : 'New password must be at least 6 characters.';
       setActionFeedback({ scope: 'password', type: 'err', text: msg });
       showToast('err', msg);
       return;
     }
     if (!/^\d{6}$/.test(cleanOtp)) {
-      const msg = '৬ সংখ্যার বৈধ OTP কোড লিখুন।';
+      const msg = isBn ? '৬ সংখ্যার বৈধ OTP কোড লিখুন।' : 'Please enter a valid 6-digit OTP code.';
       setActionFeedback({ scope: 'password', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -1364,15 +1471,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         saveMemberCreds(user.phone);
       }
       await syncFirebasePassword(newPass);
-      setActionFeedback({ scope: 'password', type: 'ok', text: res.message || 'সম্পন্ন হয়েছে।' });
-      showToast('ok', res.message || 'সম্পন্ন হয়েছে।');
+      const localized = localizeMessage(res.message || 'সম্পন্ন হয়েছে।', isBn);
+      setActionFeedback({ scope: 'password', type: 'ok', text: localized });
+      showToast('ok', localized);
       setCurPass('');
       setNewPass('');
       setPassOtpCode('');
       setSubPage(null);
       setTab('profile');
     } catch (err: any) {
-      const msg = String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।');
+      const msg = localizeMessage(String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), isBn);
       setActionFeedback({ scope: 'password', type: 'err', text: msg });
       showToast('err', msg);
     } finally {
@@ -1385,7 +1493,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const unreadCount = notifications.filter((n) => n.is_read === 0).length;
   const referralBonusAmt = Number(settings.referral_bonus_amount || 120);
   const feePercent = Number(settings.withdraw_fee_percent || 9);
-  const withdrawTimeLabel = settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা';
+  const withdrawTimeLabel = localizeMessage(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা', isBn);
   const minWithdraw = Number(settings.min_withdraw || 200);
   const configuredBaseUrl = String(settings.site_base_url || '').trim().replace(/\/+$/, '');
   const isCleanProdBase = /^https:\/\/([a-z0-9-]+\.)?fruvella\.xyz$/i.test(configuredBaseUrl);
@@ -1445,8 +1553,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     );
   });
 
-  const isBn = lang === 'bn';
-
   const navItems: Array<{ id: CustomerTab; label: string; icon: React.ReactNode }> = [
     {
       id: 'home',
@@ -1495,10 +1601,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             <AlertTriangle className="w-7 h-7" />
           </div>
           <div className="space-y-2">
-            <h1 className="text-xl font-extrabold text-[#C8102E]">সিস্টেম রক্ষণাবেক্ষণ চলছে</h1>
+            <h1 className="text-xl font-extrabold text-[#C8102E]">
+              {isBn ? 'সিস্টেম রক্ষণাবেক্ষণ চলছে' : 'System Maintenance'}
+            </h1>
             <p className="text-sm text-slate-700 leading-relaxed">
-              {activeMaintenanceMessage ||
-                'FRUVELLA অ্যাপের মানোন্নয়ন কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'}
+              {activeMaintenanceMessage
+                ? localizeMessage(activeMaintenanceMessage, isBn)
+                : isBn
+                  ? 'FRUVELLA অ্যাপের মানোন্নয়ন কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'
+                  : 'FRUVELLA system upgrades are underway. Please try again shortly.'}
             </p>
           </div>
           <div className="w-full space-y-2.5 pt-2">
@@ -1518,17 +1629,31 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   setFbMaint(st);
                   await loadLiveConfig();
                   if (st.maintenance_mode) {
-                    setMaintCheckFeedback('রক্ষণাবেক্ষণ এখনো চলমান রয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+                    setMaintCheckFeedback(
+                      isBn
+                        ? 'রক্ষণাবেক্ষণ এখনো চলমান রয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'
+                        : 'Maintenance is still active. Please check back in a moment.'
+                    );
                   }
                 } catch {
-                  setMaintCheckFeedback('ব্যর্থ হয়েছে, সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।');
+                  setMaintCheckFeedback(
+                    isBn
+                      ? 'ব্যর্থ হয়েছে, সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+                      : 'Check failed. Please verify your connection and retry.'
+                  );
                 } finally {
                   setMaintChecking(false);
                 }
               }}
               className="w-full py-3 rounded-full bg-[#C8102E] disabled:opacity-60 text-white font-bold text-sm"
             >
-              {maintChecking ? 'অপেক্ষা করুন, যাচাই হচ্ছে...' : 'পুনরায় যাচাই করুন'}
+              {maintChecking
+                ? isBn
+                  ? 'অপেক্ষা করুন, যাচাই হচ্ছে...'
+                  : 'Checking status...'
+                : isBn
+                  ? 'পুনরায় যাচাই করুন'
+                  : 'Check Again'}
             </button>
             <button
               type="button"
@@ -1537,7 +1662,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               }}
               className="w-full py-2.5 rounded-full bg-slate-100 text-slate-700 font-bold text-xs"
             >
-              লগআউট
+              {isBn ? 'লগআউট' : 'Log Out'}
             </button>
           </div>
         </div>
@@ -1566,7 +1691,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   await apiFetch('/api/notifications/read-all', { method: 'POST' }).catch(() => {});
                   loadMe();
                 }}
-                aria-label="বিজ্ঞপ্তি"
+                aria-label={isBn ? 'বিজ্ঞপ্তি' : 'Notifications'}
                 className="relative p-2 rounded-full bg-white/15 hover:bg-white/25 text-white min-h-[36px] min-w-[36px] flex items-center justify-center"
               >
                 <Bell className="w-4 h-4" />
@@ -1577,14 +1702,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setLang((p) => (p === 'bn' ? 'en' : 'bn'))}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white text-slate-900 text-xs font-bold shadow-sm"
-              >
-                <Globe className="w-3.5 h-3.5 text-[#C8102E]" />
-                {isBn ? 'বাংলা ▾' : 'English ▾'}
-              </button>
+              {tab === 'home' && (
+                <button
+                  type="button"
+                  onClick={toggleLang}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white text-slate-900 text-xs font-bold shadow-sm"
+                >
+                  <Globe className="w-3.5 h-3.5 text-[#C8102E]" />
+                  {isBn ? 'বাংলা ▾' : 'English ▾'}
+                </button>
+              )}
             </div>
           </header>
         )}
@@ -1595,7 +1722,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-800">
               <AlertTriangle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
               <span>
-                আপনার অ্যাকাউন্ট সাময়িকভাবে স্থগিত ({user.suspension_reason || 'যাচাইকরণ পর্যালোচনা'})। আইডি: {user.member_code}।
+                {isBn
+                  ? `আপনার অ্যাকাউন্ট সাময়িকভাবে স্থগিত (${user.suspension_reason || 'যাচাইকরণ পর্যালোচনা'})। আইডি: ${user.member_code}।`
+                  : `Your account is temporarily suspended (${user.suspension_reason || 'Verification review'}). ID: ${user.member_code}.`}
               </span>
             </div>
           </div>
@@ -1612,7 +1741,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   : 'bg-[#C8102E] border-rose-400 text-white'
               }`}
             >
-              <span>{toast.text}</span>
+              <span>{localizeMessage(toast.text, isBn)}</span>
               <button type="button" onClick={() => setToast(null)}>
                 <X className="w-4 h-4" />
               </button>
@@ -1623,7 +1752,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         {/* ================================================================ */}
         {/* SUB-PAGES (App Download, Direct Live Chat, Topup, Withdraw, etc.) */}
         {/* ================================================================ */}
-        {subPage === 'app_download' && <AppDownloadView onBack={() => setSubPage(null)} />}
+        {subPage === 'app_download' && (
+          <AppDownloadView onBack={() => setSubPage(null)} settings={settings} />
+        )}
 
         {subPage === 'live_chat' && (() => {
           let quickTopics: string[] | undefined;
@@ -1637,7 +1768,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           }
           return (
             <div className="min-h-[82vh] bg-[#F4F5F7]">
-              <SubPageHeader title="গ্রাহক সেবা" onBack={() => setSubPage(null)} />
+              <SubPageHeader title={isBn ? 'গ্রাহক সেবা' : 'Customer Support'} onBack={() => setSubPage(null)} />
               <div className="p-3">
                 <SupportCenter mode="customer" hidePasswordResetTab={true} quickTopics={quickTopics} />
               </div>
@@ -1873,7 +2004,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <div className="relative h-48 sm:h-56">
                     <img
                       src="/src/assets/images/fruvella_hero_banner_1796899496597.jpg"
-                      alt="FRUVELLA প্রিমিয়াম ফল সংগ্রহ"
+                      alt={isBn ? 'FRUVELLA প্রিমিয়াম ফল সংগ্রহ' : 'FRUVELLA Premium Fruit Collection'}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
                     />
@@ -1883,7 +2014,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                           FRUVELLA
                         </span>
                         <h2 className="text-white font-extrabold text-lg sm:text-xl mt-1 drop-shadow">
-                          FRUVELLA প্রিমিয়াম ফল সংগ্রহ
+                          {isBn ? 'FRUVELLA প্রিমিয়াম ফল সংগ্রহ' : 'FRUVELLA Premium Fruit Collection'}
                         </h2>
                       </div>
                       <div className="flex items-center justify-center gap-1.5 flex-wrap">
@@ -1897,7 +2028,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             }}
                             className="px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-300 to-amber-500 text-slate-950 font-extrabold text-[10px] sm:text-xs shadow"
                           >
-                            {fp.logo_badge || (fp.name_bn || '').split(' ')[0]}-{fp.price}
+                            {(isBn ? fp.logo_badge || (fp.name_bn || '').split(' ')[0] : (fp.name_en || fp.logo_badge || '').split(' ')[0])}-{fp.price}
                           </button>
                         ))}
                       </div>
@@ -1905,7 +2036,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   </div>
                 </div>
 
-                {/* Dark Charcoal 4-Icon Quick Action Bar (#0A0A0C matching screenshot 09-04-41) */}
+                {/* Dark Charcoal Quick Action Bar */}
                 <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-5 gap-1 sm:gap-2 shadow-sm">
                   <button
                     type="button"
@@ -1916,7 +2047,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       <Gift className="w-5 h-5 text-white" />
                     </div>
                     <span className="text-[11px] sm:text-xs font-bold text-center leading-tight truncate max-w-full px-0.5 text-amber-300">
-                      সাপ্তাহিক বোনাস
+                      {isBn ? 'সাপ্তাহিক বোনাস' : 'Weekly Bonus'}
                     </span>
                   </button>
 
@@ -1929,7 +2060,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       <Send className="w-5 h-5 text-white" />
                     </div>
                     <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
-                      টেলিগ্রাম
+                      {isBn ? 'টেলিগ্রাম' : 'Telegram'}
                     </span>
                   </button>
 
@@ -1942,7 +2073,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       <UserPlus className="w-5 h-5 text-white" />
                     </div>
                     <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
-                      বন্ধুদের আমন্ত্রণ
+                      {isBn ? 'বন্ধুদের আমন্ত্রণ' : 'Invite Friends'}
                     </span>
                   </button>
 
@@ -1955,7 +2086,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       <Download className="w-5 h-5 text-white" />
                     </div>
                     <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
-                      অ্যাপ ডাউনলোড
+                      {isBn ? 'অ্যাপ ডাউনলোড' : 'Get App'}
                     </span>
                   </button>
 
@@ -1973,7 +2104,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       )}
                     </div>
                     <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
-                      গ্রাহক পরিষেবা
+                      {isBn ? 'গ্রাহক পরিষেবা' : 'Support'}
                     </span>
                   </button>
                 </div>
@@ -1988,13 +2119,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     <div className="space-y-1">
                       <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/40 text-[11px] font-bold text-amber-300">
                         <Gift className="w-3.5 h-3.5 text-amber-300" />
-                        <span>সাপ্তাহিক বোনাস (শুধু বুধবার)</span>
+                        <span>{isBn ? 'সাপ্তাহিক বোনাস (শুধু বুধবার)' : 'Weekly Bonus (Wednesdays Only)'}</span>
                       </div>
                       <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
-                        ফিক্সড বোনাস: ৫ জনে ৪০০ | ১০ জনে ৯০০ | ১০০ জনে ১৫,০০০ ৳
+                        {isBn
+                          ? 'ফিক্সড বোনাস: ৫ জনে ৪০০ | ১০ জনে ৯০০ | ১০০ জনে ১৫,০০০ ৳'
+                          : 'Fixed Bonus: 5 → ৳400 | 10 → ৳900 | 100 → ৳15,000'}
                       </h3>
                       <p className="text-[11px] text-rose-100/90 flex items-center gap-1">
-                        <span>সম্পূর্ণ নিয়ম, শর্তাবলী ও মেম্বারদের হিসাব দেখতে ক্লিক করুন</span>
+                        <span>
+                          {isBn
+                            ? 'সম্পূর্ণ নিয়ম, শর্তাবলী ও মেম্বারদের হিসাব দেখতে ক্লিক করুন'
+                            : 'Tap to see full rules, terms & referral tracker'}
+                        </span>
                         <ChevronRight className="w-3.5 h-3.5" />
                       </p>
                     </div>
@@ -2026,14 +2163,22 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         <div className="space-y-1">
                           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/40 text-[11px] font-bold text-amber-300">
                             <Target className="w-3.5 h-3.5 text-amber-300" />
-                            <span>টার্গেট বোনাস ({targetDaysVal} দিনের সাইকেল)</span>
+                            <span>
+                              {isBn
+                                ? `টার্গেট বোনাস (${targetDaysVal} দিনের সাইকেল)`
+                                : `Target Bonus (${targetDaysVal}-Day Cycle)`}
+                            </span>
                           </div>
                           <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
-                            টার্গেট অর্জন করুন — {formatBdt(targetBonusVal)} বোনাস গ্রহণ করুন
+                            {isBn
+                              ? `টার্গেট অর্জন করুন — ${formatBdt(targetBonusVal)} বোনাস গ্রহণ করুন`
+                              : `Hit Target — Claim ${formatBdt(targetBonusVal)} Bonus`}
                           </h3>
                           <p className="text-[11px] text-emerald-100/90 flex items-center gap-1">
                             <span>
-                              {targetDaysVal} দিনে নিজের ও দলের (B, C, D) {formatBdt(targetRechargeVal)} রিচার্জ লক্ষ্য
+                              {isBn
+                                ? `${targetDaysVal} দিনে নিজের ও দলের (B, C, D) ${formatBdt(targetRechargeVal)} রিচার্জ লক্ষ্য`
+                                : `${formatBdt(targetRechargeVal)} combined self & team (B, C, D) top-up goal in ${targetDaysVal} days`}
                             </span>
                             <ChevronRight className="w-3.5 h-3.5" />
                           </p>
@@ -2049,7 +2194,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <div className="absolute inset-0 z-0">
                     <img
                       src="/src/assets/images/fruit_yubari_melon_1797237943008.jpg"
-                      alt="FRUVELLA তাজা সংগ্রহ"
+                      alt={isBn ? 'FRUVELLA তাজা সংগ্রহ' : 'FRUVELLA Fresh Harvest'}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover opacity-50 filter brightness-90 scale-105"
                     />
@@ -2059,7 +2204,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <div className="relative z-10 p-6 sm:p-8 flex flex-col items-center justify-center text-center space-y-4 min-h-[240px]">
                     {/* Top Header Text */}
                     <p className="text-xs sm:text-sm font-bold tracking-wider text-amber-300 drop-shadow uppercase bg-black/40 backdrop-blur px-4 py-1.5 rounded-full border border-amber-500/30">
-                      সবসময় তাজা ও নিরাপদ • Always Fresh FRUVELLA
+                      {isBn ? 'সবসময় তাজা ও নিরাপদ • Always Fresh FRUVELLA' : 'Always Fresh & Authentic • FRUVELLA'}
                     </p>
 
                     {/* Centered Large Play Button */}
@@ -2067,7 +2212,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       type="button"
                       onClick={() => setTab('products')}
                       className="group relative w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white flex items-center justify-center shadow-2xl hover:scale-110 transition-all duration-300 border-2 border-white/40 my-1"
-                      aria-label="ভিডিও দেখুন ও পণ্য ব্রাউজ করুন"
+                      aria-label={isBn ? 'ভিডিও দেখুন ও পণ্য ব্রাউজ করুন' : 'Watch video & browse products'}
                     >
                       <div className="absolute inset-0 rounded-full bg-white/20 animate-ping opacity-75 pointer-events-none" />
                       <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-1 text-white drop-shadow" />
@@ -2076,22 +2221,24 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     {/* Bottom Garden Description */}
                     <div className="space-y-1 pt-1">
                       <h3 className="text-base sm:text-lg font-extrabold text-white tracking-tight drop-shadow-md">
-                        তাজা ফল, সরাসরি বাগান থেকে
+                        {isBn ? 'তাজা ফল, সরাসরি বাগান থেকে' : 'Fresh Fruits, Straight From the Orchard'}
                       </h3>
                       <p className="text-[11px] sm:text-xs text-rose-100/90 font-medium max-w-xs mx-auto">
-                        সরাসরি বিশ্বখ্যাত বাগান থেকে সংগৃহীত সেরা প্রিমিয়াম ফলের সত্যতা ও গুণগত মান যাচাই করুন।
+                        {isBn
+                          ? 'সরাসরি বিশ্বখ্যাত বাগান থেকে সংগৃহীত সেরা প্রিমিয়াম ফলের সত্যতা ও গুণগত মান যাচাই করুন।'
+                          : 'Discover authentic, premium harvests sourced directly from world-renowned orchards.'}
                       </p>
                     </div>
                   </div>
                 </div>
 
                 <footer className="py-4 text-center text-xs text-slate-500">
-                  © ২০২৬ FRUVELLA (ফ্রুভেলা)
+                  {isBn ? '© ২০২৬ FRUVELLA (ফ্রুভেলা)' : '© 2026 FRUVELLA'}
                 </footer>
               </div>
             )}
 
-            {/* 2. PRODUCTS TAB ("পণ্য") */}
+            {/* 2. PRODUCTS TAB */}
             {tab === 'products' && (
               <div className="space-y-4 px-4 py-4">
                 {/* Search Box */}
@@ -2100,7 +2247,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     type="search"
                     value={productSearch}
                     onChange={(e) => setProductSearch(e.target.value)}
-                    placeholder="ফল বা দেশ দিয়ে খুঁজুন…"
+                    placeholder={isBn ? 'ফল বা দেশ দিয়ে খুঁজুন…' : 'Search by fruit or country…'}
                     className="w-full px-4 py-2.5 pr-16 rounded-2xl bg-white border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#C8102E]"
                   />
                   {productSearch.trim() && (
@@ -2109,7 +2256,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       onClick={() => setProductSearch('')}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-[#C8102E]"
                     >
-                      মুছুন
+                      {isBn ? 'মুছুন' : 'Clear'}
                     </button>
                   )}
                 </div>
@@ -2127,14 +2274,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                           : 'bg-white border border-slate-200 text-slate-800'
                       }`}
                     >
-                      {cat}
+                      {translateCategory(cat, isBn)}
                     </button>
                   ))}
                 </div>
 
                 {filteredProducts.length === 0 && (
                   <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center space-y-2.5">
-                    <p className="text-sm font-bold text-slate-700">কোনো পণ্য পাওয়া যায়নি।</p>
+                    <p className="text-sm font-bold text-slate-700">
+                      {isBn ? 'কোনো পণ্য পাওয়া যায়নি।' : 'No products found.'}
+                    </p>
                     <button
                       type="button"
                       onClick={() => {
@@ -2143,12 +2292,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       }}
                       className="px-4 py-2 rounded-full bg-[#C8102E] text-white text-xs font-bold"
                     >
-                      সব ফল দেখুন
+                      {isBn ? 'সব ফল দেখুন' : 'View All Fruits'}
                     </button>
                   </div>
                 )}
 
-                {/* Product Cards matching 09-05-53 + live auto-written fields above logo */}
+                {/* Product Cards */}
                 <div className="grid grid-cols-1 gap-4">
                   {filteredProducts.map((p) => {
                     const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
@@ -2159,6 +2308,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     const limitReached = bought >= maxPerUser;
                     const outOfStock =
                       p.stock_qty <= 0 || p.availability_status === 'out_of_stock';
+                    const displayName = isBn ? p.name_bn : (p.name_en || p.name_bn);
 
                     return (
                       <div
@@ -2178,14 +2328,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         }}
                         className="rounded-2xl bg-white border border-slate-200 shadow-sm hover:border-[#C8102E]/50 transition-all overflow-hidden cursor-pointer flex flex-col justify-between"
                       >
-                        {/* Auto-written Admin summary strip directly above logo */}
                         <div className="bg-[#0A0A0C] text-white px-3.5 py-2 flex flex-wrap items-center justify-between gap-1 text-[11px] font-semibold">
                           <span className="text-amber-300 font-bold">
-                            ★ {p.logo_badge || p.name_bn}
+                            ★ {isBn ? (p.logo_badge || p.name_bn) : (p.name_en || p.logo_badge || p.name_bn)}
                           </span>
                           <span className="font-mono-num">
-                            মেয়াদ {p.cycle_days || 1} দিন · আমন্ত্রণ ৳{p.invite_bonus || 0} · আপগ্রেড ৳
-                            {p.upload_bonus || 0}
+                            {isBn
+                              ? `মেয়াদ ${p.cycle_days || 1} দিন · আমন্ত্রণ ৳${p.invite_bonus || 0} · আপগ্রেড ৳${p.upload_bonus || 0}`
+                              : `Cycle ${p.cycle_days || 1}d · Invite ৳${p.invite_bonus || 0} · Upgrade ৳${p.upload_bonus || 0}`}
                           </span>
                         </div>
 
@@ -2195,7 +2345,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                               <FruitVisual
                                 imageKey={p.image_key}
                                 customImageUrl={p.custom_image_url}
-                                nameBn={p.name_bn}
+                                nameBn={displayName}
                                 className="w-28 h-28 rounded-2xl"
                               />
                               <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
@@ -2206,33 +2356,33 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             <div className="flex-1 min-w-0 space-y-1.5 text-xs sm:text-sm">
                               <div className="flex items-start justify-between gap-2">
                                 <h2 className="font-bold text-slate-900 text-sm sm:text-base leading-snug truncate">
-                                  {p.name_bn}
+                                  {displayName}
                                 </h2>
                                 <span className="px-2.5 py-1 rounded-full bg-[#C8102E] text-white text-[11px] font-bold font-mono-num shrink-0">
-                                  দাম: {formatBdt(p.price)}
+                                  {isBn ? 'দাম:' : 'Price:'} {formatBdt(p.price)}
                                 </span>
                               </div>
 
                               <div className="flex justify-between text-slate-600">
-                                <span>মেয়াদ</span>
+                                <span>{isBn ? 'মেয়াদ' : 'Cycle'}</span>
                                 <span className="font-mono-num font-bold text-slate-900">
-                                  {p.cycle_days || 1} দিন
+                                  {isBn ? `${p.cycle_days || 1} দিন` : `${p.cycle_days || 1} Days`}
                                 </span>
                               </div>
                               <div className="flex justify-between text-slate-600">
-                                <span>প্রত্যেক ২৪ ঘণ্টায়</span>
+                                <span>{isBn ? 'প্রত্যেক ২৪ ঘণ্টায়' : 'Every 24 Hours'}</span>
                                 <span className="font-mono-num font-bold text-slate-900">
                                   {formatBdt(p.daily_return)}
                                 </span>
                               </div>
                               <div className="flex justify-between text-slate-600">
-                                <span>মোট রাজস্ব</span>
+                                <span>{isBn ? 'মোট রাজস্ব' : 'Total Return'}</span>
                                 <span className="font-mono-num font-bold text-[#C8102E]">
                                   {formatBdt(totalReturn)}
                                 </span>
                               </div>
                               <div className="flex justify-between text-slate-600">
-                                <span>ক্রয় সীমা</span>
+                                <span>{isBn ? 'ক্রয় সীমা' : 'Purchase Limit'}</span>
                                 <span className="font-mono-num font-bold text-slate-900">
                                   {bought}/{maxPerUser}
                                 </span>
@@ -2244,7 +2394,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             const tierBonus = getProductReferralTotals(p, 1);
                             return (
                               <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
-                                <span className="font-bold text-amber-950 shrink-0">মোট পাবেন:</span>
+                                <span className="font-bold text-amber-950 shrink-0">
+                                  {isBn ? 'মোট পাবেন:' : 'Team Bonus:'}
+                                </span>
                                 <span className="font-mono-num font-bold text-[#C8102E] text-right">
                                   B {tierBonus.bIsFixed ? formatBdt(tierBonus.b) : `${tierBPct}% (${formatBdt(tierBonus.b)})`} · C {tierBonus.cIsFixed ? formatBdt(tierBonus.c) : `${tierCPct}% (${formatBdt(tierBonus.c)})`} · D {tierBonus.dIsFixed ? formatBdt(tierBonus.d) : `${tierDPct}% (${formatBdt(tierBonus.d)})`}
                                 </span>
@@ -2263,12 +2415,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:bg-slate-300 text-white font-bold text-sm transition-colors min-h-[44px]"
                           >
                             {!ordersEnabled
-                              ? 'পণ্য ক্রয় সাময়িকভাবে বন্ধ'
+                              ? isBn
+                                ? 'পণ্য ক্রয় সাময়িকভাবে বন্ধ'
+                                : 'Purchases Temporarily Paused'
                               : outOfStock
-                              ? 'স্টক শেষ'
+                              ? isBn
+                                ? 'স্টক শেষ'
+                                : 'Sold Out'
                               : limitReached
-                              ? `সর্বোচ্চ ক্রয় সীমা (${maxPerUser}টি) পূর্ণ`
-                              : 'এখনই কিনুন'}
+                              ? isBn
+                                ? `সর্বোচ্চ ক্রয় সীমা (${maxPerUser}টি) পূর্ণ`
+                                : `Max Limit (${maxPerUser}) Reached`
+                              : isBn
+                              ? 'এখনই কিনুন'
+                              : 'Buy Now'}
                           </button>
                         </div>
                       </div>
@@ -2307,7 +2467,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               />
             )}
 
-            {/* 5. PROFILE / MY ACCOUNT TAB ("আমার" matching 09-07-00) */}
+            {/* 5. PROFILE / MY ACCOUNT TAB ("আমার") */}
             {tab === 'profile' && (
               <div className="px-4 py-5 space-y-4">
                 {/* Profile Top Identity Row */}
@@ -2325,16 +2485,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setLang((p) => (p === 'bn' ? 'en' : 'bn'))}
-                    className="px-3 py-1.5 rounded-full bg-white border border-slate-200 text-xs font-bold text-slate-800 shrink-0"
-                  >
-                    {isBn ? 'বাংলা ▾' : 'English ▾'}
-                  </button>
                 </div>
 
-                {/* 3 Quick Action Bar: টপ আপ | প্রত্যাহার | তহবিলের বিবরণ */}
+                {/* 3 Quick Action Bar: Top Up | Withdraw | Transactions */}
                 <div className="rounded-2xl bg-slate-200/75 py-4 px-2 grid grid-cols-3 gap-2">
                   <button
                     type="button"
@@ -2347,7 +2500,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
                       <ArrowUpCircle className="w-6 h-6" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-800">টপ আপ</span>
+                    <span className="text-xs font-semibold text-slate-800">
+                      {isBn ? 'টপ আপ' : 'Top Up'}
+                    </span>
                   </button>
 
                   <button
@@ -2358,7 +2513,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
                       <ArrowDownCircle className="w-6 h-6" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-800">প্রত্যাহার</span>
+                    <span className="text-xs font-semibold text-slate-800">
+                      {isBn ? 'প্রত্যাহার' : 'Withdraw'}
+                    </span>
                   </button>
 
                   <button
@@ -2369,47 +2526,60 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
                       <FileText className="w-6 h-6" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-800">তহবিলের বিবরণ</span>
+                    <span className="text-xs font-semibold text-slate-800">
+                      {isBn ? 'তহবিলের বিবরণ' : 'Fund Ledger'}
+                    </span>
                   </button>
                 </div>
 
-                {/* 2x3 Crimson Stat Grid matching screenshot 09-07-00 */}
+                {/* 2x3 Crimson Stat Grid (Wallet Cards Open Top-Up & Withdraw Directly) */}
                 <div className="grid grid-cols-2 gap-3">
-                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">টপ-আপ ওয়ালেট</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadActiveTopupNumbers(true);
+                      setSubPage('topup');
+                    }}
+                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-4 text-center space-y-1.5 shadow-sm cursor-pointer"
+                  >
+                    <p className="text-xs text-rose-100">{isBn ? 'টপ-আপ ওয়ালেট' : 'Top-up Wallet'}</p>
                     <p className="text-xl font-bold font-mono-num">
                       {formatBdt(user.topup_wallet_balance)}
                     </p>
-                  </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">ব্যালেন্স ওয়ালেট</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('withdraw')}
+                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-4 text-center space-y-1.5 shadow-sm cursor-pointer"
+                  >
+                    <p className="text-xs text-rose-100">{isBn ? 'ব্যালেন্স ওয়ালেট' : 'Balance Wallet'}</p>
                     <p className="text-xl font-bold font-mono-num">
                       {formatBdt(user.wallet_balance)}
                     </p>
-                  </div>
+                  </button>
                   <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">মোট রাজস্ব</p>
+                    <p className="text-xs text-rose-100">{isBn ? 'মোট রাজস্ব' : 'Total Revenue'}</p>
                     <p className="text-xl font-bold font-mono-num">
                       {formatBdt(user.received_amount)}
                     </p>
                   </div>
                   <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">দলের আয়</p>
+                    <p className="text-xs text-rose-100">{isBn ? 'দলের আয়' : 'Team Income'}</p>
                     <p className="text-xl font-bold font-mono-num">
                       {formatBdt(user.referral_bonus_total)}
                     </p>
                   </div>
                   <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">আজকের আয়</p>
+                    <p className="text-xs text-rose-100">{isBn ? 'আজকের আয়' : "Today's Income"}</p>
                     <p className="text-xl font-bold font-mono-num">{formatBdt(todayReceived)}</p>
                   </div>
                   <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">গতকালের লাভ</p>
+                    <p className="text-xs text-rose-100">{isBn ? 'গতকালের লাভ' : "Yesterday's Profit"}</p>
                     <p className="text-xl font-bold font-mono-num">{formatBdt(yesterdayReceived)}</p>
                   </div>
                 </div>
 
-                {/* Crimson Menu Card matching screenshot 09-07-00 */}
+                {/* Crimson Menu Card */}
                 <div className="rounded-2xl bg-[#C8102E] text-white divide-y divide-dotted divide-white/30 overflow-hidden shadow-sm">
                   <button
                     type="button"
@@ -2417,7 +2587,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
                   >
                     <Package className="w-5 h-5 shrink-0" />
-                    <span>আমার পণ্য</span>
+                    <span>{isBn ? 'আমার পণ্য' : 'My Products'}</span>
                   </button>
                   <button
                     type="button"
@@ -2425,17 +2595,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
                   >
                     <Gift className="w-5 h-5 shrink-0" />
-                    <span>বোনাস ও পুরস্কার</span>
+                    <span>{isBn ? 'বোনাস ও পুরস্কার' : 'Bonuses & Rewards'}</span>
                   </button>
-
-
                   <button
                     type="button"
                     onClick={() => setSubPage('link_payment')}
                     className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
                   >
                     <Landmark className="w-5 h-5 shrink-0" />
-                    <span>পেমেন্ট অ্যাকাউন্ট (bKash / Nagad)</span>
+                    <span>
+                      {isBn ? 'পেমেন্ট অ্যাকাউন্ট (bKash / Nagad)' : 'Payment Account (bKash / Nagad)'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -2443,7 +2613,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
                   >
                     <KeyRound className="w-5 h-5 shrink-0" />
-                    <span>পাসওয়ার্ড</span>
+                    <span>{isBn ? 'পাসওয়ার্ড' : 'Password'}</span>
                   </button>
                 </div>
 
@@ -2455,7 +2625,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   className="w-full py-3 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-bold text-sm inline-flex items-center justify-center gap-2 hover:bg-rose-50"
                 >
                   <LogOut className="w-4 h-4" />
-                  লগআউট
+                  {isBn ? 'লগআউট' : 'Log Out'}
                 </button>
               </div>
             )}
@@ -2501,13 +2671,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         const maxAllowedQty = outOfStock ? 0 : Math.min(Number(p.stock_qty ?? 0), remainingAllowance);
         const safeQty = Math.min(Math.max(1, orderQty), Math.max(1, maxAllowedQty));
         const totalReturnUnit = Number(p.total_return || p.daily_return * (p.cycle_days || 1));
+        const modalName = isBn ? p.name_bn : (p.name_en || p.name_bn);
 
         return (
           <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
             <div className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl">
               <div className="bg-[#C8102E] text-white px-5 py-3.5 flex items-center justify-between text-xs font-bold">
                 <span>
-                  মেয়াদ: {p.cycle_days || 1} দিন · দাম: {formatBdt(p.price)} · মোট: {formatBdt(totalReturnUnit)}
+                  {isBn
+                    ? `মেয়াদ: ${p.cycle_days || 1} দিন · দাম: ${formatBdt(p.price)} · মোট: ${formatBdt(totalReturnUnit)}`
+                    : `Cycle: ${p.cycle_days || 1}d · Price: ${formatBdt(p.price)} · Return: ${formatBdt(totalReturnUnit)}`}
                 </span>
                 <button type="button" onClick={() => setOrderModalProduct(null)}>
                   <X className="w-5 h-5 text-white" />
@@ -2519,51 +2692,53 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <FruitVisual
                     imageKey={p.image_key}
                     customImageUrl={p.custom_image_url}
-                    nameBn={p.name_bn}
+                    nameBn={modalName}
                     className="w-20 h-20 rounded-2xl"
                   />
                   <div>
-                    <h3 className="font-bold text-lg text-slate-900">{p.name_bn}</h3>
+                    <h3 className="font-bold text-lg text-slate-900">{modalName}</h3>
                     <p className="text-xs text-slate-500">
                       {p.origin_country} · {p.weight_label}
                     </p>
                     <p className="text-sm font-bold text-[#C8102E] font-mono-num mt-0.5">
-                      দাম: {formatBdt(p.price)}
+                      {isBn ? 'দাম:' : 'Price:'} {formatBdt(p.price)}
                     </p>
                   </div>
                 </div>
 
-                {p.description_bn && (
+                {p.description_bn && isBn && (
                   <p className="text-xs text-slate-600 leading-relaxed">{p.description_bn}</p>
                 )}
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs bg-slate-50 border border-slate-200 rounded-2xl p-3.5">
                   <div>
-                    <span className="text-slate-500">মেয়াদ</span>
-                    <p className="font-bold font-mono-num text-slate-900">{p.cycle_days || 1} দিন</p>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">প্রতি ২৪ ঘণ্টায়</span>
-                    <p className="font-bold font-mono-num text-emerald-700">{formatBdt(p.daily_return)}</p>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">মোট প্রাপ্তি</span>
-                    <p className="font-bold font-mono-num text-[#C8102E]">{formatBdt(totalReturnUnit)}</p>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">ক্রয় সীমা</span>
+                    <span className="text-slate-500">{isBn ? 'মেয়াদ' : 'Cycle'}</span>
                     <p className="font-bold font-mono-num text-slate-900">
-                      {bought}/{maxPerUser} (বাকি {remainingAllowance}টি)
+                      {isBn ? `${p.cycle_days || 1} দিন` : `${p.cycle_days || 1} Days`}
                     </p>
                   </div>
                   <div>
-                    <span className="text-slate-500">আমন্ত্রণ বোনাস</span>
+                    <span className="text-slate-500">{isBn ? 'প্রতি ২৪ ঘণ্টায়' : 'Every 24 Hours'}</span>
+                    <p className="font-bold font-mono-num text-emerald-700">{formatBdt(p.daily_return)}</p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">{isBn ? 'মোট প্রাপ্তি' : 'Total Return'}</span>
+                    <p className="font-bold font-mono-num text-[#C8102E]">{formatBdt(totalReturnUnit)}</p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">{isBn ? 'ক্রয় সীমা' : 'Purchase Limit'}</span>
+                    <p className="font-bold font-mono-num text-slate-900">
+                      {bought}/{maxPerUser} ({isBn ? `বাকি ${remainingAllowance}টি` : `${remainingAllowance} left`})
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">{isBn ? 'আমন্ত্রণ বোনাস' : 'Invite Bonus'}</span>
                     <p className="font-bold font-mono-num text-orange-600">
                       {formatBdt(p.invite_bonus || 0)}
                     </p>
                   </div>
                   <div>
-                    <span className="text-slate-500">আপলোড বোনাস</span>
+                    <span className="text-slate-500">{isBn ? 'আপলোড বোনাস' : 'Upgrade Bonus'}</span>
                     <p className="font-bold font-mono-num text-emerald-700">
                       {formatBdt(p.upload_bonus || 0)}
                     </p>
@@ -2572,7 +2747,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
                 {!outOfStock && remainingAllowance > 0 && (
                   <div className="flex items-center justify-between text-sm">
-                    <span className="font-semibold text-slate-700">পরিমাণ</span>
+                    <span className="font-semibold text-slate-700">{isBn ? 'পরিমাণ' : 'Quantity'}</span>
                     <div className="flex items-center gap-3">
                       <button
                         type="button"
@@ -2595,17 +2770,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
                 <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs space-y-1.5">
                   <div className="flex justify-between">
-                    <span>মোট মূল্য:</span>
+                    <span>{isBn ? 'মোট মূল্য:' : 'Total Cost:'}</span>
                     <strong className="font-mono-num text-slate-900">{formatBdt(p.price * safeQty)}</strong>
                   </div>
                   <div className="flex justify-between">
-                    <span>আপনার উপলব্ধ ব্যালেন্স:</span>
+                    <span>{isBn ? 'আপনার উপলব্ধ ব্যালেন্স:' : 'Available Balance:'}</span>
                     <strong className="font-mono-num text-emerald-800">
                       {formatBdt(user.topup_wallet_balance + user.wallet_balance)}
                     </strong>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span>আপগ্রেড বোনাস:</span>
+                    <span>{isBn ? 'আপগ্রেড বোনাস:' : 'Upgrade Bonus:'}</span>
                     {(() => {
                       const eligibleBonusQty = priorValidUnits >= 1 ? safeQty : Math.max(0, safeQty - 1);
                       return eligibleBonusQty > 0 ? (
@@ -2614,7 +2789,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         </strong>
                       ) : (
                         <strong className="text-slate-600 text-right">
-                          ১ম পণ্যে নেই (২য় পণ্য থেকে পাবেন)
+                          {isBn ? '১ম পণ্যে নেই (২য় পণ্য থেকে পাবেন)' : 'Not on 1st product (starts from 2nd)'}
                         </strong>
                       );
                     })()}
@@ -2623,7 +2798,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     const tierModalBonus = getProductReferralTotals(p, safeQty);
                     return (
                       <div className="flex justify-between items-center gap-2 pt-1 border-t border-amber-200/80">
-                        <span>রেফার বোনাস (মোট পাবেন):</span>
+                        <span>{isBn ? 'রেফার বোনাস (মোট পাবেন):' : 'Referral Bonus (Total):'}</span>
                         <strong className="font-mono-num text-[#C8102E] text-right">
                           B {tierModalBonus.bIsFixed ? formatBdt(tierModalBonus.b) : `${tierBPct}% (${formatBdt(tierModalBonus.b)})`} · C {tierModalBonus.cIsFixed ? formatBdt(tierModalBonus.c) : `${tierCPct}% (${formatBdt(tierModalBonus.c)})`} · D {tierModalBonus.dIsFixed ? formatBdt(tierModalBonus.d) : `${tierDPct}% (${formatBdt(tierModalBonus.d)})`}
                         </strong>
@@ -2641,21 +2816,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         : 'bg-red-50 border-red-300 text-[#C8102E]'
                     }`}
                   >
-                    {actionFeedback.text}
+                    {localizeMessage(actionFeedback.text, isBn)}
                   </div>
                 )}
 
                 {!ordersEnabled ? (
                   <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
-                    অ্যাডমিনের নির্দেশনায় নতুন পণ্য ক্রয় সাময়িকভাবে বন্ধ রয়েছে।
+                    {isBn
+                      ? 'অ্যাডমিনের নির্দেশনায় নতুন পণ্য ক্রয় সাময়িকভাবে বন্ধ রয়েছে।'
+                      : 'Product purchases are temporarily paused by admin.'}
                   </div>
                 ) : outOfStock ? (
                   <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
-                    দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।
+                    {isBn ? 'দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।' : 'Sorry, this product is sold out.'}
                   </div>
                 ) : remainingAllowance <= 0 ? (
                   <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
-                    আপনি এই পণ্যটি সর্বোচ্চ {maxPerUser}টি ইতিমধ্যে কিনেছেন।
+                    {isBn
+                      ? `আপনি এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি ইতিমধ্যে কিনেছেন।`
+                      : `You have already reached the max limit (${maxPerUser}) for this product.`}
                   </div>
                 ) : user.topup_wallet_balance + user.wallet_balance < p.price * safeQty ? (
                   <button
@@ -2668,7 +2847,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     }}
                     className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm"
                   >
-                    ব্যালেন্স কম — টপ আপ করুন
+                    {isBn ? 'ব্যালেন্স কম — টপ আপ করুন' : 'Low Balance — Top Up Now'}
                   </button>
                 ) : (
                   <button
@@ -2680,10 +2859,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     {busy ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>অপেক্ষা করুন...</span>
+                        <span>{isBn ? 'অপেক্ষা করুন...' : 'Please wait...'}</span>
                       </>
                     ) : (
-                      'ক্রয় নিশ্চিত করুন'
+                      isBn ? 'ক্রয় নিশ্চিত করুন' : 'Confirm Purchase'
                     )}
                   </button>
                 )}
@@ -2693,19 +2872,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         );
       })()}
 
-      {/* Weekly Salary Rules Modal (Matches screenshot 09-05-38, 100% FRUVELLA branded) */}
+      {/* Weekly Salary Rules Modal */}
       {rulesModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-white rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto">
-            <h3 className="text-center font-bold text-lg text-slate-900">নিয়ম</h3>
+            <h3 className="text-center font-bold text-lg text-slate-900">
+              {isBn ? 'নিয়ম' : 'Rules'}
+            </h3>
 
             <div className="rounded-2xl bg-gradient-to-b from-[#DC2626] via-[#B91C1C] to-[#991B1B] text-white p-5 space-y-4 text-center">
               <div className="inline-block px-3.5 py-1 rounded-full bg-white text-[#C8102E] font-extrabold text-xs">
                 FRUVELLA
               </div>
               <div>
-                <h4 className="text-2xl font-extrabold text-amber-300">সাপ্তাহিক বেতন</h4>
-                <p className="text-xs font-bold text-white/95 mt-1">পুরস্কার একসঙ্গে যোগ হবে!</p>
+                <h4 className="text-2xl font-extrabold text-amber-300">
+                  {isBn ? 'সাপ্তাহিক বেতন' : 'Weekly Salary'}
+                </h4>
+                <p className="text-xs font-bold text-white/95 mt-1">
+                  {isBn ? 'পুরস্কার একসঙ্গে যোগ হবে!' : 'Tier rewards stack together!'}
+                </p>
               </div>
 
               <div className="space-y-1.5 text-xs sm:text-sm font-bold">
@@ -2714,7 +2899,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     key={m.count}
                     className="rounded-full bg-[#FFF7E6] text-[#7F1D1D] px-4 py-2 flex items-center justify-between"
                   >
-                    <span>{m.count} জন</span>
+                    <span>{isBn ? `${m.count} জন` : `${m.count} Invites`}</span>
                     <span>→</span>
                     <span className="font-mono-num">{formatBdt(m.reward)}</span>
                   </div>
@@ -2722,14 +2907,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               </div>
 
               <div className="rounded-xl bg-black/25 p-3 text-xs space-y-1">
-                <p className="font-bold text-amber-300">প্রতি সপ্তাহে (শুধুমাত্র বুধবার)</p>
-                <p>প্রতি বুধবার ০0:০০ থেকে ২৩:৫৯ পর্যন্ত ফিক্সড সাপ্তাহিক বোনাস সংগ্রহ করা যাবে</p>
+                <p className="font-bold text-amber-300">
+                  {isBn ? 'প্রতি সপ্তাহে (শুধুমাত্র বুধবার)' : 'Every Week (Wednesdays Only)'}
+                </p>
+                <p>
+                  {isBn
+                    ? 'প্রতি বুধবার ০০:০০ থেকে ২৩:৫৯ পর্যন্ত ফিক্সড সাপ্তাহিক বোনাস সংগ্রহ করা যাবে'
+                    : 'Claim fixed weekly bonuses every Wednesday from 00:00 to 23:59'}
+                </p>
               </div>
 
               <div className="rounded-xl bg-[#FFF7E6] text-slate-900 p-3 text-[11px] text-left leading-relaxed">
-                দ্রষ্টব্য: FRUVELLA-তে একজন ব্যক্তি কেবল একটিই অ্যাকাউন্ট রাখতে পারবেন। ২৪ ঘণ্টা পূর্ণ
-                হলে পণ্যের অর্থ ও সাপ্তাহিক বোনাস সংগ্রহ করুন। উইথড্র ফি {feePercent}% এবং সময়{' '}
-                {withdrawTimeLabel}।
+                {isBn
+                  ? `দ্রষ্টব্য: FRUVELLA-তে একজন ব্যক্তি কেবল একটিই অ্যাকাউন্ট রাখতে পারবেন। ২৪ ঘণ্টা পূর্ণ হলে পণ্যের অর্থ ও সাপ্তাহিক বোনাস সংগ্রহ করুন। উইথড্র ফি ${feePercent}% এবং সময় ${withdrawTimeLabel}।`
+                  : `Note: Each person may hold only one FRUVELLA account. Claim product payouts every 24h and weekly bonuses on Wednesdays. Withdrawal fee is ${feePercent}% and processing takes ${withdrawTimeLabel}.`}
               </div>
             </div>
 
@@ -2738,7 +2929,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               onClick={() => setRulesModalOpen(false)}
               className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
             >
-              বন্ধ
+              {isBn ? 'বন্ধ' : 'Close'}
             </button>
           </div>
         </div>
@@ -2751,16 +2942,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             <div className="w-12 h-12 rounded-full bg-[#C8102E] text-white mx-auto flex items-center justify-center">
               <Send className="w-6 h-6" />
             </div>
-            <h3 className="font-bold text-lg text-slate-900">FRUVELLA অফিসিয়াল তথ্য ও টেলিগ্রাম</h3>
+            <h3 className="font-bold text-lg text-slate-900">
+              {isBn ? 'FRUVELLA অফিসিয়াল তথ্য ও টেলিগ্রাম' : 'FRUVELLA Official Info & Telegram'}
+            </h3>
             <p className="text-xs text-slate-600 leading-relaxed">
-              সর্বশেষ আপডেট ও অফিসিয়াল নোটিশের জন্য অ্যাপের সংবাদ বিভাগে নজর রাখুন।
+              {isBn
+                ? 'সর্বশেষ আপডেট ও অফিসিয়াল নোটিশের জন্য অ্যাপের সংবাদ বিভাগে নজর রাখুন।'
+                : 'Check the News tab regularly for official announcements and updates.'}
             </p>
             <button
               type="button"
               onClick={() => setTelegramModalOpen(false)}
               className="w-full py-2.5 rounded-full bg-[#C8102E] text-white font-bold text-xs"
             >
-              বন্ধ
+              {isBn ? 'বন্ধ' : 'Close'}
             </button>
           </div>
         </div>
@@ -2775,25 +2970,27 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
             <div className="w-full max-w-md bg-white rounded-3xl p-6 space-y-4 max-h-[85vh] flex flex-col">
               <div className="flex items-center justify-between">
-                <h3 className="font-bold text-base text-slate-900">বোনাস ও পুরস্কার</h3>
+                <h3 className="font-bold text-base text-slate-900">
+                  {isBn ? 'বোনাস ও পুরস্কার' : 'Bonuses & Rewards'}
+                </h3>
                 <button type="button" onClick={() => setBonusModalOpen(false)}>
                   <X className="w-5 h-5 text-slate-500" />
                 </button>
               </div>
               <div className="space-y-3 text-sm overflow-y-auto pr-1">
-                {/* Daily Timed Bonus Code Card (10:00 AM, 5:00 PM, 9:00 PM BD Time) */}
+                {/* Daily Timed Bonus Code Card */}
                 <div className="p-4 rounded-2xl bg-gradient-to-br from-[#FFF7E6] to-[#FEF2F2] border border-amber-200 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
-                      দৈনিক বোনাস কোড
+                      {isBn ? 'দৈনিক বোনাস কোড' : 'Daily Bonus Code'}
                     </span>
                     <span className="text-[11px] font-bold text-[#C8102E]">
-                      সকাল ১০:০০ · বিকাল ৫:০০ · রাত ৯:০০
+                      {isBn ? 'সকাল ১০:০০ · বিকাল ৫:০০ · রাত ৯:০০' : '10:00 AM · 5:00 PM · 9:00 PM'}
                     </span>
                   </div>
 
                   {timedBonusLoading && !timedBonusStatus ? (
-                    <p className="text-xs text-slate-500">লোড হচ্ছে...</p>
+                    <p className="text-xs text-slate-500">{isBn ? 'লোড হচ্ছে...' : 'Loading...'}</p>
                   ) : timedBonusStatus?.activeCode ? (
                     <div className="space-y-2.5">
                       <div className="flex items-center justify-between gap-2 bg-white rounded-xl border border-amber-300 px-3 py-2">
@@ -2808,7 +3005,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                           }}
                           className="px-3 py-1 rounded-lg bg-[#0A0A0C] text-white text-[11px] font-bold"
                         >
-                          {copiedText === timedBonusStatus.activeCode ? 'কপি হয়েছে' : 'কপি'}
+                          {copiedText === timedBonusStatus.activeCode
+                            ? isBn
+                              ? 'কপি হয়েছে'
+                              : 'Copied'
+                            : isBn
+                            ? 'কপি'
+                            : 'Copy'}
                         </button>
                       </div>
 
@@ -2821,12 +3024,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                               : 'bg-red-50 border-red-300 text-[#C8102E]'
                           }`}
                         >
-                          {actionFeedback.text}
+                          {localizeMessage(actionFeedback.text, isBn)}
                         </div>
                       )}
                       {timedBonusStatus.alreadyClaimed ? (
                         <div className="px-3 py-2 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold text-center">
-                          এই সময়ের বোনাস (৳{Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: {timedBonusStatus.nextDropLabel}
+                          {isBn
+                            ? `এই সময়ের বোনাস (৳${Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: ${timedBonusStatus.nextDropLabel}`
+                            : `Claimed (৳${Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) for this window. Next drop: ${timedBonusStatus.nextDropLabel}`}
                         </div>
                       ) : (
                         <form onSubmit={handleClaimTimedBonus} noValidate className="flex gap-2">
@@ -2842,56 +3047,74 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             disabled={busy}
                             className="shrink-0 px-4 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white text-xs font-bold"
                           >
-                            {busy ? 'অপেক্ষা করুন...' : 'গ্রহণ'}
+                            {busy ? (isBn ? 'অপেক্ষা করুন...' : 'Wait...') : isBn ? 'গ্রহণ' : 'Claim'}
                           </button>
                         </form>
                       )}
                     </div>
                   ) : (
                     <p className="text-xs font-semibold text-slate-700">
-                      পরবর্তী কোড: {timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}
+                      {isBn
+                        ? `পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}`
+                        : `Next code drop: ${timedBonusStatus?.nextDropLabel || '10:00 AM'}`}
                     </p>
                   )}
                 </div>
 
                 <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex justify-between items-center">
-                  <span className="text-slate-800 font-semibold">প্রোমোশনাল লগইন বোনাস</span>
+                  <span className="text-slate-800 font-semibold">
+                    {isBn ? 'প্রোমোশনাল লগইন বোনাস' : 'Promotional Login Bonus'}
+                  </span>
                   <strong className="font-mono-num text-emerald-700">
                     {user.login_bonus_awarded === 1
-                      ? `${formatBdt(Number(settings.login_bonus_amount || 200))} (গৃহীত)`
+                      ? `${formatBdt(Number(settings.login_bonus_amount || 200))} (${isBn ? 'গৃহীত' : 'Claimed'})`
                       : settings.login_bonus_enabled === 'false'
-                      ? 'বন্ধ রয়েছে'
+                      ? isBn
+                        ? 'বন্ধ রয়েছে'
+                        : 'Disabled'
                       : formatBdt(Number(settings.login_bonus_amount || 200))}
                   </strong>
                 </div>
                 <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 flex justify-between">
-                  <span className="text-slate-700">মোট আমন্ত্রণ বোনাস</span>
+                  <span className="text-slate-700">
+                    {isBn ? 'মোট আমন্ত্রণ বোনাস' : 'Total Invite Bonus'}
+                  </span>
                   <strong className="font-mono-num text-[#C8102E]">
                     {formatBdt(user.referral_bonus_total)}
                   </strong>
                 </div>
                 <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex justify-between">
-                  <span className="text-slate-700">মোট আপলোড / পণ্য বোনাস</span>
+                  <span className="text-slate-700">
+                    {isBn ? 'মোট আপলোড / পণ্য বোনাস' : 'Total Upgrade / Product Bonus'}
+                  </span>
                   <strong className="font-mono-num text-emerald-700">
                     {formatBdt(user.product_bonus_total)}
                   </strong>
                 </div>
                 <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex justify-between">
-                  <span className="text-slate-700">এই সপ্তাহের আমন্ত্রণ</span>
-                  <strong className="font-mono-num text-slate-900">{weekCount} জন</strong>
+                  <span className="text-slate-700">
+                    {isBn ? 'এই সপ্তাহের আমন্ত্রণ' : "This Week's Invites"}
+                  </span>
+                  <strong className="font-mono-num text-slate-900">
+                    {isBn ? `${weekCount} জন` : `${weekCount} members`}
+                  </strong>
                 </div>
 
                 <div className="pt-2">
-                  <h4 className="font-bold text-xs text-slate-700 mb-2">বোনাস ইতিহাস</h4>
+                  <h4 className="font-bold text-xs text-slate-700 mb-2">
+                    {isBn ? 'বোনাস ইতিহাস' : 'Bonus History'}
+                  </h4>
                   {bonusHistory.length === 0 ? (
                     <p className="text-xs text-slate-500 text-center py-3 bg-slate-50 rounded-xl">
-                      এখনো কোনো বোনাস লেনদেন নেই।
+                      {isBn ? 'এখনো কোনো বোনাস লেনদেন নেই।' : 'No bonus transactions yet.'}
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 px-3">
                       {bonusHistory.slice(0, 15).map((tx) => (
                         <div key={tx.id} className="py-2 flex items-center justify-between gap-2 text-xs">
-                          <span className="text-slate-700 truncate">{tx.description_bn}</span>
+                          <span className="text-slate-700 truncate whitespace-nowrap">
+                            {formatShortTransactionTitle(tx, isBn)}
+                          </span>
                           <span className="font-mono-num font-bold text-emerald-700 shrink-0">
                             +{formatBdt(tx.amount)}
                           </span>
@@ -2906,7 +3129,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 onClick={() => setBonusModalOpen(false)}
                 className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm shrink-0"
               >
-                বন্ধ করুন
+                {isBn ? 'বন্ধ করুন' : 'Close'}
               </button>
             </div>
           </div>
@@ -2918,14 +3141,18 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-lg bg-white rounded-3xl p-6 space-y-4 max-h-[80vh] flex flex-col">
             <div className="flex items-center justify-between">
-              <h3 className="font-bold text-lg text-slate-900">অফিসিয়াল বিজ্ঞপ্তি</h3>
+              <h3 className="font-bold text-lg text-slate-900">
+                {isBn ? 'অফিসিয়াল বিজ্ঞপ্তি' : 'Official Notices'}
+              </h3>
               <button type="button" onClick={() => setNoticesModalOpen(false)}>
                 <X className="w-5 h-5 text-slate-500" />
               </button>
             </div>
             <div className="overflow-y-auto space-y-3 pr-1">
               {notifications.length === 0 ? (
-                <p className="text-xs text-slate-500 py-6 text-center">কোনো নতুন বিজ্ঞপ্তি নেই।</p>
+                <p className="text-xs text-slate-500 py-6 text-center">
+                  {isBn ? 'কোনো নতুন বিজ্ঞপ্তি নেই।' : 'No new notices.'}
+                </p>
               ) : (
                 notifications.map((n) => (
                   <div key={n.id} className="p-4 rounded-2xl bg-[#F4F5F7] border border-slate-200 space-y-1">

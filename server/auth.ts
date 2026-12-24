@@ -4,6 +4,7 @@ import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { getFirestore as getAdminFirestore, FieldValue } from 'firebase-admin/firestore';
 import { db, getSetting } from './db.ts';
 
 let firebaseProjectId = '';
@@ -510,3 +511,127 @@ export function verifyAdminRecoveryCode(secretCode: string): boolean {
   }
   return false;
 }
+
+function getFirebaseAdminFirestore() {
+  if (!firebaseProjectId) return null;
+  const app = getApps().length ? getApp() : initializeApp({ projectId: firebaseProjectId });
+  return getAdminFirestore(app);
+}
+
+export async function syncOrderToFirestoreAdmin(userId: number, orderNum: string): Promise<void> {
+  const adminDb = getFirebaseAdminFirestore();
+  if (!adminDb) return;
+  const userRow = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as any;
+  const orderRow = db.prepare(`SELECT * FROM orders WHERE order_number = ?`).get(orderNum) as any;
+  const prodRow = db.prepare(`SELECT * FROM products WHERE id = ?`).get(orderRow?.product_id) as any;
+  if (!userRow || !orderRow || !userRow.firebase_uid) {
+    throw new Error('অর্ডার বা সদস্যের ফায়ারবেস আইডি পাওয়া যায়নি।');
+  }
+
+  const uid = String(userRow.firebase_uid);
+  const batch = adminDb.batch();
+
+  // 1. Update member balance & stats in Firestore
+  const memberRef = adminDb.doc(`members/${uid}`);
+  batch.set(
+    memberRef,
+    {
+      wallet_balance: Number(userRow.wallet_balance || 0),
+      topup_wallet_balance: Number(userRow.topup_wallet_balance || 0),
+      pending_amount: Number(userRow.pending_amount || 0),
+      received_amount: Number(userRow.received_amount || 0),
+      product_bonus_total: Number(userRow.product_bonus_total || 0),
+      last_order_num: orderNum,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  // 2. Ensure product exists in Firestore products collection
+  if (prodRow) {
+    const slug = String(prodRow.slug || `prod_${prodRow.id}`);
+    const prodRef = adminDb.doc(`products/${slug}`);
+    batch.set(
+      prodRef,
+      {
+        id: Number(prodRow.id || 1),
+        slug,
+        name_bn: String(prodRow.name_bn || ''),
+        name_en: String(prodRow.name_en || prodRow.name_bn || ''),
+        origin_country: String(prodRow.origin_country || 'বাংলাদেশ'),
+        category: String(prodRow.category || 'বিদেশি ফল'),
+        description_bn: String(prodRow.description_bn || ''),
+        weight_label: String(prodRow.weight_label || '১ প্যাক'),
+        price: Number(prodRow.price || 0),
+        daily_return: Number(prodRow.daily_return || 0),
+        total_return: Number(prodRow.total_return || 0),
+        cycle_days: Number(prodRow.cycle_days || 1),
+        max_per_user: Number(prodRow.max_per_user || 10),
+        invite_bonus: Number(prodRow.invite_bonus || 0),
+        upload_bonus: Number(prodRow.upload_bonus || 0),
+        stock_qty: Number(prodRow.stock_qty || 100),
+        availability_status: prodRow.availability_status || 'available',
+        image_key: String(prodRow.image_key || slug),
+        is_active: Number(prodRow.is_active ?? 1),
+        sort_order: Number(prodRow.sort_order || 1),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
+  // 3. Create order in member's subcollection and global orders collection (for admin view)
+  const orderPayload = {
+    uid,
+    order_number: orderNum,
+    product_id: Number(orderRow.product_id || 1),
+    product_slug: String(prodRow?.slug || ''),
+    product_name_bn: String(orderRow.product_name_bn || 'FRUVELLA Product'),
+    product_name_en: String(orderRow.product_name_en || orderRow.product_name_bn || 'Product'),
+    product_price: Number(orderRow.product_price || 0),
+    quantity: Number(orderRow.quantity || 1),
+    total_amount: Number(orderRow.total_amount || 0),
+    daily_payout_amount: Number(orderRow.daily_payout_amount || 0),
+    total_days: Number(orderRow.total_days || 1),
+    days_claimed: Number(orderRow.days_claimed || 0),
+    product_bonus_amount: Number(orderRow.product_bonus_amount || 0),
+    bonus_eligible: Number(orderRow.product_bonus_amount || 0) > 0 ? 1 : 0,
+    status: orderRow.status || 'waiting_24h',
+    ordered_at: orderRow.ordered_at,
+    first_24h_ends_at: orderRow.first_24h_ends_at,
+    second_24h_ends_at: orderRow.second_24h_ends_at,
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+
+  const memberOrdRef = adminDb.doc(`members/${uid}/orders/${orderNum}`);
+  const globalOrdRef = adminDb.doc(`orders/${orderNum}`);
+  batch.set(memberOrdRef, orderPayload, { merge: true });
+  batch.set(globalOrdRef, orderPayload, { merge: true });
+
+  // 4. Create transaction doc(s) in Firestore
+  const txRows = db.prepare(`SELECT * FROM transactions WHERE reference_id = ?`).all(orderNum) as any[];
+  for (const tr of txRows) {
+    const txNum = String(tr.tx_number || `TX_${Math.random()}`);
+    const txRef = adminDb.doc(`transactions/${txNum}`);
+    batch.set(
+      txRef,
+      {
+        tx_number: txNum,
+        uid,
+        type: tr.type,
+        amount: Number(tr.amount || 0),
+        balance_after: Number(tr.balance_after || 0),
+        status: tr.status || 'completed',
+        reference_id: orderNum,
+        description_bn: String(tr.description_bn || ''),
+        created_at: tr.created_at,
+        createdAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
+  await batch.commit();
+}
+

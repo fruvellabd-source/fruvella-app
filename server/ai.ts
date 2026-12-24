@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -8,6 +8,26 @@ const ai = new GoogleGenAI({
     },
   },
 });
+
+function extractInteractionText(interaction: any): string {
+  const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
+  return outputs
+    .filter((o: any) => o?.type === 'text' && typeof o?.text === 'string')
+    .map((o: any) => o.text)
+    .join('')
+    .trim();
+}
+
+export function parseImageDataUrl(raw?: string | null): { base64Data: string; mimeType: string } | null {
+  const str = String(raw || '').trim();
+  const match = str.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  let mimeType = match[1].toLowerCase();
+  if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+  const base64Data = match[2].replace(/\s+/g, '');
+  if (!base64Data) return null;
+  return { base64Data, mimeType };
+}
 
 export interface SupportAiContext {
   isGuest?: boolean;
@@ -32,6 +52,7 @@ export interface SupportAiContext {
   unansweredRepeatCount: number;
   conversationHistory: Array<{ sender_type: string; sender_name: string; content: string }>;
   userMessage: string;
+  image?: { base64Data: string; mimeType: string } | null;
   aiReferralShareEnabled?: boolean;
   activeAdminReferralCode?: string | null;
   verifiedGuestPhone?: string | null;
@@ -645,7 +666,128 @@ async function resolveRuleBasedSupportReply(ctx: SupportAiContext): Promise<Supp
   };
 }
 
+export async function analyzeSupportImageWithGemini(
+  ctx: SupportAiContext & { image: { base64Data: string; mimeType: string } }
+): Promise<SupportAiResult> {
+  const rawMsg = String(ctx.userMessage || '').trim();
+  if (rawMsg && isAdminSecretRequest(rawMsg)) {
+    return {
+      replyBn: ADMIN_SECRET_WARNING_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'admin_secret_denied',
+    };
+  }
+  if (rawMsg && isOtherMemberRequest(rawMsg)) {
+    return {
+      replyBn: OTHER_MEMBER_REFUSAL_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'other_member_denied',
+    };
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    return {
+      replyBn:
+        'ছবি বিশ্লেষণের জন্য AI সেবা এই মুহূর্তে সক্রিয় নেই। অনুগ্রহ করে নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিয়ে লাইভ এজেন্টকে ছবিটি দেখান।',
+      canAnswer: false,
+      needsAgent: true,
+      topicKey: 'vision_unavailable',
+      suggestedAction: 'escalate_agent',
+    };
+  }
+
+  const historyText = ctx.conversationHistory
+    .slice(-4)
+    .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${m.content}`)
+    .join('\n');
+
+  const systemInstruction = `তুমি FRUVELLA (ফ্রুভেলা)-এর কাস্টমার সাপোর্ট ভিশন AI। সদস্য চ্যাটে একটি ছবি/স্ক্রিনশট পাঠিয়েছে।
+তোমার প্রধান কাজ:
+১. ছবিটি ভালোভাবে দেখে ভেতরের আসল লেখা, সংখ্যা, TrxID, টাকার পরিমাণ, নাম্বার, পেমেন্টের অবস্থা বা এরর মেসেজ পড়ে বাংলায় পরিষ্কারভাবে বলা।
+২. যদি ছবিটি বিকাশ (bKash), নগদ (Nagad) বা যেকোনো পেমেন্ট/লেনদেনের স্ক্রিনশট হয়:
+   - ছবিতে TrxID / Transaction ID থাকলে তা হুবহু উল্লেখ করো।
+   - টাকার পরিমাণ (৳), প্রাপক/প্রেরকের নাম্বার (যদি দেখা যায়), এবং লেনদেনের অবস্থা (সফল/পেন্ডিং/ব্যর্থ) বলো।
+   - FRUVELLA-তে টাকা যোগ করার সঠিক পরবর্তী ধাপ বলো (যেমন: "অ্যাপের টপআপ পেজে এই TrxID ও স্ক্রিনশটটি জমা দিন; ইতিমধ্যে জমা দিয়ে থাকলে অ্যাডমিন যাচাইয়ের পর ব্যালেন্সে যোগ হবে")।
+   - ছবি ঝাপসা বা TrxID কাটা থাকলে স্পষ্ট করে বলো কোন অংশ দেখা যাচ্ছে না।
+৩. যদি ছবিটি কোনো ভুল (Error), লগইন সমস্যা, উত্তোলন (Withdraw), অর্ডার বা অ্যাপের অন্য কোনো স্ক্রিনের ছবি হয়:
+   - স্ক্রিনে লেখা ভুল বা অবস্থা পড়ে সরাসরি সহজ বাংলায় সমাধান বলো।
+৪. কখনোই অনুমান করে ভুয়া TrxID বা ভুয়া সংখ্যা বানাবে না—শুধু ছবিতে যা স্পষ্ট দেখা যায় তাই বলবে।
+৫. কখনোই এডমিনের গোপন তথ্য বা অন্য সদস্যের তথ্য দিবে না। পাসওয়ার্ড রিসেটের OTP শুধু অ্যাডমিন দিবেন।
+৬. ২ থেকে ৪টি সংক্ষিপ্ত, স্পষ্ট ও সহায়ক বাংলা বাক্যে উত্তর দাও।`;
+
+  const userPromptText = `${historyText ? `আগের কথা:\n${historyText}\n\n` : ''}সদস্যের বার্তা: ${
+    rawMsg || 'সদস্য কোনো লেখা ছাড়াই এই ছবিটি পাঠিয়েছেন। ছবিটি দেখে কী দেখা যাচ্ছে এবং কী সমাধান/পরবর্তী ধাপ তা বাংলায় বলুন।'
+  }`;
+
+  const runVision = async (model: 'gemini-helium' | 'gemini-4-hydrogen') => {
+    const interaction = await ai.interactions.create(
+      {
+        model,
+        system_instruction: systemInstruction,
+        input: [
+          { type: 'text', text: userPromptText },
+          {
+            type: 'image',
+            mime_type: ctx.image.mimeType,
+            data: ctx.image.base64Data,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        store: false,
+      },
+      { timeout: 10000 }
+    );
+    return extractInteractionText(interaction);
+  };
+
+  let rawText = '';
+  try {
+    rawText = await runVision('gemini-helium');
+  } catch {
+    try {
+      rawText = await runVision('gemini-4-hydrogen');
+    } catch {
+      return {
+        replyBn:
+          'ছবিটি এই মুহূর্তে সিস্টেমে পড়া যায়নি। অনুগ্রহ করে আরও স্পষ্ট ছবি দিন অথবা নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।',
+        canAnswer: false,
+        needsAgent: true,
+        topicKey: 'vision_failed',
+        suggestedAction: 'escalate_agent',
+      };
+    }
+  }
+
+  rawText = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+  if (!rawText) {
+    return {
+      replyBn:
+        'ছবিটি স্পষ্টভাবে পড়া যায়নি। অনুগ্রহ করে পরিষ্কার স্ক্রিনশট দিন অথবা "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।',
+      canAnswer: false,
+      needsAgent: true,
+      topicKey: 'vision_empty',
+      suggestedAction: 'escalate_agent',
+    };
+  }
+
+  return {
+    replyBn: rawText,
+    canAnswer: true,
+    needsAgent: false,
+    topicKey: 'image_analyzed',
+    suggestedAction: null,
+  };
+}
+
 export async function generateSupportReply(ctx: SupportAiContext): Promise<SupportAiResult> {
+  if (ctx.image?.base64Data) {
+    return analyzeSupportImageWithGemini({ ...ctx, image: ctx.image });
+  }
+
   const fast = await resolveFastPathSupportReply(ctx);
   if (fast) return fast;
 
@@ -655,41 +797,43 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
 
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
 
-  let response: any;
+  let rawText = '';
   try {
-    response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: prompt,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        abortSignal: AbortSignal.timeout(3000),
+    const interaction = await ai.interactions.create(
+      {
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: prompt,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
       },
-    });
+      { timeout: 6000 }
+    );
+    rawText = extractInteractionText(interaction);
   } catch {
     try {
-      response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          abortSignal: AbortSignal.timeout(3000),
+      const interaction = await ai.interactions.create(
+        {
+          model: 'gemini-4-hydrogen',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          store: false,
         },
-      });
+        { timeout: 6000 }
+      );
+      rawText = extractInteractionText(interaction);
     } catch {
       return await resolveRuleBasedSupportReply(ctx);
     }
   }
 
-  let rawText = (response?.text || '').trim();
   if (!rawText) {
     return await resolveRuleBasedSupportReply(ctx);
   }
 
   const needsAgent = rawText.startsWith('[AGENT]');
-  rawText = rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim();
-  rawText = sanitizeSecretContent(rawText);
+  rawText = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
 
   return {
     replyBn: rawText,
@@ -739,21 +883,24 @@ Strictly check:
 Be fair to Bengali digits, compressed UI text, and cropped screenshots: only return valid=false if an image is clearly unrelated/fake OR clearly shows a conflicting TrxID or conflicting amount.
 Return ONLY valid JSON: {"valid": boolean, "reason_bn": string}`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: [
-        { text: prompt },
-        { inlineData: { data: input.txImage.base64Data, mimeType: input.txImage.mimeType } },
-        { inlineData: { data: input.homeImage.base64Data, mimeType: input.homeImage.mimeType } },
-        { inlineData: { data: input.recordImage.base64Data, mimeType: input.recordImage.mimeType } },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        abortSignal: AbortSignal.timeout(8000),
+    const interaction = await ai.interactions.create(
+      {
+        model: 'gemini-helium',
+        input: [
+          { type: 'text', text: prompt },
+          { type: 'image', mime_type: input.txImage.mimeType, data: input.txImage.base64Data },
+          { type: 'image', mime_type: input.homeImage.mimeType, data: input.homeImage.base64Data },
+          { type: 'image', mime_type: input.recordImage.mimeType, data: input.recordImage.base64Data },
+        ],
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_mime_type: 'application/json',
+        store: false,
       },
-    });
-    const txt = String(response?.text || '').trim();
+      { timeout: 10000 }
+    );
+    const txt = extractInteractionText(interaction);
     if (!txt) return { valid: true };
     const parsed = JSON.parse(txt);
     if (parsed && parsed.valid === false) {
@@ -775,6 +922,12 @@ export async function generateSupportReplyStream(
   ctx: SupportAiContext,
   onChunk: (cleanAccumulatedText: string) => void
 ): Promise<SupportAiResult> {
+  if (ctx.image?.base64Data) {
+    const visionRes = await analyzeSupportImageWithGemini({ ...ctx, image: ctx.image });
+    onChunk(visionRes.replyBn);
+    return visionRes;
+  }
+
   const fast = await resolveFastPathSupportReply(ctx);
   if (fast) {
     onChunk(fast.replyBn);
@@ -789,33 +942,42 @@ export async function generateSupportReplyStream(
 
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
 
-  const runStream = async (model: string, thinkingLevel: ThinkingLevel) => {
-    const stream = await ai.models.generateContentStream({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel },
-        abortSignal: AbortSignal.timeout(4000),
+  const runStream = async (model: 'gemini-helium' | 'gemini-4-hydrogen', thinkingLevel: 'minimal' | 'low') => {
+    const stream = await ai.interactions.create(
+      {
+        model,
+        system_instruction: systemInstruction,
+        input: prompt,
+        generation_config: { thinking_level: thinkingLevel },
+        stream: true,
+        store: false,
       },
-    });
+      { timeout: 6000 }
+    );
     let full = '';
-    for await (const chunk of stream) {
-      const piece = chunk?.text || '';
-      if (!piece) continue;
-      full += piece;
-      const preview = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
-      if (preview) onChunk(preview);
+    for await (const event of stream as AsyncIterable<any>) {
+      if (event?.event_type === 'step.delta' && event?.delta?.type === 'text' && event.delta.text) {
+        full += String(event.delta.text);
+        const preview = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+        if (preview) onChunk(preview);
+      } else if (event?.event_type === 'interaction.completed') {
+        const finalText = extractInteractionText(event?.interaction);
+        if (!full && finalText) {
+          full = finalText;
+          const preview = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+          if (preview) onChunk(preview);
+        }
+      }
     }
     return full;
   };
 
   let rawText = '';
   try {
-    rawText = (await runStream('gemini-3.5-flash-lite', ThinkingLevel.MINIMAL)).trim();
-  } catch (primaryErr: any) {
+    rawText = (await runStream('gemini-helium', 'minimal')).trim();
+  } catch {
     try {
-      rawText = (await runStream('gemini-2.5-flash', ThinkingLevel.MINIMAL)).trim();
+      rawText = (await runStream('gemini-4-hydrogen', 'low')).trim();
     } catch {
       const fallbackRes = await resolveRuleBasedSupportReply(ctx);
       onChunk(fallbackRes.replyBn);

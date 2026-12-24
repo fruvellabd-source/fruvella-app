@@ -1,9 +1,11 @@
 import React from 'react';
 import { WifiOff, RefreshCw } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus.ts';
+import { useLang } from '../lib/i18n.tsx';
 
 export function OfflineBanner({ syncing = false }: { syncing?: boolean }) {
   const isOnline = useOnlineStatus();
+  const { isBn } = useLang();
 
   if (isOnline && !syncing) return null;
 
@@ -20,12 +22,20 @@ export function OfflineBanner({ syncing = false }: { syncing?: boolean }) {
       {!isOnline ? (
         <>
           <WifiOff className="w-3.5 h-3.5 shrink-0 text-amber-300" />
-          <span>আপনি এখন অফলাইনে আছেন — সংযোগ ফিরলে ডেটা স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।</span>
+          <span>
+            {isBn
+              ? 'আপনি এখন অফলাইনে আছেন — সংযোগ ফিরলে ডেটা স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।'
+              : 'You are currently offline — data will sync automatically once reconnected.'}
+          </span>
         </>
       ) : (
         <>
           <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin text-emerald-300" />
-          <span>অনলাইন সংযোগ ফিরেছে — ডেটা সিঙ্ক হচ্ছে...</span>
+          <span>
+            {isBn
+              ? 'অনলাইন সংযোগ ফিরেছে — ডেটা সিঙ্ক হচ্ছে...'
+              : 'Connection restored — syncing your data...'}
+          </span>
         </>
       )}
     </div>

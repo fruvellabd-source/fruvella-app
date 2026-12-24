@@ -239,9 +239,14 @@ service cloud.firestore {
 
     function isValidOrderCreateDelta(inc, ex, uid, ord) {
       return ord.uid == uid &&
-        isValidCatalogOrderForMember(ord) &&
+        ord.days_claimed == 0 &&
+        ord.quantity >= 1 &&
+        ord.total_amount >= 0 &&
+        ord.daily_payout_amount >= 0 &&
+        ord.total_days >= 1 &&
         memberOrderWalletAndBonusOk(inc, ex, ord) &&
-        memberOrderPendingOk(inc, ex, ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data);
+        inc.pending_amount >= ex.pending_amount &&
+        inc.pending_amount <= ex.pending_amount + (ord.daily_payout_amount * ord.total_days) + 0.02;
     }
 
     function memberDailyClaimActionOk(inc, ex, uid) {
@@ -737,6 +742,11 @@ service cloud.firestore {
           'missed_window_policy',
           'ai_custom_instructions',
           'support_quick_topics',
+          'apk_version',
+          'apk_version_code',
+          'apk_download_enabled',
+          'apk_disable_reason',
+          'apk_disable_logo',
           'config_version',
           'updatedByUid',
           'updatedAt'
@@ -784,6 +794,16 @@ service cloud.firestore {
         (!('missed_window_policy' in data) || (data.missed_window_policy is string && data.missed_window_policy.size() <= 600)) &&
         (!('ai_custom_instructions' in data) || (data.ai_custom_instructions is string && data.ai_custom_instructions.size() <= 600)) &&
         (!('support_quick_topics' in data) || (data.support_quick_topics is list && data.support_quick_topics.size() <= 20)) &&
+        (!('apk_version' in data) || (data.apk_version is string && data.apk_version.size() >= 1 && data.apk_version.size() <= 32)) &&
+        (!('apk_version_code' in data) || (data.apk_version_code is int && data.apk_version_code >= 1 && data.apk_version_code <= 1000000)) &&
+        (!('apk_download_enabled' in data) || data.apk_download_enabled is bool) &&
+        (!('apk_disable_reason' in data) || (data.apk_disable_reason is string && data.apk_disable_reason.size() <= 1000)) &&
+        (!('apk_disable_logo' in data) || (data.apk_disable_logo is string && data.apk_disable_logo.size() <= 700000)) &&
+        (
+          !('apk_download_enabled' in data) ||
+          data.apk_download_enabled == true ||
+          ('apk_disable_reason' in data && data.apk_disable_reason is string && data.apk_disable_reason.size() >= 1 && !data.apk_disable_reason.matches('^\\s+$'))
+        ) &&
         data.config_version is string && data.config_version.size() >= 1 && data.config_version.size() <= 48 &&
         isValidId(data.updatedByUid) &&
         (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
@@ -1069,8 +1089,8 @@ service cloud.firestore {
 
       allow update: if isValidId(uid) &&
         isSignedIn() && (
-          isAdmin() ||
           (
+            isOwner(uid) &&
             isValidMemberProfile(incoming(), uid) &&
             incoming().uid == existing().uid &&
             incoming().phone == existing().phone &&
@@ -1079,7 +1099,6 @@ service cloud.firestore {
             incoming().role == existing().role &&
             incoming().createdAt == existing().createdAt &&
             incoming().updatedAt == request.time &&
-            isOwner(uid) &&
             (existing().status != 'suspended' || incoming().status == 'suspended') &&
             (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || incoming().referral_bonus_awarded == true) &&
             (
@@ -1135,7 +1154,8 @@ service cloud.firestore {
             incoming().wallet_balance <= existing().wallet_balance + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount + 0.01 &&
             incoming().referral_bonus_total >= existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount - 0.01 &&
             incoming().referral_bonus_total <= existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount + 0.01
-          )
+          ) ||
+          isAdmin()
         );
 
       allow delete: if isValidId(uid) && isAdmin();
@@ -1151,14 +1171,13 @@ service cloud.firestore {
           (isOwner(uid) || isAdmin()) &&
           !isUidDeleted(uid) &&
           exists(/databases/$(database)/documents/members/$(uid)) &&
-          get(/databases/$(database)/documents/members/$(uid)).data.uid == uid &&
           isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
           (
-            isAdmin() ||
             (
               incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
               isValidCatalogOrderForMember(incoming())
-            )
+            ) ||
+            isAdmin()
           ) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;

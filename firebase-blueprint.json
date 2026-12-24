@@ -325,6 +325,11 @@
         "missed_window_policy": { "type": "string", "maxLength": 600 },
         "ai_custom_instructions": { "type": "string", "maxLength": 600 },
         "support_quick_topics": { "type": "array" },
+        "apk_version": { "type": "string", "maxLength": 32 },
+        "apk_version_code": { "type": "integer" },
+        "apk_download_enabled": { "type": "boolean" },
+        "apk_disable_reason": { "type": "string", "maxLength": 1000 },
+        "apk_disable_logo": { "type": "string", "maxLength": 700000 },
         "config_version": { "type": "string", "maxLength": 48 },
         "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" }

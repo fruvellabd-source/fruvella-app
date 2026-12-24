@@ -8,7 +8,6 @@ import {
   Gift,
   RefreshCw,
   Headphones,
-  Globe,
   Trash2,
 } from 'lucide-react';
 import { signInWithCustomToken } from 'firebase/auth';
@@ -39,6 +38,7 @@ import {
   type MaintenanceState,
 } from '../lib/firebaseMaintenance.ts';
 import { OfflineBanner } from './OfflineBanner.tsx';
+import { localizeMessage, useLang } from '../lib/i18n.tsx';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
@@ -91,7 +91,7 @@ export function AuthViews({
 }: AuthViewsProps) {
   // First screen matches Login layout (or Register directly if referral link is used)
   const [screen, setScreen] = useState<AuthScreen>(initialInviteCode ? 'register' : 'login');
-  const [lang, setLang] = useState<'bn' | 'en'>('bn');
+  const { isBn } = useLang();
   const [infoOpen, setInfoOpen] = useState(false);
 
   // Login state — only prefill phone number; never store passwords in localStorage
@@ -547,7 +547,7 @@ export function AuthViews({
     setLoginPassword('');
     setHasSavedCreds(false);
     setSuccessMsg(
-      lang === 'bn'
+      isBn
         ? 'সংরক্ষিত নম্বর মুছে ফেলা হয়েছে। এখন অন্য আইডি দিয়ে লগইন করতে পারেন।'
         : 'Saved phone number cleared. You can now log in with another ID.'
     );
@@ -571,7 +571,6 @@ export function AuthViews({
     );
   }
 
-  const isBn = lang === 'bn';
   const maintenanceModeOn = fbMaint.hasRemoteDoc
     ? fbMaint.maintenance_mode
     : liveSettings.maintenance_mode === 'true';
@@ -605,15 +604,6 @@ export function AuthViews({
             <Info className="w-3.5 h-3.5 text-[#C8102E]" />
             {isBn ? 'প্রয়োজনীয় তথ্য' : 'Guidelines'}
           </button>
-
-          <button
-            type="button"
-            onClick={() => setLang((prev) => (prev === 'bn' ? 'en' : 'bn'))}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white text-slate-900 text-xs font-bold shadow-sm hover:bg-rose-50 transition-colors"
-          >
-            <Globe className="w-3.5 h-3.5 text-slate-700" />
-            {isBn ? 'বাংলা ▾' : 'English ▾'}
-          </button>
         </header>
 
         {/* Main Centered Auth Card */}
@@ -621,20 +611,38 @@ export function AuthViews({
           {infoOpen && (
             <div className="w-full mb-4 rounded-2xl bg-white border border-rose-200 p-4 space-y-2 text-xs text-slate-800 shadow-lg">
               <div className="flex items-center justify-between">
-                <h2 className="font-bold text-[#C8102E]">FRUVELLA ব্যবহারের নিয়ম ও নিরাপত্তা</h2>
+                <h2 className="font-bold text-[#C8102E]">
+                  {isBn ? 'FRUVELLA ব্যবহারের নিয়ম ও নিরাপত্তা' : 'FRUVELLA Rules & Security'}
+                </h2>
                 <button
                   type="button"
                   onClick={() => setInfoOpen(false)}
                   className="font-bold text-[#C8102E] underline"
                 >
-                  বন্ধ করুন
+                  {isBn ? 'বন্ধ করুন' : 'Close'}
                 </button>
               </div>
               <ul className="space-y-1 list-disc pl-4 leading-relaxed">
-                <li>একটি মোবাইল নম্বর দিয়ে কেবল একটিই FRUVELLA অ্যাকাউন্ট খোলা যায়।</li>
-                <li>রেফার কোড থাকলে নিবন্ধনের সময় ব্যবহার করুন; কোড ছাড়াও সরাসরি নতুন অ্যাকাউন্ট খোলা যাবে।</li>
-                <li>প্রথমবার নিবন্ধনে ২০০ টাকা প্রোমোশনাল বোনাস পাওয়া যায়।</li>
-                <li>ভুল পাসওয়ার্ডে অ্যাকাউন্ট কখনো বাতিল বা লক হয় না; পাসওয়ার্ড ভুলে গেলে লগইন পাতার গ্রাহক সেবা থেকে সহায়তা নিন।</li>
+                <li>
+                  {isBn
+                    ? 'একটি মোবাইল নম্বর দিয়ে কেবল একটিই FRUVELLA অ্যাকাউন্ট খোলা যায়।'
+                    : 'Only one FRUVELLA account can be opened per mobile number.'}
+                </li>
+                <li>
+                  {isBn
+                    ? 'রেফার কোড থাকলে নিবন্ধনের সময় ব্যবহার করুন; কোড ছাড়াও সরাসরি নতুন অ্যাকাউন্ট খোলা যাবে।'
+                    : 'Use a referral code during registration if you have one, or register directly without one.'}
+                </li>
+                <li>
+                  {isBn
+                    ? 'প্রথমবার নিবন্ধনে ২০০ টাকা প্রোমোশনাল বোনাস পাওয়া যায়।'
+                    : 'New members receive a ৳200 promotional bonus upon first registration.'}
+                </li>
+                <li>
+                  {isBn
+                    ? 'ভুল পাসওয়ার্ডে অ্যাকাউন্ট কখনো বাতিল বা লক হয় না; পাসওয়ার্ড ভুলে গেলে লগইন পাতার গ্রাহক সেবা থেকে সহায়তা নিন।'
+                    : 'Your account is never deleted or locked for wrong passwords. Use Customer Support on the login screen if you forget your password.'}
+                </li>
               </ul>
             </div>
           )}
@@ -651,12 +659,12 @@ export function AuthViews({
             <form onSubmit={handleLogin} noValidate className="w-full space-y-3.5">
               {error && (
                 <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">
-                  {error}
+                  {localizeMessage(error, isBn)}
                 </div>
               )}
               {successMsg && (
                 <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-medium">
-                  {successMsg}
+                  {localizeMessage(successMsg, isBn)}
                 </div>
               )}
 
@@ -702,7 +710,7 @@ export function AuthViews({
                   <button
                     type="button"
                     onClick={loadCaptcha}
-                    title="নতুন কোড নিন"
+                    title={isBn ? 'নতুন কোড নিন' : 'Get new code'}
                     className="relative shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-slate-50 via-white to-emerald-50 border border-slate-200 text-emerald-700 font-mono-num font-extrabold tracking-widest text-base select-none overflow-hidden"
                   >
                     {captchaCode ? (
@@ -723,7 +731,7 @@ export function AuthViews({
                 </div>
                 {captchaError && !captchaCode && (
                   <p className="text-[11px] font-semibold text-amber-200 bg-black/50 rounded-xl px-3 py-1.5">
-                    {captchaError}
+                    {localizeMessage(captchaError, isBn)}
                   </p>
                 )}
               </div>
@@ -799,42 +807,54 @@ export function AuthViews({
                   className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-emerald-800"
                 >
                   <ArrowLeft className="w-4 h-4" />
-                  লগইনে ফিরুন
+                  {isBn ? 'লগইনে ফিরুন' : 'Back to Sign In'}
                 </button>
-                <span className="text-sm font-bold text-emerald-800">নতুন সদস্য নিবন্ধন</span>
+                <span className="text-sm font-bold text-emerald-800">
+                  {isBn ? 'নতুন সদস্য নিবন্ধন' : 'New Member Sign Up'}
+                </span>
               </div>
 
               <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 font-medium">
-                নতুন অ্যাকাউন্ট খুলতে সঠিক রেফার কোড দিন।
+                {isBn
+                  ? 'নতুন অ্যাকাউন্ট খুলতে সঠিক রেফার কোড দিন।'
+                  : 'Enter a valid referral code to create your new account.'}
               </div>
 
               {(maintenanceModeOn || liveSettings.registration_enabled === 'false') && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-bold">
                   {maintenanceModeOn
-                    ? maintenanceMessage
-                    : 'অ্যাডমিনের নির্দেশনায় নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'}
+                    ? localizeMessage(maintenanceMessage, isBn)
+                    : isBn
+                    ? 'অ্যাডমিনের নির্দেশনায় নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'
+                    : 'New member registration is temporarily paused by Admin.'}
                 </div>
               )}
 
               {error && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+                  {localizeMessage(error, isBn)}
+                </div>
               )}
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">আপনার পূর্ণ নাম</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isBn ? 'আপনার পূর্ণ নাম' : 'Your Full Name'}
+                </label>
                 <input
                   type="text"
                   required
                   value={regName}
                   onChange={(e) => setRegName(e.target.value)}
-                  placeholder="উদাহরণ: মোঃ তানভীর আহমেদ"
+                  placeholder={isBn ? 'উদাহরণ: মোঃ তানভীর আহমেদ' : 'e.g. Tanvir Ahmed'}
                   className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  মোবাইল নম্বর (প্রতি নম্বরে ১টি অ্যাকাউন্ট)
+                  {isBn
+                    ? 'মোবাইল নম্বর (প্রতি নম্বরে ১টি অ্যাকাউন্ট)'
+                    : 'Mobile Number (1 account per number)'}
                 </label>
                 <input
                   type="tel"
@@ -848,7 +868,7 @@ export function AuthViews({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)
+                  {isBn ? 'পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)' : 'Password (minimum 6 characters)'}
                 </label>
                 <input
                   type="password"
@@ -856,14 +876,14 @@ export function AuthViews({
                   minLength={6}
                   value={regPassword}
                   onChange={(e) => setRegPassword(e.target.value)}
-                  placeholder="নিরাপদ পাসওয়ার্ড"
+                  placeholder={isBn ? 'নিরাপদ পাসওয়ার্ড' : 'Create a strong password'}
                   className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-600"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  রেফার কোড
+                  {isBn ? 'রেফার কোড' : 'Referral Code'}
                 </label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 focus-within:border-[#C8102E]">
                   <Gift className="w-4 h-4 text-[#C8102E] shrink-0" />
@@ -872,7 +892,7 @@ export function AuthViews({
                     required
                     value={regInvite}
                     onChange={(e) => setRegInvite(e.target.value)}
-                    placeholder="সঠিক রেফার কোড দিন"
+                    placeholder={isBn ? 'সঠিক রেফার কোড দিন' : 'Enter referral code'}
                     className="w-full text-sm font-mono-num focus:outline-none"
                   />
                 </div>
@@ -885,8 +905,12 @@ export function AuthViews({
                     }`}
                   >
                     {referralPreview.valid
-                      ? `যাচাইকৃত রেফারেল কোড (${referralPreview.referrerName || 'সক্রিয়'})`
-                      : 'অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'}
+                      ? isBn
+                        ? `যাচাইকৃত রেফারেল কোড (${referralPreview.referrerName || 'সক্রিয়'})`
+                        : `Verified referral code (${referralPreview.referrerName || 'Active'})`
+                      : isBn
+                      ? 'অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'
+                      : 'Invalid referral code. Please enter a valid code.'}
                   </p>
                 )}
               </div>
@@ -900,7 +924,13 @@ export function AuthViews({
                 }
                 className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm transition-colors"
               >
-                {loading ? 'নিবন্ধন হচ্ছে...' : 'অ্যাকাউন্ট তৈরি করুন'}
+                {loading
+                  ? isBn
+                    ? 'নিবন্ধন হচ্ছে...'
+                    : 'Creating account...'
+                  : isBn
+                  ? 'অ্যাকাউন্ট তৈরি করুন'
+                  : 'Create Account'}
               </button>
             </form>
           )}
@@ -917,14 +947,14 @@ export function AuthViews({
                 className="w-full py-3.5 px-4 rounded-2xl bg-emerald-950/75 hover:bg-emerald-950 border border-emerald-400/40 text-white font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shadow-sm transition-colors"
               >
                 <Headphones className="w-4 h-4 text-amber-300" />
-                গ্রাহক সেবা
+                {isBn ? 'গ্রাহক সেবা' : 'Customer Support'}
               </button>
             </div>
           )}
         </main>
 
         <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between text-xs text-emerald-100/80">
-          <span>© ২০২৬ FRUVELLA</span>
+          <span>{isBn ? '© ২০২৬ FRUVELLA' : '© 2026 FRUVELLA'}</span>
           <span className="text-[10px] text-emerald-200/60 font-mono">Version Test 14</span>
           <button
             type="button"

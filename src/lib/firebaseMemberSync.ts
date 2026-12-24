@@ -1359,6 +1359,7 @@ export async function syncCustomerOrderToFirestore(
         wallet_balance: finalWallet,
         product_bonus_total: nextProdBonusTotal,
         pending_amount: nextPending,
+        last_order_num: orderNum,
         updatedAt: serverTimestamp(),
       });
 
@@ -1544,6 +1545,7 @@ export async function syncCustomerOrderClaimToFirestore(
         wallet_balance: newWallet,
         pending_amount: newPending,
         received_amount: newReceived,
+        last_claim_order_num: orderNum,
         updatedAt: serverTimestamp(),
       });
 

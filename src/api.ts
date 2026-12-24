@@ -4,6 +4,7 @@ import { isFirebaseAdminSessionEmail } from './lib/firebaseAdminSync.ts';
 
 // Persistent Bearer token store paired with persistent HttpOnly cookies so reloads/restarts never log out members
 const CUSTOMER_TOKEN_KEY = 'fruvella_customer_token';
+const CUSTOMER_PROFILE_CACHE_KEY = 'fruvella_cached_member_profile';
 const ADMIN_TOKEN_KEY = 'fruvella_admin_token';
 const AGENT_TOKEN_KEY = 'fruvella_agent_token';
 const API_BASE_STORAGE_KEY = 'fruvella_api_base_url';
@@ -125,6 +126,35 @@ export function setCustomerToken(token: string | null) {
 
 export function getCustomerToken(): string | null {
   return memoryAuthToken;
+}
+
+export function saveCachedMemberProfile(profile: any) {
+  if (!profile || typeof profile !== 'object' || Number(profile.id || 0) <= 0 || profile.role !== 'member') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getCachedMemberProfile<T = any>(): T | null {
+  try {
+    const raw = window.localStorage.getItem(CUSTOMER_PROFILE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && Number(parsed.id || 0) > 0 && parsed.role === 'member') {
+      return parsed as T;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearCachedMemberProfile() {
+  writeStored(CUSTOMER_PROFILE_CACHE_KEY, null);
 }
 
 export function setAdminToken(token: string | null) {
@@ -290,6 +320,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   if (cleanPath === '/api/weekly-salary/claim') return true;
   if (cleanPath === '/api/target/status' || cleanPath === '/api/target/claim') return true;
   if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') return true;
+  if (cleanPath === '/api/support/ai-vision') return false;
   if (cleanPath === '/api/support' || cleanPath.startsWith('/api/support/')) return true;
   if (
     (cleanPath === '/api/support-desk' || cleanPath.startsWith('/api/support-desk/')) &&
@@ -508,15 +539,100 @@ export async function apiFetch<T = any>(
   return data as T;
 }
 
+export async function callServerSupportVision(payload: {
+  imageDataUrl: string;
+  userMessage: string;
+  isGuest?: boolean;
+  firebaseIdToken?: string | null;
+  memberPhone?: string | null;
+  memberName?: string;
+  memberCode?: string;
+  walletBalance?: number;
+  pendingAmount?: number;
+  receivedAmount?: number;
+  activeOrdersCount?: number;
+  claimableOrdersCount?: number;
+  ownRechargesCount?: number;
+  ownRechargesTotal?: number;
+  conversationHistory?: Array<{ sender_type: string; sender_name: string; content: string }>;
+}): Promise<{
+  ok: boolean;
+  replyBn: string;
+  topicKey: string;
+  canAnswer: boolean;
+  needsAgent: boolean;
+  suggestedAction?: string | null;
+}> {
+  const headers = buildApiHeaders(
+    { method: 'POST' },
+    payload.isGuest ? null : undefined
+  );
+  const res = await fetchWithBaseResolution(
+    '/api/support/ai-vision',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    false,
+    1
+  );
+  const rawText = await res.text().catch(() => '');
+  let data: any = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
+  if (!res.ok || !data?.replyBn) {
+    const errMsg =
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা এজেন্টের সাথে কথা বলুন।';
+    const err = new Error(errMsg) as Error & { status?: number };
+    err.status = res.status || 502;
+    throw err;
+  }
+  return data;
+}
+
+export async function fetchServerSessionMe<T = any>(
+  token?: string | null,
+  opts?: { withFirebaseToken?: boolean }
+): Promise<T> {
+  const headers = buildApiHeaders({}, token || null);
+  const path = opts?.withFirebaseToken ? '/api/me?withFirebaseToken=1' : '/api/me';
+  const res = await fetchWithBaseResolution(path, { method: 'GET', headers }, false, 1);
+  const rawText = await res.text().catch(() => '');
+  let data: any = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
+  if (!res.ok || !data?.user) {
+    const err = new Error(
+      typeof data?.error === 'string' && data.error.trim() ? data.error.trim() : SERVER_BUSY_BN
+    ) as Error & { status?: number };
+    err.status = res.status || 503;
+    throw err;
+  }
+  return data as T;
+}
+
 export function formatBdt(amount: number | string | undefined | null): string {
   const num = Number(amount || 0);
   return `৳${num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 }
 
-export function formatDateTimeBn(iso: string | undefined | null): string {
+export function formatDateTimeBn(iso: string | undefined | null, isBn = true): string {
   if (!iso) return '—';
   try {
-    return new Date(iso).toLocaleString('bn-BD', {
+    return new Date(iso).toLocaleString(isBn ? 'bn-BD' : 'en-US', {
       year: 'numeric',
       month: 'short',
       day: 'numeric',

@@ -1,6 +1,14 @@
-import React, { useEffect, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { apiFetch, getCustomerToken, setCustomerToken } from './api.ts';
+import React, { useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import {
+  apiFetch,
+  clearCachedMemberProfile,
+  fetchServerSessionMe,
+  getCachedMemberProfile,
+  getCustomerToken,
+  saveCachedMemberProfile,
+  setCustomerToken,
+} from './api.ts';
 import { auth, authPersistenceReady } from './firebase.ts';
 import {
   fetchMemberFromFirestore,
@@ -8,6 +16,7 @@ import {
   fetchMemberTopupsFromFirestore,
   fetchMemberTransactionsFromFirestore,
   fetchOrdersFromFirestore,
+  type FirestoreMemberSnapshot,
   isDeletedMemberInFirestore,
   signOutFirebaseMember,
   syncMemberSnapshotToFirestore,
@@ -24,6 +33,7 @@ import {
   subscribeAppVersionConfig,
 } from './lib/forceUpdate.ts';
 import { FruvellaAppleLogo, setBrandLogoUrl } from './components/FruitVisual.tsx';
+import { LangProvider, useLang } from './lib/i18n.tsx';
 
 type PortalMode = 'customer' | 'agent';
 
@@ -61,8 +71,19 @@ function getInitialInviteCode(): string {
 }
 
 export default function App() {
+  return (
+    <LangProvider>
+      <AppContent />
+    </LangProvider>
+  );
+}
+
+function AppContent() {
+  const { isBn } = useLang();
   const [portalMode, setPortalMode] = useState<PortalMode>(getInitialPortalMode);
   const [customerUser, setCustomerUser] = useState<UserProfile | null>(null);
+  const customerUserRef = useRef<UserProfile | null>(null);
+  customerUserRef.current = customerUser;
   const [checkingSession, setCheckingSession] = useState<boolean>(
     getInitialPortalMode() === 'customer'
   );
@@ -129,14 +150,69 @@ export default function App() {
     }, 850);
 
     let settledInitial = false;
+    let restoringNow = false;
     let unsubscribeAuth = () => {};
 
+    function snapshotToFallbackUser(
+      uid: string,
+      fsProfile: FirestoreMemberSnapshot | null,
+      cachedProfile: UserProfile | null
+    ): UserProfile | null {
+      if (cachedProfile && cachedProfile.role === 'member') {
+        if (!fsProfile) return cachedProfile;
+        return {
+          ...cachedProfile,
+          firebase_uid: uid,
+          name: fsProfile.name || cachedProfile.name,
+          phone: fsProfile.phone || cachedProfile.phone,
+          member_code: fsProfile.member_code || cachedProfile.member_code,
+          status: fsProfile.status || cachedProfile.status,
+          suspension_reason: fsProfile.suspension_reason ?? cachedProfile.suspension_reason,
+          wallet_balance: Math.max(0, Number(fsProfile.wallet_balance ?? cachedProfile.wallet_balance ?? 0)),
+          topup_wallet_balance: Math.max(0, Number(fsProfile.topup_wallet_balance ?? cachedProfile.topup_wallet_balance ?? 0)),
+          pending_amount: Math.max(0, Number(fsProfile.pending_amount ?? cachedProfile.pending_amount ?? 0)),
+          received_amount: Math.max(0, Number(fsProfile.received_amount ?? cachedProfile.received_amount ?? 0)),
+          referral_bonus_total: Math.max(0, Number(fsProfile.referral_bonus_total ?? cachedProfile.referral_bonus_total ?? 0)),
+          product_bonus_total: Math.max(0, Number(fsProfile.product_bonus_total ?? cachedProfile.product_bonus_total ?? 0)),
+        };
+      }
+      if (!fsProfile) return null;
+      return {
+        id: 1,
+        firebase_uid: uid,
+        member_code: fsProfile.member_code || '',
+        name: fsProfile.name || 'সদস্য',
+        phone: fsProfile.phone || '',
+        role: 'member',
+        status: fsProfile.status || 'active',
+        suspension_reason: fsProfile.suspension_reason ?? null,
+        referral_code: fsProfile.referral_code || '',
+        referred_by_admin: fsProfile.referred_by_admin ? 1 : 0,
+        referred_by_code: fsProfile.referred_by_code ?? null,
+        wallet_balance: Math.max(0, Number(fsProfile.wallet_balance || 0)),
+        topup_wallet_balance: Math.max(0, Number(fsProfile.topup_wallet_balance || 0)),
+        pending_amount: Math.max(0, Number(fsProfile.pending_amount || 0)),
+        received_amount: Math.max(0, Number(fsProfile.received_amount || 0)),
+        referral_bonus_total: Math.max(0, Number(fsProfile.referral_bonus_total || 0)),
+        product_bonus_total: Math.max(0, Number(fsProfile.product_bonus_total || 0)),
+        login_bonus_awarded: fsProfile.login_bonus_awarded ? 1 : 0,
+        is_migrated: fsProfile.is_migrated ? 1 : 0,
+        legacy_member_id: fsProfile.legacy_member_id ?? null,
+        migration_verified: fsProfile.migration_verified ? 1 : 0,
+        created_at: fsProfile.created_at || new Date().toISOString(),
+      };
+    }
+
     async function restoreSession(fbUser: import('firebase/auth').User | null) {
+      if (restoringNow) return;
+      restoringNow = true;
       try {
+        const cachedProfile = getCachedMemberProfile<UserProfile>();
         if (fbUser) {
-          const isDeleted = await isDeletedMemberInFirestore(fbUser.uid, null).catch(() => false);
+          const isDeleted = await isDeletedMemberInFirestore(fbUser.uid, cachedProfile?.phone || null, cachedProfile?.created_at).catch(() => false);
           if (isDeleted) {
             setCustomerToken(null);
+            clearCachedMemberProfile();
             await signOutFirebaseMember();
             return;
           }
@@ -144,11 +220,11 @@ export default function App() {
 
         const token = getCustomerToken();
         if (token) {
-          try {
-            const res = await apiFetch<{ user?: UserProfile; orders?: any[] }>('/api/me', {}, token);
-            if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
-              let effectiveUser = res.user;
-              if (fbUser) {
+          if (fbUser) {
+            try {
+              const res = await apiFetch<{ user?: UserProfile; orders?: any[] }>('/api/me', {}, token);
+              if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
+                let effectiveUser = res.user;
                 const deletedByUidOrPhone = await isDeletedMemberInFirestore(
                   fbUser.uid,
                   res.user.phone,
@@ -156,6 +232,7 @@ export default function App() {
                 ).catch(() => false);
                 if (deletedByUidOrPhone) {
                   setCustomerToken(null);
+                  clearCachedMemberProfile();
                   await signOutFirebaseMember();
                   return;
                 }
@@ -211,53 +288,88 @@ export default function App() {
                 } else {
                   syncMemberSnapshotToFirestore(fbUser.uid, effectiveUser).catch(() => {});
                 }
+                saveCachedMemberProfile(effectiveUser);
+                setCustomerUser(effectiveUser);
+                return;
               }
-              setCustomerUser(effectiveUser);
-              return;
-            }
-          } catch (err: any) {
-            if (err && err.status === 401) {
-              if (!fbUser) {
-                setCustomerToken(null);
-              } else {
-                const fsStillExists = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
-                if (!fsStillExists) {
+            } catch (err: any) {
+              if (err && err.status === 401) {
+                const fsState = await fetchMemberFromFirestore(fbUser.uid)
+                  .then((p) => ({ checked: true as const, exists: Boolean(p) }))
+                  .catch(() => ({ checked: false as const, exists: true }));
+                if (fsState.checked && !fsState.exists) {
                   setCustomerToken(null);
+                  clearCachedMemberProfile();
                   await signOutFirebaseMember();
                   return;
                 }
               }
+            }
+          } else {
+            // Firebase Auth is null right now (e.g., WebView evicted IndexedDB or slow hydration):
+            // Validate long-lived HMAC server token without falsely triggering Firebase-direct 401!
+            if (!token.startsWith('fb_direct_')) {
+              try {
+                const srvRes = await fetchServerSessionMe<{
+                  user?: UserProfile;
+                  firebaseCustomToken?: string;
+                }>(token, { withFirebaseToken: true });
+                if (mounted && srvRes.user && srvRes.user.id > 0 && srvRes.user.role === 'member') {
+                  saveCachedMemberProfile(srvRes.user);
+                  setCustomerUser(srvRes.user);
+                  if (srvRes.firebaseCustomToken) {
+                    signInWithCustomToken(auth, srvRes.firebaseCustomToken).catch(() => {});
+                  }
+                  return;
+                }
+              } catch (srvErr: any) {
+                if (srvErr && srvErr.status === 401) {
+                  setCustomerToken(null);
+                  clearCachedMemberProfile();
+                } else if (mounted && cachedProfile) {
+                  setCustomerUser(cachedProfile);
+                  return;
+                }
+              }
+            } else if (mounted && cachedProfile && typeof navigator !== 'undefined' && navigator.onLine === false) {
+              setCustomerUser(cachedProfile);
+              return;
             }
           }
         }
 
         // If Firebase Auth holds a persisted member session, restore or rehydrate SQLite seamlessly (unless deleted)
         if (fbUser) {
-          const firestoreProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => null);
+          let fsCheckFailed = false;
+          const firestoreProfile = await fetchMemberFromFirestore(fbUser.uid).catch(() => {
+            fsCheckFailed = true;
+            return null;
+          });
           const deletedCheck = await isDeletedMemberInFirestore(
             fbUser.uid,
-            firestoreProfile?.phone,
-            firestoreProfile?.created_at
+            firestoreProfile?.phone ?? cachedProfile?.phone,
+            firestoreProfile?.created_at ?? cachedProfile?.created_at
           ).catch(() => false);
           if (deletedCheck) {
             setCustomerToken(null);
+            clearCachedMemberProfile();
             await signOutFirebaseMember();
             return;
           }
-          const [
-            firebaseIdToken,
-            firestoreOrders,
-            firestorePaymentAccounts,
-            firestoreTopups,
-            firestoreTransactions,
-          ] = await Promise.all([
-            fbUser.getIdToken(),
-            fetchOrdersFromFirestore(fbUser.uid).catch(() => []),
-            fetchMemberPaymentAccountsFromFirestore(fbUser.uid).catch(() => []),
-            fetchMemberTopupsFromFirestore(fbUser.uid).catch(() => []),
-            fetchMemberTransactionsFromFirestore(fbUser.uid).catch(() => []),
-          ]);
           try {
+            const [
+              firebaseIdToken,
+              firestoreOrders,
+              firestorePaymentAccounts,
+              firestoreTopups,
+              firestoreTransactions,
+            ] = await Promise.all([
+              fbUser.getIdToken(),
+              fetchOrdersFromFirestore(fbUser.uid).catch(() => []),
+              fetchMemberPaymentAccountsFromFirestore(fbUser.uid).catch(() => []),
+              fetchMemberTopupsFromFirestore(fbUser.uid).catch(() => []),
+              fetchMemberTransactionsFromFirestore(fbUser.uid).catch(() => []),
+            ]);
             const restored = await apiFetch<{ ok: boolean; token: string; user: UserProfile }>(
               '/api/auth/firebase-session',
               {
@@ -275,8 +387,9 @@ export default function App() {
             );
             if (mounted && restored.user && restored.user.role === 'member') {
               setCustomerToken(restored.token);
+              saveCachedMemberProfile(restored.user);
               setCustomerUser(restored.user);
-              if (!firestoreProfile) {
+              if (!firestoreProfile && !fsCheckFailed) {
                 syncMemberSnapshotToFirestore(fbUser.uid, restored.user).catch(() => {});
               }
               return;
@@ -284,18 +397,35 @@ export default function App() {
           } catch (sessErr: any) {
             if (sessErr && (sessErr.status === 401 || sessErr.status === 404)) {
               setCustomerToken(null);
+              clearCachedMemberProfile();
               await signOutFirebaseMember();
               return;
             }
           }
+
+          // Network/offline fallback while Firebase user IS signed in — keep member logged in!
+          const fallbackUser = snapshotToFallbackUser(fbUser.uid, firestoreProfile, cachedProfile);
+          if (mounted && fallbackUser) {
+            saveCachedMemberProfile(fallbackUser);
+            setCustomerUser(fallbackUser);
+            return;
+          }
         }
 
-        // Fallback cookie check (e.g. HttpOnly cookie without local token)
+        // Fallback cookie check (e.g. HttpOnly cookie without local token or Firebase Auth)
         if (!token && !fbUser) {
           try {
-            const cookieRes = await apiFetch<{ user?: UserProfile }>('/api/me', {}, undefined);
+            const cookieRes = await fetchServerSessionMe<{
+              user?: UserProfile;
+              firebaseCustomToken?: string;
+            }>(null, { withFirebaseToken: true });
             if (mounted && cookieRes.user && cookieRes.user.id > 0 && cookieRes.user.role === 'member') {
+              saveCachedMemberProfile(cookieRes.user);
               setCustomerUser(cookieRes.user);
+              if (cookieRes.firebaseCustomToken) {
+                signInWithCustomToken(auth, cookieRes.firebaseCustomToken).catch(() => {});
+              }
+              return;
             }
           } catch {
             // Not signed in yet
@@ -304,6 +434,7 @@ export default function App() {
       } catch {
         // Keep any existing local state intact on transient network error
       } finally {
+        restoringNow = false;
         if (mounted && !settledInitial) {
           settledInitial = true;
           setCheckingSession(false);
@@ -314,8 +445,8 @@ export default function App() {
     authPersistenceReady.finally(() => {
       if (!mounted) return;
       unsubscribeAuth = onAuthStateChanged(auth, (fbUser) => {
-        if (!settledInitial) {
-          restoreSession(fbUser);
+        if (!settledInitial || (fbUser && !customerUserRef.current)) {
+          void restoreSession(fbUser);
         }
       });
     });
@@ -345,7 +476,7 @@ export default function App() {
           <div className="text-center space-y-1">
             <h1 className="text-3xl font-display font-extrabold tracking-tight">FRUVELLA</h1>
             <p className="text-xs font-semibold text-amber-200 tracking-wide">
-              ফ্রুভেলা · নিরাপদ প্রিমিয়াম ফল প্ল্যাটফর্ম
+              {isBn ? 'ফ্রুভেলা · নিরাপদ প্রিমিয়াম ফল প্ল্যাটফর্ম' : 'FRUVELLA · Trusted Premium Fruit Platform'}
             </p>
           </div>
           <div className="w-7 h-7 border-3 border-amber-300 border-t-transparent rounded-full animate-spin mt-2" />
@@ -364,6 +495,7 @@ export default function App() {
           onAuthenticated={(user, token) => {
             setSessionNotice('');
             setCustomerToken(token);
+            saveCachedMemberProfile(user);
             setCustomerUser(user);
           }}
         />
@@ -381,6 +513,7 @@ export default function App() {
           signOutFirebaseMember().catch(() => {});
           apiFetch('/api/auth/logout', { method: 'POST' }, currentToken).catch(() => {});
           setCustomerToken(null);
+          clearCachedMemberProfile();
           setSessionNotice(typeof reason === 'string' ? reason : '');
           setCustomerUser(null);
         }}

@@ -6877,7 +6877,15 @@ export function AdminPortal({
                   </select>
                 </div>
 
-                <FruvellaApkManager notify={notify} />
+                <FruvellaApkManager
+                  notify={notify}
+                  settings={{ ...(overview?.settings || {}), ...settingsForm }}
+                  busy={busy}
+                  onSaveApkSettings={async (updates, successMsg) => {
+                    const res = await adminAction('/api/admin/settings', 'POST', updates, successMsg);
+                    return Boolean(res);
+                  }}
+                />
 
                 {/* Full bKash & Nagad Multi-Number Control Manager */}
                 <div

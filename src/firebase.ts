@@ -29,11 +29,13 @@ try {
 }
 export const auth = authInstance;
 
-// Wait safely for initial auth state without failing on IndexedDB DB_TIMEOUT
-export const authPersistenceReady: Promise<void> = Promise.race([
-  auth.authStateReady().catch(() => undefined),
-  new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-]);
+// Wait safely for initial auth state without truncating slower cold-start IndexedDB hydration
+export const authPersistenceReady: Promise<void> = auth.currentUser
+  ? Promise.resolve()
+  : Promise.race([
+      auth.authStateReady().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+    ]);
 
 async function testConnection() {
   try {
