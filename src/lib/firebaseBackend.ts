@@ -2836,6 +2836,7 @@ export async function handleFirebaseApiRequest(
     try {
       await runTransaction(db, async (tx) => {
         const ordRef = doc(db, 'members', cur.uid, 'orders', orderNum);
+        const globalOrdRef = doc(db, 'orders', orderNum);
         const memRef = doc(db, 'members', cur.uid);
         const prodRef = doc(db, 'products', String(prod!.slug));
         const counterRef = doc(db, 'members', cur.uid, 'product_purchase_counts', String(prod!.slug));
@@ -2890,7 +2891,7 @@ export async function handleFirebaseApiRequest(
         finalInviteAmt = Math.max(0, Math.round(Number(pData.invite_bonus ?? prod!.invite_bonus ?? 0) * 100) / 100);
         finalProdNameBn = String(pData.name_bn || prod!.name_bn || 'FRUVELLA Product').slice(0, 160);
         finalProdNameEn = String(pData.name_en || prod!.name_en || finalProdNameBn).slice(0, 160);
-        const rawProdId = Number(pData.sort_order ?? pData.id ?? prod!.id ?? 1);
+        const rawProdId = Number(pData.id ?? prod!.id ?? pData.sort_order ?? 1);
         finalProdId = Number.isFinite(rawProdId) && rawProdId >= 0 ? rawProdId : Number(prod!.id || 1);
 
         finalTotalAmount = Math.round(finalProdPrice * qty * 100) / 100;
@@ -2970,6 +2971,7 @@ export async function handleFirebaseApiRequest(
 
         tx.update(memRef, memberUpdate);
         tx.set(ordRef, orderPayload);
+        tx.set(globalOrdRef, orderPayload);
         tx.set(counterRef, {
           uid: cur.uid,
           product_slug: String(prod!.slug),
@@ -3054,19 +3056,6 @@ export async function handleFirebaseApiRequest(
     if (!checkOrderSnap.exists()) {
       console.error('[FRUVELLA Firestore Error] Order write read-back missing:', orderNum);
       throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
-    }
-
-    // Best-effort non-blocking mirror to top-level /orders so Admin overview & recovery stay in sync
-    if (diagRef.current?.orderPayload) {
-      try {
-        await setDoc(doc(db, 'orders', orderNum), {
-          ...diagRef.current.orderPayload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Non-blocking: primary atomic write in members/{uid}/orders/{orderNum} already committed
-      }
     }
 
     // Best-effort non-blocking ledger entries outside transaction (never blocks order completion)
