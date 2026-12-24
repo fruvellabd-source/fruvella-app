@@ -102,6 +102,7 @@ import {
   updateMemberFieldsInFirestoreByAdmin,
   updateMemberStatusInFirestoreByAdmin,
   backfillTeamTargetRechargesByAdmin,
+  auditAndRecoverMembersFromFirestoreByAdmin,
   type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
 import { FruvellaApkManager } from './FruvellaApkManager.tsx';
@@ -2210,6 +2211,40 @@ export function AdminPortal({
                       <Download className="w-3.5 h-3.5" />
                       CSV এক্সপোর্ট
                     </button>
+                    {authed && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          if (!auth.currentUser || !isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+                            notify('পুনরুদ্ধারের জন্য Firebase অ্যাডমিন সেশনসহ পুনরায় লগইন করুন।', 'err');
+                            return;
+                          }
+                          setBusy(true);
+                          try {
+                            const res = await auditAndRecoverMembersFromFirestoreByAdmin({ apply: true });
+                            if (!res.ok) {
+                              notify(res.error || 'অর্ডার ও ব্যালেন্স পুনরুদ্ধার ব্যর্থ হয়েছে।', 'err');
+                              return;
+                            }
+                            notify(
+                              `যাচাই সম্পন্ন (${res.scannedMembers} জন সদস্য): হারানো অর্ডার পাওয়া গেছে ${res.missingSubOrdersFound}টি (পুনরুদ্ধার ${res.missingSubOrdersRestored}টি), শূন্য হওয়া ব্যালেন্স পাওয়া গেছে ${res.zeroedMembersFound} জন (পুনরুদ্ধার ${res.zeroedMembersRestored} জন)।`,
+                              'ok'
+                            );
+                            await loadData(true);
+                          } catch (err: any) {
+                            notify(err?.message || 'অর্ডার ও ব্যালেন্স পুনরুদ্ধার ব্যর্থ হয়েছে।', 'err');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        title="Firestore এর আসল অর্ডার, টপ-আপ ও লেনদেন থেকে হারানো অর্ডার ও শূন্য হওয়া ব্যালেন্স নিরাপদে পুনরুদ্ধার করুন"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                        অর্ডার ও ব্যালেন্স পুনরুদ্ধার
+                      </button>
+                    )}
                     {authed && (
                       <button
                         type="button"

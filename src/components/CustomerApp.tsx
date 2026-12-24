@@ -29,6 +29,7 @@ import {
   ChevronRight,
   Target,
   Loader2,
+  Ban,
 } from 'lucide-react';
 import { onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
 import {
@@ -42,7 +43,7 @@ import {
 } from '../api.ts';
 import { auth, authPersistenceReady } from '../firebase.ts';
 import {
-  fetchMemberFromFirestore,
+  fetchMemberFromFirestoreDetailed,
   fetchMemberPaymentAccountsFromFirestore,
   fetchMemberTopupsFromFirestore,
   fetchMemberTransactionsFromFirestore,
@@ -55,7 +56,6 @@ import {
   syncCustomerWithdrawToFirestore,
   syncFirebasePassword,
   syncMemberPaymentAccountToFirestore,
-  syncMemberSnapshotToFirestore,
   syncMemberTopupToFirestore,
   updateMemberPendingTopupTrxInFirestore,
 } from '../lib/firebaseMemberSync.ts';
@@ -87,7 +87,7 @@ import {
   UserProfile,
   WithdrawRequest,
 } from '../types.ts';
-import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
+import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, isSafeClientLogoUrl, setBrandLogoUrl } from './FruitVisual.tsx';
 import { readSavedMemberCreds, saveMemberCreds } from './AuthViews.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
 import { OfflineBanner } from './OfflineBanner.tsx';
@@ -211,6 +211,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [syncingOnReconnect, setSyncingOnReconnect] = useState(false);
   const [orderModalProduct, setOrderModalProduct] = useState<Product | null>(null);
   const [orderQty, setOrderQty] = useState(1);
+  const [apkDisabledModalOpen, setApkDisabledModalOpen] = useState(false);
+  const [apkDisableLogoFailed, setApkDisableLogoFailed] = useState(false);
 
   // Product Category & Search Filter
   const [productCategory, setProductCategory] = useState('সব ফল');
@@ -398,20 +400,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         }
 
         if (!isFirebaseDirectMode()) {
-          const [fsProfile, fsTopups, fsOrders, fsTransactions, fsWithdrawals, fsPayAccounts] =
+          const [fsProfileRes, fsTopups, fsOrders, fsTransactions, fsWithdrawals, fsPayAccounts] =
             await Promise.all([
-              fetchMemberFromFirestore(fbUid).catch(() => null),
+              fetchMemberFromFirestoreDetailed(fbUid),
               fetchMemberTopupsFromFirestore(fbUid).catch(() => []),
               fetchOrdersFromFirestore(fbUid).catch(() => []),
               fetchMemberTransactionsFromFirestore(fbUid).catch(() => []),
               fetchMemberWithdrawalsFromFirestore(fbUid).catch(() => []),
               fetchMemberPaymentAccountsFromFirestore(fbUid).catch(() => []),
             ]);
+          const fsProfile = fsProfileRes.snapshot;
 
-          if (!fsProfile) {
-            // Initialize missing Firestore doc once without pushing stale SQLite orders
-            syncMemberSnapshotToFirestore(fbUid, data.user).catch(() => {});
-          } else {
+          // Never auto-create/overwrite a missing or errored Firestore member doc from background loadMe()
+          if (fsProfile) {
             effectiveUser = {
               ...data.user,
               name: fsProfile.name || data.user.name,
@@ -557,7 +558,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       saveCachedMemberProfile(effectiveUser);
       setPaymentAccounts(effectivePayAccounts);
       setPaymentChangeRequests(data.paymentChangeRequests || []);
-      setOrders(effectiveOrders);
+      if (!data.ordersFetchFailed) {
+        setOrders(effectiveOrders);
+        setProductPurchaseCounts(data.productPurchaseCounts || {});
+        setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
+      }
       setDailyLedgers(data.dailyLedgers || []);
       setTransactions(effectiveTransactions);
       setTopups(effectiveTopups);
@@ -572,8 +577,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (data.weeklySalary) {
         setWeeklySalary(data.weeklySalary);
       }
-      setProductPurchaseCounts(data.productPurchaseCounts || {});
-      setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
       setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
     } catch (err: any) {
       if (err && err.status === 401) {
@@ -582,11 +585,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         if (fbUser) {
           const [isDel, fsSnap] = await Promise.all([
             isDeletedMemberInFirestore(fbUser.uid, null).catch(() => false),
-            fetchMemberFromFirestore(fbUser.uid)
-              .then((p) => ({ checked: true as const, exists: Boolean(p) }))
-              .catch(() => ({ checked: false as const, exists: true })),
+            fetchMemberFromFirestoreDetailed(fbUser.uid),
           ]);
-          if (!isDel && (!fsSnap.checked || fsSnap.exists)) {
+          if (!isDel && (fsSnap.errorCode || fsSnap.exists)) {
             return;
           }
         } else {
@@ -598,8 +599,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 firebaseCustomToken?: string;
               }>(tok, { withFirebaseToken: true });
               if (serverRes?.user && serverRes.user.role === 'member') {
-                saveCachedMemberProfile(serverRes.user);
-                setUser(serverRes.user);
+                // Do NOT overwrite UI balance state with stale Express SQLite data while Firebase hydrates
                 if (serverRes.firebaseCustomToken) {
                   await signInWithCustomToken(auth, serverRes.firebaseCustomToken).catch(() => {});
                 }
@@ -861,6 +861,29 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       return;
     }
     const effectiveQty = Math.max(1, Math.floor(Number(qtyOverride ?? orderQty) || 1));
+    const alreadyBought = Number(
+      (orderModalProduct.slug && productPurchaseCountsBySlug[orderModalProduct.slug]) ??
+        productPurchaseCounts[orderModalProduct.id] ??
+        0
+    );
+    const prodMaxPerUser = Math.max(1, Number(orderModalProduct.max_per_user || 1));
+    if (alreadyBought >= prodMaxPerUser) {
+      const msg = isBn
+        ? 'আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না'
+        : 'You have reached the purchase limit for this product, so it cannot be bought again.';
+      setActionFeedback({ scope: 'order', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+    if (alreadyBought + effectiveQty > prodMaxPerUser) {
+      const rem = Math.max(0, prodMaxPerUser - alreadyBought);
+      const msg = isBn
+        ? `এই পণ্যটি আপনি আর ${rem}টি কিনতে পারবেন (সর্বোচ্চ সীমা ${prodMaxPerUser}টি)।`
+        : `You can only buy ${rem} more of this product (max limit ${prodMaxPerUser}).`;
+      setActionFeedback({ scope: 'order', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
     setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
@@ -1468,7 +1491,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       );
       const saved = readSavedMemberCreds();
       if (saved && saved.phone === user.phone) {
-        saveMemberCreds(user.phone);
+        saveMemberCreds(user.phone, saved.remember ? newPass : undefined);
       }
       await syncFirebasePassword(newPass);
       const localized = localizeMessage(res.message || 'সম্পন্ন হয়েছে।', isBn);
@@ -2079,7 +2102,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
                   <button
                     type="button"
-                    onClick={() => setSubPage('app_download')}
+                    onClick={() => {
+                      if (settings.apk_download_enabled === 'false') {
+                        setApkDisableLogoFailed(false);
+                        setApkDisabledModalOpen(true);
+                      } else {
+                        setSubPage('app_download');
+                      }
+                    }}
                     className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
                   >
                     <div className="w-11 h-11 rounded-full bg-[#C8102E] flex items-center justify-center">
@@ -2301,13 +2331,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 <div className="grid grid-cols-1 gap-4">
                   {filteredProducts.map((p) => {
                     const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
-                    const maxPerUser = Number(p.max_per_user || 5);
+                    const maxPerUser = Math.max(1, Number(p.max_per_user || 1));
                     const totalReturn = Number(
                       p.total_return || p.daily_return * (p.cycle_days || 1)
                     );
-                    const limitReached = bought >= maxPerUser;
-                    const outOfStock =
-                      p.stock_qty <= 0 || p.availability_status === 'out_of_stock';
                     const displayName = isBn ? p.name_bn : (p.name_en || p.name_bn);
 
                     return (
@@ -2316,29 +2343,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         role="button"
                         tabIndex={0}
                         onClick={() => {
+                          setActionFeedback(null);
                           setOrderModalProduct(p);
                           setOrderQty(1);
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
+                            setActionFeedback(null);
                             setOrderModalProduct(p);
                             setOrderQty(1);
                           }
                         }}
                         className="rounded-2xl bg-white border border-slate-200 shadow-sm hover:border-[#C8102E]/50 transition-all overflow-hidden cursor-pointer flex flex-col justify-between"
                       >
-                        <div className="bg-[#0A0A0C] text-white px-3.5 py-2 flex flex-wrap items-center justify-between gap-1 text-[11px] font-semibold">
-                          <span className="text-amber-300 font-bold">
-                            ★ {isBn ? (p.logo_badge || p.name_bn) : (p.name_en || p.logo_badge || p.name_bn)}
-                          </span>
-                          <span className="font-mono-num">
-                            {isBn
-                              ? `মেয়াদ ${p.cycle_days || 1} দিন · আমন্ত্রণ ৳${p.invite_bonus || 0} · আপগ্রেড ৳${p.upload_bonus || 0}`
-                              : `Cycle ${p.cycle_days || 1}d · Invite ৳${p.invite_bonus || 0} · Upgrade ৳${p.upload_bonus || 0}`}
-                          </span>
-                        </div>
-
                         <div className="p-4 space-y-3.5">
                           <div className="flex items-start gap-3.5">
                             <div className="relative shrink-0">
@@ -2390,45 +2408,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                             </div>
                           </div>
 
-                          {(() => {
-                            const tierBonus = getProductReferralTotals(p, 1);
-                            return (
-                              <div className="rounded-xl bg-amber-50/90 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
-                                <span className="font-bold text-amber-950 shrink-0">
-                                  {isBn ? 'মোট পাবেন:' : 'Team Bonus:'}
-                                </span>
-                                <span className="font-mono-num font-bold text-[#C8102E] text-right">
-                                  B {tierBonus.bIsFixed ? formatBdt(tierBonus.b) : `${tierBPct}% (${formatBdt(tierBonus.b)})`} · C {tierBonus.cIsFixed ? formatBdt(tierBonus.c) : `${tierCPct}% (${formatBdt(tierBonus.c)})`} · D {tierBonus.dIsFixed ? formatBdt(tierBonus.d) : `${tierDPct}% (${formatBdt(tierBonus.d)})`}
-                                </span>
-                              </div>
-                            );
-                          })()}
-
                           <button
                             type="button"
-                            disabled={outOfStock || limitReached || !ordersEnabled}
                             onClick={(e) => {
                               e.stopPropagation();
+                              setActionFeedback(null);
                               setOrderModalProduct(p);
                               setOrderQty(1);
                             }}
-                            className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:bg-slate-300 text-white font-bold text-sm transition-colors min-h-[44px]"
+                            className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors min-h-[44px]"
                           >
-                            {!ordersEnabled
-                              ? isBn
-                                ? 'পণ্য ক্রয় সাময়িকভাবে বন্ধ'
-                                : 'Purchases Temporarily Paused'
-                              : outOfStock
-                              ? isBn
-                                ? 'স্টক শেষ'
-                                : 'Sold Out'
-                              : limitReached
-                              ? isBn
-                                ? `সর্বোচ্চ ক্রয় সীমা (${maxPerUser}টি) পূর্ণ`
-                                : `Max Limit (${maxPerUser}) Reached`
-                              : isBn
-                              ? 'এখনই কিনুন'
-                              : 'Buy Now'}
+                            {isBn ? 'এখনই কিনুন' : 'Buy Now'}
                           </button>
                         </div>
                       </div>
@@ -2664,7 +2654,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       {orderModalProduct && (() => {
         const p = orderModalProduct;
         const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
-        const maxPerUser = Number(p.max_per_user || 5);
+        const maxPerUser = Math.max(1, Number(p.max_per_user || 1));
         const remainingAllowance = Math.max(0, maxPerUser - bought);
         const outOfStock =
           Number(p.stock_qty ?? 0) <= 0 || p.availability_status === 'out_of_stock';
@@ -2831,10 +2821,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     {isBn ? 'দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।' : 'Sorry, this product is sold out.'}
                   </div>
                 ) : remainingAllowance <= 0 ? (
-                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-bold text-center">
+                  <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 font-bold text-center">
                     {isBn
-                      ? `আপনি এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি ইতিমধ্যে কিনেছেন।`
-                      : `You have already reached the max limit (${maxPerUser}) for this product.`}
+                      ? 'আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না'
+                      : 'You have reached the purchase limit for this product, so it cannot be bought again.'}
                   </div>
                 ) : user.topup_wallet_balance + user.wallet_balance < p.price * safeQty ? (
                   <button
@@ -3168,6 +3158,74 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           </div>
         </div>
       )}
+      {/* Standalone Disabled APK Download Popup Modal (no download page behind it) */}
+      {apkDisabledModalOpen && (() => {
+        const disableReason = String(settings.apk_disable_reason || '').trim();
+        const disableLogoRaw = String(settings.apk_disable_logo || '').trim();
+        const hasDisableLogo =
+          Boolean(disableLogoRaw) && !apkDisableLogoFailed && isSafeClientLogoUrl(disableLogoRaw);
+        return (
+          <div
+            className="fixed inset-0 z-[95] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="apk-disabled-home-modal-title"
+          >
+            <div className="w-full max-w-sm rounded-3xl bg-white border border-rose-200 shadow-2xl overflow-hidden animate-fade-in">
+              <div className="flex justify-end px-4 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setApkDisabledModalOpen(false)}
+                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
+                  aria-label={isBn ? 'বন্ধ করুন' : 'Close'}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="px-6 pb-6 pt-1 text-center space-y-4">
+                {hasDisableLogo ? (
+                  <div className="w-24 h-24 rounded-2xl bg-slate-50 border border-slate-200 mx-auto overflow-hidden flex items-center justify-center p-2 shadow-xs">
+                    <img
+                      src={disableLogoRaw}
+                      alt={isBn ? 'অ্যাপ নোটিশ লোগো' : 'Notice Logo'}
+                      referrerPolicy="no-referrer"
+                      onError={() => setApkDisableLogoFailed(true)}
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                ) : (
+                  <div className="w-16 h-16 rounded-2xl bg-rose-100 text-[#C8102E] mx-auto flex items-center justify-center">
+                    <Ban className="w-8 h-8" />
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <h3
+                    id="apk-disabled-home-modal-title"
+                    className="text-lg font-extrabold text-slate-900"
+                  >
+                    {isBn ? 'অ্যাপ ডাউনলোড বন্ধ রয়েছে' : 'App Download Disabled'}
+                  </h3>
+                  <div className="p-3.5 rounded-2xl bg-rose-50/90 border border-rose-200 text-sm text-slate-800 leading-relaxed whitespace-pre-wrap break-words">
+                    {disableReason ||
+                      (isBn
+                        ? 'এই মুহূর্তে অ্যাপ ডাউনলোড সাময়িকভাবে বন্ধ রাখা হয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।'
+                        : 'App download is temporarily disabled. Please try again later.')}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setApkDisabledModalOpen(false)}
+                  className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors shadow-sm"
+                >
+                  {isBn ? 'বন্ধ করুন' : 'Close'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

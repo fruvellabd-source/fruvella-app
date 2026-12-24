@@ -1935,12 +1935,51 @@ export async function handleFirebaseApiRequest(
         .catch(() => {});
     }
 
-    // Orders
+    // Orders (merge members/{uid}/orders + top-level /orders; never silently cache empty on read error)
     let orders: OrderRecord[] = [];
+    let ordersFetchFailed = false;
     try {
-      const ordSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
-      orders = ordSnap.docs.map((d, i) => {
-        const od = d.data();
+      const terminalOrderStatuses = new Set(['completed', 'cancelled', 'refunded', 'missed_window']);
+      const [subRes, topRes] = await Promise.all([
+        getDocs(collection(db, 'members', cur.uid, 'orders'))
+          .then((snap) => ({ ok: true as const, snap }))
+          .catch(() => ({ ok: false as const, snap: null })),
+        getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid)))
+          .then((snap) => ({ ok: true as const, snap }))
+          .catch(() => ({ ok: false as const, snap: null })),
+      ]);
+      if (!subRes.ok) {
+        ordersFetchFailed = true;
+      }
+      const orderByNum = new Map<string, Record<string, any>>();
+      const ingestDocs = (snap: any) => {
+        if (!snap) return;
+        for (const d of snap.docs) {
+          const od = d.data() as Record<string, any>;
+          const orderNum = String(od.order_number || d.id).trim();
+          if (!orderNum) continue;
+          const prev = orderByNum.get(orderNum);
+          if (!prev) {
+            orderByNum.set(orderNum, { ...od, order_number: orderNum });
+            continue;
+          }
+          const prevDays = Number(prev.days_claimed || 0);
+          const nextDays = Number(od.days_claimed || 0);
+          const prevTerminal = terminalOrderStatuses.has(String(prev.status || ''));
+          const nextTerminal = terminalOrderStatuses.has(String(od.status || ''));
+          const pickNext =
+            nextDays > prevDays || (nextTerminal && !prevTerminal) || (nextDays === prevDays && !prev.ordered_at && od.ordered_at);
+          orderByNum.set(orderNum, {
+            ...(pickNext ? od : prev),
+            order_number: orderNum,
+            days_claimed: Math.max(prevDays, nextDays),
+            status: nextTerminal ? od.status : prevTerminal ? prev.status : (pickNext ? od.status : prev.status),
+          });
+        }
+      };
+      ingestDocs(subRes.snap);
+      ingestDocs(topRes.snap);
+      orders = Array.from(orderByNum.values()).map((od, i) => {
         const orderedAtMs = new Date(od.ordered_at || Date.now()).getTime();
         return {
           id: i + 1,
@@ -1951,11 +1990,11 @@ export async function handleFirebaseApiRequest(
           first_24h_ends_at: od.first_24h_ends_at || new Date(orderedAtMs + 24 * 3600 * 1000).toISOString(),
           second_24h_ends_at: od.second_24h_ends_at || new Date(orderedAtMs + 48 * 3600 * 1000).toISOString(),
           ...(od as any),
-          order_number: String(od.order_number || d.id),
+          order_number: String(od.order_number || ''),
         };
       });
     } catch {
-      // ignore
+      ordersFetchFailed = true;
     }
 
     // Product purchase counts for max_per_user UI & validation (by both numeric ID and canonical slug)
@@ -2211,10 +2250,13 @@ export async function handleFirebaseApiRequest(
       },
       productPurchaseCounts,
       productPurchaseCountsBySlug,
+      ordersFetchFailed,
       supportUnreadCount: 0,
       serverNow: new Date().toISOString(),
     };
-    _meCache.set(cur.uid, { ts: Date.now(), data: mePayload });
+    if (!ordersFetchFailed) {
+      _meCache.set(cur.uid, { ts: Date.now(), data: mePayload });
+    }
     return mePayload;
   }
 
@@ -2668,28 +2710,52 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    const maxPerUser = Math.max(1, Number(prod.max_per_user || 10));
-    const existingOrdersSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
-    const validExistingOrders = existingOrdersSnap.docs.filter(
-      (d) => !['cancelled', 'refunded'].includes(String(d.data().status || ''))
+    const maxPerUser = Math.max(1, Number(prod.max_per_user || 1));
+    const [existingOrdersSnap, existingTopOrdersSnap] = await Promise.all([
+      getDocs(collection(db, 'members', cur.uid, 'orders')),
+      getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid))).catch(() => null),
+    ]);
+    const dedupedExistingOrders = new Map<string, Record<string, any>>();
+    for (const d of existingOrdersSnap.docs) {
+      const data = d.data() as Record<string, any>;
+      dedupedExistingOrders.set(String(data.order_number || d.id), data);
+    }
+    if (existingTopOrdersSnap) {
+      for (const d of existingTopOrdersSnap.docs) {
+        const data = d.data() as Record<string, any>;
+        const key = String(data.order_number || d.id);
+        if (!dedupedExistingOrders.has(key)) {
+          dedupedExistingOrders.set(key, data);
+        }
+      }
+    }
+    const validExistingOrders = Array.from(dedupedExistingOrders.values()).filter(
+      (data) => !['cancelled', 'refunded'].includes(String(data.status || ''))
     );
     const priorValidUnits = validExistingOrders.reduce(
-      (acc, d) => acc + Math.max(1, Number(d.data().quantity || 1)),
+      (acc, data) => acc + Math.max(1, Number(data.quantity || 1)),
       0
     );
     const isFirstProductOrder = priorValidUnits === 0;
     const alreadyBoughtQty = validExistingOrders
-      .filter((d) => {
-        const odSlug = String(d.data().product_slug || '').trim();
+      .filter((data) => {
+        const odSlug = String(data.product_slug || '').trim();
         if (odSlug && prod!.slug) {
           return odSlug === prod!.slug;
         }
-        return Number(d.data().product_id) === Number(prod!.id);
+        return Number(data.product_id) === Number(prod!.id);
       })
-      .reduce((acc, d) => acc + Number(d.data().quantity || 1), 0);
-    if (alreadyBoughtQty + qty > maxPerUser) {
+      .reduce((acc, data) => acc + Number(data.quantity || 1), 0);
+    if (alreadyBoughtQty >= maxPerUser) {
       throw Object.assign(
-        new Error(`এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি করে কেনা যাবে।`),
+        new Error('আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না'),
+        { status: 400 }
+      );
+    }
+    if (alreadyBoughtQty + qty > maxPerUser) {
+      const remainingAllowed = Math.max(0, maxPerUser - alreadyBoughtQty);
+      throw Object.assign(
+        new Error(`এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`),
         { status: 400 }
       );
     }
@@ -2749,8 +2815,12 @@ export async function handleFirebaseApiRequest(
           throw new Error(`পণ্যের Status বন্ধ আছে (${String(pData.name_bn || prod!.name_bn)})।`);
         }
         const liveMaxPerUser = Math.max(1, Number(pData.max_per_user ?? prod!.max_per_user ?? 1));
+        if (alreadyBoughtQty >= liveMaxPerUser) {
+          throw new Error('আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না');
+        }
         if (alreadyBoughtQty + qty > liveMaxPerUser) {
-          throw new Error(`এই পণ্যটি সর্বোচ্চ ${liveMaxPerUser}টি করে কেনা যাবে।`);
+          const remainingAllowed = Math.max(0, liveMaxPerUser - alreadyBoughtQty);
+          throw new Error(`এই পণ্যটি সর্বোচ্চ ${liveMaxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`);
         }
         if (
           String(pData.availability_status || prod!.availability_status) === 'out_of_stock' ||
@@ -2924,6 +2994,19 @@ export async function handleFirebaseApiRequest(
     if (!checkOrderSnap.exists()) {
       console.error('[FRUVELLA Firestore Error] Order write read-back missing:', orderNum);
       throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
+    }
+
+    // Best-effort non-blocking mirror to top-level /orders so Admin overview & recovery stay in sync
+    if (diagRef.current?.orderPayload) {
+      try {
+        await setDoc(doc(db, 'orders', orderNum), {
+          ...diagRef.current.orderPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Non-blocking: primary atomic write in members/{uid}/orders/{orderNum} already committed
+      }
     }
 
     // Best-effort non-blocking ledger entries outside transaction (never blocks order completion)
@@ -5396,18 +5479,45 @@ export async function handleFirebaseApiRequest(
     const uid = mSnap.id;
     const member = firestoreMemberToUserProfile(uid, mSnap.data() as Record<string, any>, 1);
 
-    const [paySnap, ordSnap, topSnap, wdrSnap, txSnap] = await Promise.all([
+    const [paySnap, ordSnap, topOrdSnap, topSnap, wdrSnap, txSnap] = await Promise.all([
       getDocs(query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(20))).catch(() => null),
-      getDocs(query(collection(db, 'members', uid, 'orders'), limit(50))).catch(() => null),
+      getDocs(query(collection(db, 'members', uid, 'orders'), limit(100))).catch(() => null),
+      getDocs(query(collection(db, 'orders'), where('uid', '==', uid), limit(100))).catch(() => null),
       getDocs(query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(50))).catch(() => null),
       getDocs(query(collection(db, 'withdraw_requests'), where('uid', '==', uid), limit(50))).catch(() => null),
       getDocs(query(collection(db, 'transactions'), where('uid', '==', uid), limit(50))).catch(() => null),
     ]);
 
+    const mergedOrdersMap = new Map<string, Record<string, any>>();
+    const terminalStatuses = new Set(['completed', 'cancelled', 'refunded', 'missed_window']);
+    for (const snap of [ordSnap, topOrdSnap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        const od = d.data() as Record<string, any>;
+        const orderNum = String(od.order_number || d.id).trim();
+        if (!orderNum) continue;
+        const prev = mergedOrdersMap.get(orderNum);
+        if (!prev) {
+          mergedOrdersMap.set(orderNum, { ...od, order_number: orderNum });
+          continue;
+        }
+        const prevDays = Number(prev.days_claimed || 0);
+        const nextDays = Number(od.days_claimed || 0);
+        const prevTerm = terminalStatuses.has(String(prev.status || ''));
+        const nextTerm = terminalStatuses.has(String(od.status || ''));
+        mergedOrdersMap.set(orderNum, {
+          ...(nextDays > prevDays || (nextTerm && !prevTerm) ? od : prev),
+          order_number: orderNum,
+          days_claimed: Math.max(prevDays, nextDays),
+          status: nextTerm ? od.status : prevTerm ? prev.status : (nextDays > prevDays ? od.status : prev.status),
+        });
+      }
+    }
+
     return {
       member,
       paymentAccounts: paySnap ? paySnap.docs.map((d, i) => ({ id: i + 1, ...d.data() })) : [],
-      orders: ordSnap ? ordSnap.docs.map((d, i) => ({ id: i + 1, order_number: d.id, ...d.data() })) : [],
+      orders: Array.from(mergedOrdersMap.values()).map((od, i) => ({ id: i + 1, ...od })),
       topups: topSnap ? topSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() })) : [],
       withdrawals: wdrSnap ? wdrSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() })) : [],
       transactions: txSnap ? txSnap.docs.map((d, i) => ({ id: i + 1, tx_number: d.id, ...d.data() })) : [],

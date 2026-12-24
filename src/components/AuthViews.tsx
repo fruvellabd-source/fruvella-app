@@ -42,17 +42,19 @@ import { localizeMessage, useLang } from '../lib/i18n.tsx';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
-export function readSavedMemberCreds(): { phone: string } | null {
+export function readSavedMemberCreds(): { phone: string; password?: string; remember?: boolean } | null {
   try {
     const raw = localStorage.getItem(SAVED_MEMBER_CREDS_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.phone === 'string' && parsed.phone.trim()) {
-      // Immediately purge any legacy plaintext password stored by older versions
-      if ('password' in parsed) {
-        localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone: parsed.phone }));
-      }
-      return { phone: parsed.phone };
+      const hasPassword = typeof parsed.password === 'string' && parsed.password.length > 0;
+      const remember = parsed.remember === true || hasPassword;
+      return {
+        phone: parsed.phone,
+        ...(hasPassword ? { password: parsed.password } : {}),
+        remember,
+      };
     }
   } catch {
     // ignore storage errors
@@ -60,9 +62,18 @@ export function readSavedMemberCreds(): { phone: string } | null {
   return null;
 }
 
-export function saveMemberCreds(phone: string) {
+export function saveMemberCreds(phone: string, password?: string) {
   try {
-    localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone }));
+    const cleanPhone = String(phone || '').trim();
+    if (!cleanPhone) return;
+    if (typeof password === 'string' && password.length > 0) {
+      localStorage.setItem(
+        SAVED_MEMBER_CREDS_KEY,
+        JSON.stringify({ phone: cleanPhone, password, remember: true })
+      );
+    } else {
+      localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone: cleanPhone, remember: false }));
+    }
   } catch {
     // ignore storage errors
   }
@@ -94,11 +105,12 @@ export function AuthViews({
   const { isBn } = useLang();
   const [infoOpen, setInfoOpen] = useState(false);
 
-  // Login state — only prefill phone number; never store passwords in localStorage
+  // Login state — auto-fill saved phone & password only when user checked "Remember password"
   const savedInit = readSavedMemberCreds();
   const [loginPhone, setLoginPhone] = useState(savedInit?.phone || '');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone));
+  const [loginPassword, setLoginPassword] = useState(savedInit?.remember ? (savedInit?.password || '') : '');
+  const [rememberPassword, setRememberPassword] = useState(Boolean(savedInit?.remember && savedInit?.password));
+  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone || savedInit?.password));
   const [captchaToken, setCaptchaToken] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
   const [captchaInput, setCaptchaInput] = useState('');
@@ -210,6 +222,10 @@ export function AuthViews({
       const saved = readSavedMemberCreds();
       if (saved && !loginPhone && !hasSavedCreds) {
         setLoginPhone(saved.phone);
+        if (saved.remember && saved.password) {
+          setLoginPassword(saved.password);
+          setRememberPassword(true);
+        }
         setHasSavedCreds(true);
       }
     }
@@ -349,7 +365,7 @@ export function AuthViews({
           }
         }
 
-        if (!activeUid && !fbPreLoginErr) {
+        if (!activeUid && !fbPreLoginErr && !res.user.firebase_uid) {
           const enrolled = await enrollLegacyFirebaseMember(targetPhone, loginPassword);
           if (enrolled) {
             activeUid = enrolled.uid;
@@ -377,15 +393,29 @@ export function AuthViews({
           cacheMemberAuthEmail(targetPhone, auth.currentUser.email);
         }
 
-        const syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
-          signOutIfDeleted: false,
-          forceVerifyDoc: true,
-        });
-        if (syncRes.reason === 'deleted') {
-          throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+        // First read Firestore authoritatively — NEVER overwrite or recreate an existing/errored member doc with stale SQLite balances!
+        let fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
+        let syncRes: {
+          ok: boolean;
+          reason?: string;
+          errorCode?: string;
+          errorMessage?: string;
+        } = { ok: true, reason: 'ok' };
+
+        if (!fetchRes.snapshot && !fetchRes.errorCode && !fetchRes.exists) {
+          syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
+            signOutIfDeleted: false,
+            forceVerifyDoc: true,
+            allowCreate: !res.user.firebase_uid,
+          });
+          if (syncRes.reason === 'deleted') {
+            throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+          }
+          if (syncRes.ok) {
+            fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
+          }
         }
 
-        const fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
         if (!fetchRes.snapshot) {
           const isDel = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
           if (enrolledCreatedUser) {
@@ -422,13 +452,30 @@ export function AuthViews({
           );
         }
 
-        if (!res.user.firebase_uid) {
-          res.user.firebase_uid = activeUid;
-        }
+        // Always adopt authoritative Firestore financial fields over potentially stale Express SQLite values
+        res.user = {
+          ...res.user,
+          firebase_uid: activeUid,
+          name: fetchRes.snapshot.name || res.user.name,
+          status: fetchRes.snapshot.status,
+          suspension_reason: fetchRes.snapshot.suspension_reason ?? res.user.suspension_reason,
+          wallet_balance: Math.max(0, Number(fetchRes.snapshot.wallet_balance || 0)),
+          topup_wallet_balance: Math.max(0, Number(fetchRes.snapshot.topup_wallet_balance || 0)),
+          pending_amount: Math.max(0, Number(fetchRes.snapshot.pending_amount || 0)),
+          received_amount: Math.max(0, Number(fetchRes.snapshot.received_amount || 0)),
+          referral_bonus_total: Math.max(0, Number(fetchRes.snapshot.referral_bonus_total || 0)),
+          product_bonus_total: Math.max(0, Number(fetchRes.snapshot.product_bonus_total || 0)),
+          login_bonus_awarded: fetchRes.snapshot.login_bonus_awarded ? 1 : 0,
+        };
       }
 
-      saveMemberCreds(res.user.phone || loginPhone);
-      setHasSavedCreds(true);
+      if (rememberPassword) {
+        saveMemberCreds(res.user.phone || loginPhone, loginPassword);
+        setHasSavedCreds(true);
+      } else {
+        clearSavedMemberCreds();
+        setHasSavedCreds(false);
+      }
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
@@ -545,11 +592,12 @@ export function AuthViews({
     clearSavedMemberCreds();
     setLoginPhone('');
     setLoginPassword('');
+    setRememberPassword(false);
     setHasSavedCreds(false);
     setSuccessMsg(
       isBn
-        ? 'সংরক্ষিত নম্বর মুছে ফেলা হয়েছে। এখন অন্য আইডি দিয়ে লগইন করতে পারেন।'
-        : 'Saved phone number cleared. You can now log in with another ID.'
+        ? 'সংরক্ষিত তথ্য মুছে ফেলা হয়েছে। এখন অন্য আইডি দিয়ে লগইন করতে পারেন।'
+        : 'Saved login info cleared. You can now log in with another ID.'
     );
   }
 
@@ -736,6 +784,19 @@ export function AuthViews({
                 )}
               </div>
 
+              {/* Remember Password Option */}
+              <label className="flex items-center gap-2.5 px-2 pt-0.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={rememberPassword}
+                  onChange={(e) => setRememberPassword(e.target.checked)}
+                  className="w-4 h-4 rounded accent-emerald-600 cursor-pointer shrink-0"
+                />
+                <span className="text-xs sm:text-sm font-semibold text-white">
+                  {isBn ? 'পাসওয়ার্ড মনে রাখুন' : 'Remember password'}
+                </span>
+              </label>
+
               {/* Primary Login CTA button */}
               <button
                 type="submit"
@@ -785,8 +846,8 @@ export function AuthViews({
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     {isBn
-                      ? 'সংরক্ষিত তথ্য মুছুন / অন্য আইডি দিয়ে লগইন করুন'
-                      : 'Clear saved login / Use another ID'}
+                      ? 'সংরক্ষিত তথ্য মুছুন'
+                      : 'Clear saved info'}
                   </button>
                 </div>
               )}

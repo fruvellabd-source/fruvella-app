@@ -217,7 +217,76 @@ export function AppDownloadView({
         : 'fruvella-client.apk download started. Tap the file once complete to Install or Update.'
       : '';
 
-  const showBusyLoader = loadingStatus && !settingsLoaded;
+  const showBusyLoader = loadingStatus && !settingsLoaded && apkDownloadEnabled;
+
+  // When APK download is disabled, show ONLY the popup modal (never render the download page underneath)
+  if (!apkDownloadEnabled) {
+    return (
+      <div
+        className="fixed inset-0 z-[95] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="apk-disabled-modal-title"
+      >
+        <div className="w-full max-w-sm rounded-3xl bg-white border border-rose-200 shadow-2xl overflow-hidden animate-fade-in">
+          <div className="flex justify-end px-4 pt-3">
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
+              aria-label={isBn ? 'বন্ধ করুন' : 'Close'}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="px-6 pb-6 pt-1 text-center space-y-4">
+            {hasDisableLogo ? (
+              <div className="w-24 h-24 rounded-2xl bg-slate-50 border border-slate-200 mx-auto overflow-hidden flex items-center justify-center p-2 shadow-xs">
+                <img
+                  src={disableLogoRaw}
+                  alt={isBn ? 'অ্যাপ নোটিশ লোগো' : 'Notice Logo'}
+                  referrerPolicy="no-referrer"
+                  onError={() => setDisableLogoFailed(true)}
+                  className="w-full h-full object-contain"
+                />
+              </div>
+            ) : (
+              <div className="w-16 h-16 rounded-2xl bg-rose-100 text-[#C8102E] mx-auto flex items-center justify-center">
+                <Ban className="w-8 h-8" />
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <h3
+                id="apk-disabled-modal-title"
+                className="text-lg font-extrabold text-slate-900"
+              >
+                {isBn ? 'অ্যাপ ডাউনলোড বন্ধ রয়েছে' : 'App Download Disabled'}
+              </h3>
+              <div className="p-3.5 rounded-2xl bg-rose-50/90 border border-rose-200 text-sm text-slate-800 leading-relaxed whitespace-pre-wrap break-words">
+                {disableReason ||
+                  (isBn
+                    ? 'এই মুহূর্তে অ্যাপ ডাউনলোড সাময়িকভাবে বন্ধ রাখা হয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।'
+                    : 'App download is temporarily disabled. Please try again later.')}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors shadow-sm"
+            >
+              {isBn ? 'বন্ধ করুন' : 'Close'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Silence unused lint for legacy modal state when enabled
+  void disabledModalOpen;
 
   return (
     <div className="min-h-[82vh] bg-white flex flex-col">
@@ -283,14 +352,7 @@ export function AppDownloadView({
               )}
             </div>
 
-            {!apkDownloadEnabled && (
-              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-[#C8102E] font-bold flex items-center justify-center gap-1.5">
-                <Ban className="w-4 h-4 shrink-0" />
-                <span>{isBn ? 'অ্যাপ ডাউনলোড সাময়িকভাবে বন্ধ রয়েছে' : 'App download is currently disabled'}</span>
-              </div>
-            )}
-
-            {startedMsg && apkDownloadEnabled && (
+            {startedMsg && (
               <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 text-left leading-relaxed">
                 {startedMsg}
               </div>
@@ -301,7 +363,7 @@ export function AppDownloadView({
               onClick={handleDownloadOrUpdate}
               className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-all shadow-sm flex items-center justify-center gap-2"
             >
-              {startedMsg && apkDownloadEnabled ? (
+              {startedMsg ? (
                 <RefreshCw className="w-4 h-4" />
               ) : (
                 <Download className="w-4 h-4" />
@@ -325,70 +387,6 @@ export function AppDownloadView({
           </div>
         )}
       </div>
-
-      {/* Disabled Download Modal Popup */}
-      {disabledModalOpen && !apkDownloadEnabled && (
-        <div
-          className="fixed inset-0 z-[95] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="apk-disabled-modal-title"
-        >
-          <div className="w-full max-w-sm rounded-3xl bg-white border border-rose-200 shadow-2xl overflow-hidden animate-fade-in">
-            <div className="flex justify-end px-4 pt-3">
-              <button
-                type="button"
-                onClick={() => setDisabledModalOpen(false)}
-                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
-                aria-label={isBn ? 'বন্ধ করুন' : 'Close'}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="px-6 pb-6 pt-1 text-center space-y-4">
-              {hasDisableLogo ? (
-                <div className="w-24 h-24 rounded-2xl bg-slate-50 border border-slate-200 mx-auto overflow-hidden flex items-center justify-center p-2 shadow-xs">
-                  <img
-                    src={disableLogoRaw}
-                    alt={isBn ? 'অ্যাপ নোটিশ লোগো' : 'Notice Logo'}
-                    referrerPolicy="no-referrer"
-                    onError={() => setDisableLogoFailed(true)}
-                    className="w-full h-full object-contain"
-                  />
-                </div>
-              ) : (
-                <div className="w-16 h-16 rounded-2xl bg-rose-100 text-[#C8102E] mx-auto flex items-center justify-center">
-                  <Ban className="w-8 h-8" />
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <h3
-                  id="apk-disabled-modal-title"
-                  className="text-lg font-extrabold text-slate-900"
-                >
-                  {isBn ? 'অ্যাপ ডাউনলোড বন্ধ রয়েছে' : 'App Download Disabled'}
-                </h3>
-                <div className="p-3.5 rounded-2xl bg-rose-50/90 border border-rose-200 text-sm text-slate-800 leading-relaxed whitespace-pre-wrap break-words">
-                  {disableReason ||
-                    (isBn
-                      ? 'এই মুহূর্তে অ্যাপ ডাউনলোড সাময়িকভাবে বন্ধ রাখা হয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।'
-                      : 'App download is temporarily disabled. Please try again later.')}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setDisabledModalOpen(false)}
-                className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors shadow-sm"
-              >
-                {isBn ? 'বন্ধ করুন' : 'Close'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

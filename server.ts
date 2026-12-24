@@ -1467,6 +1467,10 @@ function reconcileSqliteMemberFromFirestore(opts: {
             : user.suspension_reason
           : null;
 
+      const finiteNum = (val: any, fallback: any) => {
+        if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, val);
+        return Math.max(0, Number(fallback || 0));
+      };
       db.prepare(
         `UPDATE users SET
           name = ?,
@@ -1484,12 +1488,12 @@ function reconcileSqliteMemberFromFirestore(opts: {
         safeName,
         safeStatus,
         safeReason,
-        Math.max(0, Number(fp.wallet_balance ?? user.wallet_balance ?? 0)),
-        Math.max(0, Number(fp.topup_wallet_balance ?? user.topup_wallet_balance ?? 0)),
-        Math.max(0, Number(fp.pending_amount ?? user.pending_amount ?? 0)),
-        Math.max(0, Number(fp.received_amount ?? user.received_amount ?? 0)),
-        Math.max(0, Number(fp.referral_bonus_total ?? user.referral_bonus_total ?? 0)),
-        Math.max(0, Number(fp.product_bonus_total ?? user.product_bonus_total ?? 0)),
+        finiteNum(fp.wallet_balance, user.wallet_balance),
+        finiteNum(fp.topup_wallet_balance, user.topup_wallet_balance),
+        finiteNum(fp.pending_amount, user.pending_amount),
+        finiteNum(fp.received_amount, user.received_amount),
+        finiteNum(fp.referral_bonus_total, user.referral_bonus_total),
+        finiteNum(fp.product_bonus_total, user.product_bonus_total),
         fp.login_bonus_awarded !== undefined ? (fp.login_bonus_awarded ? 1 : 0) : Number(user.login_bonus_awarded || 0),
         uid
       );
@@ -3453,7 +3457,7 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
 
   // Enforce per-product purchase limit (max_per_user) set by Admin
-  const maxPerUser = Math.max(1, Number(product.max_per_user || 10));
+  const maxPerUser = Math.max(1, Number(product.max_per_user || 1));
   const alreadyBoughtQty = (
     db
       .prepare(
@@ -3470,7 +3474,7 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
       error:
         remainingAllowed > 0
           ? `এই পণ্যটি সর্বোচ্চ ${maxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`
-          : `আপনি এই পণ্যটি সর্বোচ্চ সীমা (${maxPerUser}টি) পর্যন্ত ইতিমধ্যে কিনেছেন।`,
+          : 'আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না',
     });
   }
 

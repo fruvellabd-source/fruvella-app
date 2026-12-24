@@ -741,17 +741,71 @@ export function subscribeMemberLiveCollections(
   };
 }
 
-export async function fetchOrdersFromFirestore(uid: string): Promise<OrderRecord[]> {
-  if (!uid || !auth.currentUser) return [];
+export interface FetchOrdersDetailedResult {
+  orders: OrderRecord[];
+  ok: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export async function fetchOrdersFromFirestoreDetailed(uid: string): Promise<FetchOrdersDetailedResult> {
+  if (!uid || !auth.currentUser) {
+    return {
+      orders: [],
+      ok: false,
+      errorCode: 'auth/no-current-user',
+      errorMessage: 'Firebase সেশন সক্রিয় নয়।',
+    };
+  }
   const path = `members/${uid}/orders`;
   try {
-    const q = query(collection(db, 'members', uid, 'orders'), limit(50));
-    const snaps = await getDocs(q);
-    return snaps.docs.map((d) => d.data() as unknown as OrderRecord);
+    const [subSnap, globalSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members', uid, 'orders'), limit(100))),
+      getDocs(query(collection(db, 'orders'), where('uid', '==', uid), limit(100))).catch(() => null),
+    ]);
+    const byNum = new Map<string, OrderRecord>();
+    for (const d of subSnap.docs) {
+      const data = d.data() as Record<string, any>;
+      const key = String(data.order_number || d.id);
+      byNum.set(key, { ...(data as unknown as OrderRecord), order_number: key });
+    }
+    if (globalSnap) {
+      for (const d of globalSnap.docs) {
+        const data = d.data() as Record<string, any>;
+        const key = String(data.order_number || d.id);
+        const existing = byNum.get(key);
+        if (!existing) {
+          byNum.set(key, { ...(data as unknown as OrderRecord), order_number: key });
+        } else {
+          const gDays = Number(data.days_claimed || 0);
+          const sDays = Number(existing.days_claimed || 0);
+          const mergedDays = Math.max(sDays, gDays);
+          const preferGlobalStatus =
+            ['completed', 'cancelled', 'refunded'].includes(String(data.status)) &&
+            !['completed', 'cancelled', 'refunded'].includes(String(existing.status));
+          byNum.set(key, {
+            ...existing,
+            days_claimed: mergedDays,
+            status: preferGlobalStatus ? data.status : existing.status,
+          });
+        }
+      }
+    }
+    const orders = Array.from(byNum.values()).sort((a, b) =>
+      String(a.ordered_at || '') < String(b.ordered_at || '') ? 1 : -1
+    );
+    return { orders, ok: true };
   } catch (err: any) {
-    console.warn(`Firestore orders fetch skipped (${path}):`, err?.message || err);
-    return [];
+    const errorCode = String(err?.code || 'firestore/orders-read-failed');
+    const errorMessage = String(err?.message || err || '');
+    console.warn(`Firestore orders fetch failed (${path}):`, errorCode, errorMessage);
+    return { orders: [], ok: false, errorCode, errorMessage };
   }
+}
+
+export async function fetchOrdersFromFirestore(uid: string): Promise<OrderRecord[]> {
+  const res = await fetchOrdersFromFirestoreDetailed(uid);
+  return res.orders;
 }
 
 const lastMemberFingerprintMap = new Map<string, string>();
@@ -766,7 +820,9 @@ export interface SyncMemberDetailedResult {
     | 'invalid-payload'
     | 'deleted'
     | 'member-get-error'
+    | 'member-missing-no-create'
     | 'phone-index-conflict'
+    | 'phone-index-read-error'
     | 'create-error';
   errorCode?: string;
   errorMessage?: string;
@@ -777,7 +833,7 @@ export async function syncMemberSnapshotToFirestoreDetailed(
   uid: string,
   user: UserProfile,
   orders?: OrderRecord[],
-  opts?: { signOutIfDeleted?: boolean; forceVerifyDoc?: boolean }
+  opts?: { signOutIfDeleted?: boolean; forceVerifyDoc?: boolean; allowCreate?: boolean }
 ): Promise<SyncMemberDetailedResult> {
   await authPersistenceReady;
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) {
@@ -859,6 +915,13 @@ export async function syncMemberSnapshotToFirestoreDetailed(
     }
 
     if (!existingSnap.exists()) {
+      if (opts?.allowCreate === false) {
+        return {
+          ok: false,
+          reason: 'member-missing-no-create',
+          errorCode: 'member-missing-no-create',
+        };
+      }
       let phoneSnap: import('firebase/firestore').DocumentSnapshot | null = null;
       let phoneGetErrCode = '';
       try {
@@ -873,6 +936,23 @@ export async function syncMemberSnapshotToFirestoreDetailed(
           reason: 'phone-index-conflict',
           errorCode: 'phone-index-conflict',
           phoneIndexUid: String(phoneSnap.data()?.uid || ''),
+        };
+      }
+
+      if (phoneGetErrCode === 'permission-denied') {
+        return {
+          ok: false,
+          reason: 'phone-index-conflict',
+          errorCode: 'permission-denied',
+          errorMessage: 'এই মোবাইল নম্বরের সূচক (phone_index) অন্য অ্যাকাউন্টের সাথে যুক্ত অথবা পড়ার অনুমতি মেলেনি।',
+        };
+      }
+      if (phoneGetErrCode && phoneGetErrCode !== 'not-found') {
+        return {
+          ok: false,
+          reason: 'phone-index-read-error',
+          errorCode: phoneGetErrCode,
+          errorMessage: 'মোবাইল নম্বর সূচক যাচাই করা যায়নি; সুরক্ষার জন্য নতুন ফাঁকা প্রোফাইল তৈরি করা হয়নি।',
         };
       }
 

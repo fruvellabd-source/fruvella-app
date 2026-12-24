@@ -628,6 +628,7 @@ export async function syncMemberToFirestoreByAdmin(member: {
   received_amount?: number;
   referral_bonus_total?: number;
   product_bonus_total?: number;
+  allowZeroOverride?: boolean;
 }): Promise<FirestoreSyncResult> {
   await authPersistenceReady;
   const adminUser = auth.currentUser;
@@ -639,16 +640,39 @@ export async function syncMemberToFirestoreByAdmin(member: {
     const ref = doc(db, 'members', uid);
     const snap = await getDoc(ref);
     if (!snap.exists()) return { ok: false, error: 'সদস্য পাওয়া যায়নি।' };
+    const existing = snap.data() as Record<string, any>;
     const updates: Record<string, any> = {
       status: member.status === 'suspended' ? 'suspended' : 'active',
-      wallet_balance: Math.max(0, Number(member.wallet_balance || 0)),
-      topup_wallet_balance: Math.max(0, Number(member.topup_wallet_balance || 0)),
-      pending_amount: Math.max(0, Number(member.pending_amount || 0)),
-      received_amount: Math.max(0, Number(member.received_amount || 0)),
-      referral_bonus_total: Math.max(0, Number(member.referral_bonus_total || 0)),
-      product_bonus_total: Math.max(0, Number(member.product_bonus_total || 0)),
       updatedAt: serverTimestamp(),
     };
+    const numericKeys: Array<
+      | 'wallet_balance'
+      | 'topup_wallet_balance'
+      | 'pending_amount'
+      | 'received_amount'
+      | 'referral_bonus_total'
+      | 'product_bonus_total'
+    > = [
+      'wallet_balance',
+      'topup_wallet_balance',
+      'pending_amount',
+      'received_amount',
+      'referral_bonus_total',
+      'product_bonus_total',
+    ];
+    for (const key of numericKeys) {
+      const rawVal = member[key];
+      if (rawVal === undefined || rawVal === null) continue;
+      const nextVal = Number(rawVal);
+      if (!Number.isFinite(nextVal)) continue;
+      const clamped = Math.max(0, nextVal);
+      const curVal = Number(existing[key] || 0);
+      // Guard: never overwrite an existing positive balance with 0 unless explicitly authorized
+      if (clamped === 0 && curVal > 0 && !member.allowZeroOverride) {
+        continue;
+      }
+      updates[key] = clamped;
+    }
     if (member.name && String(member.name).trim().length >= 2) {
       updates.name = String(member.name).trim().slice(0, 120);
     }
@@ -1599,4 +1623,305 @@ export async function backfillTeamTargetRechargesByAdmin(): Promise<BackfillTeam
     txStatuses,
     readErrors: readErrors || undefined,
   };
+}
+
+export interface MemberRecoveryDetail {
+  uid: string;
+  phone: string;
+  name: string;
+  missingSubOrders: number;
+  restoredSubOrders: number;
+  beforeWallet: number;
+  beforeTopupWallet: number;
+  computedWallet: number;
+  computedTopupWallet: number;
+  computedPending: number;
+  computedReceived: number;
+  restoredBalance: boolean;
+}
+
+export interface MemberRecoveryResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  missingSubOrdersFound: number;
+  missingSubOrdersRestored: number;
+  zeroedMembersFound: number;
+  zeroedMembersRestored: number;
+  details: MemberRecoveryDetail[];
+}
+
+/**
+ * Non-destructive Admin audit & recovery tool running inside the authenticated Firebase Admin session.
+ * - Never deletes any document.
+ * - Never lowers any existing balance.
+ * - Never fabricates records: only copies real top-level /orders back to members/{uid}/orders
+ *   and conservatively restores zeroed balances strictly when backed by real Firestore topups/orders/transactions.
+ */
+export async function auditAndRecoverMembersFromFirestoreByAdmin(options?: {
+  apply?: boolean;
+}): Promise<MemberRecoveryResult> {
+  const apply = options?.apply === true;
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return {
+      ok: false,
+      error: 'পুনরুদ্ধারের জন্য Firebase অ্যাডমিন সেশনসহ লগইন করুন।',
+      scannedMembers: 0,
+      missingSubOrdersFound: 0,
+      missingSubOrdersRestored: 0,
+      zeroedMembersFound: 0,
+      zeroedMembersRestored: 0,
+      details: [],
+    };
+  }
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+
+  try {
+    const [membersSnap, topOrdersSnap, topupsSnap, withdrawsSnap, txSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(2000))),
+      getDocs(query(collection(db, 'orders'), limit(5000))).catch(() => null),
+      getDocs(query(collection(db, 'topup_requests'), limit(5000))).catch(() => null),
+      getDocs(query(collection(db, 'withdraw_requests'), limit(5000))).catch(() => null),
+      getDocs(query(collection(db, 'transactions'), limit(5000))).catch(() => null),
+    ]);
+
+    const topOrdersByUid = new Map<string, Array<{ orderNum: string; data: Record<string, any> }>>();
+    if (topOrdersSnap) {
+      for (const d of topOrdersSnap.docs) {
+        const od = d.data() as Record<string, any>;
+        const uid = String(od.uid || '').trim();
+        const orderNum = String(od.order_number || d.id).trim();
+        if (!uid || !orderNum) continue;
+        const list = topOrdersByUid.get(uid) || [];
+        list.push({ orderNum, data: { ...od, order_number: orderNum } });
+        topOrdersByUid.set(uid, list);
+      }
+    }
+
+    const approvedTopupsByUid = new Map<string, Map<string, number>>();
+    if (topupsSnap) {
+      for (const d of topupsSnap.docs) {
+        const td = d.data() as Record<string, any>;
+        const uid = String(td.uid || '').trim();
+        const st = String(td.status || '').trim().toLowerCase();
+        const amt = Number(td.amount || 0);
+        const key = String(td.request_number || td.trx_id || d.id).trim();
+        if (!uid || !key || amt <= 0 || !['approved', 'completed', 'success'].includes(st)) continue;
+        const m = approvedTopupsByUid.get(uid) || new Map<string, number>();
+        if (!m.has(key)) m.set(key, amt);
+        approvedTopupsByUid.set(uid, m);
+      }
+    }
+
+    const withdrawDeductionsByUid = new Map<string, Map<string, number>>();
+    if (withdrawsSnap) {
+      for (const d of withdrawsSnap.docs) {
+        const wd = d.data() as Record<string, any>;
+        const uid = String(wd.uid || '').trim();
+        const st = String(wd.status || '').trim().toLowerCase();
+        const amt = Number(wd.amount || 0);
+        const key = String(wd.request_number || d.id).trim();
+        if (!uid || !key || amt <= 0 || ['rejected', 'cancelled', 'failed'].includes(st)) continue;
+        const m = withdrawDeductionsByUid.get(uid) || new Map<string, number>();
+        if (!m.has(key)) m.set(key, amt);
+        withdrawDeductionsByUid.set(uid, m);
+      }
+    }
+
+    const txPayoutSumByUid = new Map<string, number>();
+    const txBonusSumByUid = new Map<string, number>();
+    if (txSnap) {
+      for (const d of txSnap.docs) {
+        const td = d.data() as Record<string, any>;
+        const uid = String(td.uid || '').trim();
+        const tType = String(td.type || td.category || '').trim().toLowerCase();
+        const st = String(td.status || '').trim().toLowerCase();
+        const amt = Number(td.amount || 0);
+        if (!uid || amt <= 0) continue;
+        if (['topup', 'recharge', 'deposit'].includes(tType) && ['approved', 'completed', 'success'].includes(st)) {
+          const key = String(td.topup_request_number || td.request_number || td.trx_id || td.tx_number || d.id).trim();
+          if (key) {
+            const m = approvedTopupsByUid.get(uid) || new Map<string, number>();
+            if (!m.has(key)) m.set(key, amt);
+            approvedTopupsByUid.set(uid, m);
+          }
+        } else if (tType === 'daily_payout' && ['completed', 'approved', 'success'].includes(st)) {
+          txPayoutSumByUid.set(uid, round2((txPayoutSumByUid.get(uid) || 0) + amt));
+        } else if (
+          ['referral_bonus', 'product_bonus', 'login_bonus', 'weekly_salary', 'team_target_bonus', 'admin_credit'].includes(tType) &&
+          ['completed', 'approved', 'success'].includes(st)
+        ) {
+          txBonusSumByUid.set(uid, round2((txBonusSumByUid.get(uid) || 0) + amt));
+        }
+      }
+    }
+
+    let missingSubOrdersFound = 0;
+    let missingSubOrdersRestored = 0;
+    let zeroedMembersFound = 0;
+    let zeroedMembersRestored = 0;
+    const details: MemberRecoveryDetail[] = [];
+
+    for (const mDoc of membersSnap.docs) {
+      const uid = mDoc.id;
+      const mData = mDoc.data() as Record<string, any>;
+      const curWallet = Number(mData.wallet_balance || 0);
+      const curTopupWallet = Number(mData.topup_wallet_balance || 0);
+      const curPending = Number(mData.pending_amount || 0);
+      const curReceived = Number(mData.received_amount || 0);
+
+      const subOrdSnap = await getDocs(collection(db, 'members', uid, 'orders')).catch(() => null);
+      const existingSubNums = new Set<string>();
+      const allMemberOrders = new Map<string, Record<string, any>>();
+      if (subOrdSnap) {
+        for (const sd of subOrdSnap.docs) {
+          const sData = sd.data() as Record<string, any>;
+          const num = String(sData.order_number || sd.id).trim();
+          if (!num) continue;
+          existingSubNums.add(num);
+          allMemberOrders.set(num, { ...sData, order_number: num });
+        }
+      }
+
+      let missingForMember = 0;
+      let restoredForMember = 0;
+      const topList = topOrdersByUid.get(uid) || [];
+      for (const item of topList) {
+        if (!existingSubNums.has(item.orderNum)) {
+          missingForMember++;
+          missingSubOrdersFound++;
+          allMemberOrders.set(item.orderNum, item.data);
+          if (apply) {
+            try {
+              await setDoc(doc(db, 'members', uid, 'orders', item.orderNum), {
+                ...item.data,
+                uid,
+                order_number: item.orderNum,
+                updatedAt: serverTimestamp(),
+                createdAt: item.data.createdAt || serverTimestamp(),
+              });
+              restoredForMember++;
+              missingSubOrdersRestored++;
+            } catch (err) {
+              console.warn(`Order restore failed for members/${uid}/orders/${item.orderNum}:`, err);
+            }
+          }
+        }
+      }
+
+      const approvedTopupsSum = Array.from((approvedTopupsByUid.get(uid) || new Map()).values()).reduce(
+        (acc, v) => round2(acc + v),
+        0
+      );
+      const withdrawsSum = Array.from((withdrawDeductionsByUid.get(uid) || new Map()).values()).reduce(
+        (acc, v) => round2(acc + v),
+        0
+      );
+
+      let orderCostSum = 0;
+      let orderDaysPayoutSum = 0;
+      let computedPending = 0;
+      for (const od of allMemberOrders.values()) {
+        const st = String(od.status || '');
+        if (['cancelled', 'refunded'].includes(st)) continue;
+        orderCostSum = round2(orderCostSum + Math.max(0, Number(od.total_amount || 0)));
+        const daily = Math.max(0, Number(od.daily_payout_amount || 0));
+        const totalDays = Math.max(1, Number(od.total_days || 1));
+        const claimedDays = Math.max(0, Math.min(totalDays, Number(od.days_claimed || 0)));
+        orderDaysPayoutSum = round2(orderDaysPayoutSum + daily * claimedDays);
+        if (['waiting_24h', 'claim_window_open'].includes(st) && claimedDays < totalDays) {
+          computedPending = round2(computedPending + daily * (totalDays - claimedDays));
+        }
+      }
+
+      const txPayout = txPayoutSumByUid.get(uid) || 0;
+      const computedReceived = Math.max(txPayout, orderDaysPayoutSum);
+      const txBonus = txBonusSumByUid.get(uid) || 0;
+
+      const computedTopupWallet = Math.max(0, round2(approvedTopupsSum - orderCostSum));
+      const overflowCost = Math.max(0, round2(orderCostSum - approvedTopupsSum));
+      const computedWallet = Math.max(0, round2(computedReceived + txBonus - overflowCost - withdrawsSum));
+
+      const looksZeroed =
+        curWallet === 0 &&
+        curTopupWallet === 0 &&
+        (computedWallet > 0 || computedTopupWallet > 0 || (curPending === 0 && computedPending > 0));
+      let restoredBalance = false;
+
+      if (looksZeroed) {
+        zeroedMembersFound++;
+        if (apply) {
+          const patch: Record<string, any> = { updatedAt: serverTimestamp() };
+          let changed = false;
+          if (curWallet === 0 && computedWallet > 0) {
+            patch.wallet_balance = computedWallet;
+            changed = true;
+          }
+          if (curTopupWallet === 0 && computedTopupWallet > 0) {
+            patch.topup_wallet_balance = computedTopupWallet;
+            changed = true;
+          }
+          if (curPending === 0 && computedPending > 0) {
+            patch.pending_amount = computedPending;
+            changed = true;
+          }
+          if (curReceived === 0 && computedReceived > 0) {
+            patch.received_amount = computedReceived;
+            changed = true;
+          }
+          if (changed) {
+            await updateDoc(doc(db, 'members', uid), patch);
+            zeroedMembersRestored++;
+            restoredBalance = true;
+          }
+        }
+      }
+
+      if (missingForMember > 0 || looksZeroed) {
+        details.push({
+          uid,
+          phone: String(mData.phone || ''),
+          name: String(mData.name || ''),
+          missingSubOrders: missingForMember,
+          restoredSubOrders: restoredForMember,
+          beforeWallet: curWallet,
+          beforeTopupWallet: curTopupWallet,
+          computedWallet,
+          computedTopupWallet,
+          computedPending,
+          computedReceived,
+          restoredBalance,
+        });
+      }
+    }
+
+    if (zeroedMembersRestored > 0 || missingSubOrdersRestored > 0) {
+      invalidateAdminMembersCache();
+    }
+
+    return {
+      ok: true,
+      scannedMembers: membersSnap.size,
+      missingSubOrdersFound,
+      missingSubOrdersRestored,
+      zeroedMembersFound,
+      zeroedMembersRestored,
+      details,
+    };
+  } catch (err: any) {
+    console.error('[FRUVELLA Recovery Error]', err);
+    return {
+      ok: false,
+      error: err?.message || 'পুনরুদ্ধার যাচাই ব্যর্থ হয়েছে।',
+      scannedMembers: 0,
+      missingSubOrdersFound: 0,
+      missingSubOrdersRestored: 0,
+      zeroedMembersFound: 0,
+      zeroedMembersRestored: 0,
+      details: [],
+    };
+  }
 }
