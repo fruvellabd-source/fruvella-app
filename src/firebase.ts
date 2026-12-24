@@ -6,6 +6,7 @@ import {
   indexedDBLocalPersistence,
   initializeAuth,
   inMemoryPersistence,
+  setPersistence,
   type Auth,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
@@ -16,10 +17,12 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
 let authInstance: Auth;
 try {
+  // Prefer browserLocalPersistence over indexedDBLocalPersistence to avoid DB_TIMEOUT (auth/internal-error)
+  // on locked/slow mobile & Incognito IndexedDB instances while still reading any prior session cleanly.
   authInstance = initializeAuth(app, {
     persistence: [
-      indexedDBLocalPersistence,
       browserLocalPersistence,
+      indexedDBLocalPersistence,
       browserSessionPersistence,
       inMemoryPersistence,
     ],
@@ -29,12 +32,47 @@ try {
 }
 export const auth = authInstance;
 
-// Wait safely for initial auth state without truncating slower cold-start IndexedDB hydration
+export function isAuthDbTimeoutError(err: unknown): boolean {
+  const code = String((err as any)?.code || '');
+  const msg = String((err as any)?.message || err || '');
+  return (
+    /DB_TIMEOUT/i.test(msg) ||
+    (code === 'auth/internal-error' && /DB|TIMEOUT|IndexedDB|storage|database/i.test(msg)) ||
+    /IndexedDB.*(timeout|timed out|abort|unavailable|blocked|error)/i.test(msg)
+  );
+}
+
+/**
+ * Automatically retries Firebase Auth operations after switching persistence backends
+ * if the browser's IndexedDB/storage hits DB_TIMEOUT (auth/internal-error).
+ */
+export async function withAuthPersistenceRetry<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (err) {
+    if (!isAuthDbTimeoutError(err)) throw err;
+    const fallbacks = [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence];
+    let lastErr: unknown = err;
+    for (const persistence of fallbacks) {
+      try {
+        await setPersistence(auth, persistence);
+        await new Promise((r) => setTimeout(r, 150));
+        return await operation();
+      } catch (retryErr) {
+        lastErr = retryErr;
+        if (!isAuthDbTimeoutError(retryErr)) throw retryErr;
+      }
+    }
+    throw lastErr;
+  }
+}
+
+// Wait safely for initial auth state without truncating slower cold-start hydration
 export const authPersistenceReady: Promise<void> = auth.currentUser
   ? Promise.resolve()
   : Promise.race([
       auth.authStateReady().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      new Promise<void>((resolve) => setTimeout(resolve, 4000)),
     ]);
 
 async function testConnection() {

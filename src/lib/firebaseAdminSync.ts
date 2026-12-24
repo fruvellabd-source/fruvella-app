@@ -23,7 +23,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase.ts';
+import { auth, authPersistenceReady, db, handleFirestoreError, OperationType, withAuthPersistenceRetry } from '../firebase.ts';
 import type { ConfigSnapshot, MerchantEntry, Product, UserProfile } from '../types.ts';
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
 import { normalizeProductActiveFlag } from './firebaseCatalogSync.ts';
@@ -328,7 +328,7 @@ export async function registerFirebaseAdmin(
   const cleanPhone = normalizeBdPhoneClient(phone) || phone.trim();
   const email = toAdminAuthEmail(cleanPhone);
   try {
-    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    const cred = await withAuthPersistenceRetry(() => createUserWithEmailAndPassword(auth, email, password));
     const idToken = await cred.user.getIdToken();
     return {
       user: cred.user,
@@ -339,7 +339,7 @@ export async function registerFirebaseAdmin(
     };
   } catch (err: any) {
     if (err?.code === 'auth/email-already-in-use') {
-      const cred = await signInWithEmailAndPassword(auth, email, password);
+      const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password));
       const idToken = await cred.user.getIdToken();
       return {
         user: cred.user,
@@ -376,7 +376,7 @@ export async function signInFirebaseAdmin(
   const cleanPhone = normalizeBdPhoneClient(phone) || phone.trim();
   const email = toAdminAuthEmail(cleanPhone);
   try {
-    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password));
     const idToken = await cred.user.getIdToken();
     return { uid: cred.user.uid, idToken, needsEnroll: false };
   } catch (err: any) {

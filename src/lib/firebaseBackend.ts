@@ -25,7 +25,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, authPersistenceReady, db } from '../firebase.ts';
+import { auth, authPersistenceReady, db, withAuthPersistenceRetry } from '../firebase.ts';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
@@ -1405,11 +1405,11 @@ export async function handleFirebaseApiRequest(
           let enrolledUser: import('firebase/auth').User | null = null;
           let enrolledEmail = email;
           try {
-            const enrolledCred = await createUserWithEmailAndPassword(auth, email, password);
+            const enrolledCred = await withAuthPersistenceRetry(() => createUserWithEmailAndPassword(auth, email, password));
             enrolledUser = enrolledCred.user;
           } catch (createErr: any) {
             if (String(createErr?.code || '') === 'auth/email-already-in-use') {
-              const retryCred = await signInWithEmailAndPassword(auth, email, password).catch(() => null);
+              const retryCred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password)).catch(() => null);
               if (retryCred?.user) {
                 enrolledUser = retryCred.user;
               }
@@ -2858,11 +2858,19 @@ export async function handleFirebaseApiRequest(
         if (normalizeProductActiveFlag({ ...prod!, ...pData }) !== 1) {
           throw new Error(`পণ্যের Status বন্ধ আছে (${String(pData.name_bn || prod!.name_bn)})।`);
         }
-        const liveMaxPerUser = Math.max(1, Number(pData.max_per_user ?? prod!.max_per_user ?? 1));
-        const existingCounterCount = cSnap.exists() ? Number(cSnap.data()?.count || 0) : 0;
-        const effectiveBoughtQty = cSnap.exists()
-          ? Math.max(existingCounterCount, alreadyBoughtQty)
-          : alreadyBoughtQty;
+        const toSafeNonNeg = (v: unknown, fallback = 0): number => {
+          const n = Number(v);
+          return Number.isFinite(n) && n >= 0 ? n : fallback;
+        };
+        const liveMaxPerUser =
+          'max_per_user' in pData && Number.isFinite(Number(pData.max_per_user)) && Number(pData.max_per_user) >= 1
+            ? Math.floor(Number(pData.max_per_user))
+            : 1;
+        const rawCounterCount = cSnap.exists() ? Number(cSnap.data()?.count) : NaN;
+        const existingCounterCount =
+          Number.isFinite(rawCounterCount) && rawCounterCount > 0 ? Math.floor(rawCounterCount) : 0;
+        const effectiveBoughtQty =
+          existingCounterCount > 0 ? Math.max(existingCounterCount, alreadyBoughtQty) : alreadyBoughtQty;
         if (effectiveBoughtQty >= liveMaxPerUser) {
           throw new Error('আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না');
         }
@@ -2870,9 +2878,8 @@ export async function handleFirebaseApiRequest(
           const remainingAllowed = Math.max(0, liveMaxPerUser - effectiveBoughtQty);
           throw new Error(`এই পণ্যটি সর্বোচ্চ ${liveMaxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`);
         }
-        const nextCounterCount = cSnap.exists()
-          ? existingCounterCount + qty
-          : Math.max(qty, alreadyBoughtQty + qty);
+        const nextCounterCount =
+          existingCounterCount > 0 ? existingCounterCount + qty : Math.max(qty, alreadyBoughtQty + qty);
         if (nextCounterCount > liveMaxPerUser) {
           throw new Error('আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না');
         }
@@ -2883,12 +2890,16 @@ export async function handleFirebaseApiRequest(
           throw new Error(`দুঃখিত, ${String(pData.name_bn || prod!.name_bn)} পণ্যটি বর্তমানে স্টক শেষ।`);
         }
 
-        finalProdPrice = Number(pData.price ?? prod!.price ?? 0);
-        const pDailyReturn = Number(pData.daily_return ?? prod!.daily_return ?? 0);
-        const pTotalReturn = Number(pData.total_return ?? prod!.total_return ?? 0);
-        const pCycleDays = Math.max(1, Math.floor(Number(pData.cycle_days ?? prod!.cycle_days ?? 1)));
-        const pUploadBonus = Math.max(0, Number(pData.upload_bonus ?? prod!.upload_bonus ?? 0));
-        finalInviteAmt = Math.max(0, Math.round(Number(pData.invite_bonus ?? prod!.invite_bonus ?? 0) * 100) / 100);
+        finalProdPrice = 'price' in pData ? toSafeNonNeg(pData.price, 0) : toSafeNonNeg(prod!.price, 0);
+        const pDailyReturn = 'daily_return' in pData ? toSafeNonNeg(pData.daily_return, 0) : 0;
+        const pTotalReturn = 'total_return' in pData ? toSafeNonNeg(pData.total_return, 0) : 0;
+        const rawCycleDays = Number(pData.cycle_days);
+        const pCycleDays =
+          'cycle_days' in pData && Number.isFinite(rawCycleDays) && rawCycleDays >= 1
+            ? Math.max(1, Math.floor(rawCycleDays))
+            : 1;
+        const pUploadBonus = 'upload_bonus' in pData ? toSafeNonNeg(pData.upload_bonus, 0) : 0;
+        finalInviteAmt = Math.max(0, Math.round(toSafeNonNeg(pData.invite_bonus ?? prod!.invite_bonus, 0) * 100) / 100);
         finalProdNameBn = String(pData.name_bn || prod!.name_bn || 'FRUVELLA Product').slice(0, 160);
         finalProdNameEn = String(pData.name_en || prod!.name_en || finalProdNameBn).slice(0, 160);
         const rawProdId = Number(pData.id ?? prod!.id ?? pData.sort_order ?? 1);
@@ -2906,8 +2917,8 @@ export async function handleFirebaseApiRequest(
         buyerNameForRef = String(mData.name || 'সদস্য').trim();
         buyerRefCode = String(mData.referred_by_code || '').trim().toUpperCase();
         buyerAlreadyAwardedRef = Boolean(mData.referral_bonus_awarded);
-        let curTopup = Number(mData.topup_wallet_balance || 0);
-        let curWallet = Number(mData.wallet_balance || 0);
+        let curTopup = toSafeNonNeg(mData.topup_wallet_balance, 0);
+        let curWallet = toSafeNonNeg(mData.wallet_balance, 0);
         if (curTopup + curWallet < finalTotalAmount) {
           throw new Error('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই। অনুগ্রহ করে প্রথমে টপ-আপ করুন।');
         }
@@ -2923,7 +2934,7 @@ export async function handleFirebaseApiRequest(
         }
 
         const finalWallet = Math.round((curWallet + finalUploadBonusAmt) * 100) / 100;
-        const nextProdBonusTotal = Math.round((Number(mData.product_bonus_total || 0) + finalUploadBonusAmt) * 100) / 100;
+        const nextProdBonusTotal = Math.round((toSafeNonNeg(mData.product_bonus_total, 0) + finalUploadBonusAmt) * 100) / 100;
         postTxWalletBalance = Math.round((curTopup + curWallet) * 100) / 100;
         postTxAfterBonusWallet = finalWallet;
 
@@ -2931,10 +2942,23 @@ export async function handleFirebaseApiRequest(
           topup_wallet_balance: curTopup,
           wallet_balance: finalWallet,
           product_bonus_total: nextProdBonusTotal,
-          pending_amount: Math.round((Number(mData.pending_amount || 0) + totalReturnExpected) * 100) / 100,
+          pending_amount: Math.round((toSafeNonNeg(mData.pending_amount, 0) + totalReturnExpected) * 100) / 100,
           last_order_num: orderNum,
           updatedAt: serverTimestamp(),
         };
+        // Auto-backfill missing/null required fields on legacy member docs without altering valid values or unknown legacy fields
+        if (mData.received_amount === undefined || mData.received_amount === null) {
+          memberUpdate.received_amount = 0;
+        }
+        if (mData.referral_bonus_total === undefined || mData.referral_bonus_total === null) {
+          memberUpdate.referral_bonus_total = 0;
+        }
+        if (mData.login_bonus_awarded === undefined || mData.login_bonus_awarded === null) {
+          memberUpdate.login_bonus_awarded = false;
+        }
+        if (!mData.createdAt || typeof mData.createdAt?.toDate !== 'function') {
+          memberUpdate.createdAt = serverTimestamp();
+        }
 
         const orderPayload: Record<string, any> = {
           uid: cur.uid,
@@ -4106,10 +4130,10 @@ export async function handleFirebaseApiRequest(
       adminCred = { user: auth.currentUser };
     } else {
       try {
-        adminCred = await createUserWithEmailAndPassword(auth, adminEmail, passcode);
+        adminCred = await withAuthPersistenceRetry(() => createUserWithEmailAndPassword(auth, adminEmail, passcode));
       } catch (err: any) {
         if (err.code === 'auth/email-already-in-use') {
-          adminCred = await signInWithEmailAndPassword(auth, adminEmail, passcode);
+          adminCred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, adminEmail, passcode));
         } else {
           throw Object.assign(new Error(err.message || 'অ্যাডমিন রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
         }
@@ -4161,7 +4185,7 @@ export async function handleFirebaseApiRequest(
 
     const adminEmail = toAdminAuthEmail(cleanPhone);
     try {
-      const cred = await signInWithEmailAndPassword(auth, adminEmail, passcode);
+      const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, adminEmail, passcode));
       const isRegistered = await verifyRegisteredAdminInFirestore(cred.user);
       if (!isRegistered) {
         await signOut(auth).catch(() => {});
@@ -4171,7 +4195,10 @@ export async function handleFirebaseApiRequest(
       return { ok: true, token, message: 'অ্যাডমিন লগইন সফল হয়েছে।' };
     } catch (err: any) {
       if (err?.status === 403) throw err;
-      throw Object.assign(new Error('অ্যাডমিন মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
+      throw Object.assign(
+        new Error(normalizeFirebaseAuthErrorMessage(err, 'অ্যাডমিন মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।')),
+        { status: 401 }
+      );
     }
   }
 

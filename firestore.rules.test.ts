@@ -1272,6 +1272,174 @@ async function run() {
       );
     });
 
+    // =========================================================================
+    // TEST LEG_ORD1: Legacy member docs, quirky product docs, corrupt counter
+    // =========================================================================
+    await check('LEG_ORD1', 'Allow purchase for legacy member docs (extra/missing fields, string createdAt), quirky product docs, and corrupt counter repair while blocking tampering', async () => {
+      const legacyUid = 'legacy_buyer_uid_1';
+      const quirkySlug = 'legacy_quirky_pack';
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        // Legacy member: has extra unknown fields, missing received_amount / referral_bonus_total / login_bonus_awarded / product_bonus_total, and string createdAt
+        await setDoc(doc(adb, 'members', legacyUid), {
+          uid: legacyUid,
+          member_code: 'FRV-LEGACY1',
+          name: 'পুরানো সদস্য',
+          phone: '01788889900',
+          role: 'member',
+          status: 'active',
+          referral_code: 'OLDREF1',
+          wallet_balance: 5000,
+          topup_wallet_balance: 5000,
+          pending_amount: 0,
+          legacy_extra_note: 'old_import_v0',
+          old_tier_tag: 99,
+          createdAt: '2024-01-01T00:00:00.000Z',
+          updatedAt: Timestamp.now(),
+        });
+        // Quirky product: missing upload_bonus, total_return > daily_return * cycle_days (rounding / bonus return), valid price & max_per_user
+        await setDoc(doc(adb, 'products', quirkySlug), {
+          id: 99,
+          slug: quirkySlug,
+          name_bn: 'লিগ্যাসি টেস্ট পণ্য',
+          name_en: 'Legacy Test Pack',
+          price: 1000,
+          daily_return: 100,
+          total_return: 1200,
+          cycle_days: 10,
+          max_per_user: 3,
+          stock_qty: 50,
+          availability_status: 'available',
+          is_active: 1,
+          updatedAt: Timestamp.now(),
+        });
+        // Corrupt counter: count stored as string, missing uid & product_slug
+        await setDoc(doc(adb, 'members', legacyUid, 'product_purchase_counts', quirkySlug), {
+          count: 'corrupt_value',
+          last_order_num: 'BAD',
+          updatedAt: 'old',
+        });
+      });
+
+      const mDb = testEnv.authenticatedContext(legacyUid).firestore();
+      const ordNum = 'FRV_LEGACY_OK_1';
+      const ordPayload = makeOrderPayload(legacyUid, ordNum, 1, {
+        product_id: 99,
+        product_slug: quirkySlug,
+        product_name_bn: 'লিগ্যাসি টেস্ট পণ্য',
+        product_name_en: 'Legacy Test Pack',
+        product_price: 1000,
+        total_amount: 1000,
+        daily_payout_amount: 100,
+        total_days: 10,
+      });
+
+      // Security: legacy member MUST NOT be able to mutate extra legacy field or inflate balance
+      await assertFails(
+        updateDoc(doc(mDb, 'members', legacyUid), {
+          legacy_extra_note: 'tampered',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(mDb, 'members', legacyUid), {
+          wallet_balance: 999999,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Legitimate 4-doc atomic order create + missing field backfill + corrupt counter repair -> PASS
+      const okBatch = writeBatch(mDb);
+      okBatch.update(doc(mDb, 'members', legacyUid), {
+        topup_wallet_balance: 4000,
+        wallet_balance: 5000,
+        product_bonus_total: 0,
+        pending_amount: 1200, // matches prod.total_return (1200) > daily_return * cycle_days (1000)
+        received_amount: 0,
+        referral_bonus_total: 0,
+        login_bonus_awarded: false,
+        createdAt: serverTimestamp(),
+        last_order_num: ordNum,
+        updatedAt: serverTimestamp(),
+      });
+      okBatch.set(doc(mDb, 'members', legacyUid, 'orders', ordNum), ordPayload);
+      okBatch.set(doc(mDb, 'orders', ordNum), ordPayload);
+      okBatch.set(doc(mDb, 'members', legacyUid, 'product_purchase_counts', quirkySlug), {
+        uid: legacyUid,
+        product_slug: quirkySlug,
+        count: 1,
+        last_order_num: ordNum,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(okBatch.commit());
+
+      // Security: after repair, member CANNOT lower counter back to 0/1 or alter createdAt/received_amount on next buy
+      const badSecondOrd = 'FRV_LEGACY_BAD_2';
+      const badSecondPayload = makeOrderPayload(legacyUid, badSecondOrd, 1, {
+        product_id: 99,
+        product_slug: quirkySlug,
+        product_name_bn: 'লিগ্যাসি টেস্ট পণ্য',
+        product_name_en: 'Legacy Test Pack',
+        product_price: 1000,
+        total_amount: 1000,
+        daily_payout_amount: 100,
+        total_days: 10,
+      });
+      const tamperBatch = writeBatch(mDb);
+      tamperBatch.update(doc(mDb, 'members', legacyUid), {
+        topup_wallet_balance: 3000,
+        wallet_balance: 5000,
+        product_bonus_total: 0,
+        pending_amount: 2400,
+        received_amount: 500, // tampered!
+        last_order_num: badSecondOrd,
+        updatedAt: serverTimestamp(),
+      });
+      tamperBatch.set(doc(mDb, 'members', legacyUid, 'orders', badSecondOrd), badSecondPayload);
+      tamperBatch.set(doc(mDb, 'orders', badSecondOrd), badSecondPayload);
+      tamperBatch.set(doc(mDb, 'members', legacyUid, 'product_purchase_counts', quirkySlug), {
+        uid: legacyUid,
+        product_slug: quirkySlug,
+        count: 2,
+        last_order_num: badSecondOrd,
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(tamperBatch.commit());
+
+      // Legitimate 2nd purchase after repair -> PASS (count 1 -> 2, legacy extra field stays untouched)
+      const okSecondOrd = 'FRV_LEGACY_OK_2';
+      const okSecondPayload = makeOrderPayload(legacyUid, okSecondOrd, 1, {
+        product_id: 99,
+        product_slug: quirkySlug,
+        product_name_bn: 'লিগ্যাসি টেস্ট পণ্য',
+        product_name_en: 'Legacy Test Pack',
+        product_price: 1000,
+        total_amount: 1000,
+        daily_payout_amount: 100,
+        total_days: 10,
+      });
+      const okBatch2 = writeBatch(mDb);
+      okBatch2.update(doc(mDb, 'members', legacyUid), {
+        topup_wallet_balance: 3000,
+        wallet_balance: 5000,
+        product_bonus_total: 0,
+        pending_amount: 2400,
+        last_order_num: okSecondOrd,
+        updatedAt: serverTimestamp(),
+      });
+      okBatch2.set(doc(mDb, 'members', legacyUid, 'orders', okSecondOrd), okSecondPayload);
+      okBatch2.set(doc(mDb, 'orders', okSecondOrd), okSecondPayload);
+      okBatch2.set(doc(mDb, 'members', legacyUid, 'product_purchase_counts', quirkySlug), {
+        uid: legacyUid,
+        product_slug: quirkySlug,
+        count: 2,
+        last_order_num: okSecondOrd,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(okBatch2.commit());
+    });
+
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);
   } finally {
     await testEnv.cleanup();

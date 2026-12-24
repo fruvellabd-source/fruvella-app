@@ -20,7 +20,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, authPersistenceReady, db } from '../firebase.ts';
+import { auth, authPersistenceReady, db, isAuthDbTimeoutError, withAuthPersistenceRetry } from '../firebase.ts';
 import type {
   OrderRecord,
   PaymentAccount,
@@ -115,6 +115,9 @@ export function normalizeFirebaseAuthErrorMessage(
   }
   if (code === 'permission-denied') {
     return 'অ্যাকাউন্টের তথ্য যাচাইয়ে অনুমতি পাওয়া যায়নি। অনুগ্রহ করে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।';
+  }
+  if (isAuthDbTimeoutError(err)) {
+    return 'ব্রাউজার স্টোরেজ সাড়া দেয়নি। দয়া করে আবার লগইন বাটনে চাপুন বা পেজটি রিলোড করুন।';
   }
   const msg = typeof err === 'string' ? err.trim() : String(err?.message || '').trim();
   return msg || fallbackBn;
@@ -390,7 +393,7 @@ export async function signInFirebaseMember(
 
   for (const email of candidates) {
     try {
-      const cred = await signInWithEmailAndPassword(auth, email, password);
+      const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password));
       const isDeleted = await isDeletedMemberInFirestore(cred.user.uid, cleanPhone);
       if (isDeleted) {
         await signOut(auth).catch(() => {});

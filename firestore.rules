@@ -162,23 +162,34 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function productMaxPerUser(prod) {
+      return ('max_per_user' in prod && prod.max_per_user is number && prod.max_per_user >= 1)
+        ? prod.max_per_user
+        : 1;
+    }
+
+    function safeExistingCounterCount(data) {
+      return ('count' in data && data.count is number && data.count >= 0)
+        ? int(data.count)
+        : 0;
+    }
+
     function orderMatchesCatalogProduct(ord, prod) {
-      return ord.days_claimed == 0 &&
+      let maxPerUser = productMaxPerUser(prod);
+      let cycleDays = ('cycle_days' in prod && prod.cycle_days is number && prod.cycle_days >= 1) ? prod.cycle_days : 1;
+      let dailyRet = ('daily_return' in prod && prod.daily_return is number && prod.daily_return >= 0) ? prod.daily_return : 0;
+      let uploadBonus = ('upload_bonus' in prod && prod.upload_bonus is number && prod.upload_bonus >= 0) ? prod.upload_bonus : 0;
+      return ('price' in prod && prod.price is number && prod.price >= 0) &&
+        ord.days_claimed == 0 &&
         ord.product_price == prod.price &&
         ord.quantity >= 1 &&
-        ord.quantity <= prod.max_per_user &&
+        ord.quantity <= maxPerUser &&
         ord.total_amount >= (prod.price * ord.quantity) - 0.02 &&
         ord.total_amount <= (prod.price * ord.quantity) + 0.02 &&
         ord.total_days >= 1 &&
-        ord.total_days <= prod.cycle_days &&
-        (
-          (prod.daily_return > 0 && ord.daily_payout_amount <= (prod.daily_return * ord.quantity) + 0.02) ||
-          (prod.daily_return <= 0 && ord.daily_payout_amount <= (prod.price * ord.quantity) + 0.02)
-        ) &&
-        (
-          !('product_bonus_amount' in ord) ||
-          ord.product_bonus_amount <= (prod.upload_bonus * ord.quantity) + 0.02
-        );
+        ord.total_days <= cycleDays &&
+        ord.daily_payout_amount <= ((dailyRet > 0 ? dailyRet : prod.price) * ord.quantity) + 0.02 &&
+        (!('product_bonus_amount' in ord) || ord.product_bonus_amount <= (uploadBonus * ord.quantity) + 0.02);
     }
 
     function isValidCatalogOrderForMember(ord) {
@@ -188,66 +199,65 @@ service cloud.firestore {
         orderMatchesCatalogProduct(ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data);
     }
 
-    function memberOrderWalletAndBonusOk(inc, ex, ord) {
-      return (
-        !('product_bonus_amount' in ord) &&
-        inc.product_bonus_total == ex.product_bonus_total &&
-        inc.wallet_balance <= ex.wallet_balance &&
-        (inc.topup_wallet_balance + inc.wallet_balance) >= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount - 0.02) &&
-        (inc.topup_wallet_balance + inc.wallet_balance) <= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount + 0.02)
-      ) || (
-        ('product_bonus_amount' in ord) &&
-        ord.product_bonus_amount is number &&
-        ord.product_bonus_amount >= 0 &&
-        inc.product_bonus_total >= ex.product_bonus_total &&
-        inc.product_bonus_total <= ex.product_bonus_total + ord.product_bonus_amount + 0.02 &&
-        inc.wallet_balance <= ex.wallet_balance + ord.product_bonus_amount + 0.02 &&
-        (inc.topup_wallet_balance + inc.wallet_balance) >= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount + ord.product_bonus_amount - 0.02) &&
-        (inc.topup_wallet_balance + inc.wallet_balance) <= (ex.topup_wallet_balance + ex.wallet_balance - ord.total_amount + ord.product_bonus_amount + 0.02)
-      );
-    }
-
-    function memberOrderPendingOk(inc, ex, ord, prod) {
-      return inc.pending_amount >= ex.pending_amount && (
-        (prod.total_return > 0 && inc.pending_amount <= ex.pending_amount + (prod.total_return * ord.quantity) + 0.02) ||
-        (prod.total_return <= 0 && inc.pending_amount <= ex.pending_amount + (ord.daily_payout_amount * ord.total_days) + 0.02)
-      );
-    }
-
     function memberOrderCreateActionOk(inc, ex, uid) {
-      return inc.diff(ex).affectedKeys().hasOnly([
+      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num);
+      let ord = getAfter(ordRef).data;
+      let exTopup = ('topup_wallet_balance' in ex && ex.topup_wallet_balance != null) ? ex.topup_wallet_balance : 0;
+      let exWallet = ('wallet_balance' in ex && ex.wallet_balance != null) ? ex.wallet_balance : 0;
+      let exBonus = ('product_bonus_total' in ex && ex.product_bonus_total != null) ? ex.product_bonus_total : 0;
+      let exPending = ('pending_amount' in ex && ex.pending_amount != null) ? ex.pending_amount : 0;
+      let bonusAmt = ('product_bonus_amount' in ord) ? ord.product_bonus_amount : 0;
+      let prodRef = /databases/$(database)/documents/products/$(ord.product_slug);
+      let prod = exists(prodRef) ? get(prodRef).data : {};
+      let pendingCap = ('total_return' in prod && prod.total_return is number && prod.total_return > 0)
+        ? (prod.total_return * ord.quantity)
+        : (ord.daily_payout_amount * ord.total_days);
+      return isValidId(inc.last_order_num) &&
+        inc.diff(ex).affectedKeys().hasOnly([
           'topup_wallet_balance',
           'wallet_balance',
           'product_bonus_total',
           'pending_amount',
+          'received_amount',
+          'referral_bonus_total',
+          'login_bonus_awarded',
+          'createdAt',
           'last_order_num',
           'updatedAt'
         ]) &&
-        ('last_order_num' in inc) &&
-        isValidId(inc.last_order_num) &&
-        !exists(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num)) &&
-        existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num)) &&
-        inc.topup_wallet_balance <= ex.topup_wallet_balance &&
-        inc.received_amount == ex.received_amount &&
-        inc.referral_bonus_total == ex.referral_bonus_total &&
-        isValidOrderCreateDelta(
-          inc,
-          ex,
-          uid,
-          getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num)).data
-        );
-    }
-
-    function isValidOrderCreateDelta(inc, ex, uid, ord) {
-      return ord.uid == uid &&
+        !exists(ordRef) &&
+        existsAfter(ordRef) &&
+        inc.topup_wallet_balance is number && inc.topup_wallet_balance >= 0 && inc.topup_wallet_balance <= 100000000 &&
+        inc.wallet_balance is number && inc.wallet_balance >= 0 && inc.wallet_balance <= 100000000 &&
+        inc.product_bonus_total is number && inc.product_bonus_total >= 0 && inc.product_bonus_total <= 100000000 &&
+        inc.pending_amount is number && inc.pending_amount >= 0 && inc.pending_amount <= 100000000 &&
+        inc.topup_wallet_balance <= exTopup &&
+        (('received_amount' in inc && inc.received_amount != null) ? inc.received_amount : 0) == (('received_amount' in ex && ex.received_amount != null) ? ex.received_amount : 0) &&
+        (('referral_bonus_total' in inc && inc.referral_bonus_total != null) ? inc.referral_bonus_total : 0) == (('referral_bonus_total' in ex && ex.referral_bonus_total != null) ? ex.referral_bonus_total : 0) &&
+        (
+          (!('login_bonus_awarded' in ex) || ex.login_bonus_awarded == null)
+            ? (!('login_bonus_awarded' in inc) || inc.login_bonus_awarded == false || inc.login_bonus_awarded == 0)
+            : inc.login_bonus_awarded == ex.login_bonus_awarded
+        ) &&
+        (
+          (!('createdAt' in ex) || !(ex.createdAt is timestamp))
+            ? (!('createdAt' in inc) || inc.createdAt == request.time)
+            : inc.createdAt == ex.createdAt
+        ) &&
+        ord.uid == uid &&
         ord.days_claimed == 0 &&
         ord.quantity >= 1 &&
         ord.total_amount >= 0 &&
         ord.daily_payout_amount >= 0 &&
         ord.total_days >= 1 &&
-        memberOrderWalletAndBonusOk(inc, ex, ord) &&
-        inc.pending_amount >= ex.pending_amount &&
-        inc.pending_amount <= ex.pending_amount + (ord.daily_payout_amount * ord.total_days) + 0.02;
+        bonusAmt is number && bonusAmt >= 0 &&
+        inc.product_bonus_total >= exBonus &&
+        inc.product_bonus_total <= exBonus + bonusAmt + 0.02 &&
+        inc.wallet_balance <= exWallet + bonusAmt + 0.02 &&
+        (inc.topup_wallet_balance + inc.wallet_balance) >= (exTopup + exWallet - ord.total_amount + bonusAmt - 0.02) &&
+        (inc.topup_wallet_balance + inc.wallet_balance) <= (exTopup + exWallet - ord.total_amount + bonusAmt + 0.02) &&
+        inc.pending_amount >= exPending &&
+        inc.pending_amount <= exPending + pendingCap + 0.02;
     }
 
     function memberDailyClaimActionOk(inc, ex, uid) {
@@ -274,19 +284,50 @@ service cloud.firestore {
       return /databases/$(database)/documents/members/$(uid)/product_purchase_counts/$(slug);
     }
 
-    function isValidMemberProductPurchaseCounterForOrder(uid, ord, orderNumber) {
+    function isValidMemberOrderAndCounter(uid, ord, orderNumber) {
       let cRef = memberProductCounterRef(uid, ord.product_slug);
+      let prodRef = /databases/$(database)/documents/products/$(ord.product_slug);
+      let prod = get(prodRef).data;
+      let maxQty = productMaxPerUser(prod);
       let afterData = getAfter(cRef).data;
-      let maxQty = get(/databases/$(database)/documents/products/$(ord.product_slug)).data.max_per_user;
+      let hasPrev = exists(cRef);
+      let prevCount = hasPrev ? safeExistingCounterCount(get(cRef).data) : 0;
       return ('product_slug' in ord) &&
         isValidId(ord.product_slug) &&
+        exists(prodRef) &&
+        orderMatchesCatalogProduct(ord, prod) &&
         existsAfter(cRef) &&
         afterData.last_order_num == orderNumber &&
+        afterData.count is int &&
         afterData.count <= maxQty &&
         (
-          (!exists(cRef) && afterData.count >= ord.quantity) ||
-          (exists(cRef) && afterData.count == get(cRef).data.count + ord.quantity)
+          (prevCount == 0 && afterData.count >= ord.quantity) ||
+          (prevCount > 0 && afterData.count == prevCount + ord.quantity)
         );
+    }
+
+    function canUpdateMemberProductCounter(uid, productSlug, inc, ex) {
+      let prevCount = safeExistingCounterCount(ex);
+      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num);
+      let ordAfter = getAfter(ordRef).data;
+      return !isUidDeleted(uid) &&
+        exists(/databases/$(database)/documents/members/$(uid)) &&
+        exists(/databases/$(database)/documents/products/$(productSlug)) &&
+        inc.keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+        inc.keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+        inc.uid == uid &&
+        (!('uid' in ex) || inc.uid == ex.uid) &&
+        inc.product_slug == productSlug &&
+        (!('product_slug' in ex) || inc.product_slug == ex.product_slug) &&
+        inc.count is int &&
+        inc.count > prevCount &&
+        inc.count <= productMaxPerUser(get(/databases/$(database)/documents/products/$(productSlug)).data) &&
+        isValidId(inc.last_order_num) &&
+        !exists(ordRef) &&
+        existsAfter(ordRef) &&
+        ordAfter.product_slug == productSlug &&
+        ((prevCount > 0 && inc.count == prevCount + ordAfter.quantity) || (prevCount == 0 && inc.count >= ordAfter.quantity)) &&
+        inc.updatedAt == request.time;
     }
 
     function orderClaimWindowElapsed(ord) {
@@ -1116,6 +1157,22 @@ service cloud.firestore {
         isSignedIn() && (
           isAdmin() ||
           (
+            // Action 2 (Legacy-safe Order Create): short-circuits unless last_order_num changes; preserves untouched legacy extra fields & backfills missing fields safely
+            isOwner(uid) &&
+            'last_order_num' in incoming() &&
+            (!('last_order_num' in existing()) || incoming().last_order_num != existing().last_order_num) &&
+            !isUidDeleted(uid) &&
+            (!('uid' in existing()) || incoming().uid == existing().uid) &&
+            (!('phone' in existing()) || incoming().phone == existing().phone) &&
+            (!('member_code' in existing()) || incoming().member_code == existing().member_code) &&
+            (!('referral_code' in existing()) || incoming().referral_code == existing().referral_code) &&
+            (!('role' in existing()) || incoming().role == existing().role) &&
+            (!('role' in incoming()) || incoming().role == 'member') &&
+            (!('status' in existing()) || existing().status != 'suspended' || incoming().status == 'suspended') &&
+            incoming().updatedAt == request.time &&
+            memberOrderCreateActionOk(incoming(), existing(), uid)
+          ) ||
+          (
             isOwner(uid) &&
             isValidMemberProfile(incoming(), uid) &&
             incoming().uid == existing().uid &&
@@ -1154,8 +1211,6 @@ service cloud.firestore {
                   'updatedAt'
                 ])
               ) ||
-              // Action 2: Order Create (atomic proof against newly created order + catalog product)
-              memberOrderCreateActionOk(incoming(), existing(), uid) ||
               // Action 3: Daily Profit Claim (atomic proof against existing order days_claimed + 1)
               memberDailyClaimActionOk(incoming(), existing(), uid) ||
               // Action 4: Weekly Salary / Daily Bonus Code Claim (atomic proof against weekly_salary_claims)
@@ -1202,8 +1257,7 @@ service cloud.firestore {
           (
             (
               incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-              isValidCatalogOrderForMember(incoming()) &&
-              isValidMemberProductPurchaseCounterForOrder(uid, incoming(), orderNumber)
+              isValidMemberOrderAndCounter(uid, incoming(), orderNumber)
             ) ||
             isAdmin()
           ) &&
@@ -1258,7 +1312,7 @@ service cloud.firestore {
               incoming().product_slug == productSlug &&
               incoming().count is int &&
               incoming().count >= 1 &&
-              incoming().count <= get(/databases/$(database)/documents/products/$(productSlug)).data.max_per_user &&
+              incoming().count <= productMaxPerUser(get(/databases/$(database)/documents/products/$(productSlug)).data) &&
               isValidId(incoming().last_order_num) &&
               !exists(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
               existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
@@ -1269,27 +1323,7 @@ service cloud.firestore {
           );
         allow update: if isValidId(uid) && isValidId(productSlug) &&
           (isOwner(uid) || isAdmin()) &&
-          (
-            isAdmin() ||
-            (
-              !isUidDeleted(uid) &&
-              exists(/databases/$(database)/documents/members/$(uid)) &&
-              exists(/databases/$(database)/documents/products/$(productSlug)) &&
-              incoming().keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
-              incoming().keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
-              incoming().uid == existing().uid &&
-              incoming().product_slug == existing().product_slug &&
-              incoming().count is int &&
-              incoming().count > existing().count &&
-              incoming().count <= get(/databases/$(database)/documents/products/$(productSlug)).data.max_per_user &&
-              isValidId(incoming().last_order_num) &&
-              !exists(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
-              existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)) &&
-              getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)).data.product_slug == productSlug &&
-              incoming().count == existing().count + getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(incoming().last_order_num)).data.quantity &&
-              incoming().updatedAt == request.time
-            )
-          );
+          (isAdmin() || canUpdateMemberProductCounter(uid, productSlug, incoming(), existing()));
         allow delete: if isValidId(uid) && isValidId(productSlug) && isAdmin();
       }
 
