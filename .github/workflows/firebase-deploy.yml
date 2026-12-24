@@ -19,14 +19,20 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Setup Java 21 (required for Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Install dependencies
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
 
-      - name: Lint Firestore security rules & check invariants
+      - name: Lint Firestore security rules & run all emulator tests
         run: |
           npx eslint firestore.rules
-          npx tsx firestore.rules.test.ts
+          npx --yes firebase-tools@15 emulators:exec --project fruvella-rules-test --only firestore "npx tsx firestore.rules.test.ts"
 
       - name: Typecheck
         run: npm run lint
@@ -36,7 +42,9 @@ jobs:
           VITE_APP_VERSION: ${{ github.sha }}
         run: npm run build
 
-      - name: Deploy Hosting and Firestore Rules
+      # Auto-deploy intentionally disabled until explicitly approved by the project owner.
+      - name: Deploy Hosting and Firestore Rules (DISABLED)
+        if: ${{ false }}
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
@@ -46,5 +54,5 @@ jobs:
           fi
           printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > /tmp/firebase-sa.json
           export GOOGLE_APPLICATION_CREDENTIALS=/tmp/firebase-sa.json
-          npx --yes firebase-tools@latest deploy --only hosting,firestore:rules --project gen-lang-client-0446430662 --non-interactive
+          npx --yes firebase-tools@15 deploy --only hosting,firestore:rules --project gen-lang-client-0446430662 --non-interactive
           rm -f /tmp/firebase-sa.json

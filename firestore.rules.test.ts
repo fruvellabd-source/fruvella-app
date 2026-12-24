@@ -741,6 +741,537 @@ async function run() {
       await assertSucceeds(b.commit());
     });
 
+    // =========================================================================
+    // APK DOWNLOAD TOGGLE: Disable, validate reason/bool/uid/version, member read, re-enable
+    // =========================================================================
+    await check('APK1', 'Admin disables APK with valid boolean/reason/uid/version, member reads disabled state, admin re-enables', async () => {
+      const adminDb = testEnv
+        .authenticatedContext('real_admin_uid', {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+      const memberDb = testEnv.authenticatedContext('some_member_uid').firestore();
+      const anonDb = testEnv.unauthenticatedContext().firestore();
+
+      const disableReason = 'নতুন ভার্সন আপডেটের কাজ চলছে, কিছুক্ষণ পর চেষ্টা করুন।';
+      const basePayload = {
+        app_announcement: 'স্বাগতম',
+        site_base_url: 'https://fruvella.xyz',
+        login_bonus_enabled: true,
+        login_bonus_amount: 200,
+        referral_bonus_enabled: true,
+        referral_bonus_amount: 120,
+        product_bonus_amount: 80,
+        referral_tier_b_percent: 15,
+        referral_tier_c_percent: 7,
+        referral_tier_d_percent: 4,
+        referral_min_product_price: 0,
+        referral_require_referrer_product: false,
+        referral_referrer_min_product_price: 0,
+        referral_bonus_basis: 'daily_return',
+        withdraw_fee_percent: 9,
+        withdraw_time_label: '২৪ থেকে ৪৮ ঘণ্টা',
+        min_withdraw: 200,
+        min_topup: 200,
+        topup_enabled: true,
+        withdraw_enabled: true,
+        orders_enabled: true,
+        registration_enabled: true,
+        weekly_salary_enabled: true,
+        live_support_enabled: true,
+        ai_enabled: true,
+        ai_referral_code_share_enabled: true,
+        agent_referral_code_share_enabled: true,
+        otp_require_admin_approval: false,
+        password_reset_require_admin: true,
+        support_agent_wait_seconds: 30,
+        first_window_hours: 24,
+        second_window_hours: 24,
+        missed_window_policy: 'পর্যালোচনা তালিকায় যুক্ত হয়।',
+        ai_custom_instructions: 'সহজ বাংলায় ভদ্রভাবে উত্তর দিন।',
+        support_quick_topics: ['বিকাশ / নগদ পেমেন্ট নিয়ম', '২৪ ঘণ্টা লভ্যাংশ নিয়ম'],
+        apk_version: '1.7',
+        apk_version_code: 8,
+        apk_download_enabled: false,
+        apk_disable_reason: disableReason,
+        apk_disable_logo: '',
+        config_version: String(Date.now()),
+        target_days: 10,
+        target_recharge_amount: 70000,
+        target_bonus_amount: 8000,
+        referral_tier_b_amount: '150',
+        referral_tier_c_amount: '70',
+        referral_tier_d_amount: '40',
+        admin_referral_code: 'ADM-620935',
+        custom_logo_url: '',
+        updatedByUid: 'real_admin_uid',
+        updatedAt: serverTimestamp(),
+      };
+
+      // 1. Valid disable succeeds
+      await assertSucceeds(setDoc(doc(adminDb, 'public_config', 'app_settings'), basePayload));
+
+      // 2. Member and unauthenticated browser see disabled=false + exact Bengali reason
+      const memberSnap = await assertSucceeds(getDoc(doc(memberDb, 'public_config', 'app_settings')));
+      assert.equal(memberSnap.data()?.apk_download_enabled, false);
+      assert.equal(memberSnap.data()?.apk_disable_reason, disableReason);
+
+      const anonSnap = await assertSucceeds(getDoc(doc(anonDb, 'public_config', 'app_settings')));
+      assert.equal(anonSnap.data()?.apk_download_enabled, false);
+
+      // 3. Re-enable succeeds with boolean true
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          ...basePayload,
+          apk_download_enabled: true,
+          config_version: String(Date.now() + 1),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      const memberReEnabledSnap = await assertSucceeds(getDoc(doc(memberDb, 'public_config', 'app_settings')));
+      assert.equal(memberReEnabledSnap.data()?.apk_download_enabled, true);
+    });
+
+    await check('APK2', 'Blocks empty/whitespace reason, string false, bad updatedByUid, empty config_version, and non-admin writes', async () => {
+      const adminDb = testEnv
+        .authenticatedContext('real_admin_uid', {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+      const memberDb = testEnv.authenticatedContext('some_member_uid').firestore();
+
+      const validDisable = {
+        apk_version: '1.7',
+        apk_version_code: 8,
+        apk_download_enabled: false,
+        apk_disable_reason: 'আপডেট চলছে',
+        apk_disable_logo: '',
+        config_version: String(Date.now()),
+        updatedByUid: 'real_admin_uid',
+        updatedAt: serverTimestamp(),
+      };
+
+      // Empty reason blocked
+      await assertFails(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          ...validDisable,
+          apk_disable_reason: '',
+        })
+      );
+      // Whitespace-only reason blocked
+      await assertFails(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          ...validDisable,
+          apk_disable_reason: '   ',
+        })
+      );
+      // String 'false' blocked (must be boolean)
+      await assertFails(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          ...validDisable,
+          apk_download_enabled: 'false',
+        })
+      );
+      // Mismatched updatedByUid blocked
+      await assertFails(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          ...validDisable,
+          updatedByUid: 'other_uid',
+        })
+      );
+      // Empty config_version blocked
+      await assertFails(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          ...validDisable,
+          config_version: '',
+        })
+      );
+      // Member cannot write app_settings
+      await assertFails(
+        setDoc(doc(memberDb, 'public_config', 'app_settings'), {
+          ...validDisable,
+          updatedByUid: 'some_member_uid',
+        })
+      );
+    });
+
+    await check('PPC_BF1', 'Admin-backfilled product_purchase_counts blocks repeat purchase above max_per_user', async () => {
+      const uid = 'u_ppc_bf1';
+      await seedExistingMember(testEnv, uid, '01711112233', 'FRV100101', {
+        topup_wallet_balance: 10000,
+      });
+
+      const adminDb = testEnv
+        .authenticatedContext('real_admin_uid', {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+
+      // Admin writes historical purchase count = 2 (equals max_per_user = 2)
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'members', uid, 'product_purchase_counts', PRODUCT_SLUG), {
+          uid,
+          product_slug: PRODUCT_SLUG,
+          count: 2,
+          last_order_num: 'ORD_HIST_2',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      const memberDb = testEnv.authenticatedContext(uid).firestore();
+
+      // Member trying to reset counter down to 0 -> BLOCKED
+      await assertFails(
+        updateDoc(doc(memberDb, 'members', uid, 'product_purchase_counts', PRODUCT_SLUG), {
+          count: 0,
+          last_order_num: 'ORD_RESET',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Member trying to buy 1 more unit (count 2 -> 3 > max_per_user 2) -> BLOCKED
+      const extraOrderNum = 'ORD_HIST_3';
+      const batch = writeBatch(memberDb);
+      batch.set(doc(memberDb, 'members', uid, 'orders', extraOrderNum), makeOrderPayload(uid, extraOrderNum, 1));
+      batch.update(doc(memberDb, 'members', uid, 'product_purchase_counts', PRODUCT_SLUG), {
+        uid,
+        product_slug: PRODUCT_SLUG,
+        count: 3,
+        last_order_num: extraOrderNum,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(memberDb, 'members', uid), {
+        topup_wallet_balance: 10000 - PRODUCT_DOC.price,
+        pending_amount: PRODUCT_DOC.daily_return * PRODUCT_DOC.cycle_days,
+        last_order_num: extraOrderNum,
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(batch.commit());
+    });
+
+    await check('ADM_PHONE1', 'Registered phone-admin UID succeeds on settings/APK/topup while fake admin.<phone>@ email is blocked', async () => {
+      const realPhoneUid = 'phone_admin_uid';
+      const fakePhoneUid = 'fake_phone_admin_uid';
+      const memberUid = 'u_adm_phone_mem';
+      const reqNum = 'TOP_PHONE_ADM_1';
+
+      await seedExistingMember(testEnv, memberUid, '01722223344', 'FRV100202', {
+        topup_wallet_balance: 500,
+      });
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'admins', realPhoneUid), {
+          uid: realPhoneUid,
+          email: 'admin.01612886777@auth.fruvella.app',
+          createdAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'admin_registry', 'primary_v2'), {
+          uid: realPhoneUid,
+          phone: '01612886777',
+          email: 'admin.01612886777@auth.fruvella.app',
+          role: 'admin',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'topup_requests', reqNum), {
+          request_number: reqNum,
+          uid: memberUid,
+          amount: 1000,
+          method: 'bkash',
+          trx_id: 'TRXPHONE1',
+          screenshot_url: 'https://example.com/proof/topup_screenshot_001.jpg',
+          status: 'pending',
+          createdAt: serverTimestamp(),
+        });
+      });
+
+      const realPhoneAdminDb = testEnv
+        .authenticatedContext(realPhoneUid, {
+          email: 'admin.01612886777@auth.fruvella.app',
+          email_verified: false,
+        })
+        .firestore();
+      const fakePhoneAdminDb = testEnv
+        .authenticatedContext(fakePhoneUid, {
+          email: 'admin.01700000000@auth.fruvella.app',
+          email_verified: false,
+        })
+        .firestore();
+
+      const settingsPayload = (uid: string, enabled: boolean) => ({
+        login_bonus_enabled: true,
+        login_bonus_amount: 200,
+        apk_version: '1.8',
+        apk_version_code: 9,
+        apk_download_enabled: enabled,
+        apk_disable_reason: 'রক্ষণাবেক্ষণ চলছে',
+        apk_disable_logo: '',
+        config_version: String(Date.now()),
+        updatedByUid: uid,
+        updatedAt: serverTimestamp(),
+      });
+
+      // Fake phone-admin email: BLOCKED on settings, APK disable, and topup approval
+      await assertFails(
+        setDoc(doc(fakePhoneAdminDb, 'public_config', 'app_settings'), settingsPayload(fakePhoneUid, true))
+      );
+      await assertFails(
+        setDoc(doc(fakePhoneAdminDb, 'public_config', 'app_settings'), settingsPayload(fakePhoneUid, false))
+      );
+      const fakeTopupBatch = writeBatch(fakePhoneAdminDb);
+      fakeTopupBatch.update(doc(fakePhoneAdminDb, 'topup_requests', reqNum), {
+        status: 'approved',
+        verified_by: 'ADMIN',
+        updatedAt: serverTimestamp(),
+      });
+      fakeTopupBatch.update(doc(fakePhoneAdminDb, 'members', memberUid), {
+        topup_wallet_balance: 1500,
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(fakeTopupBatch.commit());
+
+      // Registered phone-admin UID: SUCCEEDS on settings save, APK disable/re-enable, and topup approval
+      await assertSucceeds(
+        setDoc(doc(realPhoneAdminDb, 'public_config', 'app_settings'), settingsPayload(realPhoneUid, true))
+      );
+      await assertSucceeds(
+        setDoc(doc(realPhoneAdminDb, 'public_config', 'app_settings'), settingsPayload(realPhoneUid, false))
+      );
+      await assertSucceeds(
+        setDoc(doc(realPhoneAdminDb, 'public_config', 'app_settings'), settingsPayload(realPhoneUid, true))
+      );
+
+      const realTopupBatch = writeBatch(realPhoneAdminDb);
+      realTopupBatch.update(doc(realPhoneAdminDb, 'topup_requests', reqNum), {
+        status: 'approved',
+        verified_by: 'ADMIN',
+        updatedAt: serverTimestamp(),
+      });
+      realTopupBatch.update(doc(realPhoneAdminDb, 'members', memberUid), {
+        topup_wallet_balance: 1500,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(realTopupBatch.commit());
+    });
+
+    await check('TG_ELIG1', 'Admin-written target_eligibility allows single valid claim and blocks ineligible/duplicate/self-write', async () => {
+      const eligibleUid = 'u_tg_ok';
+      const ineligibleUid = 'u_tg_no';
+      await seedExistingMember(testEnv, eligibleUid, '01733334455', 'FRV100303', { wallet_balance: 100 });
+      await seedExistingMember(testEnv, ineligibleUid, '01744445566', 'FRV100404', { wallet_balance: 100 });
+
+      const adminDb = testEnv
+        .authenticatedContext('real_admin_uid', {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          target_days: 10,
+          target_recharge_amount: 70000,
+          target_bonus_amount: 8000,
+          config_version: String(Date.now()),
+          updatedByUid: 'real_admin_uid',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Admin writes eligible=true for eligibleUid, eligible=false for ineligibleUid
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'members', eligibleUid, 'target_eligibility', '0'), {
+          cycleIndex: 1,
+          eligible: true,
+          reward: 8000,
+          verified_recharge: 70000,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'members', ineligibleUid, 'target_eligibility', '0'), {
+          cycleIndex: 1,
+          eligible: false,
+          reward: 8000,
+          verified_recharge: 20000,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      const okDb = testEnv.authenticatedContext(eligibleUid).firestore();
+      const noDb = testEnv.authenticatedContext(ineligibleUid).firestore();
+
+      // Member CANNOT self-write target_eligibility
+      await assertFails(
+        setDoc(doc(noDb, 'members', ineligibleUid, 'target_eligibility', '0'), {
+          cycleIndex: 1,
+          eligible: true,
+          reward: 8000,
+          verified_recharge: 70000,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Ineligible member CANNOT claim
+      const badClaim = writeBatch(noDb);
+      badClaim.set(doc(noDb, 'members', ineligibleUid, 'target_claims', '0'), {
+        cycleIndex: 1,
+        reward: 8000,
+        createdAt: serverTimestamp(),
+      });
+      badClaim.update(doc(noDb, 'members', ineligibleUid), {
+        wallet_balance: 8100,
+        last_target_claim_id: '0',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(badClaim.commit());
+
+      // Eligible member claims once -> SUCCEEDS
+      const goodClaim = writeBatch(okDb);
+      goodClaim.set(doc(okDb, 'members', eligibleUid, 'target_claims', '0'), {
+        cycleIndex: 1,
+        reward: 8000,
+        createdAt: serverTimestamp(),
+      });
+      goodClaim.update(doc(okDb, 'members', eligibleUid), {
+        wallet_balance: 8100,
+        last_target_claim_id: '0',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(goodClaim.commit());
+
+      // Duplicate claim -> BLOCKED
+      const dupClaim = writeBatch(okDb);
+      dupClaim.set(doc(okDb, 'members', eligibleUid, 'target_claims', '0'), {
+        cycleIndex: 1,
+        reward: 8000,
+        createdAt: serverTimestamp(),
+      });
+      dupClaim.update(doc(okDb, 'members', eligibleUid), {
+        wallet_balance: 16100,
+        last_target_claim_id: '0',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(dupClaim.commit());
+    });
+
+    await check('LB1', 'Safe signup login bonus requires 0 on create, allows exact configured bonus once, and blocks spoof/duplicate/disabled/reset', async () => {
+      const uid = 'u_lb_ok';
+      const uidDisabled = 'u_lb_off';
+      const adminDb = testEnv
+        .authenticatedContext('real_admin_uid', {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          login_bonus_enabled: true,
+          login_bonus_amount: 200,
+          config_version: String(Date.now()),
+          updatedByUid: 'real_admin_uid',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      const mDb = testEnv.authenticatedContext(uid).firestore();
+
+      // Signup with non-zero balance on create -> still BLOCKED (Gap 1 preserved)
+      const badCreate = writeBatch(mDb);
+      badCreate.set(doc(mDb, 'phone_index', '01755556677'), {
+        uid,
+        phone: '01755556677',
+        member_code: 'FRV100505',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      badCreate.set(doc(mDb, 'members', uid), makeMemberData(uid, '01755556677', 'FRV100505', { wallet_balance: 200 }));
+      await assertFails(badCreate.commit());
+
+      // Valid 0-balance signup -> SUCCEEDS
+      const okCreate = writeBatch(mDb);
+      okCreate.set(doc(mDb, 'phone_index', '01755556677'), {
+        uid,
+        phone: '01755556677',
+        member_code: 'FRV100505',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      okCreate.set(doc(mDb, 'members', uid), makeMemberData(uid, '01755556677', 'FRV100505', { login_bonus_awarded: 0 }));
+      await assertSucceeds(okCreate.commit());
+
+      // Inflated login bonus (500 instead of 200) -> BLOCKED
+      await assertFails(
+        updateDoc(doc(mDb, 'members', uid), {
+          wallet_balance: 500,
+          login_bonus_awarded: 1,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Valid exact bonus (200) -> SUCCEEDS
+      await assertSucceeds(
+        updateDoc(doc(mDb, 'members', uid), {
+          wallet_balance: 200,
+          login_bonus_awarded: 1,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Duplicate login bonus claim -> BLOCKED
+      await assertFails(
+        updateDoc(doc(mDb, 'members', uid), {
+          wallet_balance: 400,
+          login_bonus_awarded: 1,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Flipping login_bonus_awarded back to 0 -> BLOCKED
+      await assertFails(
+        updateDoc(doc(mDb, 'members', uid), {
+          login_bonus_awarded: 0,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Disable login bonus in settings -> new member CANNOT claim
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'public_config', 'app_settings'), {
+          login_bonus_enabled: false,
+          login_bonus_amount: 200,
+          config_version: String(Date.now() + 1),
+          updatedByUid: 'real_admin_uid',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      const offDb = testEnv.authenticatedContext(uidDisabled).firestore();
+      const offCreate = writeBatch(offDb);
+      offCreate.set(doc(offDb, 'phone_index', '01766667788'), {
+        uid: uidDisabled,
+        phone: '01766667788',
+        member_code: 'FRV100606',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      offCreate.set(doc(offDb, 'members', uidDisabled), makeMemberData(uidDisabled, '01766667788', 'FRV100606', { login_bonus_awarded: 0 }));
+      await assertSucceeds(offCreate.commit());
+      await assertFails(
+        updateDoc(doc(offDb, 'members', uidDisabled), {
+          wallet_balance: 200,
+          login_bonus_awarded: 1,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);
   } finally {
     await testEnv.cleanup();

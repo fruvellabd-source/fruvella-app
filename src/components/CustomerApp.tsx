@@ -2103,7 +2103,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      if (settings.apk_download_enabled === 'false') {
+                      const rawEnabled = String(settings.apk_download_enabled ?? 'true').trim().toLowerCase();
+                      if (rawEnabled === 'false' || rawEnabled === '0' || rawEnabled === 'off' || rawEnabled === 'no') {
                         setApkDisableLogoFailed(false);
                         setApkDisabledModalOpen(true);
                       } else {

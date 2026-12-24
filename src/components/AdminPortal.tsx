@@ -101,8 +101,10 @@ import {
   syncWithdrawVerificationToFirestoreByAdmin,
   updateMemberFieldsInFirestoreByAdmin,
   updateMemberStatusInFirestoreByAdmin,
+  backfillProductPurchaseCountsByAdmin,
   backfillTeamTargetRechargesByAdmin,
   auditAndRecoverMembersFromFirestoreByAdmin,
+  syncTargetEligibilityByAdmin,
   type FirestoreSyncResult,
 } from '../lib/firebaseAdminSync.ts';
 import { FruvellaApkManager } from './FruvellaApkManager.tsx';
@@ -291,6 +293,8 @@ export function AdminPortal({
   const [settingsForm, setSettingsForm] = useState<Record<string, string>>({});
   const [backfillRunning, setBackfillRunning] = useState(false);
   const [backfillStatus, setBackfillStatus] = useState<string>('');
+  const [eligibilitySyncRunning, setEligibilitySyncRunning] = useState(false);
+  const [eligibilitySyncStatus, setEligibilitySyncStatus] = useState<string>('');
   const [newChannelNumber, setNewChannelNumber] = useState<{
     bkash: string;
     nagad: string;
@@ -1127,10 +1131,39 @@ export function AdminPortal({
     if (options?.feedbackScope) {
       setAdminFeedback(null);
     }
+    const isSettingsMutationUrl =
+      url === '/api/admin/settings' ||
+      url === '/api/admin/payment-channels' ||
+      url === '/api/admin/security-settings' ||
+      url === '/api/admin/logo' ||
+      url.startsWith('/api/admin/config-versions/');
+    const prevSettingsFormSnapshot = isSettingsMutationUrl ? { ...settingsForm } : null;
+    const prevOverviewSettingsSnapshot =
+      isSettingsMutationUrl && overview?.settings ? { ...overview.settings } : null;
     try {
       let res: any;
       let ranViaFirebaseFallback = false;
-      if (options?.firestoreOnly && auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
+      const shouldWriteSettingsFirestoreFirst =
+        url === '/api/admin/settings' &&
+        Boolean(auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email));
+
+      if (shouldWriteSettingsFirestoreFirst) {
+        res = await withAdminTimeout(
+          handleFirebaseApiRequest(url, {
+            method,
+            body: body ? JSON.stringify(body) : undefined,
+          })
+        );
+        ranViaFirebaseFallback = true;
+        // Mirror confirmed Firestore settings to Express SQLite best-effort (never fail if Express is offline)
+        if (!isFirebaseDirectMode() && res?.ok) {
+          void apiFetch<any>(
+            url,
+            { method, body: JSON.stringify(body || {}) },
+            token || undefined
+          ).catch(() => {});
+        }
+      } else if (options?.firestoreOnly && auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email)) {
         res = await withAdminTimeout(
           handleFirebaseApiRequest(url, {
             method,
@@ -1175,36 +1208,50 @@ export function AdminPortal({
 
       const syncErrors: string[] = [];
 
-      if (
-        (url === '/api/admin/settings' ||
-          url === '/api/admin/payment-channels' ||
-          url === '/api/admin/security-settings' ||
-          url === '/api/admin/logo' ||
-          url.startsWith('/api/admin/config-versions/')) &&
-        res?.settings
-      ) {
-        setSettingsForm(res.settings);
-        const [appSyncRes, paySyncRes, , prodSyncRes] = await Promise.all([
-          syncAppSettingsToFirestore(res.settings),
-          url === '/api/admin/payment-channels' ||
-          url === '/api/admin/settings' ||
-          url.startsWith('/api/admin/config-versions/')
-            ? syncPaymentChannelsToFirestore(res.settings)
-            : Promise.resolve<FirestoreSyncResult>({ ok: true }),
-          url === '/api/admin/settings' || url.startsWith('/api/admin/config-versions/')
-            ? syncMaintenanceModeToFirestore(
-                res.settings.maintenance_mode === 'true',
-                res.settings.maintenance_message || '',
-                true
-              ).catch(() => {})
-            : Promise.resolve(),
-          url.startsWith('/api/admin/config-versions/') && Array.isArray(res?.products) && res.products.length > 0
-            ? syncAllProductsToFirestore(res.products, true)
-            : Promise.resolve<FirestoreSyncResult>({ ok: true }),
-        ]);
-        if (!appSyncRes.ok && appSyncRes.error) syncErrors.push(appSyncRes.error);
-        if (!paySyncRes.ok && paySyncRes.error) syncErrors.push(paySyncRes.error);
-        if (!prodSyncRes.ok && prodSyncRes.error) syncErrors.push(prodSyncRes.error);
+      if (isSettingsMutationUrl && res?.settings) {
+        if (shouldWriteSettingsFirestoreFirst) {
+          // Already validated and saved in Firestore successfully
+          const hasPaymentKey = Object.keys(body || {}).some(
+            (k) => k.startsWith('bkash_') || k.startsWith('nagad_')
+          );
+          if (hasPaymentKey) {
+            const paySync = await syncPaymentChannelsToFirestore(res.settings);
+            if (!paySync.ok && paySync.error) syncErrors.push(paySync.error);
+          }
+          setSettingsForm(res.settings);
+          setOverview((prev: any) => (prev ? { ...prev, settings: res.settings } : prev));
+        } else {
+          const [appSyncRes, paySyncRes, , prodSyncRes] = await Promise.all([
+            syncAppSettingsToFirestore(res.settings),
+            url === '/api/admin/payment-channels' ||
+            url === '/api/admin/settings' ||
+            url.startsWith('/api/admin/config-versions/')
+              ? syncPaymentChannelsToFirestore(res.settings)
+              : Promise.resolve<FirestoreSyncResult>({ ok: true }),
+            url === '/api/admin/settings' || url.startsWith('/api/admin/config-versions/')
+              ? syncMaintenanceModeToFirestore(
+                  res.settings.maintenance_mode === 'true',
+                  res.settings.maintenance_message || '',
+                  true
+                ).catch(() => {})
+              : Promise.resolve(),
+            url.startsWith('/api/admin/config-versions/') && Array.isArray(res?.products) && res.products.length > 0
+              ? syncAllProductsToFirestore(res.products, true)
+              : Promise.resolve<FirestoreSyncResult>({ ok: true }),
+          ]);
+          if (!appSyncRes.ok && appSyncRes.error) syncErrors.push(appSyncRes.error);
+          if (!paySyncRes.ok && paySyncRes.error) syncErrors.push(paySyncRes.error);
+          if (!prodSyncRes.ok && prodSyncRes.error) syncErrors.push(prodSyncRes.error);
+          if (syncErrors.length === 0) {
+            setSettingsForm(res.settings);
+            setOverview((prev: any) => (prev ? { ...prev, settings: res.settings } : prev));
+          } else {
+            if (prevSettingsFormSnapshot) setSettingsForm(prevSettingsFormSnapshot);
+            if (prevOverviewSettingsSnapshot) {
+              setOverview((prev: any) => (prev ? { ...prev, settings: prevOverviewSettingsSnapshot } : prev));
+            }
+          }
+        }
       }
 
       if (url.startsWith('/api/admin/products')) {
@@ -1294,13 +1341,14 @@ export function AdminPortal({
         if (options?.feedbackScope) {
           setAdminFeedback({ scope: options.feedbackScope, type: 'err', text: errMsg });
         }
-      } else {
-        setFirestoreSyncError('');
-        const okMsg = successMsg.startsWith('সফল') ? successMsg : `সফল হয়েছে — ${successMsg}`;
-        notify(okMsg, 'ok');
-        if (options?.feedbackScope) {
-          setAdminFeedback({ scope: options.feedbackScope, type: 'ok', text: okMsg });
-        }
+        return null;
+      }
+
+      setFirestoreSyncError('');
+      const okMsg = successMsg.startsWith('সফল') ? successMsg : `সফল হয়েছে — ${successMsg}`;
+      notify(okMsg, 'ok');
+      if (options?.feedbackScope) {
+        setAdminFeedback({ scope: options.feedbackScope, type: 'ok', text: okMsg });
       }
 
       await loadData(true);
@@ -2243,6 +2291,35 @@ export function AdminPortal({
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
                         অর্ডার ও ব্যালেন্স পুনরুদ্ধার
+                      </button>
+                    )}
+                    {authed && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const res = await backfillProductPurchaseCountsByAdmin({ apply: true });
+                            if (!res.ok) {
+                              notify(res.error || 'পণ্য ক্রয় সীমা কাউন্টার বসানো ব্যর্থ হয়েছে।', 'err');
+                              return;
+                            }
+                            notify(
+                              `কাউন্টার আপডেট সম্পন্ন (${res.scannedMembers} জন যাচাই): ${res.updatedMembers} জন সদস্যের ${res.countersWritten}টি কাউন্টার বসানো হয়েছে (ইতিমধ্যে সঠিক ছিল ${res.countersSkipped}টি${res.failed > 0 ? `, ব্যর্থ ${res.failed}টি` : ''})।`,
+                              res.failed > 0 ? 'err' : 'ok'
+                            );
+                          } catch (err: any) {
+                            notify(err?.message || 'পণ্য ক্রয় সীমা কাউন্টার বসানো ব্যর্থ হয়েছে।', 'err');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        title="পুরানো সব অর্ডার গুনে প্রত্যেক সদস্যের product_purchase_counts বসিয়ে দিন যাতে সীমা শেষ হওয়া সদস্য আবার কিনতে না পারে"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        পণ্য ক্রয় সীমা কাউন্টার বসান
                       </button>
                     )}
                     {authed && (
@@ -6869,6 +6946,36 @@ export function AdminPortal({
                       </button>
                       {backfillStatus && (
                         <span className="text-[11px] font-semibold text-emerald-900">{backfillStatus}</span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={eligibilitySyncRunning}
+                        onClick={async () => {
+                          setEligibilitySyncRunning(true);
+                          setEligibilitySyncStatus('টার্গেট যোগ্যতা যাচাই ও আপডেট চলছে…');
+                          try {
+                            const res = await syncTargetEligibilityByAdmin({ apply: true });
+                            if (!res.ok) {
+                              setEligibilitySyncStatus(res.error || 'টার্গেট যোগ্যতা আপডেট ব্যর্থ হয়েছে।');
+                              notify(res.error || 'টার্গেট যোগ্যতা আপডেট ব্যর্থ হয়েছে।', 'err');
+                            } else {
+                              const msg = `যাচাই সম্পন্ন (${res.scannedMembers} জন): যোগ্য ${res.eligibleCount} জন, আপডেট ${res.writtenCount}টি${res.failed > 0 ? `, ব্যর্থ ${res.failed}টি` : ''}।`;
+                              setEligibilitySyncStatus(msg);
+                              notify(msg, res.failed > 0 ? 'err' : 'ok');
+                            }
+                          } catch (err: any) {
+                            setEligibilitySyncStatus(err?.message || 'টার্গেট যোগ্যতা আপডেট ব্যর্থ হয়েছে।');
+                          } finally {
+                            setEligibilitySyncRunning(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <ShieldCheck className={`w-3.5 h-3.5 ${eligibilitySyncRunning ? 'animate-pulse' : ''}`} />
+                        {eligibilitySyncRunning ? 'যাচাই চলছে…' : 'টার্গেট যোগ্যতা যাচাই ও আপডেট'}
+                      </button>
+                      {eligibilitySyncStatus && (
+                        <span className="text-[11px] font-semibold text-teal-900">{eligibilitySyncStatus}</span>
                       )}
                     </div>
                   </div>

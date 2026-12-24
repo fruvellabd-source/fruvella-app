@@ -117,7 +117,8 @@ export function AppDownloadView({
   const localInfo = getLocalInstalledApkInfo();
 
   const mergedSettings = { ...(settings || {}), ...fsSettings };
-  const apkDownloadEnabled = mergedSettings.apk_download_enabled !== 'false';
+  const rawApkEnabled = String(mergedSettings.apk_download_enabled ?? 'true').trim().toLowerCase();
+  const apkDownloadEnabled = !(rawApkEnabled === 'false' || rawApkEnabled === '0' || rawApkEnabled === 'off' || rawApkEnabled === 'no');
   const disableReason = String(mergedSettings.apk_disable_reason || '').trim();
   const disableLogoRaw = String(mergedSettings.apk_disable_logo || '').trim();
   const hasDisableLogo = Boolean(disableLogoRaw) && !disableLogoFailed && isSafeClientLogoUrl(disableLogoRaw);

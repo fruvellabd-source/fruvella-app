@@ -60,6 +60,35 @@ export function isFirebaseAdminSessionEmail(email?: string | null): boolean {
   return e === 'fruvella.bd@gmail.com' || /^admin\.01\d{9}@auth\.fruvella\.app$/.test(e);
 }
 
+/**
+ * Mirrors firestore.rules isAdmin(): strictly checks verified owner email
+ * OR membership in /admins/{uid} OR exact match with /admin_registry/primary_v2.uid.
+ * Never trusts arbitrary admin.<phone>@auth.fruvella.app emails.
+ */
+export async function verifyRegisteredAdminInFirestore(
+  user?: { uid: string; email?: string | null; emailVerified?: boolean } | null
+): Promise<boolean> {
+  const target = user ?? auth.currentUser;
+  if (!target?.uid) return false;
+  const emailLower = String(target.email || '').trim().toLowerCase();
+  if (emailLower === 'fruvella.bd@gmail.com' && target.emailVerified === true) {
+    return true;
+  }
+  try {
+    const [admSnap, primarySnap] = await Promise.all([
+      getDoc(doc(db, 'admins', target.uid)).catch(() => null),
+      getDoc(doc(db, 'admin_registry', 'primary_v2')).catch(() => null),
+    ]);
+    if (admSnap?.exists()) return true;
+    if (primarySnap?.exists() && String(primarySnap.data()?.uid || '') === target.uid) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkAdminLockInFirestore(): Promise<{ locked: boolean }> {
   try {
     const snap = await getDoc(doc(db, 'admin_registry', 'lock_v2'));
@@ -542,37 +571,56 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     ? rawBasis
     : 'daily_return';
 
+  const parseBool = (val: unknown, fallback: boolean): boolean => {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'number') return val !== 0;
+    if (typeof val === 'string') {
+      const clean = val.trim().toLowerCase();
+      if (clean === 'false' || clean === '0' || clean === 'off' || clean === 'no') return false;
+      if (clean === 'true' || clean === '1' || clean === 'on' || clean === 'yes') return true;
+    }
+    return fallback;
+  };
+
+  const apkDownloadEnabled = parseBool(settings.apk_download_enabled, true);
+  const rawDisableReason = String(settings.apk_disable_reason || '').trim().slice(0, 1000);
+  const apkDisableReason = apkDownloadEnabled
+    ? rawDisableReason
+    : rawDisableReason || 'সাময়িকভাবে অ্যাপ ডাউনলোড বন্ধ রাখা হয়েছে।';
+  const rawDisableLogo = String(settings.apk_disable_logo || '').trim();
+  const cleanConfigVersion = String(settings.config_version || '').trim().slice(0, 48) || String(Date.now());
+
   const customLogo = String(settings.custom_logo_url || '').trim();
   const payload: Record<string, any> = {
     app_announcement: String(settings.app_announcement || '').slice(0, 500),
     site_base_url: String(settings.site_base_url || 'https://fruvella.xyz').slice(0, 200),
-    login_bonus_enabled: settings.login_bonus_enabled !== 'false',
+    login_bonus_enabled: parseBool(settings.login_bonus_enabled, true),
     login_bonus_amount: toNum(settings.login_bonus_amount, 200, 0, 1000000),
-    referral_bonus_enabled: settings.referral_bonus_enabled !== 'false',
+    referral_bonus_enabled: parseBool(settings.referral_bonus_enabled, true),
     referral_bonus_amount: toNum(settings.referral_bonus_amount, 120, 0, 1000000),
     product_bonus_amount: toNum(settings.product_bonus_amount, 80, 0, 1000000),
     referral_tier_b_percent: toNum(settings.referral_tier_b_percent, 15, 0, 100),
     referral_tier_c_percent: toNum(settings.referral_tier_c_percent, 7, 0, 100),
     referral_tier_d_percent: toNum(settings.referral_tier_d_percent, 4, 0, 100),
     referral_min_product_price: toNum(settings.referral_min_product_price, 0, 0, 10000000),
-    referral_require_referrer_product: settings.referral_require_referrer_product === 'true',
+    referral_require_referrer_product: parseBool(settings.referral_require_referrer_product, false),
     referral_referrer_min_product_price: toNum(settings.referral_referrer_min_product_price, 0, 0, 10000000),
     referral_bonus_basis: referralBasis,
     withdraw_fee_percent: toNum(settings.withdraw_fee_percent, 9, 0, 100),
     withdraw_time_label: String(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা').slice(0, 80),
     min_withdraw: toNum(settings.min_withdraw, 200, 0, 1000000),
     min_topup: toNum(settings.min_topup, 200, 0, 1000000),
-    topup_enabled: settings.topup_enabled !== 'false',
-    withdraw_enabled: settings.withdraw_enabled !== 'false',
-    orders_enabled: settings.orders_enabled !== 'false',
-    registration_enabled: settings.registration_enabled !== 'false',
-    weekly_salary_enabled: settings.weekly_salary_enabled !== 'false',
-    live_support_enabled: settings.live_support_enabled !== 'false',
-    ai_enabled: settings.ai_enabled !== 'false',
-    ai_referral_code_share_enabled: settings.ai_referral_code_share_enabled !== 'false',
-    agent_referral_code_share_enabled: settings.agent_referral_code_share_enabled !== 'false',
-    otp_require_admin_approval: settings.otp_require_admin_approval === 'true',
-    password_reset_require_admin: settings.password_reset_require_admin !== 'false',
+    topup_enabled: parseBool(settings.topup_enabled, true),
+    withdraw_enabled: parseBool(settings.withdraw_enabled, true),
+    orders_enabled: parseBool(settings.orders_enabled, true),
+    registration_enabled: parseBool(settings.registration_enabled, true),
+    weekly_salary_enabled: parseBool(settings.weekly_salary_enabled, true),
+    live_support_enabled: parseBool(settings.live_support_enabled, true),
+    ai_enabled: parseBool(settings.ai_enabled, true),
+    ai_referral_code_share_enabled: parseBool(settings.ai_referral_code_share_enabled, true),
+    agent_referral_code_share_enabled: parseBool(settings.agent_referral_code_share_enabled, true),
+    otp_require_admin_approval: parseBool(settings.otp_require_admin_approval, false),
+    password_reset_require_admin: parseBool(settings.password_reset_require_admin, true),
     support_agent_wait_seconds: toNum(settings.support_agent_wait_seconds, 30, 5, 600),
     first_window_hours: toNum(settings.first_window_hours, 24, 1, 720),
     second_window_hours: toNum(settings.second_window_hours, 24, 1, 720),
@@ -586,16 +634,32 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
       Number(settings.apk_version_code) <= 1000000
         ? Math.floor(Number(settings.apk_version_code))
         : 8,
-    apk_download_enabled: settings.apk_download_enabled !== 'false',
-    apk_disable_reason: String(settings.apk_disable_reason || '').trim().slice(0, 1000),
-    apk_disable_logo:
-      String(settings.apk_disable_logo || '').trim().length <= 700000
-        ? String(settings.apk_disable_logo || '').trim()
-        : '',
-    config_version: String(settings.config_version || '1').slice(0, 48) || '1',
+    apk_download_enabled: apkDownloadEnabled,
+    apk_disable_reason: apkDisableReason,
+    apk_disable_logo: rawDisableLogo.length <= 700000 ? rawDisableLogo : '',
+    config_version: cleanConfigVersion,
     updatedByUid: user.uid,
     updatedAt: serverTimestamp(),
   };
+
+  if (settings.target_days !== undefined && String(settings.target_days).trim() !== '') {
+    payload.target_days = Math.round(toNum(settings.target_days, 10, 1, 3650));
+  }
+  if (settings.target_recharge_amount !== undefined && String(settings.target_recharge_amount).trim() !== '') {
+    payload.target_recharge_amount = toNum(settings.target_recharge_amount, 70000, 0, 100000000);
+  }
+  if (settings.target_bonus_amount !== undefined && String(settings.target_bonus_amount).trim() !== '') {
+    payload.target_bonus_amount = toNum(settings.target_bonus_amount, 8000, 0, 10000000);
+  }
+  for (const tierKey of ['referral_tier_b_amount', 'referral_tier_c_amount', 'referral_tier_d_amount'] as const) {
+    const rawTier = String(settings[tierKey] ?? '').trim();
+    if (rawTier !== '') {
+      const n = Number(rawTier);
+      if (Number.isFinite(n) && n >= 0 && n <= 1000000) {
+        payload[tierKey] = String(Math.round(n * 100) / 100);
+      }
+    }
+  }
 
   if (settings.admin_referral_code && String(settings.admin_referral_code).trim()) {
     payload.admin_referral_code = String(settings.admin_referral_code).trim().slice(0, 64);
@@ -612,7 +676,15 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     lastSyncedAppSettingsFingerprint = fp;
     return { ok: true };
   } catch (err: any) {
-    console.warn('Firestore app_settings sync skipped:', err?.message || err);
+    console.warn('Firestore app_settings sync failed:', {
+      code: err?.code,
+      message: err?.message || err,
+      uid: user.uid,
+      email: user.email,
+      apk_download_enabled: payload.apk_download_enabled,
+      apk_disable_reason_len: payload.apk_disable_reason?.length ?? 0,
+      config_version: payload.config_version,
+    });
     return { ok: false, error: err?.message || 'app_settings সিঙ্ক ব্যর্থ হয়েছে।' };
   }
 }
@@ -1030,13 +1102,15 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
     }
     await batch.commit();
 
-    // Propagate team target recharges to uplines (B/C/D)
+    // Propagate team target recharges to uplines (B/C/D) and refresh target_eligibility
     if (topup.status === 'approved' && uid && reqNum && Number(topup.amount || 0) > 0) {
       void propagateTeamTargetRechargeByAdmin({
         buyerUid: uid,
         reqNum,
         amount: Number(topup.amount),
         verifiedAtIso: new Date().toISOString(),
+      }).then((uplineUids) => {
+        void syncTargetEligibilityByAdmin({ targetUids: [uid, ...uplineUids] });
       });
     }
 
@@ -1306,26 +1380,27 @@ export async function propagateTeamTargetRechargeByAdmin(params: {
   reqNum: string;
   amount: number;
   verifiedAtIso?: string;
-}): Promise<void> {
+}): Promise<string[]> {
   const { buyerUid, reqNum, amount } = params;
-  if (!buyerUid || !reqNum || amount <= 0) return;
+  const updatedUplines: string[] = [];
+  if (!buyerUid || !reqNum || amount <= 0) return updatedUplines;
   const verifiedAtIso = params.verifiedAtIso || new Date().toISOString();
 
   try {
     const buyerDoc = await getDoc(doc(db, 'members', buyerUid));
-    if (!buyerDoc.exists()) return;
+    if (!buyerDoc.exists()) return updatedUplines;
     const buyerData = buyerDoc.data();
     const refCodeB = String(buyerData?.referred_by_code || '').trim();
-    if (!refCodeB) return;
+    if (!refCodeB) return updatedUplines;
 
     // Lookup Tier B upline
     const bSnap = await getDocs(
       query(collection(db, 'members'), where('referral_code', '==', refCodeB), limit(1))
     );
-    if (bSnap.empty) return;
+    if (bSnap.empty) return updatedUplines;
     const tierBDoc = bSnap.docs[0];
     const tierBUid = tierBDoc.id;
-    if (tierBUid === buyerUid) return;
+    if (tierBUid === buyerUid) return updatedUplines;
 
     // Write Tier B target
     await setDoc(
@@ -1339,18 +1414,19 @@ export async function propagateTeamTargetRechargeByAdmin(params: {
       },
       { merge: true }
     );
+    updatedUplines.push(tierBUid);
 
     const refCodeC = String(tierBDoc.data()?.referred_by_code || '').trim();
-    if (!refCodeC) return;
+    if (!refCodeC) return updatedUplines;
 
     // Lookup Tier C upline
     const cSnap = await getDocs(
       query(collection(db, 'members'), where('referral_code', '==', refCodeC), limit(1))
     );
-    if (cSnap.empty) return;
+    if (cSnap.empty) return updatedUplines;
     const tierCDoc = cSnap.docs[0];
     const tierCUid = tierCDoc.id;
-    if (tierCUid === buyerUid || tierCUid === tierBUid) return;
+    if (tierCUid === buyerUid || tierCUid === tierBUid) return updatedUplines;
 
     // Write Tier C target
     await setDoc(
@@ -1364,18 +1440,19 @@ export async function propagateTeamTargetRechargeByAdmin(params: {
       },
       { merge: true }
     );
+    updatedUplines.push(tierCUid);
 
     const refCodeD = String(tierCDoc.data()?.referred_by_code || '').trim();
-    if (!refCodeD) return;
+    if (!refCodeD) return updatedUplines;
 
     // Lookup Tier D upline
     const dSnap = await getDocs(
       query(collection(db, 'members'), where('referral_code', '==', refCodeD), limit(1))
     );
-    if (dSnap.empty) return;
+    if (dSnap.empty) return updatedUplines;
     const tierDDoc = dSnap.docs[0];
     const tierDUid = tierDDoc.id;
-    if (tierDUid === buyerUid || tierDUid === tierBUid || tierDUid === tierCUid) return;
+    if (tierDUid === buyerUid || tierDUid === tierBUid || tierDUid === tierCUid) return updatedUplines;
 
     // Write Tier D target
     await setDoc(
@@ -1389,9 +1466,11 @@ export async function propagateTeamTargetRechargeByAdmin(params: {
       },
       { merge: true }
     );
+    updatedUplines.push(tierDUid);
   } catch (err) {
     console.warn(`propagateTeamTargetRechargeByAdmin error (${reqNum}):`, err);
   }
+  return updatedUplines;
 }
 
 export async function backfillTeamTargetRechargesByAdmin(): Promise<BackfillTeamTargetResult> {
@@ -1922,6 +2001,411 @@ export async function auditAndRecoverMembersFromFirestoreByAdmin(options?: {
       zeroedMembersFound: 0,
       zeroedMembersRestored: 0,
       details: [],
+    };
+  }
+}
+
+export interface ProductPurchaseCountBackfillResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  updatedMembers: number;
+  countersWritten: number;
+  countersSkipped: number;
+  missingSlugOrders: number;
+  failed: number;
+}
+
+/**
+ * Counts all historical non-cancelled/non-refunded orders per member (merging top-level /orders
+ * and /members/{uid}/orders by order_number) and non-destructively writes/raises
+ * /members/{uid}/product_purchase_counts/{productSlug}. Never lowers an existing counter.
+ */
+export async function backfillProductPurchaseCountsByAdmin(options?: {
+  apply?: boolean;
+}): Promise<ProductPurchaseCountBackfillResult> {
+  const apply = options?.apply !== false;
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !(await verifyRegisteredAdminInFirestore(adminUser))) {
+    return {
+      ok: false,
+      error: 'কাউন্টার বসানোর জন্য নিবন্ধিত Firebase অ্যাডমিন সেশন প্রয়োজন।',
+      scannedMembers: 0,
+      updatedMembers: 0,
+      countersWritten: 0,
+      countersSkipped: 0,
+      missingSlugOrders: 0,
+      failed: 0,
+    };
+  }
+
+  const sanitizeDocId = (raw: string, fallback: string) => {
+    const cleaned = String(raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    return cleaned || fallback;
+  };
+
+  try {
+    const [membersSnap, topOrdersSnap, productsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(2000))),
+      getDocs(query(collection(db, 'orders'), limit(5000))).catch(() => null),
+      getDocs(query(collection(db, 'products'), limit(500))).catch(() => null),
+    ]);
+
+    const slugByProductId = new Map<number, string>();
+    if (productsSnap) {
+      for (const pDoc of productsSnap.docs) {
+        const pd = pDoc.data() as Record<string, any>;
+        const pId = Number(pd.id);
+        const slug = String(pd.slug || pDoc.id || '').trim();
+        if (Number.isFinite(pId) && slug) {
+          slugByProductId.set(pId, slug);
+        }
+      }
+    }
+
+    const topOrdersByUid = new Map<string, Array<{ orderNum: string; data: Record<string, any> }>>();
+    if (topOrdersSnap) {
+      for (const d of topOrdersSnap.docs) {
+        const od = d.data() as Record<string, any>;
+        const uid = String(od.uid || '').trim();
+        const orderNum = String(od.order_number || d.id).trim();
+        if (!uid || !orderNum) continue;
+        const list = topOrdersByUid.get(uid) || [];
+        list.push({ orderNum, data: od });
+        topOrdersByUid.set(uid, list);
+      }
+    }
+
+    let updatedMembers = 0;
+    let countersWritten = 0;
+    let countersSkipped = 0;
+    let missingSlugOrders = 0;
+    let failed = 0;
+
+    for (const mDoc of membersSnap.docs) {
+      const uid = mDoc.id;
+      const mergedOrders = new Map<string, Record<string, any>>();
+
+      const [subOrdersSnap, existingCountersSnap] = await Promise.all([
+        getDocs(query(collection(db, 'members', uid, 'orders'), limit(1000))).catch(() => null),
+        getDocs(query(collection(db, 'members', uid, 'product_purchase_counts'), limit(500))).catch(() => null),
+      ]);
+
+      if (subOrdersSnap) {
+        for (const sd of subOrdersSnap.docs) {
+          const sData = sd.data() as Record<string, any>;
+          const orderNum = String(sData.order_number || sd.id).trim();
+          if (orderNum) mergedOrders.set(orderNum, sData);
+        }
+      }
+      for (const item of topOrdersByUid.get(uid) || []) {
+        if (!mergedOrders.has(item.orderNum)) {
+          mergedOrders.set(item.orderNum, item.data);
+        }
+      }
+
+      if (mergedOrders.size === 0) continue;
+
+      const existingCountBySlug = new Map<string, number>();
+      if (existingCountersSnap) {
+        for (const cd of existingCountersSnap.docs) {
+          existingCountBySlug.set(cd.id, Math.max(0, Math.trunc(Number(cd.data()?.count || 0))));
+        }
+      }
+
+      const totalsBySlug = new Map<string, { count: number; lastOrderNum: string; lastTs: number }>();
+      for (const [orderNum, od] of mergedOrders.entries()) {
+        const st = String(od.status || '').trim().toLowerCase();
+        if (st === 'cancelled' || st === 'refunded') continue;
+
+        let slug = String(od.product_slug || '').trim();
+        if (!slug && od.product_id !== undefined) {
+          slug = slugByProductId.get(Number(od.product_id)) || '';
+        }
+        if (!slug) {
+          missingSlugOrders++;
+          continue;
+        }
+        const safeSlug = sanitizeDocId(slug, '');
+        if (!safeSlug) {
+          missingSlugOrders++;
+          continue;
+        }
+
+        const qty = Math.max(1, Math.trunc(Number(od.quantity || 1)));
+        const ordTs =
+          typeof od.createdAt?.toMillis === 'function'
+            ? od.createdAt.toMillis()
+            : od.ordered_at
+            ? new Date(od.ordered_at).getTime() || 0
+            : 0;
+        const prev = totalsBySlug.get(safeSlug);
+        if (!prev) {
+          totalsBySlug.set(safeSlug, {
+            count: qty,
+            lastOrderNum: sanitizeDocId(orderNum, 'BACKFILL'),
+            lastTs: ordTs,
+          });
+        } else {
+          prev.count += qty;
+          if (ordTs >= prev.lastTs) {
+            prev.lastTs = ordTs;
+            prev.lastOrderNum = sanitizeDocId(orderNum, prev.lastOrderNum);
+          }
+        }
+      }
+
+      let memberChanged = false;
+      for (const [safeSlug, agg] of totalsBySlug.entries()) {
+        const existingCount = existingCountBySlug.get(safeSlug) || 0;
+        if (existingCount >= agg.count) {
+          countersSkipped++;
+          continue;
+        }
+        if (apply) {
+          try {
+            await setDoc(doc(db, 'members', uid, 'product_purchase_counts', safeSlug), {
+              uid,
+              product_slug: safeSlug,
+              count: agg.count,
+              last_order_num: agg.lastOrderNum,
+              updatedAt: serverTimestamp(),
+            });
+            countersWritten++;
+            memberChanged = true;
+          } catch (err) {
+            failed++;
+            console.warn(`Counter backfill failed for ${uid}/${safeSlug}:`, err);
+          }
+        } else {
+          countersWritten++;
+          memberChanged = true;
+        }
+      }
+
+      if (memberChanged) updatedMembers++;
+    }
+
+    return {
+      ok: true,
+      scannedMembers: membersSnap.size,
+      updatedMembers,
+      countersWritten,
+      countersSkipped,
+      missingSlugOrders,
+      failed,
+    };
+  } catch (err: any) {
+    console.error('[FRUVELLA Purchase Counter Backfill Error]', err);
+    return {
+      ok: false,
+      error: err?.message || 'পণ্য ক্রয় সীমা কাউন্টার বসানো ব্যর্থ হয়েছে।',
+      scannedMembers: 0,
+      updatedMembers: 0,
+      countersWritten: 0,
+      countersSkipped: 0,
+      missingSlugOrders: 0,
+      failed: 0,
+    };
+  }
+}
+
+export interface TargetEligibilitySyncResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  eligibleCount: number;
+  writtenCount: number;
+  failed: number;
+}
+
+/**
+ * Admin-authoritative writer for /members/{uid}/target_eligibility/{cycleId}.
+ * Firestore Security Rules cannot aggregate multiple topup_requests + team_target_recharges docs,
+ * so this helper runs inside the verified Admin session (automatically on top-up approval or via
+ * the Admin panel button) using the exact same deduplication logic as /api/target/status.
+ */
+export async function syncTargetEligibilityByAdmin(options?: {
+  targetUid?: string;
+  targetUids?: string[];
+  apply?: boolean;
+}): Promise<TargetEligibilitySyncResult> {
+  const apply = options?.apply !== false;
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !(await verifyRegisteredAdminInFirestore(adminUser))) {
+    return {
+      ok: false,
+      error: 'টার্গেট যোগ্যতা আপডেটের জন্য নিবন্ধিত Firebase অ্যাডমিন সেশন প্রয়োজন।',
+      scannedMembers: 0,
+      eligibleCount: 0,
+      writtenCount: 0,
+      failed: 0,
+    };
+  }
+
+  const parseTopupMs = (tData: Record<string, any>): number => {
+    const candidates = [
+      tData.verified_at,
+      tData.processed_at,
+      tData.createdAt,
+      tData.created_at,
+      tData.updatedAt,
+    ];
+    for (const c of candidates) {
+      if (!c) continue;
+      if (typeof c?.toMillis === 'function') {
+        const ms = c.toMillis();
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+      const parsed = new Date(c).getTime();
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return 0;
+  };
+
+  try {
+    const settingsSnap = await getDoc(doc(db, 'public_config', 'app_settings')).catch(() => null);
+    const sData = (settingsSnap?.exists() ? settingsSnap.data() : {}) as Record<string, any>;
+    const targetDays = Math.max(1, Number(sData.target_days || 10));
+    const targetRecharge = Math.max(0, Number(sData.target_recharge_amount || 70000));
+    const targetBonus = Math.max(0, Number(sData.target_bonus_amount || 8000));
+    const cycleMs = targetDays * 86400000;
+    const nowMs = Date.now();
+
+    const specificUids = Array.from(
+      new Set(
+        [
+          ...(options?.targetUid ? [String(options.targetUid).trim()] : []),
+          ...((options?.targetUids || []).map((u) => String(u || '').trim())),
+        ].filter(Boolean)
+      )
+    );
+
+    const memberEntries: Array<{ uid: string; data: Record<string, any> }> = [];
+    if (specificUids.length > 0) {
+      for (const uid of specificUids) {
+        const mSnap = await getDoc(doc(db, 'members', uid)).catch(() => null);
+        if (mSnap?.exists()) {
+          memberEntries.push({ uid: mSnap.id, data: mSnap.data() as Record<string, any> });
+        }
+      }
+    } else {
+      const mAllSnap = await getDocs(query(collection(db, 'members'), limit(2000)));
+      for (const d of mAllSnap.docs) {
+        memberEntries.push({ uid: d.id, data: d.data() as Record<string, any> });
+      }
+    }
+
+    let eligibleCount = 0;
+    let writtenCount = 0;
+    let failed = 0;
+
+    // Preload all topup_requests once when scanning many members to minimize reads
+    const topupsByUid = new Map<string, Array<{ id: string; data: Record<string, any> }>>();
+    if (specificUids.length === 0) {
+      const allTopupsSnap = await getDocs(query(collection(db, 'topup_requests'), limit(5000))).catch(() => null);
+      if (allTopupsSnap) {
+        for (const td of allTopupsSnap.docs) {
+          const tData = td.data() as Record<string, any>;
+          if (tData.status !== 'approved') continue;
+          const uid = String(tData.uid || '').trim();
+          if (!uid) continue;
+          const list = topupsByUid.get(uid) || [];
+          list.push({ id: td.id, data: tData });
+          topupsByUid.set(uid, list);
+        }
+      }
+    }
+
+    for (const entry of memberEntries) {
+      const { uid, data: mData } = entry;
+      const createdMs =
+        typeof mData.createdAt?.toMillis === 'function'
+          ? mData.createdAt.toMillis()
+          : mData.created_at
+          ? new Date(mData.created_at).getTime()
+          : nowMs;
+      const cycleIndexZeroBased = Math.max(0, Math.floor((nowMs - createdMs) / cycleMs));
+      const cycleStartMs = createdMs + cycleIndexZeroBased * cycleMs;
+      const cycleEndMs = cycleStartMs + cycleMs;
+      const cycleId = String(cycleIndexZeroBased);
+
+      const [memberTopupsSnap, teamSnap] = await Promise.all([
+        specificUids.length > 0
+          ? getDocs(query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(500))).catch(() => null)
+          : Promise.resolve(null),
+        getDocs(query(collection(db, 'members', uid, 'team_target_recharges'), limit(500))).catch(() => null),
+      ]);
+
+      const ownTopups =
+        specificUids.length > 0
+          ? (memberTopupsSnap?.docs || [])
+              .filter((d) => d.data()?.status === 'approved')
+              .map((d) => ({ id: d.id, data: d.data() as Record<string, any> }))
+          : topupsByUid.get(uid) || [];
+
+      let verifiedRecharge = 0;
+      const counted = new Set<string>();
+      for (const td of ownTopups) {
+        const key = String(td.data.request_number || td.id);
+        const tMs = parseTopupMs(td.data);
+        if (tMs >= cycleStartMs && tMs < cycleEndMs && !counted.has(key)) {
+          counted.add(key);
+          verifiedRecharge += Number(td.data.amount || 0);
+        }
+      }
+      if (teamSnap) {
+        for (const bd of teamSnap.docs) {
+          const bData = bd.data() as Record<string, any>;
+          const key = String(bData.req_num || bd.id);
+          const tMs = parseTopupMs(bData);
+          if (tMs >= cycleStartMs && tMs < cycleEndMs && !counted.has(key)) {
+            counted.add(key);
+            verifiedRecharge += Number(bData.amount || 0);
+          }
+        }
+      }
+      verifiedRecharge = Math.round(verifiedRecharge * 100) / 100;
+      const eligible = verifiedRecharge >= targetRecharge;
+      if (eligible) eligibleCount++;
+
+      if (apply) {
+        try {
+          await setDoc(doc(db, 'members', uid, 'target_eligibility', cycleId), {
+            cycleIndex: cycleIndexZeroBased + 1,
+            eligible,
+            reward: targetBonus,
+            verified_recharge: verifiedRecharge,
+            updatedAt: serverTimestamp(),
+          });
+          writtenCount++;
+        } catch (err) {
+          failed++;
+          console.warn(`target_eligibility write failed for ${uid}/${cycleId}:`, err);
+        }
+      } else {
+        writtenCount++;
+      }
+    }
+
+    return {
+      ok: true,
+      scannedMembers: memberEntries.length,
+      eligibleCount,
+      writtenCount,
+      failed,
+    };
+  } catch (err: any) {
+    console.error('[FRUVELLA Target Eligibility Sync Error]', err);
+    return {
+      ok: false,
+      error: err?.message || 'টার্গেট যোগ্যতা আপডেট ব্যর্থ হয়েছে।',
+      scannedMembers: 0,
+      eligibleCount: 0,
+      writtenCount: 0,
+      failed: 0,
     };
   }
 }

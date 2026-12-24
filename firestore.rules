@@ -365,6 +365,10 @@ service cloud.firestore {
     }
 
     function memberTargetClaimActionOk(inc, ex, uid) {
+      let claimRef = /databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id);
+      let eligRef = /databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id);
+      let claimAfter = getAfter(claimRef).data;
+      let elig = get(eligRef).data;
       return inc.diff(ex).affectedKeys().hasOnly([
           'wallet_balance',
           'last_target_claim_id',
@@ -372,15 +376,36 @@ service cloud.firestore {
         ]) &&
         ('last_target_claim_id' in inc) &&
         isValidId(inc.last_target_claim_id) &&
-        !exists(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)) &&
-        existsAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)) &&
-        exists(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id)) &&
-        get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id)).data.eligible == true &&
-        getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.cycleIndex is int &&
-        inc.last_target_claim_id == string(getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.cycleIndex - 1) &&
-        getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.reward <= get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id)).data.reward + 0.01 &&
+        !exists(claimRef) &&
+        existsAfter(claimRef) &&
+        exists(eligRef) &&
+        elig.eligible == true &&
+        claimAfter.cycleIndex is int &&
+        inc.last_target_claim_id == string(claimAfter.cycleIndex - 1) &&
+        claimAfter.reward <= elig.reward + 0.01 &&
         inc.wallet_balance >= ex.wallet_balance &&
-        inc.wallet_balance <= ex.wallet_balance + getAfter(/databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id)).data.reward + 0.02;
+        inc.wallet_balance <= ex.wallet_balance + claimAfter.reward + 0.02;
+    }
+
+    function memberLoginBonusActionOk(inc, ex) {
+      let cfgRef = /databases/$(database)/documents/public_config/app_settings;
+      let cfg = get(cfgRef).data;
+      return ex.status == 'active' &&
+        inc.diff(ex).affectedKeys().hasOnly([
+          'wallet_balance',
+          'login_bonus_awarded',
+          'updatedAt'
+        ]) &&
+        (!('login_bonus_awarded' in ex) || ex.login_bonus_awarded == false || ex.login_bonus_awarded == 0) &&
+        (inc.login_bonus_awarded == true || inc.login_bonus_awarded == 1) &&
+        exists(cfgRef) &&
+        ('login_bonus_enabled' in cfg) &&
+        cfg.login_bonus_enabled == true &&
+        ('login_bonus_amount' in cfg) &&
+        cfg.login_bonus_amount is number &&
+        cfg.login_bonus_amount > 0 &&
+        inc.wallet_balance >= ex.wallet_balance + cfg.login_bonus_amount - 0.01 &&
+        inc.wallet_balance <= ex.wallet_balance + cfg.login_bonus_amount + 0.01;
     }
 
     function isValidTargetBonusReward(reward) {
@@ -728,118 +753,73 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function appOptBool(d, k) {
+      return !(k in d) || d[k] is bool;
+    }
+    function appOptStr(d, k, maxLen) {
+      return !(k in d) || (d[k] is string && d[k].size() <= maxLen);
+    }
+    function appOptNum(d, k, minV, maxV) {
+      return !(k in d) || (d[k] is number && d[k] >= minV && d[k] <= maxV);
+    }
+    function appOptNumMin(d, k, minV) {
+      return !(k in d) || (d[k] is number && d[k] >= minV);
+    }
+    function isValidAppSettingsApk(d) {
+      return (!('apk_version' in d) || (d.apk_version is string && d.apk_version.size() >= 1 && d.apk_version.size() <= 32)) &&
+        (!('apk_version_code' in d) || (d.apk_version_code is int && d.apk_version_code >= 1 && d.apk_version_code <= 1000000)) &&
+        appOptBool(d, 'apk_download_enabled') &&
+        appOptStr(d, 'apk_disable_reason', 1000) &&
+        appOptStr(d, 'apk_disable_logo', 700000) &&
+        (
+          !('apk_download_enabled' in d) ||
+          d.apk_download_enabled == true ||
+          ('apk_disable_reason' in d && d.apk_disable_reason is string && d.apk_disable_reason.size() >= 1 && !d.apk_disable_reason.matches('^\\s+$'))
+        );
+    }
     function isValidAppSettingsConfig(data) {
       return data.keys().hasAll(['config_version', 'updatedByUid', 'updatedAt']) &&
         data.keys().hasOnly([
-          'app_announcement',
-          'admin_referral_code',
-          'custom_logo_url',
-          'site_base_url',
-          'login_bonus_enabled',
-          'login_bonus_amount',
-          'referral_bonus_enabled',
-          'referral_bonus_amount',
-          'product_bonus_amount',
-          'referral_tier_b_percent',
-          'referral_tier_c_percent',
-          'referral_tier_d_percent',
-          'referral_tier_b_amount',
-          'referral_tier_c_amount',
-          'referral_tier_d_amount',
-          'referral_min_product_price',
-          'referral_require_referrer_product',
-          'referral_referrer_min_product_price',
-          'referral_bonus_basis',
-          'withdraw_fee_percent',
-          'withdraw_time_label',
-          'min_withdraw',
-          'min_topup',
-          'target_days',
-          'target_recharge_amount',
-          'target_bonus_amount',
-          'topup_enabled',
-          'withdraw_enabled',
-          'orders_enabled',
-          'registration_enabled',
-          'weekly_salary_enabled',
-          'live_support_enabled',
-          'ai_enabled',
-          'ai_referral_code_share_enabled',
-          'agent_referral_code_share_enabled',
-          'otp_require_admin_approval',
-          'password_reset_require_admin',
-          'support_agent_wait_seconds',
-          'first_window_hours',
-          'second_window_hours',
-          'missed_window_policy',
-          'ai_custom_instructions',
-          'support_quick_topics',
-          'apk_version',
-          'apk_version_code',
-          'apk_download_enabled',
-          'apk_disable_reason',
-          'apk_disable_logo',
-          'config_version',
-          'updatedByUid',
-          'updatedAt'
+          'app_announcement', 'admin_referral_code', 'custom_logo_url', 'site_base_url',
+          'login_bonus_enabled', 'login_bonus_amount',
+          'referral_bonus_enabled', 'referral_bonus_amount', 'product_bonus_amount',
+          'referral_tier_b_percent', 'referral_tier_c_percent', 'referral_tier_d_percent',
+          'referral_tier_b_amount', 'referral_tier_c_amount', 'referral_tier_d_amount',
+          'referral_min_product_price', 'referral_require_referrer_product',
+          'referral_referrer_min_product_price', 'referral_bonus_basis',
+          'withdraw_fee_percent', 'withdraw_time_label', 'min_withdraw', 'min_topup',
+          'target_days', 'target_recharge_amount', 'target_bonus_amount',
+          'topup_enabled', 'withdraw_enabled', 'orders_enabled', 'registration_enabled',
+          'weekly_salary_enabled', 'live_support_enabled', 'ai_enabled',
+          'ai_referral_code_share_enabled', 'agent_referral_code_share_enabled',
+          'otp_require_admin_approval', 'password_reset_require_admin',
+          'support_agent_wait_seconds', 'first_window_hours', 'second_window_hours',
+          'missed_window_policy', 'ai_custom_instructions', 'support_quick_topics',
+          'apk_version', 'apk_version_code', 'apk_download_enabled',
+          'apk_disable_reason', 'apk_disable_logo',
+          'config_version', 'updatedByUid', 'updatedAt'
         ]) &&
-        (!('app_announcement' in data) || (data.app_announcement is string && data.app_announcement.size() <= 500)) &&
-        (!('admin_referral_code' in data) || (data.admin_referral_code is string && data.admin_referral_code.size() <= 64)) &&
-        (!('custom_logo_url' in data) || (data.custom_logo_url is string && data.custom_logo_url.size() <= 700000)) &&
-        (!('site_base_url' in data) || (data.site_base_url is string && data.site_base_url.size() <= 200)) &&
-        (!('login_bonus_enabled' in data) || data.login_bonus_enabled is bool) &&
-        (!('login_bonus_amount' in data) || (data.login_bonus_amount is number && data.login_bonus_amount >= 0)) &&
-        (!('referral_bonus_enabled' in data) || data.referral_bonus_enabled is bool) &&
-        (!('referral_bonus_amount' in data) || (data.referral_bonus_amount is number && data.referral_bonus_amount >= 0)) &&
-        (!('product_bonus_amount' in data) || (data.product_bonus_amount is number && data.product_bonus_amount >= 0)) &&
-        (!('referral_tier_b_percent' in data) || (data.referral_tier_b_percent is number && data.referral_tier_b_percent >= 0 && data.referral_tier_b_percent <= 100)) &&
-        (!('referral_tier_c_percent' in data) || (data.referral_tier_c_percent is number && data.referral_tier_c_percent >= 0 && data.referral_tier_c_percent <= 100)) &&
-        (!('referral_tier_d_percent' in data) || (data.referral_tier_d_percent is number && data.referral_tier_d_percent >= 0 && data.referral_tier_d_percent <= 100)) &&
-        (!('referral_tier_b_amount' in data) || (data.referral_tier_b_amount is string && data.referral_tier_b_amount.size() <= 24) || (data.referral_tier_b_amount is number && data.referral_tier_b_amount >= 0 && data.referral_tier_b_amount <= 1000000)) &&
-        (!('referral_tier_c_amount' in data) || (data.referral_tier_c_amount is string && data.referral_tier_c_amount.size() <= 24) || (data.referral_tier_c_amount is number && data.referral_tier_c_amount >= 0 && data.referral_tier_c_amount <= 1000000)) &&
-        (!('referral_tier_d_amount' in data) || (data.referral_tier_d_amount is string && data.referral_tier_d_amount.size() <= 24) || (data.referral_tier_d_amount is number && data.referral_tier_d_amount >= 0 && data.referral_tier_d_amount <= 1000000)) &&
-        (!('referral_min_product_price' in data) || (data.referral_min_product_price is number && data.referral_min_product_price >= 0)) &&
-        (!('referral_require_referrer_product' in data) || data.referral_require_referrer_product is bool) &&
-        (!('referral_referrer_min_product_price' in data) || (data.referral_referrer_min_product_price is number && data.referral_referrer_min_product_price >= 0)) &&
-        (!('referral_bonus_basis' in data) || data.referral_bonus_basis in ['daily_return', 'total_return', 'product_price']) &&
-        (!('withdraw_fee_percent' in data) || (data.withdraw_fee_percent is number && data.withdraw_fee_percent >= 0 && data.withdraw_fee_percent <= 100)) &&
-        (!('withdraw_time_label' in data) || (data.withdraw_time_label is string && data.withdraw_time_label.size() <= 80)) &&
-        (!('min_withdraw' in data) || (data.min_withdraw is number && data.min_withdraw >= 0)) &&
-        (!('min_topup' in data) || (data.min_topup is number && data.min_topup >= 0)) &&
-        (!('target_days' in data) || (data.target_days is number && data.target_days >= 1 && data.target_days <= 3650)) &&
-        (!('target_recharge_amount' in data) || (data.target_recharge_amount is number && data.target_recharge_amount >= 0 && data.target_recharge_amount <= 100000000)) &&
-        (!('target_bonus_amount' in data) || (data.target_bonus_amount is number && data.target_bonus_amount >= 0 && data.target_bonus_amount <= 10000000)) &&
-        (!('topup_enabled' in data) || data.topup_enabled is bool) &&
-        (!('withdraw_enabled' in data) || data.withdraw_enabled is bool) &&
-        (!('orders_enabled' in data) || data.orders_enabled is bool) &&
-        (!('registration_enabled' in data) || data.registration_enabled is bool) &&
-        (!('weekly_salary_enabled' in data) || data.weekly_salary_enabled is bool) &&
-        (!('live_support_enabled' in data) || data.live_support_enabled is bool) &&
-        (!('ai_enabled' in data) || data.ai_enabled is bool) &&
-        (!('ai_referral_code_share_enabled' in data) || data.ai_referral_code_share_enabled is bool) &&
-        (!('agent_referral_code_share_enabled' in data) || data.agent_referral_code_share_enabled is bool) &&
-        (!('otp_require_admin_approval' in data) || data.otp_require_admin_approval is bool) &&
-        (!('password_reset_require_admin' in data) || data.password_reset_require_admin is bool) &&
-        (!('support_agent_wait_seconds' in data) || (data.support_agent_wait_seconds is number && data.support_agent_wait_seconds >= 5 && data.support_agent_wait_seconds <= 600)) &&
-        (!('first_window_hours' in data) || (data.first_window_hours is number && data.first_window_hours >= 1 && data.first_window_hours <= 720)) &&
-        (!('second_window_hours' in data) || (data.second_window_hours is number && data.second_window_hours >= 1 && data.second_window_hours <= 720)) &&
-        (!('missed_window_policy' in data) || (data.missed_window_policy is string && data.missed_window_policy.size() <= 600)) &&
-        (!('ai_custom_instructions' in data) || (data.ai_custom_instructions is string && data.ai_custom_instructions.size() <= 600)) &&
-        (!('support_quick_topics' in data) || (data.support_quick_topics is list && data.support_quick_topics.size() <= 20)) &&
-        (!('apk_version' in data) || (data.apk_version is string && data.apk_version.size() >= 1 && data.apk_version.size() <= 32)) &&
-        (!('apk_version_code' in data) || (data.apk_version_code is int && data.apk_version_code >= 1 && data.apk_version_code <= 1000000)) &&
-        (!('apk_download_enabled' in data) || data.apk_download_enabled is bool) &&
-        (!('apk_disable_reason' in data) || (data.apk_disable_reason is string && data.apk_disable_reason.size() <= 1000)) &&
-        (!('apk_disable_logo' in data) || (data.apk_disable_logo is string && data.apk_disable_logo.size() <= 700000)) &&
-        (
-          !('apk_download_enabled' in data) ||
-          data.apk_download_enabled == true ||
-          ('apk_disable_reason' in data && data.apk_disable_reason is string && data.apk_disable_reason.size() >= 1 && !data.apk_disable_reason.matches('^\\s+$'))
-        ) &&
         data.config_version is string && data.config_version.size() >= 1 && data.config_version.size() <= 48 &&
         isValidId(data.updatedByUid) &&
-        (data.updatedByUid == (isSignedIn() ? request.auth.uid : 'system_bootstrap')) &&
-        data.updatedAt is timestamp;
+        data.updatedByUid == request.auth.uid &&
+        data.updatedAt is timestamp &&
+        isValidAppSettingsApk(data) &&
+        isValidAppSettingsCriticalNums(data);
+    }
+    function isValidAppSettingsCriticalNums(d) {
+      return appOptNum(d, 'withdraw_fee_percent', 0, 100) &&
+        appOptNumMin(d, 'min_withdraw', 0) &&
+        appOptNumMin(d, 'min_topup', 0) &&
+        appOptNum(d, 'target_days', 1, 3650) &&
+        appOptNum(d, 'target_recharge_amount', 0, 100000000) &&
+        appOptNum(d, 'target_bonus_amount', 0, 10000000) &&
+        appOptNumMin(d, 'login_bonus_amount', 0) &&
+        appOptNumMin(d, 'referral_bonus_amount', 0) &&
+        appOptNumMin(d, 'product_bonus_amount', 0) &&
+        appOptStr(d, 'custom_logo_url', 700000) &&
+        appOptStr(d, 'app_announcement', 500) &&
+        (!('referral_bonus_basis' in d) || d.referral_bonus_basis in ['daily_return', 'total_return', 'product_price']) &&
+        (!('support_quick_topics' in d) || (d.support_quick_topics is list && d.support_quick_topics.size() <= 20));
     }
 
     // --- Collection: /admins/{uid} ---
@@ -956,14 +936,10 @@ service cloud.firestore {
     match /public_config/app_settings {
       allow get: if true;
       allow list: if false;
-      allow create: if isSignedIn() &&
+      allow create, update: if isSignedIn() &&
         isAdmin() &&
-        isValidAppSettingsConfig(incoming()) &&
-        incoming().updatedAt == request.time;
-      allow update: if isSignedIn() &&
-        isAdmin() &&
-        isValidAppSettingsConfig(incoming()) &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        isValidAppSettingsConfig(incoming());
       allow delete: if false;
     }
 
@@ -1138,6 +1114,7 @@ service cloud.firestore {
 
       allow update: if isValidId(uid) &&
         isSignedIn() && (
+          isAdmin() ||
           (
             isOwner(uid) &&
             isValidMemberProfile(incoming(), uid) &&
@@ -1150,6 +1127,7 @@ service cloud.firestore {
             incoming().updatedAt == request.time &&
             (existing().status != 'suspended' || incoming().status == 'suspended') &&
             (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || incoming().referral_bonus_awarded == true) &&
+            (!('login_bonus_awarded' in existing()) || existing().login_bonus_awarded == false || existing().login_bonus_awarded == 0 || incoming().login_bonus_awarded == true || incoming().login_bonus_awarded == 1) &&
             (
               // Action 1: Profile edit, migration flags, or withdraw/decrease-only (NO balance/counter increases allowed)
               (
@@ -1170,7 +1148,6 @@ service cloud.firestore {
                   'referral_bonus_total',
                   'product_bonus_total',
                   'referral_bonus_awarded',
-                  'login_bonus_awarded',
                   'is_migrated',
                   'legacy_member_id',
                   'migration_verified',
@@ -1184,7 +1161,9 @@ service cloud.firestore {
               // Action 4: Weekly Salary / Daily Bonus Code Claim (atomic proof against weekly_salary_claims)
               memberWeeklyClaimActionOk(incoming(), existing(), uid) ||
               // Action 5: Target Bonus Claim (atomic proof against target_claims)
-              memberTargetClaimActionOk(incoming(), existing(), uid)
+              memberTargetClaimActionOk(incoming(), existing(), uid) ||
+              // Action 6: One-time Signup Login Bonus (atomic proof against public_config/app_settings)
+              memberLoginBonusActionOk(incoming(), existing())
             )
           ) ||
           (
@@ -1203,8 +1182,7 @@ service cloud.firestore {
             incoming().wallet_balance <= existing().wallet_balance + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount + 0.01 &&
             incoming().referral_bonus_total >= existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount - 0.01 &&
             incoming().referral_bonus_total <= existing().referral_bonus_total + getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount + 0.01
-          ) ||
-          isAdmin()
+          )
         );
 
       allow delete: if isValidId(uid) && isAdmin();

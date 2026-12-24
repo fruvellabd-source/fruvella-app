@@ -61,6 +61,7 @@ import {
   toMemberAuthEmail,
 } from './firebaseMemberSync.ts';
 import {
+  backfillProductPurchaseCountsByAdmin,
   backfillTeamTargetRechargesByAdmin,
   deleteMemberFromFirestoreByAdmin,
   deleteProductFromFirestore,
@@ -75,7 +76,9 @@ import {
   syncAppSettingsToFirestore,
   syncPaymentChannelsToFirestore,
   syncProductToFirestore,
+  syncTargetEligibilityByAdmin,
   toAdminAuthEmail,
+  verifyRegisteredAdminInFirestore,
 } from './firebaseAdminSync.ts';
 import { normalizeProductActiveFlag } from './firebaseCatalogSync.ts';
 import { syncMaintenanceModeToFirestore } from './firebaseMaintenance.ts';
@@ -1305,6 +1308,43 @@ export async function handleFirebaseApiRequest(
     });
 
     await regBatch.commit();
+
+    // Safe one-time signup login bonus (Rule Action 6):
+    // Member profile MUST be created with all 6 balances strictly 0 above; then if
+    // public_config/app_settings has login_bonus_enabled == true and login_bonus_amount > 0,
+    // claim the exact configured amount once atomically.
+    try {
+      const liveSettings = await loadMergedAppSettings(true);
+      const lbEnabledRaw = String(liveSettings.login_bonus_enabled ?? 'true').trim().toLowerCase();
+      const lbEnabled = !['false', '0', 'off', 'no'].includes(lbEnabledRaw);
+      const configuredBonusAmt = Math.max(0, Number(liveSettings.login_bonus_amount || 0));
+      if (lbEnabled && configuredBonusAmt > 0) {
+        const lbnNum = `LBN_${uid}`;
+        const bonusBatch = writeBatch(db);
+        bonusBatch.update(doc(db, 'members', uid), {
+          wallet_balance: configuredBonusAmt,
+          login_bonus_awarded: 1,
+          updatedAt: serverTimestamp(),
+        });
+        bonusBatch.set(doc(db, 'transactions', lbnNum), {
+          tx_number: lbnNum,
+          uid,
+          type: 'login_bonus',
+          amount: configuredBonusAmt,
+          balance_after: configuredBonusAmt,
+          status: 'completed',
+          reference_id: memberCode,
+          description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+        await bonusBatch.commit();
+        userProfile.wallet_balance = configuredBonusAmt;
+        userProfile.login_bonus_awarded = 1;
+      }
+    } catch (bonusErr) {
+      console.warn('[FRUVELLA Signup Login Bonus Skipped]', bonusErr);
+    }
 
     if (isAdminRef && resolvedRefCode) {
       await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
@@ -4133,9 +4173,15 @@ export async function handleFirebaseApiRequest(
     const adminEmail = toAdminAuthEmail(cleanPhone);
     try {
       const cred = await signInWithEmailAndPassword(auth, adminEmail, passcode);
+      const isRegistered = await verifyRegisteredAdminInFirestore(cred.user);
+      if (!isRegistered) {
+        await signOut(auth).catch(() => {});
+        throw Object.assign(new Error('এই অ্যাকাউন্টটি নিবন্ধিত প্রধান অ্যাডমিন নয়।'), { status: 403 });
+      }
       const token = await cred.user.getIdToken();
       return { ok: true, token, message: 'অ্যাডমিন লগইন সফল হয়েছে।' };
-    } catch {
+    } catch (err: any) {
+      if (err?.status === 403) throw err;
       throw Object.assign(new Error('অ্যাডমিন মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
     }
   }
@@ -4143,7 +4189,7 @@ export async function handleFirebaseApiRequest(
   // Admin Session
   if (cleanPath === '/api/admin/session') {
     const cur = auth.currentUser;
-    if (cur && isFirebaseAdminSessionEmail(cur.email)) {
+    if (cur && (await verifyRegisteredAdminInFirestore(cur))) {
       return { ok: true, admin: { uid: cur.uid, email: cur.email } };
     }
     throw Object.assign(new Error('অ্যাডমিন সেশন পাওয়া যায়নি।'), { status: 401 });
@@ -4869,12 +4915,15 @@ export async function handleFirebaseApiRequest(
         };
       }
       if (decision === 'approved' && verifiedTopupOut && uidForCheck && Number((verifiedTopupOut as any).amount || 0) > 0) {
-        await propagateTeamTargetRechargeByAdmin({
+        const uplineUids = await propagateTeamTargetRechargeByAdmin({
           buyerUid: uidForCheck,
           reqNum: String((verifiedTopupOut as any).request_number || reqNum),
           amount: Number((verifiedTopupOut as any).amount || 0),
           verifiedAtIso: String((verifiedTopupOut as any).verified_at || new Date().toISOString()),
         });
+        await syncTargetEligibilityByAdmin({
+          targetUids: [uidForCheck, ...uplineUids],
+        }).catch(() => {});
       }
       invalidateFirebaseReadCaches({ overview: true, uid: uidForCheck || 'all' });
     } catch (err: any) {
@@ -4906,6 +4955,32 @@ export async function handleFirebaseApiRequest(
     const res = await backfillTeamTargetRechargesByAdmin();
     if (!res.ok) {
       throw Object.assign(new Error(res.error || 'ব্যাকফিল ব্যর্থ হয়েছে।'), { status: 500 });
+    }
+    return res;
+  }
+
+  // Admin Historical Product Purchase Count Backfill
+  if (cleanPath === '/api/admin/product-counts/backfill' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !(await verifyRegisteredAdminInFirestore(cur))) {
+      throw Object.assign(new Error('নিবন্ধিত অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const res = await backfillProductPurchaseCountsByAdmin({ apply: true });
+    if (!res.ok) {
+      throw Object.assign(new Error(res.error || 'কাউন্টার ব্যাকফিল ব্যর্থ হয়েছে।'), { status: 500 });
+    }
+    return res;
+  }
+
+  // Admin Target Eligibility Sync
+  if (cleanPath === '/api/admin/target/sync-eligibility' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !(await verifyRegisteredAdminInFirestore(cur))) {
+      throw Object.assign(new Error('নিবন্ধিত অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const res = await syncTargetEligibilityByAdmin({ apply: true });
+    if (!res.ok) {
+      throw Object.assign(new Error(res.error || 'টার্গেট যোগ্যতা আপডেট ব্যর্থ হয়েছে।'), { status: 500 });
     }
     return res;
   }
@@ -4954,7 +5029,7 @@ export async function handleFirebaseApiRequest(
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings()) };
+    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings(true)) };
     for (const [k, v] of Object.entries(body || {})) {
       if (v === undefined || v === null) continue;
       mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
@@ -4974,7 +5049,12 @@ export async function handleFirebaseApiRequest(
       }
       mergedSettings.apk_version_code = String(parsedCode);
     }
-    if (mergedSettings.apk_download_enabled === 'false') {
+    const rawApkEnabled = String(mergedSettings.apk_download_enabled ?? 'true').trim().toLowerCase();
+    const isApkDisabled = rawApkEnabled === 'false' || rawApkEnabled === '0' || rawApkEnabled === 'off' || rawApkEnabled === 'no';
+    if ('apk_download_enabled' in (body || {})) {
+      mergedSettings.apk_download_enabled = isApkDisabled ? 'false' : 'true';
+    }
+    if (isApkDisabled) {
       const reason = String(mergedSettings.apk_disable_reason || '').trim();
       if (!reason) {
         throw Object.assign(

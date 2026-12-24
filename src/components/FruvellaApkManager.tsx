@@ -281,6 +281,8 @@ export function FruvellaApkManager({
       );
       if (ok) {
         setShowDisableEditor(false);
+      } else {
+        setDisableReasonError('সেভ সফল হয়নি, তাই ডাউনলোড আগের অবস্থাতেই আছে। আবার চেষ্টা করুন।');
       }
     } finally {
       setSavingToggle(false);
@@ -288,6 +290,7 @@ export function FruvellaApkManager({
   }
 
   async function handleReEnable() {
+    setDisableReasonError('');
     setSavingToggle(true);
     try {
       const ok = await onSaveApkSettings(
@@ -299,6 +302,8 @@ export function FruvellaApkManager({
       if (ok) {
         setShowDisableEditor(false);
         setDisableReasonError('');
+      } else {
+        setDisableReasonError('চালু করা সেভ হয়নি, তাই ডাউনলোড আগের অবস্থাতেই আছে। আবার চেষ্টা করুন।');
       }
     } finally {
       setSavingToggle(false);
@@ -737,6 +742,12 @@ export function FruvellaApkManager({
             <Power className="w-4 h-4" />
             {savingToggle ? 'চালু হচ্ছে…' : 'পুনরায় চালু করুন'}
           </button>
+        )}
+        {!showDisableEditor && disableReasonError && (
+          <p className="text-[11px] font-bold text-[#C8102E] flex items-center gap-1">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            {disableReasonError}
+          </p>
         )}
 
         {status?.available && (
