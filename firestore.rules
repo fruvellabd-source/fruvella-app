@@ -1792,7 +1792,7 @@ service cloud.firestore {
       allow update: if resource != null &&
         request.resource != null &&
         resource.data is map &&
-        request.resource.data is isAdmin() || (
+        hasIncomingMap() && (isAdmin() || (
           isSignedIn() &&
           existing().get('is_active', false) == true &&
           existing().get('used_count', -1) is number &&
