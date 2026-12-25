@@ -1745,7 +1745,7 @@ service cloud.firestore {
         request.resource != null &&
         isValidPhone(phoneId) &&
         canCreatePhoneIndex(request.resource.data, phoneId, request.auth.uid);
-      allow update: if resource != null && request.auth != null && request.resource != null && isValidPhone(phoneId) && canUpdatePhoneIndex(incoming(), existing(), phoneId, authUid());
+       allow update: if resource == null ? false : (request.auth != null && request.resource != null && isValidPhone(phoneId) && canUpdatePhoneIndex(incoming(), existing(), phoneId, authUid()));
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
