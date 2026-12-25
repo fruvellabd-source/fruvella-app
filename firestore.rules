@@ -17,7 +17,9 @@ service cloud.firestore {
     }
 
     function authUid() {
-      return request.auth == null ? '' : request.auth.uid;;
+      return request.auth == null ? '' : request.auth.uid;
+    }
+      
     function hasIncomingMap() {
       return request.resource != null && request.resource.data is map;
     }
