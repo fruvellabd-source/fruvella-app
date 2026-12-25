@@ -19,18 +19,20 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 
+let currentTestName = 'startup';
+
 async function assertFails<T>(pr: Promise<T>): Promise<any> {
   const err = await rawAssertFails(pr);
   const lower = String(err || '').toLowerCase();
   assert.equal(
     lower.includes('maximum of 1000 expressions'),
     false,
-    `Denied path hit Firestore 1000-expression limit: ${String(err)}`
+    `[${currentTestName}] Denied path hit Firestore 1000-expression limit: ${String(err)}`
   );
   assert.equal(
     lower.includes('evaluation error'),
     false,
-    `Denied path hit Firestore Rules evaluation error: ${String(err)}`
+    `[${currentTestName}] Denied path hit Firestore Rules evaluation error: ${String(err)}`
   );
   return err;
 }
@@ -205,9 +207,16 @@ async function run() {
         lockedAt: Timestamp.now(),
       });
     });
-    await fn();
-    results.push({ id, label, status: 'PASS' });
-    console.log(`[PASS] ${id}: ${label}`);
+    currentTestName = `${id}: ${label}`;
+    console.log(`[RUN] ${id}: ${label}`);
+    try {
+      await fn();
+      results.push({ id, label, status: 'PASS' });
+      console.log(`[PASS] ${id}: ${label}`);
+    } catch (err) {
+      console.error(`[FAIL] ${id}: ${label}`);
+      throw err;
+    }
   };
 
   try {

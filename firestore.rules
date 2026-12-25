@@ -16,6 +16,14 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function hasIncomingMap() {
+      return request.resource != null && request.resource.data is map;
+    }
+
+    function hasExistingMap() {
+      return resource != null && resource.data is map;
+    }
+
     function isSignedIn() {
       return request.auth != null && request.auth.uid is string && request.auth.uid.size() >= 1;
     }
@@ -76,7 +84,8 @@ service cloud.firestore {
 
     // --- Validation Blueprints (Create + Update) ---
     function isValidMemberProfile(data, uid) {
-      return data.keys().hasAll([
+      return data is map &&
+        data.keys().hasAll([
           'uid',
           'member_code',
           'name',
@@ -1099,7 +1108,8 @@ service cloud.firestore {
     }
 
     function isValidPhoneIndex(data, phoneId) {
-      return data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
+      return data is map &&
+        data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         isValidPhone(data.phone) &&
@@ -1570,13 +1580,15 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
           existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid))
         );
-      allow update: if isSignedIn() &&
+      allow update: if hasExistingMap() &&
+        hasIncomingMap() &&
+        isSignedIn() &&
         isAdmin() &&
         isValidAdminPrimary(incoming()) &&
-        incoming().uid == existing().get('uid', null) &&
-        incoming().role == existing().get('role', null) &&
-        incoming().createdAt == existing().get('createdAt', null) &&
-        incoming().updatedAt == request.time &&
+        incoming().get('uid', null) == existing().get('uid', null) &&
+        incoming().get('role', null) == existing().get('role', null) &&
+        incoming().get('createdAt', null) == existing().get('createdAt', null) &&
+        incoming().get('updatedAt', null) == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'email', 'updatedAt']);
       allow delete: if false;
     }
@@ -1616,8 +1628,9 @@ service cloud.firestore {
       allow get: if true;
       allow list: if false;
       allow create, update: if isSignedIn() &&
+        hasIncomingMap() &&
         isAdmin() &&
-        incoming().updatedAt == request.time &&
+        incoming().get('updatedAt', null) == request.time &&
         isValidAppSettingsConfig(incoming());
       allow delete: if false;
     }
@@ -1657,30 +1670,33 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) &&
         isSignedIn() &&
+        hasIncomingMap() &&
+        isValidPhoneIndex(incoming(), phoneId) &&
+        incoming().get('uid', null) == request.auth.uid &&
+        incoming().get('status', '') == 'active' &&
+        incoming().get('createdAt', null) == request.time &&
+        incoming().get('updatedAt', null) == request.time &&
         !isUidDeleted(request.auth.uid) &&
         !isDeletedPhoneSameUid(phoneId, request.auth.uid) &&
-        isValidPhoneIndex(incoming(), phoneId) &&
-        incoming().uid == request.auth.uid &&
-        incoming().status == 'active' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
         !exists(/databases/$(database)/documents/phone_index/$(phoneId));
       allow update: if isValidPhone(phoneId) &&
         isSignedIn() &&
+        hasExistingMap() &&
+        hasIncomingMap() &&
         isValidPhoneIndex(incoming(), phoneId) &&
-        incoming().phone == existing().get('phone', null) &&
-        incoming().updatedAt == request.time && (
+        incoming().get('phone', null) == existing().get('phone', null) &&
+        incoming().get('updatedAt', null) == request.time && (
           (
             isAdmin() &&
-            incoming().uid == existing().get('uid', null) &&
-            incoming().createdAt == existing().get('createdAt', null)
+            incoming().get('uid', null) == existing().get('uid', null) &&
+            incoming().get('createdAt', null) == existing().get('createdAt', null)
           ) ||
           (
             docHasUid(existing(), request.auth.uid) &&
-            incoming().uid == existing().get('uid', null) &&
-            incoming().createdAt == existing().get('createdAt', null) &&
+            incoming().get('uid', null) == existing().get('uid', null) &&
+            incoming().get('createdAt', null) == existing().get('createdAt', null) &&
             existing().get('status', '') == 'active' &&
-            incoming().status == existing().get('status', '') &&
+            incoming().get('status', '') == existing().get('status', '') &&
             incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'auth_email', 'name_hash', 'updatedAt'])
           ) ||
           (
@@ -1689,9 +1705,9 @@ service cloud.firestore {
             !isDeletedPhoneSameUid(phoneId, request.auth.uid) &&
             isValidId(existing().get('uid', '')) &&
             !exists(/databases/$(database)/documents/members/$(existing().get('uid', ''))) &&
-            incoming().uid == request.auth.uid &&
-            incoming().status == 'active' &&
-            incoming().createdAt == request.time
+            incoming().get('uid', null) == request.auth.uid &&
+            incoming().get('status', '') == 'active' &&
+            incoming().get('createdAt', null) == request.time
           )
         );
       allow delete: if isValidPhone(phoneId) && isAdmin();
@@ -1714,7 +1730,9 @@ service cloud.firestore {
       );
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) && isAdmin();
-      allow update: if isValidPhone(phoneId) && (
+      allow update: if isValidPhone(phoneId) &&
+        hasExistingMap() &&
+        hasIncomingMap() && (
         isAdmin() ||
         (
           isSignedIn() &&
@@ -1733,12 +1751,14 @@ service cloud.firestore {
       allow get: if isValidId(code);
       allow list: if isAdmin();
       allow create: if isValidId(code) && isAdmin();
-      allow update: if isAdmin() || (
-        isSignedIn() &&
-        existing().get('is_active', false) == true &&
-        existing().get('used_count', -1) is number &&
-        incoming().get('used_count', -1) == existing().get('used_count', 0) + 1 &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['used_count', 'updatedAt'])
+      allow update: if hasExistingMap() && hasIncomingMap() && (
+        isAdmin() || (
+          isSignedIn() &&
+          existing().get('is_active', false) == true &&
+          existing().get('used_count', -1) is number &&
+          incoming().get('used_count', -1) == existing().get('used_count', 0) + 1 &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['used_count', 'updatedAt'])
+        )
       );
       allow delete: if isAdmin();
     }
@@ -1747,28 +1767,28 @@ service cloud.firestore {
     match /member_referral_index/{code} {
       allow get: if isValidId(code);
       allow list: if isAdmin();
-      allow create: if isValidId(code) && isSignedIn() && (
+      allow create: if isValidId(code) && isSignedIn() && hasIncomingMap() && (
         (
           docHasUid(incoming(), request.auth.uid) &&
           !('phone' in incoming()) &&
           incoming().keys().hasAll(['uid', 'name', 'member_code', 'createdAt']) &&
           incoming().keys().hasOnly(['uid', 'name', 'member_code', 'parent_ref_code', 'createdAt']) &&
-          isValidId(incoming().uid) &&
-          incoming().name is string && incoming().name.size() <= 120 &&
-          incoming().member_code is string && incoming().member_code.size() >= 3 && incoming().member_code.size() <= 32 &&
-          (!('parent_ref_code' in incoming()) || (isValidId(incoming().parent_ref_code) && incoming().parent_ref_code != code)) &&
-          incoming().createdAt == request.time
+          isValidId(incoming().get('uid', '')) &&
+          incoming().get('name', null) is string && incoming().get('name', '').size() <= 120 &&
+          incoming().get('member_code', null) is string && incoming().get('member_code', '').size() >= 3 && incoming().get('member_code', '').size() <= 32 &&
+          (!('parent_ref_code' in incoming()) || (isValidId(incoming().get('parent_ref_code', '')) && incoming().get('parent_ref_code', '') != code)) &&
+          incoming().get('createdAt', null) == request.time
         ) ||
         isAdmin()
       );
-      allow update: if isValidId(code) && isSignedIn() && (
+      allow update: if isValidId(code) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
         (
           docHasUid(existing(), request.auth.uid) &&
           docHasUid(incoming(), request.auth.uid) &&
           !('phone' in incoming()) &&
           incoming().keys().hasOnly(['uid', 'name', 'member_code', 'parent_ref_code', 'createdAt', 'updatedAt']) &&
-          (!('parent_ref_code' in incoming()) || (isValidId(incoming().parent_ref_code) && incoming().parent_ref_code != code)) &&
-          (!('parent_ref_code' in existing()) || existing().parent_ref_code == null || existing().parent_ref_code == '' || (('parent_ref_code' in incoming()) && incoming().parent_ref_code == existing().parent_ref_code))
+          (!('parent_ref_code' in incoming()) || (isValidId(incoming().get('parent_ref_code', '')) && incoming().get('parent_ref_code', '') != code)) &&
+          (existing().get('parent_ref_code', null) == null || existing().get('parent_ref_code', '') == '' || incoming().get('parent_ref_code', null) == existing().get('parent_ref_code', null))
         ) ||
         isAdmin()
       );
@@ -1782,23 +1802,27 @@ service cloud.firestore {
 
       allow create: if isValidId(uid) &&
         isOwner(uid) &&
-        !isUidDeleted(uid) &&
+        hasIncomingMap() &&
         isValidMemberProfile(incoming(), uid) &&
-        !isDeletedPhoneSameUid(incoming().phone, uid) &&
-        incoming().status == 'active' &&
-        incoming().wallet_balance == 0 &&
-        incoming().topup_wallet_balance == 0 &&
-        incoming().pending_amount == 0 &&
-        incoming().received_amount == 0 &&
-        incoming().referral_bonus_total == 0 &&
-        incoming().product_bonus_total == 0 &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        existsAfter(/databases/$(database)/documents/phone_index/$(incoming().phone)) &&
-        docHasUid(getAfter(/databases/$(database)/documents/phone_index/$(incoming().phone)).data, request.auth.uid);
+        incoming().get('status', '') == 'active' &&
+        incoming().get('wallet_balance', -1) == 0 &&
+        incoming().get('topup_wallet_balance', -1) == 0 &&
+        incoming().get('pending_amount', -1) == 0 &&
+        incoming().get('received_amount', -1) == 0 &&
+        incoming().get('referral_bonus_total', -1) == 0 &&
+        incoming().get('product_bonus_total', -1) == 0 &&
+        incoming().get('createdAt', null) == request.time &&
+        incoming().get('updatedAt', null) == request.time &&
+        !isUidDeleted(uid) &&
+        isValidPhone(incoming().get('phone', '')) &&
+        !isDeletedPhoneSameUid(incoming().get('phone', ''), uid) &&
+        existsAfter(/databases/$(database)/documents/phone_index/$(incoming().get('phone', ''))) &&
+        docHasUid(getAfter(/databases/$(database)/documents/phone_index/$(incoming().get('phone', ''))).data, request.auth.uid);
 
       allow update: if isValidId(uid) &&
-        isSignedIn() && (
+        isSignedIn() &&
+        hasExistingMap() &&
+        hasIncomingMap() && (
           (request.auth.uid == uid && memberOwnerUpdateOk(incoming(), existing(), uid)) ||
           (request.auth.uid != uid && memberInviteBonusCreditOk(incoming(), existing(), uid)) ||
           isAdmin()
@@ -1814,9 +1838,10 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/members/$(uid));
 
         allow create: if isValidId(uid) && isValidId(orderNumber) &&
+          hasIncomingMap() &&
           isSignedIn() &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
+          incoming().get('createdAt', null) == request.time &&
+          incoming().get('updatedAt', null) == request.time &&
           isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
           (
             (
@@ -1829,7 +1854,7 @@ service cloud.firestore {
             (isAdmin() && !isUidDeleted(uid) && exists(/databases/$(database)/documents/members/$(uid)))
           );
 
-        allow update: if isValidId(uid) && isValidId(orderNumber) && isSignedIn() && (
+        allow update: if isValidId(uid) && isValidId(orderNumber) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
           (
             request.auth.uid == uid &&
             !isUidDeleted(uid) &&
@@ -1846,11 +1871,11 @@ service cloud.firestore {
       match /product_purchase_counts/{productSlug} {
         allow get: if isValidId(uid) && isValidId(productSlug) && (isOwner(uid) || isAdmin());
         allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
-        allow create: if isValidId(uid) && isValidId(productSlug) && isSignedIn() && (
+        allow create: if isValidId(uid) && isValidId(productSlug) && isSignedIn() && hasIncomingMap() && (
           (request.auth.uid == uid && canCreateMemberProductCounter(uid, productSlug, incoming())) ||
           isAdmin()
         );
-        allow update: if isValidId(uid) && isValidId(productSlug) && isSignedIn() && (
+        allow update: if isValidId(uid) && isValidId(productSlug) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
           (request.auth.uid == uid && canUpdateMemberProductCounter(uid, productSlug, incoming(), existing())) ||
           isAdmin()
         );
@@ -1876,9 +1901,10 @@ service cloud.firestore {
       // --- Subcollection: /members/{uid}/target_claims/{cycleId} (Master Gate) ---
       match /target_claims/{cycleId} {
         function canCreateTargetClaimWithElig(reward, elig) {
-          return elig.eligible == true &&
-            elig.reward is number &&
-            reward <= elig.reward + 0.01 &&
+          return elig is map &&
+            elig.get('eligible', false) == true &&
+            elig.get('reward', -1) is number &&
+            reward <= elig.get('reward', 0) + 0.01 &&
             isValidTargetBonusReward(reward);
         }
         allow get: if isValidId(uid) && isValidId(cycleId) && (isOwner(uid) || isAdmin()) &&
@@ -1887,8 +1913,9 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/members/$(uid));
 
         allow create: if isValidId(uid) && isValidId(cycleId) &&
+          hasIncomingMap() &&
           isSignedIn() &&
-          incoming().createdAt == request.time &&
+          incoming().get('createdAt', null) == request.time &&
           incoming().keys().hasAll(['cycleIndex', 'reward', 'createdAt']) &&
           incoming().keys().hasOnly(['cycleIndex', 'reward', 'createdAt']) &&
           incoming().cycleIndex is int && incoming().cycleIndex >= 1 && incoming().cycleIndex <= 10000 &&
@@ -1946,15 +1973,15 @@ service cloud.firestore {
           (
             childUid == request.auth.uid &&
             uid != childUid &&
-            incoming().createdAt == request.time &&
+            incoming().get('createdAt', null) == request.time &&
             isValidTeamMemberEdge(uid, childUid, incoming()) &&
             !isUidDeleted(childUid) &&
             exists(/databases/$(database)/documents/members/$(uid)) &&
             isValidTeamMemberChain(uid, childUid, incoming())
           ) ||
-          (isAdmin() && incoming().createdAt == request.time && isValidTeamMemberEdge(uid, childUid, incoming()))
+          (isAdmin() && incoming().get('createdAt', null) == request.time && isValidTeamMemberEdge(uid, childUid, incoming()))
         );
-        allow update: if isValidId(uid) && isValidId(childUid) && isSignedIn() && (
+        allow update: if isValidId(uid) && isValidId(childUid) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
           (
             childUid == request.auth.uid &&
             uid != childUid &&
@@ -1992,13 +2019,15 @@ service cloud.firestore {
       );
       // Double processing prevented: ONLY transitions from 'pending' to 'approved' or 'rejected'
       allow update: if isValidId(reqNum) &&
+        hasExistingMap() &&
+        hasIncomingMap() &&
         isSignedIn() &&
         isAdmin() &&
-        'status' in existing() && existing().status == 'pending' &&
-        'status' in incoming() && incoming().status in ['approved', 'rejected'] &&
-        'uid' in incoming() && 'uid' in existing() && incoming().uid == existing().uid &&
-        'amount' in incoming() && 'amount' in existing() && incoming().amount == existing().amount &&
-        (!('request_number' in existing()) || ('request_number' in incoming() && incoming().request_number == existing().request_number));
+        existing().get('status', '') == 'pending' &&
+        incoming().get('status', '') in ['approved', 'rejected'] &&
+        incoming().get('uid', null) == existing().get('uid', null) &&
+        incoming().get('amount', null) == existing().get('amount', null) &&
+        (!('request_number' in existing()) || incoming().get('request_number', null) == existing().get('request_number', null));
       allow delete: if isAdmin();
     }
 
@@ -2065,6 +2094,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
       allow update: if isValidId(reqNum) &&
+        hasExistingMap() &&
+        hasIncomingMap() &&
         isSignedIn() && (
           (
             isAdmin() &&
@@ -2096,8 +2127,9 @@ service cloud.firestore {
       allow get: if isValidId(proofId) && isSignedIn();
       allow list: if isAdmin();
       allow create: if isValidId(proofId) &&
+        hasIncomingMap() &&
         isSignedIn() &&
-        incoming().uid == request.auth.uid &&
+        incoming().get('uid', null) == request.auth.uid &&
         incoming().keys().hasAll(['proofType', 'uid', 'createdAt']) &&
         incoming().keys().hasOnly(['proofType', 'trx_id', 'image_hash', 'uid', 'topup_request_number', 'createdAt']) &&
         incoming().proofType in ['trx', 'screenshot'] &&
@@ -2169,7 +2201,7 @@ service cloud.firestore {
             (!('approval_status' in incoming()) || incoming().approval_status == 'ai_issued')
           )
         );
-      allow update: if isValidId(otpId) && isSignedIn() && (
+      allow update: if isValidId(otpId) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
         isAdmin() ||
         (
           (existing().get('uid', null) == request.auth.uid ||
@@ -2193,8 +2225,9 @@ service cloud.firestore {
       allow create, update: if isValidId(limitId) && isSignedIn() && (
         isAdmin() ||
         (
+          hasIncomingMap() &&
           isOwner(limitId) &&
-          incoming().uid == request.auth.uid &&
+          incoming().get('uid', null) == request.auth.uid &&
           incoming().keys().hasAll(['uid', 'consecutive_failures', 'updatedAt']) &&
           incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'updated_at', 'updatedAt']) &&
           incoming().consecutive_failures is number &&
@@ -2222,7 +2255,7 @@ service cloud.firestore {
         incoming().name_hash is string && incoming().name_hash.size() == 64 &&
         incoming().max_attempts == 3 &&
         incoming().updatedAt == request.time;
-      allow update: if isValidPhone(phoneId) && (
+      allow update: if isValidPhone(phoneId) && hasExistingMap() && hasIncomingMap() && (
         isAdmin() ||
         (
           incoming().keys().hasOnly(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'used_at', 'revoked_at', 'failed_attempts', 'max_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
@@ -2276,7 +2309,7 @@ service cloud.firestore {
             get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data.get('otpId', null) == incoming().otpId
           )
         );
-      allow update: if isValidId(tokenId) && (
+      allow update: if isValidId(tokenId) && hasExistingMap() && hasIncomingMap() && (
         isAdmin() ||
         (
           existing().get('used_at', null) == null &&
@@ -2302,7 +2335,7 @@ service cloud.firestore {
         docHasUid(incoming(), request.auth.uid) &&
         incoming().get('method', '') in ['bkash', 'nagad'] &&
         isValidPhone(incoming().get('account_number', ''));
-      allow update: if isSignedIn() && (
+      allow update: if isSignedIn() && hasExistingMap() && hasIncomingMap() && (
         isAdmin() ||
         (docHasUid(existing(), request.auth.uid) && docHasUid(incoming(), request.auth.uid))
       );
@@ -2349,7 +2382,7 @@ service cloud.firestore {
         ) ||
         isAdmin()
       );
-      allow update: if isValidId(orderNumber) && isSignedIn() && (
+      allow update: if isValidId(orderNumber) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
         (
           docHasUid(existing(), request.auth.uid) &&
           !isUidDeleted(request.auth.uid) &&
@@ -2488,7 +2521,7 @@ service cloud.firestore {
         (isSignedIn() && docHasUid(incoming(), request.auth.uid) && ticketId == ('tkt_mem_' + request.auth.uid)) ||
         (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && incoming().get('uid', 'invalid') == null && incoming().get('guest_session_id', null) is string)
       );
-      allow update: if isValidId(ticketId) && (
+      allow update: if isValidId(ticketId) && hasExistingMap() && hasIncomingMap() && (
         isAdmin() ||
         (isSignedIn() && docHasUid(existing(), request.auth.uid)) ||
         (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && existing().get('uid', 'invalid') == null)
@@ -2513,6 +2546,8 @@ service cloud.firestore {
           ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
         );
         allow update: if isValidId(ticketId) && isValidId(msgId) &&
+          hasExistingMap() &&
+          hasIncomingMap() &&
           isAdmin() &&
           incoming().diff(existing()).affectedKeys().hasOnly(['is_archived', 'is_hidden', 'archived_at', 'archived_by']);
         allow delete: if isValidId(ticketId) && isValidId(msgId) && isAdmin();
@@ -2600,14 +2635,15 @@ service cloud.firestore {
           isAdmin()
         );
         allow create: if isValidId(mediaId) && isValidId(chunkIdx) &&
-          incoming().chunkIdx is number && incoming().chunkIdx >= 0 && incoming().chunkIdx <= 100 &&
-          incoming().chunkData is string && incoming().chunkData.size() <= 500000 &&
+          hasIncomingMap() &&
           incoming().keys().hasAll(['uid', 'chunkIdx', 'chunkData']) &&
           incoming().keys().hasOnly(['uid', 'chunkIdx', 'chunkData']) &&
+          incoming().chunkIdx is number && incoming().chunkIdx >= 0 && incoming().chunkIdx <= 100 &&
+          incoming().chunkData is string && incoming().chunkData.size() <= 500000 &&
           exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
           (
             canCreateSupportMediaChunk(get(/databases/$(database)/documents/support_media/$(mediaId)).data, incoming()) ||
-            (isAdmin() && incoming().uid == request.auth.uid)
+            (isAdmin() && incoming().get('uid', null) == request.auth.uid)
           );
         allow update, delete: if isAdmin();
       }
@@ -2630,7 +2666,8 @@ service cloud.firestore {
       allow create: if isValidId(logId) &&
         isSignedIn() &&
         isAdmin() &&
-        incoming().createdAt == request.time;
+        hasIncomingMap() &&
+        incoming().get('createdAt', null) == request.time;
       allow update, delete: if false;
     }
 
