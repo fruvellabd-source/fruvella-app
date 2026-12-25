@@ -9,13 +9,15 @@ service cloud.firestore {
 
     // --- Hardened Global Primitives ---
     function incoming() {
-      return request.resource.data;
+      return request.resource == null ? {} : request.resource.data;
     }
 
     function existing() {
-      return resource.data;
+      return resource == null ? {} : resource.data;
     }
 
+    function authUid() {
+      return request.auth == null ? '' : request.auth.uid;;
     function hasIncomingMap() {
       return request.resource != null && request.resource.data is map;
     }
@@ -1741,11 +1743,7 @@ service cloud.firestore {
         request.resource != null &&
         isValidPhone(phoneId) &&
         canCreatePhoneIndex(request.resource.data, phoneId, request.auth.uid);
-      allow update: if (resource == null || request.auth == null || request.resource == null) ? false : (isValidPhone(phoneId) && canUpdatePhoneIndex(request.resource.data, resource.data, phoneId, request.auth.uid));
-        
-        
-        
-        
+      allow update: if resource != null && request.auth != null && request.resource != null && isValidPhone(phoneId) && canUpdatePhoneIndex(incoming(), existing(), phoneId, authUid());
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
@@ -1846,7 +1844,14 @@ service cloud.firestore {
         isValidMemberCreate(request.resource.data, uid);
 
       
-  allow update: if (resource == null || request.auth == null || request.resource == null) ? false : (isValidId(uid) && ((request.auth.uid == uid && memberOwnerUpdateOk(request.resource.data, resource.data, uid)) || (request.auth.uid != uid && memberInviteBonusCreditOk(request.resource.data, resource.data, uid)) || isAdmin()));
+  allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        isValidId(uid) && (
+          (authUid() == uid && memberOwnerUpdateOk(incoming(), existing(), uid)) ||
+          (authUid() != uid && memberInviteBonusCreditOk(incoming(), existing(), uid)) ||
+          isAdmin()
+        );
         
         
           
@@ -1857,7 +1862,7 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isAdmin();
 
       // --- Subcollection: /members/{uid}/orders/{orderNumber} (Master Gate) ---
-      match /orders/{orderNumber} {
+      match /orders/{orderNumber
         allow get: if isValidId(uid) && isValidId(orderNumber) && (isOwner(uid) || isAdmin()) &&
           exists(/databases/$(database)/documents/members/$(uid));
         allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
