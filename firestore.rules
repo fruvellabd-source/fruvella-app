@@ -78,7 +78,7 @@ service cloud.firestore {
 
     function isDeletedPhoneMatch(phone, uid) {
       let ref = /databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone));
-      return exists(ref) && docHasUid(get(ref).data, uid);
+      return exists(ref) ? docHasUid(get(ref).data, uid) : false;
     }
 
     function isDeletedPhoneSameUid(phone, uid) {
