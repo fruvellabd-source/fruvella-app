@@ -1864,7 +1864,7 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isAdmin();
 
       // --- Subcollection: /members/{uid}/orders/{orderNumber} (Master Gate) ---
-      match /orders/{orderNumber
+      match /orders/{orderNumber} {
         allow get: if isValidId(uid) && isValidId(orderNumber) && (isOwner(uid) || isAdmin()) &&
           exists(/databases/$(database)/documents/members/$(uid));
         allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
