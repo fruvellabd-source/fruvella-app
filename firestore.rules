@@ -40,13 +40,17 @@ service cloud.firestore {
         request.auth.token.email_verified == true;
     }
 
+    function docHasUid(data, uid) {
+      return data is map && 'uid' in data && data.uid == uid;
+    }
+
     function isAdmin() {
       return isSignedIn() && (
         isVerifiedOwnerAdminEmail() ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (
           exists(/databases/$(database)/documents/admin_registry/primary_v2) &&
-          get(/databases/$(database)/documents/admin_registry/primary_v2).data.uid == request.auth.uid
+          docHasUid(get(/databases/$(database)/documents/admin_registry/primary_v2).data, request.auth.uid)
         )
       );
     }
@@ -65,7 +69,7 @@ service cloud.firestore {
 
     function isDeletedPhoneSameUid(phone, uid) {
       return exists(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))) &&
-        get(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))).data.uid == uid;
+        docHasUid(get(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))).data, uid);
     }
 
     // --- Validation Blueprints (Create + Update) ---
@@ -171,7 +175,7 @@ service cloud.firestore {
     }
 
     function safeExistingCounterCount(data) {
-      return ('count' in data && data.count is number && data.count >= 0)
+      return (data is map && 'count' in data && data.count is number && data.count >= 0)
         ? int(data.count)
         : 0;
     }
@@ -206,7 +210,7 @@ service cloud.firestore {
     }
 
     function safeNonNegNum(d, key) {
-      return (key in d && d[key] is number && d[key] >= 0) ? d[key] : 0;
+      return (d is map && key in d && d[key] is number && d[key] >= 0) ? d[key] : 0;
     }
 
     function memberBaseActiveOk(ex, uid) {
@@ -217,6 +221,14 @@ service cloud.firestore {
     function memberCreatedAtBackfillOk(inc, ex, changed) {
       return !('createdAt' in changed) ||
         ((!('createdAt' in ex) || !(ex.createdAt is timestamp)) && inc.createdAt == request.time);
+    }
+
+    function isLegacyUnsetOrZeroFlag(d, key) {
+      return !(key in d) || d[key] == null || d[key] == false || d[key] == 0 || d[key] == '';
+    }
+
+    function isLegacyActiveStatus(ex) {
+      return !('status' in ex) || ex.status == null || ex.status == '' || ex.status == 'active';
     }
 
     function orderPendingCapFromProd(ord, prod) {
@@ -231,18 +243,25 @@ service cloud.firestore {
       let exBonus = safeNonNegNum(ex, 'product_bonus_total');
       let exPending = safeNonNegNum(ex, 'pending_amount');
       let bonusAmt = ('product_bonus_amount' in ord && ord.product_bonus_amount is number) ? ord.product_bonus_amount : 0;
+      let hasValidOrderNums = (
+        ord is map &&
+        'uid' in ord && ord.uid == uid &&
+        'days_claimed' in ord && ord.days_claimed == 0 &&
+        'quantity' in ord && ord.quantity is number && ord.quantity >= 1 &&
+        'total_amount' in ord && ord.total_amount is number && ord.total_amount >= 0 &&
+        'daily_payout_amount' in ord && ord.daily_payout_amount is number && ord.daily_payout_amount >= 0 &&
+        'total_days' in ord && ord.total_days is number && ord.total_days >= 1 &&
+        bonusAmt >= 0
+      );
+      return hasValidOrderNums && memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord);
+    }
+
+    function memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord) {
       let hasSlug = ('product_slug' in ord && isValidId(ord.product_slug));
       let pendingCap = (hasSlug && exists(/databases/$(database)/documents/products/$(ord.product_slug)))
         ? orderPendingCapFromProd(ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data)
         : (ord.daily_payout_amount * ord.total_days);
-      return ord.uid == uid &&
-        ord.days_claimed == 0 &&
-        ord.quantity >= 1 &&
-        ord.total_amount >= 0 &&
-        ord.daily_payout_amount >= 0 &&
-        ord.total_days >= 1 &&
-        bonusAmt >= 0 &&
-        inc.product_bonus_total >= exBonus &&
+      return inc.product_bonus_total >= exBonus &&
         inc.product_bonus_total <= exBonus + bonusAmt + 0.02 &&
         inc.wallet_balance <= exWallet + bonusAmt + 0.02 &&
         (inc.topup_wallet_balance + inc.wallet_balance) >= (exTopup + exWallet - ord.total_amount + bonusAmt - 0.02) &&
@@ -251,10 +270,17 @@ service cloud.firestore {
         inc.pending_amount <= exPending + pendingCap + 0.02;
     }
 
+    function memberOrderCreateWithRef(inc, ex, uid, orderNum) {
+      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(orderNum);
+      return !exists(ordRef) &&
+        existsAfter(ordRef) &&
+        memberOrderCreateDeltaOk(inc, ex, uid, getAfter(ordRef).data);
+    }
+
     function memberOrderCreateActionOk(inc, ex, uid, changed) {
-      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num);
       return memberBaseActiveOk(ex, uid) &&
         !isUidDeleted(uid) &&
+        'last_order_num' in inc &&
         isValidId(inc.last_order_num) &&
         changed.hasOnly([
           'topup_wallet_balance',
@@ -268,32 +294,41 @@ service cloud.firestore {
           'last_order_num',
           'updatedAt'
         ]) &&
-        isNonNegNum(inc.topup_wallet_balance) &&
-        isNonNegNum(inc.wallet_balance) &&
-        isNonNegNum(inc.product_bonus_total) &&
-        isNonNegNum(inc.pending_amount) &&
+        'topup_wallet_balance' in inc && isNonNegNum(inc.topup_wallet_balance) &&
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
+        'product_bonus_total' in inc && isNonNegNum(inc.product_bonus_total) &&
+        'pending_amount' in inc && isNonNegNum(inc.pending_amount) &&
         inc.topup_wallet_balance <= safeNonNegNum(ex, 'topup_wallet_balance') &&
         (!('received_amount' in changed) || safeNonNegNum(inc, 'received_amount') == safeNonNegNum(ex, 'received_amount')) &&
         (!('referral_bonus_total' in changed) || safeNonNegNum(inc, 'referral_bonus_total') == safeNonNegNum(ex, 'referral_bonus_total')) &&
         (
           !('login_bonus_awarded' in changed) ||
-          ((!('login_bonus_awarded' in ex) || ex.login_bonus_awarded == null) &&
-            (inc.login_bonus_awarded == false || inc.login_bonus_awarded == 0))
+          (isLegacyUnsetOrZeroFlag(ex, 'login_bonus_awarded') &&
+            (!('login_bonus_awarded' in inc) || inc.login_bonus_awarded == false || inc.login_bonus_awarded == 0))
         ) &&
         memberCreatedAtBackfillOk(inc, ex, changed) &&
-        !exists(ordRef) &&
-        existsAfter(ordRef) &&
-        memberOrderCreateDeltaOk(inc, ex, uid, getAfter(ordRef).data);
+        memberOrderCreateWithRef(inc, ex, uid, inc.last_order_num);
     }
 
     function safeOrderDaysClaimed(ord) {
-      return ('days_claimed' in ord && ord.days_claimed is number && ord.days_claimed >= 0)
+      return (ord is map && 'days_claimed' in ord && ord.days_claimed is number && ord.days_claimed >= 0)
         ? int(ord.days_claimed)
         : 0;
     }
 
+    function memberDailyClaimWithRef(inc, ex, uid, orderNum) {
+      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(orderNum);
+      return exists(ordRef) &&
+        existsAfter(ordRef) &&
+        isValidDailyClaimDelta(
+          inc,
+          ex,
+          get(ordRef).data,
+          getAfter(ordRef).data
+        );
+    }
+
     function memberDailyClaimActionOk(inc, ex, uid, changed) {
-      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num);
       return memberBaseActiveOk(ex, uid) &&
         !isUidDeleted(uid) &&
         memberCreatedAtBackfillOk(inc, ex, changed) &&
@@ -305,18 +340,12 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ]) &&
+        'last_claim_order_num' in inc &&
         isValidId(inc.last_claim_order_num) &&
-        isNonNegNum(inc.wallet_balance) &&
-        isNonNegNum(inc.received_amount) &&
-        isNonNegNum(inc.pending_amount) &&
-        exists(ordRef) &&
-        existsAfter(ordRef) &&
-        isValidDailyClaimDelta(
-          inc,
-          ex,
-          get(ordRef).data,
-          getAfter(ordRef).data
-        );
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
+        'received_amount' in inc && isNonNegNum(inc.received_amount) &&
+        'pending_amount' in inc && isNonNegNum(inc.pending_amount) &&
+        memberDailyClaimWithRef(inc, ex, uid, inc.last_claim_order_num);
     }
 
     function memberProductCounterRef(uid, slug) {
@@ -327,7 +356,10 @@ service cloud.firestore {
       let maxQty = productMaxPerUser(prod);
       let prevCount = exists(cRef) ? safeExistingCounterCount(get(cRef).data) : 0;
       return orderMatchesCatalogProduct(ord, prod) &&
+        afterData is map &&
+        'last_order_num' in afterData &&
         afterData.last_order_num == orderNumber &&
+        'count' in afterData &&
         afterData.count is int &&
         afterData.count <= maxQty &&
         (
@@ -336,61 +368,65 @@ service cloud.firestore {
         );
     }
 
-    function isValidMemberOrderAndCounter(uid, ord, orderNumber) {
-      let cRef = memberProductCounterRef(uid, ord.product_slug);
-      let prodRef = /databases/$(database)/documents/products/$(ord.product_slug);
-      return ('product_slug' in ord) &&
-        isValidId(ord.product_slug) &&
-        exists(prodRef) &&
+    function isValidMemberOrderAndCounterWithSlug(uid, ord, orderNumber, slug) {
+      let cRef = memberProductCounterRef(uid, slug);
+      let prodRef = /databases/$(database)/documents/products/$(slug);
+      return exists(prodRef) &&
         existsAfter(cRef) &&
         memberOrderCounterCheck(ord, orderNumber, get(prodRef).data, cRef, getAfter(cRef).data);
     }
 
+    function isValidMemberOrderAndCounter(uid, ord, orderNumber) {
+      return ('product_slug' in ord) &&
+        isValidId(ord.product_slug) &&
+        isValidMemberOrderAndCounterWithSlug(uid, ord, orderNumber, ord.product_slug);
+    }
+
     function memberCounterOrderMatch(productSlug, inc, prevCount, prod, ordAfter) {
       return inc.count <= productMaxPerUser(prod) &&
+        ordAfter is map &&
+        'product_slug' in ordAfter &&
         ordAfter.product_slug == productSlug &&
+        'quantity' in ordAfter &&
+        ordAfter.quantity is number &&
         ((prevCount > 0 && inc.count == prevCount + ordAfter.quantity) || (prevCount == 0 && inc.count >= ordAfter.quantity));
     }
 
-    function canCreateMemberProductCounter(uid, productSlug, inc) {
+    function memberCounterWithOrderRef(uid, productSlug, inc, prevCount, orderNum) {
       let prodRef = /databases/$(database)/documents/products/$(productSlug);
-      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num);
-      return inc.uid == uid &&
-        inc.product_slug == productSlug &&
-        inc.count is int &&
-        inc.count >= 1 &&
-        inc.updatedAt == request.time &&
-        inc.keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
-        inc.keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
-        isValidId(inc.last_order_num) &&
-        !isUidDeleted(uid) &&
-        exists(/databases/$(database)/documents/members/$(uid)) &&
-        exists(prodRef) &&
-        !exists(ordRef) &&
-        existsAfter(ordRef) &&
-        memberCounterOrderMatch(productSlug, inc, 0, get(prodRef).data, getAfter(ordRef).data);
-    }
-
-    function canUpdateMemberProductCounter(uid, productSlug, inc, ex) {
-      let prevCount = safeExistingCounterCount(ex);
-      let prodRef = /databases/$(database)/documents/products/$(productSlug);
-      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_order_num);
-      return inc.uid == uid &&
-        (!('uid' in ex) || inc.uid == ex.uid) &&
-        inc.product_slug == productSlug &&
-        (!('product_slug' in ex) || inc.product_slug == ex.product_slug) &&
-        inc.count is int &&
-        inc.count > prevCount &&
-        inc.updatedAt == request.time &&
-        inc.keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
-        inc.keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
-        isValidId(inc.last_order_num) &&
-        !isUidDeleted(uid) &&
-        exists(/databases/$(database)/documents/members/$(uid)) &&
+      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(orderNum);
+      return exists(/databases/$(database)/documents/members/$(uid)) &&
         exists(prodRef) &&
         !exists(ordRef) &&
         existsAfter(ordRef) &&
         memberCounterOrderMatch(productSlug, inc, prevCount, get(prodRef).data, getAfter(ordRef).data);
+    }
+
+    function canCreateMemberProductCounter(uid, productSlug, inc) {
+      return 'uid' in inc && inc.uid == uid &&
+        'product_slug' in inc && inc.product_slug == productSlug &&
+        'count' in inc && inc.count is int && inc.count >= 1 &&
+        'updatedAt' in inc && inc.updatedAt == request.time &&
+        'last_order_num' in inc && isValidId(inc.last_order_num) &&
+        inc.keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+        inc.keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+        !isUidDeleted(uid) &&
+        memberCounterWithOrderRef(uid, productSlug, inc, 0, inc.last_order_num);
+    }
+
+    function canUpdateMemberProductCounter(uid, productSlug, inc, ex) {
+      let prevCount = safeExistingCounterCount(ex);
+      return 'uid' in inc && inc.uid == uid &&
+        (!('uid' in ex) || inc.uid == ex.uid) &&
+        'product_slug' in inc && inc.product_slug == productSlug &&
+        (!('product_slug' in ex) || inc.product_slug == ex.product_slug) &&
+        'count' in inc && inc.count is int && inc.count > prevCount &&
+        'updatedAt' in inc && inc.updatedAt == request.time &&
+        'last_order_num' in inc && isValidId(inc.last_order_num) &&
+        inc.keys().hasAll(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+        inc.keys().hasOnly(['uid', 'product_slug', 'count', 'last_order_num', 'updatedAt']) &&
+        !isUidDeleted(uid) &&
+        memberCounterWithOrderRef(uid, productSlug, inc, prevCount, inc.last_order_num);
     }
 
     function claimWindowHoursFromCfg(cfg) {
@@ -423,11 +459,16 @@ service cloud.firestore {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
       let exPending = safeNonNegNum(ex, 'pending_amount');
       let exReceived = safeNonNegNum(ex, 'received_amount');
-      return preOrd.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+      return preOrd is map &&
+        postOrd is map &&
+        'status' in preOrd &&
+        preOrd.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
         'total_days' in preOrd && preOrd.total_days is number && preOrd.total_days >= 1 &&
         preDays < preOrd.total_days &&
+        'days_claimed' in postOrd &&
         postOrd.days_claimed is int &&
         postOrd.days_claimed == preDays + 1 &&
+        'updatedAt' in postOrd &&
         postOrd.updatedAt == request.time &&
         inc.wallet_balance >= exWallet &&
         inc.wallet_balance <= exWallet + payout + 0.02 &&
@@ -469,56 +510,67 @@ service cloud.firestore {
 
     function memberWeeklyClaimDeltaOk(inc, ex, uid, wsc) {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
-      return wsc.uid == uid &&
+      return docHasUid(wsc, uid) &&
         inc.wallet_balance >= exWallet && (
           ('reward' in wsc && wsc.reward is number && inc.wallet_balance <= exWallet + wsc.reward + 0.02) ||
           ('reward_amount' in wsc && wsc.reward_amount is number && inc.wallet_balance <= exWallet + wsc.reward_amount + 0.02)
         );
     }
 
-    function memberWeeklyClaimActionOk(inc, ex, uid, changed) {
-      let wscRef = /databases/$(database)/documents/weekly_salary_claims/$(inc.last_weekly_claim_id);
-      return memberBaseActiveOk(ex, uid) &&
-        (!('status' in ex) || ex.status == 'active') &&
-        changed.hasOnly(['wallet_balance', 'last_weekly_claim_id', 'updatedAt']) &&
-        ('last_weekly_claim_id' in inc) &&
-        isValidId(inc.last_weekly_claim_id) &&
-        isNonNegNum(inc.wallet_balance) &&
-        !exists(wscRef) &&
+    function memberWeeklyClaimWithRef(inc, ex, uid, claimId) {
+      let wscRef = /databases/$(database)/documents/weekly_salary_claims/$(claimId);
+      return !exists(wscRef) &&
         existsAfter(wscRef) &&
         memberWeeklyClaimDeltaOk(inc, ex, uid, getAfter(wscRef).data);
     }
 
+    function memberWeeklyClaimActionOk(inc, ex, uid, changed) {
+      return memberBaseActiveOk(ex, uid) &&
+        isLegacyActiveStatus(ex) &&
+        changed.hasOnly(['wallet_balance', 'last_weekly_claim_id', 'updatedAt']) &&
+        ('last_weekly_claim_id' in inc) &&
+        isValidId(inc.last_weekly_claim_id) &&
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
+        memberWeeklyClaimWithRef(inc, ex, uid, inc.last_weekly_claim_id);
+    }
+
     function memberTargetClaimDeltaOk(inc, ex, claimAfter, elig) {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
-      return elig.eligible == true &&
-        claimAfter.cycleIndex is int &&
+      return elig is map &&
+        claimAfter is map &&
+        'eligible' in elig && elig.eligible == true &&
+        'cycleIndex' in claimAfter && claimAfter.cycleIndex is int &&
         inc.last_target_claim_id == string(claimAfter.cycleIndex - 1) &&
-        claimAfter.reward is number &&
-        elig.reward is number &&
+        'reward' in claimAfter && claimAfter.reward is number &&
+        'reward' in elig && elig.reward is number &&
         claimAfter.reward <= elig.reward + 0.01 &&
         inc.wallet_balance >= exWallet &&
         inc.wallet_balance <= exWallet + claimAfter.reward + 0.02;
     }
 
-    function memberTargetClaimActionOk(inc, ex, uid, changed) {
-      let claimRef = /databases/$(database)/documents/members/$(uid)/target_claims/$(inc.last_target_claim_id);
-      let eligRef = /databases/$(database)/documents/members/$(uid)/target_eligibility/$(inc.last_target_claim_id);
-      return memberBaseActiveOk(ex, uid) &&
-        (!('status' in ex) || ex.status == 'active') &&
-        changed.hasOnly(['wallet_balance', 'last_target_claim_id', 'updatedAt']) &&
-        ('last_target_claim_id' in inc) &&
-        isValidId(inc.last_target_claim_id) &&
-        isNonNegNum(inc.wallet_balance) &&
-        !exists(claimRef) &&
+    function memberTargetClaimWithRef(inc, ex, uid, claimId) {
+      let claimRef = /databases/$(database)/documents/members/$(uid)/target_claims/$(claimId);
+      let eligRef = /databases/$(database)/documents/members/$(uid)/target_eligibility/$(claimId);
+      return !exists(claimRef) &&
         existsAfter(claimRef) &&
         exists(eligRef) &&
         memberTargetClaimDeltaOk(inc, ex, getAfter(claimRef).data, get(eligRef).data);
     }
 
+    function memberTargetClaimActionOk(inc, ex, uid, changed) {
+      return memberBaseActiveOk(ex, uid) &&
+        isLegacyActiveStatus(ex) &&
+        changed.hasOnly(['wallet_balance', 'last_target_claim_id', 'updatedAt']) &&
+        ('last_target_claim_id' in inc) &&
+        isValidId(inc.last_target_claim_id) &&
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
+        memberTargetClaimWithRef(inc, ex, uid, inc.last_target_claim_id);
+    }
+
     function memberLoginBonusCfgOk(inc, ex, cfg) {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
-      return ('login_bonus_enabled' in cfg) &&
+      return cfg is map &&
+        ('login_bonus_enabled' in cfg) &&
         cfg.login_bonus_enabled == true &&
         ('login_bonus_amount' in cfg) &&
         cfg.login_bonus_amount is number &&
@@ -529,11 +581,12 @@ service cloud.firestore {
 
     function memberLoginBonusActionOk(inc, ex, changed) {
       let cfgRef = /databases/$(database)/documents/public_config/app_settings;
-      return (!('status' in ex) || ex.status == 'active') &&
+      return isLegacyActiveStatus(ex) &&
         changed.hasOnly(['wallet_balance', 'login_bonus_awarded', 'updatedAt']) &&
-        (!('login_bonus_awarded' in ex) || ex.login_bonus_awarded == false || ex.login_bonus_awarded == 0) &&
+        isLegacyUnsetOrZeroFlag(ex, 'login_bonus_awarded') &&
+        'login_bonus_awarded' in inc &&
         (inc.login_bonus_awarded == true || inc.login_bonus_awarded == 1) &&
-        isNonNegNum(inc.wallet_balance) &&
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
         exists(cfgRef) &&
         memberLoginBonusCfgOk(inc, ex, get(cfgRef).data);
     }
@@ -555,23 +608,24 @@ service cloud.firestore {
           'migration_verified',
           'updatedAt'
         ]) &&
-        (!('name' in changed) || (inc.name is string && inc.name.size() >= 2 && inc.name.size() <= 120)) &&
-        (!('suspension_reason' in changed) || (inc.suspension_reason is string && inc.suspension_reason.size() <= 300)) &&
-        (!('wallet_balance' in changed) || (isNonNegNum(inc.wallet_balance) && inc.wallet_balance <= safeNonNegNum(ex, 'wallet_balance'))) &&
-        (!('topup_wallet_balance' in changed) || (isNonNegNum(inc.topup_wallet_balance) && inc.topup_wallet_balance <= safeNonNegNum(ex, 'topup_wallet_balance'))) &&
-        (!('pending_amount' in changed) || (isNonNegNum(inc.pending_amount) && inc.pending_amount <= safeNonNegNum(ex, 'pending_amount'))) &&
-        (!('received_amount' in changed) || (isNonNegNum(inc.received_amount) && inc.received_amount <= safeNonNegNum(ex, 'received_amount'))) &&
-        (!('referral_bonus_total' in changed) || (isNonNegNum(inc.referral_bonus_total) && inc.referral_bonus_total <= safeNonNegNum(ex, 'referral_bonus_total'))) &&
-        (!('product_bonus_total' in changed) || (isNonNegNum(inc.product_bonus_total) && inc.product_bonus_total <= safeNonNegNum(ex, 'product_bonus_total'))) &&
-        (!('referral_bonus_awarded' in changed) || ((!('referral_bonus_awarded' in ex) || ex.referral_bonus_awarded == false) && (inc.referral_bonus_awarded is bool || inc.referral_bonus_awarded is number))) &&
-        (!('is_migrated' in changed) || inc.is_migrated is bool || inc.is_migrated is number) &&
-        (!('legacy_member_id' in changed) || (inc.legacy_member_id is string && inc.legacy_member_id.size() <= 64)) &&
-        (!('migration_verified' in changed) || inc.migration_verified is bool || inc.migration_verified is number);
+        (!('name' in changed) || ('name' in inc && inc.name is string && inc.name.size() >= 2 && inc.name.size() <= 120)) &&
+        (!('suspension_reason' in changed) || ('suspension_reason' in inc && inc.suspension_reason is string && inc.suspension_reason.size() <= 300)) &&
+        (!('wallet_balance' in changed) || ('wallet_balance' in inc && isNonNegNum(inc.wallet_balance) && inc.wallet_balance <= safeNonNegNum(ex, 'wallet_balance'))) &&
+        (!('topup_wallet_balance' in changed) || ('topup_wallet_balance' in inc && isNonNegNum(inc.topup_wallet_balance) && inc.topup_wallet_balance <= safeNonNegNum(ex, 'topup_wallet_balance'))) &&
+        (!('pending_amount' in changed) || ('pending_amount' in inc && isNonNegNum(inc.pending_amount) && inc.pending_amount <= safeNonNegNum(ex, 'pending_amount'))) &&
+        (!('received_amount' in changed) || ('received_amount' in inc && isNonNegNum(inc.received_amount) && inc.received_amount <= safeNonNegNum(ex, 'received_amount'))) &&
+        (!('referral_bonus_total' in changed) || ('referral_bonus_total' in inc && isNonNegNum(inc.referral_bonus_total) && inc.referral_bonus_total <= safeNonNegNum(ex, 'referral_bonus_total'))) &&
+        (!('product_bonus_total' in changed) || ('product_bonus_total' in inc && isNonNegNum(inc.product_bonus_total) && inc.product_bonus_total <= safeNonNegNum(ex, 'product_bonus_total'))) &&
+        (!('referral_bonus_awarded' in changed) || (isLegacyUnsetOrZeroFlag(ex, 'referral_bonus_awarded') && 'referral_bonus_awarded' in inc && (inc.referral_bonus_awarded is bool || inc.referral_bonus_awarded is number))) &&
+        (!('is_migrated' in changed) || ('is_migrated' in inc && (inc.is_migrated is bool || inc.is_migrated is number))) &&
+        (!('legacy_member_id' in changed) || ('legacy_member_id' in inc && inc.legacy_member_id is string && inc.legacy_member_id.size() <= 64)) &&
+        (!('migration_verified' in changed) || ('migration_verified' in inc && (inc.migration_verified is bool || inc.migration_verified is number)));
     }
 
     function withdrawFeePercent(cfg, hasCfg) {
       return (
         hasCfg &&
+        cfg is map &&
         'withdraw_fee_percent' in cfg &&
         cfg.withdraw_fee_percent is number &&
         cfg.withdraw_fee_percent >= 0 &&
@@ -582,6 +636,7 @@ service cloud.firestore {
     function withdrawMinAmount(cfg, hasCfg) {
       return (
         hasCfg &&
+        cfg is map &&
         'min_withdraw' in cfg &&
         cfg.min_withdraw is number &&
         cfg.min_withdraw >= 1
@@ -590,32 +645,40 @@ service cloud.firestore {
 
     function memberWithdrawDeltaOk(inc, ex, uid, reqNum, wAfter, txAfter) {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
-      return wAfter.uid == uid &&
-        wAfter.status == 'pending' &&
-        wAfter.amount is number &&
-        wAfter.amount > 0 &&
+      return wAfter is map &&
+        txAfter is map &&
+        docHasUid(wAfter, uid) &&
+        'status' in wAfter && wAfter.status == 'pending' &&
+        'amount' in wAfter && wAfter.amount is number && wAfter.amount > 0 &&
         exWallet >= wAfter.amount &&
         inc.wallet_balance >= exWallet - wAfter.amount - 0.01 &&
         inc.wallet_balance <= exWallet - wAfter.amount + 0.01 &&
-        txAfter.uid == uid &&
-        txAfter.type == 'withdraw' &&
-        txAfter.status == 'pending' &&
-        txAfter.reference_id == reqNum &&
-        txAfter.amount is number &&
+        docHasUid(txAfter, uid) &&
+        'type' in txAfter && txAfter.type == 'withdraw' &&
+        'status' in txAfter && txAfter.status == 'pending' &&
+        'reference_id' in txAfter && txAfter.reference_id == reqNum &&
+        'amount' in txAfter && txAfter.amount is number &&
         txAfter.amount >= -wAfter.amount - 0.01 &&
         txAfter.amount <= -wAfter.amount + 0.01 &&
-        txAfter.balance_after is number &&
+        'balance_after' in txAfter && txAfter.balance_after is number &&
         txAfter.balance_after >= inc.wallet_balance - 0.01 &&
         txAfter.balance_after <= inc.wallet_balance + 0.01;
     }
 
-    function memberWithdrawActionOk(inc, ex, uid, changed) {
-      let reqNum = inc.last_withdraw_req_num;
+    function memberWithdrawWithRef(inc, ex, uid, reqNum) {
       let txId = 'TXW_' + reqNum;
       let wRef = /databases/$(database)/documents/withdraw_requests/$(reqNum);
       let txRef = /databases/$(database)/documents/transactions/$(txId);
+      return !exists(wRef) &&
+        existsAfter(wRef) &&
+        !exists(txRef) &&
+        existsAfter(txRef) &&
+        memberWithdrawDeltaOk(inc, ex, uid, reqNum, getAfter(wRef).data, getAfter(txRef).data);
+    }
+
+    function memberWithdrawActionOk(inc, ex, uid, changed) {
       return memberBaseActiveOk(ex, uid) &&
-        (!('status' in ex) || ex.status == 'active') &&
+        isLegacyActiveStatus(ex) &&
         !isUidDeleted(uid) &&
         changed.hasOnly([
           'wallet_balance',
@@ -624,18 +687,15 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         memberCreatedAtBackfillOk(inc, ex, changed) &&
-        isValidId(reqNum) &&
-        isNonNegNum(inc.wallet_balance) &&
-        !exists(wRef) &&
-        existsAfter(wRef) &&
-        !exists(txRef) &&
-        existsAfter(txRef) &&
-        memberWithdrawDeltaOk(inc, ex, uid, reqNum, getAfter(wRef).data, getAfter(txRef).data);
+        'last_withdraw_req_num' in inc &&
+        isValidId(inc.last_withdraw_req_num) &&
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
+        memberWithdrawWithRef(inc, ex, uid, inc.last_withdraw_req_num);
     }
 
     function memberOwnerUpdateOk(inc, ex, uid) {
       let changed = inc.diff(ex).affectedKeys();
-      return inc.updatedAt == request.time && (
+      return 'updatedAt' in inc && inc.updatedAt == request.time && (
         ('last_order_num' in changed)
           ? memberOrderCreateActionOk(inc, ex, uid, changed)
           : ('last_withdraw_req_num' in changed)
@@ -660,8 +720,9 @@ service cloud.firestore {
     function memberInviteBonusDeltaOk(inc, ex, uid, ibc) {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
       let exRefBonus = safeNonNegNum(ex, 'referral_bonus_total');
-      return ibc.referrer_uid == uid &&
-        ibc.amount is number &&
+      return ibc is map &&
+        'referrer_uid' in ibc && ibc.referrer_uid == uid &&
+        'amount' in ibc && ibc.amount is number &&
         ibc.amount > 0 &&
         ibc.amount <= 100000 &&
         inc.wallet_balance >= exWallet + ibc.amount - 0.01 &&
@@ -672,10 +733,10 @@ service cloud.firestore {
 
     function memberInviteBonusCreditOk(inc, ex, uid) {
       let ibcRef = /databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid);
-      return inc.updatedAt == request.time &&
+      return 'updatedAt' in inc && inc.updatedAt == request.time &&
         inc.diff(ex).affectedKeys().hasOnly(['wallet_balance', 'referral_bonus_total', 'updatedAt']) &&
-        isNonNegNum(inc.wallet_balance) &&
-        isNonNegNum(inc.referral_bonus_total) &&
+        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
+        'referral_bonus_total' in inc && isNonNegNum(inc.referral_bonus_total) &&
         !exists(ibcRef) &&
         existsAfter(ibcRef) &&
         memberInviteBonusDeltaOk(inc, ex, uid, getAfter(ibcRef).data);
@@ -702,18 +763,18 @@ service cloud.firestore {
 
     function isTeamIndexOwnedBy(refCode, uplineUid) {
       let ref = /databases/$(database)/documents/member_referral_index/$(refCode);
-      return exists(ref) && get(ref).data.uid == uplineUid;
+      return exists(ref) && docHasUid(get(ref).data, uplineUid);
     }
 
     function isValidTeamTierC(uplineUid, bIdx) {
-      return bIdx.uid != uplineUid &&
+      return bIdx is map && 'uid' in bIdx && bIdx.uid != uplineUid &&
         ('parent_ref_code' in bIdx) &&
         isValidId(bIdx.parent_ref_code) &&
         isTeamIndexOwnedBy(bIdx.parent_ref_code, uplineUid);
     }
 
     function isValidTeamTierDFromC(uplineUid, cIdx) {
-      return cIdx.uid != uplineUid &&
+      return cIdx is map && 'uid' in cIdx && cIdx.uid != uplineUid &&
         ('parent_ref_code' in cIdx) &&
         isValidId(cIdx.parent_ref_code) &&
         isTeamIndexOwnedBy(cIdx.parent_ref_code, uplineUid);
@@ -725,14 +786,14 @@ service cloud.firestore {
     }
 
     function isValidTeamTierD(uplineUid, bIdx) {
-      return bIdx.uid != uplineUid &&
+      return bIdx is map && 'uid' in bIdx && bIdx.uid != uplineUid &&
         ('parent_ref_code' in bIdx) &&
         isValidId(bIdx.parent_ref_code) &&
         isValidTeamTierDFromCCode(uplineUid, bIdx.parent_ref_code);
     }
 
     function isValidTeamMemberChainFromB(uplineUid, tier, bIdx) {
-      return (tier == 'B' && bIdx.uid == uplineUid) ||
+      return (tier == 'B' && docHasUid(bIdx, uplineUid)) ||
         (tier == 'C' && isValidTeamTierC(uplineUid, bIdx)) ||
         (tier == 'D' && isValidTeamTierD(uplineUid, bIdx));
     }
@@ -740,12 +801,13 @@ service cloud.firestore {
     function isValidTeamMemberChainFromChild(uplineUid, edgeData, childMem) {
       let bCode = edgeData.referred_by_code;
       let bIdxRef = /databases/$(database)/documents/member_referral_index/$(bCode);
-      return ('referred_by_code' in childMem) &&
+      return childMem is map &&
+        ('referred_by_code' in childMem) &&
         childMem.referred_by_code is string &&
         childMem.referred_by_code.upper() == bCode &&
-        edgeData.name == childMem.name &&
-        edgeData.member_code == childMem.member_code &&
-        edgeData.phone == childMem.phone &&
+        'name' in childMem && edgeData.name == childMem.name &&
+        'member_code' in childMem && edgeData.member_code == childMem.member_code &&
+        'phone' in childMem && edgeData.phone == childMem.phone &&
         exists(bIdxRef) &&
         isValidTeamMemberChainFromB(uplineUid, edgeData.tier, get(bIdxRef).data);
     }
@@ -770,81 +832,119 @@ service cloud.firestore {
       );
     }
 
+    function isValidLoginBonusTxDelta(inc, memPre, memPost, cfg) {
+      let exBal = safeNonNegNum(memPre, 'wallet_balance');
+      return memPre is map &&
+        memPost is map &&
+        cfg is map &&
+        isLegacyActiveStatus(memPre) &&
+        isLegacyUnsetOrZeroFlag(memPre, 'login_bonus_awarded') &&
+        'login_bonus_awarded' in memPost &&
+        (memPost.login_bonus_awarded == true || memPost.login_bonus_awarded == 1) &&
+        'login_bonus_enabled' in cfg &&
+        cfg.login_bonus_enabled == true &&
+        'login_bonus_amount' in cfg &&
+        cfg.login_bonus_amount is number &&
+        cfg.login_bonus_amount > 0 &&
+        inc.amount >= cfg.login_bonus_amount - 0.01 &&
+        inc.amount <= cfg.login_bonus_amount + 0.01 &&
+        'wallet_balance' in memPost &&
+        memPost.wallet_balance is number &&
+        memPost.wallet_balance >= exBal + cfg.login_bonus_amount - 0.01 &&
+        memPost.wallet_balance <= exBal + cfg.login_bonus_amount + 0.01 &&
+        inc.balance_after >= memPost.wallet_balance - 0.01 &&
+        inc.balance_after <= memPost.wallet_balance + 0.01;
+    }
+
+    function isValidLoginBonusTx(txNumber, inc, uid) {
+      let memRef = /databases/$(database)/documents/members/$(uid);
+      let cfgRef = /databases/$(database)/documents/public_config/app_settings;
+      return txNumber == ('LBN_' + uid) &&
+        'tx_number' in inc && inc.tx_number == txNumber &&
+        'status' in inc && inc.status == 'completed' &&
+        'createdAt' in inc && inc.createdAt == request.time &&
+        'amount' in inc && isNonNegNum(inc.amount) &&
+        'balance_after' in inc && isNonNegNum(inc.balance_after) &&
+        'reference_id' in inc && inc.reference_id is string && inc.reference_id.size() >= 1 && inc.reference_id.size() <= 64 &&
+        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
+        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
+        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        exists(memRef) &&
+        existsAfter(memRef) &&
+        exists(cfgRef) &&
+        isValidLoginBonusTxDelta(inc, get(memRef).data, getAfter(memRef).data, get(cfgRef).data);
+    }
+
     function isValidDailyPayoutTxDelta(txNumber, inc, preOrd, postOrd) {
       let preDays = safeOrderDaysClaimed(preOrd);
       let payout = safeNonNegNum(preOrd, 'daily_payout_amount');
-      return ('total_days' in preOrd) && preOrd.total_days is number &&
+      return preOrd is map &&
+        postOrd is map &&
+        ('total_days' in preOrd) && preOrd.total_days is number &&
         preDays < preOrd.total_days &&
         inc.amount >= payout - 0.01 &&
         inc.amount <= payout + 0.01 &&
+        'days_claimed' in postOrd &&
         postOrd.days_claimed is int &&
         postOrd.days_claimed == preDays + 1 &&
         txNumber == ('PAY_' + inc.reference_id + '_D' + string(postOrd.days_claimed));
     }
 
+    function isValidDailyPayoutTxWithRef(txNumber, inc, uid, refId) {
+      let orderRef = /databases/$(database)/documents/members/$(uid)/orders/$(refId);
+      return exists(orderRef) &&
+        existsAfter(orderRef) &&
+        !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        isValidDailyPayoutTxDelta(txNumber, inc, get(orderRef).data, getAfter(orderRef).data);
+    }
+
     function isValidDailyPayoutTx(txNumber, inc, uid) {
-      let orderRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.reference_id);
-      return inc.tx_number == txNumber &&
-        inc.status == 'completed' &&
-        inc.createdAt == request.time &&
-        isNonNegNum(inc.amount) &&
-        isNonNegNum(inc.balance_after) &&
+      return 'tx_number' in inc && inc.tx_number == txNumber &&
+        'status' in inc && inc.status == 'completed' &&
+        'createdAt' in inc && inc.createdAt == request.time &&
+        'amount' in inc && isNonNegNum(inc.amount) &&
+        'balance_after' in inc && isNonNegNum(inc.balance_after) &&
+        'reference_id' in inc && isValidId(inc.reference_id) &&
         inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
         inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
         (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
         (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
-        exists(orderRef) &&
-        existsAfter(orderRef) &&
-        !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
-        isValidDailyPayoutTxDelta(txNumber, inc, get(orderRef).data, getAfter(orderRef).data);
+        isValidDailyPayoutTxWithRef(txNumber, inc, uid, inc.reference_id);
     }
 
     function isValidWithdrawCreateAmounts(inc, cfg, hasCfg, memPre, memPost, reqNum) {
       let minWdr = withdrawMinAmount(cfg, hasCfg);
       let feePct = withdrawFeePercent(cfg, hasCfg);
       let exBal = safeNonNegNum(memPre, 'wallet_balance');
-      return (!hasCfg || !('withdraw_enabled' in cfg) || cfg.withdraw_enabled != false) &&
-        inc.amount is number &&
+      return memPre is map &&
+        memPost is map &&
+        (!hasCfg || !('withdraw_enabled' in cfg) || cfg.withdraw_enabled != false) &&
+        'amount' in inc && inc.amount is number &&
         inc.amount >= minWdr &&
         inc.amount <= 10000000 &&
-        inc.fee_amount is number &&
+        'fee_amount' in inc && inc.fee_amount is number &&
         inc.fee_amount >= (inc.amount * feePct / 100.0) - 0.02 &&
         inc.fee_amount <= (inc.amount * feePct / 100.0) + 0.02 &&
-        inc.net_amount is number &&
+        'net_amount' in inc && inc.net_amount is number &&
         inc.net_amount >= (inc.amount - (inc.amount * feePct / 100.0)) - 0.02 &&
         inc.net_amount <= (inc.amount - (inc.amount * feePct / 100.0)) + 0.02 &&
-        (!('status' in memPre) || memPre.status == 'active') &&
+        isLegacyActiveStatus(memPre) &&
         exBal >= inc.amount &&
+        'last_withdraw_req_num' in memPost &&
         memPost.last_withdraw_req_num == reqNum &&
+        'wallet_balance' in memPost && memPost.wallet_balance is number &&
         memPost.wallet_balance >= exBal - inc.amount - 0.01 &&
         memPost.wallet_balance <= exBal - inc.amount + 0.01;
     }
 
-    function isValidWithdrawCreate(reqNum, inc, uid) {
+    function isValidWithdrawCreateWithRefs(reqNum, inc, uid) {
       let txId = 'TXW_' + reqNum;
       let cfgRef = /databases/$(database)/documents/public_config/app_settings;
       let memRef = /databases/$(database)/documents/members/$(uid);
       let txRef = /databases/$(database)/documents/transactions/$(txId);
-      return isValidId(reqNum) &&
-        inc.uid == uid &&
-        inc.request_number == reqNum &&
-        inc.status == 'pending' &&
-        inc.method in ['bkash', 'nagad'] &&
-        inc.createdAt == request.time &&
-        (!('updatedAt' in inc) || inc.updatedAt == request.time) &&
-        isValidPhone(inc.account_number) &&
-        inc.keys().hasAll([
-          'request_number', 'uid', 'amount', 'fee_amount', 'net_amount',
-          'method', 'account_number', 'status', 'createdAt'
-        ]) &&
-        inc.keys().hasOnly([
-          'request_number', 'uid', 'amount', 'fee_amount', 'net_amount',
-          'method', 'account_number', 'account_holder', 'status',
-          'created_at', 'createdAt', 'updatedAt'
-        ]) &&
-        (!('account_holder' in inc) || (inc.account_holder is string && inc.account_holder.size() <= 120)) &&
-        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
-        !isUidDeleted(uid) &&
+      return !isUidDeleted(uid) &&
         !exists(/databases/$(database)/documents/withdraw_requests/$(reqNum)) &&
         exists(memRef) &&
         existsAfter(memRef) &&
@@ -857,35 +957,52 @@ service cloud.firestore {
         );
     }
 
+    function isValidWithdrawCreate(reqNum, inc, uid) {
+      return isValidId(reqNum) &&
+        'uid' in inc && inc.uid == uid &&
+        'request_number' in inc && inc.request_number == reqNum &&
+        'status' in inc && inc.status == 'pending' &&
+        'method' in inc && inc.method in ['bkash', 'nagad'] &&
+        'createdAt' in inc && inc.createdAt == request.time &&
+        (!('updatedAt' in inc) || inc.updatedAt == request.time) &&
+        'account_number' in inc && isValidPhone(inc.account_number) &&
+        inc.keys().hasAll([
+          'request_number', 'uid', 'amount', 'fee_amount', 'net_amount',
+          'method', 'account_number', 'status', 'createdAt'
+        ]) &&
+        inc.keys().hasOnly([
+          'request_number', 'uid', 'amount', 'fee_amount', 'net_amount',
+          'method', 'account_number', 'account_holder', 'status',
+          'created_at', 'createdAt', 'updatedAt'
+        ]) &&
+        (!('account_holder' in inc) || (inc.account_holder is string && inc.account_holder.size() <= 120)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        isValidWithdrawCreateWithRefs(reqNum, inc, uid);
+    }
+
     function isValidWithdrawTxDelta(inc, uid, reqNum, wAfter, memPre, memPost) {
       let exBal = safeNonNegNum(memPre, 'wallet_balance');
-      return wAfter.uid == uid &&
-        wAfter.status == 'pending' &&
-        wAfter.amount is number &&
+      return wAfter is map &&
+        memPre is map &&
+        memPost is map &&
+        docHasUid(wAfter, uid) &&
+        'status' in wAfter && wAfter.status == 'pending' &&
+        'amount' in wAfter && wAfter.amount is number &&
         inc.amount >= -wAfter.amount - 0.01 &&
         inc.amount <= -wAfter.amount + 0.01 &&
+        'last_withdraw_req_num' in memPost &&
         memPost.last_withdraw_req_num == reqNum &&
+        'wallet_balance' in memPost && memPost.wallet_balance is number &&
         memPost.wallet_balance >= exBal - wAfter.amount - 0.01 &&
         memPost.wallet_balance <= exBal - wAfter.amount + 0.01 &&
         inc.balance_after >= memPost.wallet_balance - 0.01 &&
         inc.balance_after <= memPost.wallet_balance + 0.01;
     }
 
-    function isValidWithdrawTx(txNumber, inc, uid) {
-      let reqNum = inc.reference_id;
+    function isValidWithdrawTxWithRefs(txNumber, inc, uid, reqNum) {
       let wRef = /databases/$(database)/documents/withdraw_requests/$(reqNum);
       let memRef = /databases/$(database)/documents/members/$(uid);
       return txNumber == ('TXW_' + reqNum) &&
-        inc.tx_number == txNumber &&
-        inc.status == 'pending' &&
-        inc.amount is number &&
-        inc.amount < 0 &&
-        isNonNegNum(inc.balance_after) &&
-        inc.createdAt == request.time &&
-        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
-        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
-        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
-        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
         !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
         !exists(wRef) &&
         existsAfter(wRef) &&
@@ -894,21 +1011,35 @@ service cloud.firestore {
         isValidWithdrawTxDelta(inc, uid, reqNum, getAfter(wRef).data, get(memRef).data, getAfter(memRef).data);
     }
 
+    function isValidWithdrawTx(txNumber, inc, uid) {
+      return 'tx_number' in inc && inc.tx_number == txNumber &&
+        'status' in inc && inc.status == 'pending' &&
+        'amount' in inc && inc.amount is number && inc.amount < 0 &&
+        'balance_after' in inc && isNonNegNum(inc.balance_after) &&
+        'createdAt' in inc && inc.createdAt == request.time &&
+        'reference_id' in inc && isValidId(inc.reference_id) &&
+        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
+        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
+        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        isValidWithdrawTxWithRefs(txNumber, inc, uid, inc.reference_id);
+    }
+
     function isValidOrderClaimUpdate(inc, ex, uid, orderNumber) {
       let exDays = safeOrderDaysClaimed(ex);
-      return ('uid' in ex) &&
-        ex.uid == uid &&
-        inc.uid == uid &&
-        (!('order_number' in ex) || ex.order_number == inc.order_number) &&
-        (!('createdAt' in ex) || !(ex.createdAt is timestamp) || inc.createdAt == ex.createdAt) &&
-        inc.updatedAt == request.time &&
+      return docHasUid(ex, uid) &&
+        docHasUid(inc, uid) &&
+        (!('order_number' in ex) || ('order_number' in inc && ex.order_number == inc.order_number)) &&
+        (!('createdAt' in ex) || !(ex.createdAt is timestamp) || ('createdAt' in inc && inc.createdAt == ex.createdAt)) &&
+        'updatedAt' in inc && inc.updatedAt == request.time &&
         ('status' in ex) &&
         ex.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+        ('status' in inc) &&
         inc.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
         ('total_days' in ex) && ex.total_days is number && ex.total_days >= 1 && ex.total_days <= 3650 &&
         ('daily_payout_amount' in ex) && ex.daily_payout_amount is number && ex.daily_payout_amount >= 0 &&
         exDays < ex.total_days &&
-        inc.days_claimed is int &&
+        ('days_claimed' in inc) && inc.days_claimed is int &&
         inc.days_claimed == exDays + 1 &&
         (inc.days_claimed < ex.total_days || inc.status == 'completed') &&
         (!('claimed_at' in inc) || inc.claimed_at == null || (inc.claimed_at is string && inc.claimed_at.size() <= 64)) &&
@@ -1568,29 +1699,29 @@ service cloud.firestore {
       allow get: if isValidId(code);
       allow list: if isAdmin();
       allow create: if isValidId(code) && isSignedIn() && (
-        isAdmin() ||
         (
-          request.auth.uid == incoming().uid &&
+          docHasUid(incoming(), request.auth.uid) &&
+          !('phone' in incoming()) &&
           incoming().keys().hasAll(['uid', 'name', 'member_code', 'createdAt']) &&
           incoming().keys().hasOnly(['uid', 'name', 'member_code', 'parent_ref_code', 'createdAt']) &&
-          !('phone' in incoming()) &&
           isValidId(incoming().uid) &&
           incoming().name is string && incoming().name.size() <= 120 &&
           incoming().member_code is string && incoming().member_code.size() >= 3 && incoming().member_code.size() <= 32 &&
           (!('parent_ref_code' in incoming()) || (isValidId(incoming().parent_ref_code) && incoming().parent_ref_code != code)) &&
           incoming().createdAt == request.time
-        )
+        ) ||
+        isAdmin()
       );
       allow update: if isValidId(code) && isSignedIn() && (
-        isAdmin() ||
         (
-          request.auth.uid == existing().uid &&
-          incoming().uid == existing().uid &&
+          docHasUid(existing(), request.auth.uid) &&
+          docHasUid(incoming(), request.auth.uid) &&
           !('phone' in incoming()) &&
           incoming().keys().hasOnly(['uid', 'name', 'member_code', 'parent_ref_code', 'createdAt', 'updatedAt']) &&
           (!('parent_ref_code' in incoming()) || (isValidId(incoming().parent_ref_code) && incoming().parent_ref_code != code)) &&
-          (!('parent_ref_code' in existing()) || existing().parent_ref_code == '' || (('parent_ref_code' in incoming()) && incoming().parent_ref_code == existing().parent_ref_code))
-        )
+          (!('parent_ref_code' in existing()) || existing().parent_ref_code == null || existing().parent_ref_code == '' || (('parent_ref_code' in incoming()) && incoming().parent_ref_code == existing().parent_ref_code))
+        ) ||
+        isAdmin()
       );
       allow delete: if isAdmin();
     }
@@ -1808,17 +1939,17 @@ service cloud.firestore {
       );
       allow create: if isSignedIn() && (
         isValidWithdrawCreate(reqNum, incoming(), request.auth.uid) ||
-        (isValidId(reqNum) && incoming().request_number == reqNum && isAdmin())
+        (isValidId(reqNum) && 'request_number' in incoming() && incoming().request_number == reqNum && isAdmin())
       );
       // Double processing prevented: ONLY transitions from 'pending' to 'approved' or 'rejected'
       allow update: if isValidId(reqNum) &&
         isSignedIn() &&
         isAdmin() &&
-        existing().status == 'pending' &&
-        incoming().status in ['approved', 'rejected'] &&
-        incoming().uid == existing().uid &&
-        incoming().amount == existing().amount &&
-        (!('request_number' in existing()) || incoming().request_number == existing().request_number);
+        'status' in existing() && existing().status == 'pending' &&
+        'status' in incoming() && incoming().status in ['approved', 'rejected'] &&
+        'uid' in incoming() && 'uid' in existing() && incoming().uid == existing().uid &&
+        'amount' in incoming() && 'amount' in existing() && incoming().amount == existing().amount &&
+        (!('request_number' in existing()) || ('request_number' in incoming() && incoming().request_number == existing().request_number));
       allow delete: if isAdmin();
     }
 
@@ -2170,7 +2301,7 @@ service cloud.firestore {
       );
       allow update: if isValidId(orderNumber) && isSignedIn() && (
         (
-          request.auth.uid == existing().uid &&
+          docHasUid(existing(), request.auth.uid) &&
           !isUidDeleted(request.auth.uid) &&
           isValidOrderClaimUpdate(incoming(), existing(), request.auth.uid, orderNumber)
         ) ||
@@ -2191,8 +2322,13 @@ service cloud.firestore {
       );
       allow create: if isValidId(txNumber) && isSignedIn() && (
         (
-          incoming().uid == request.auth.uid &&
+          docHasUid(incoming(), request.auth.uid) &&
+          'type' in incoming() &&
           (
+            (
+              incoming().type == 'login_bonus' &&
+              isValidLoginBonusTx(txNumber, incoming(), request.auth.uid)
+            ) ||
             (
               txNumber == ('RFB_FIRST_' + request.auth.uid) &&
               incoming().type == 'referral_bonus' &&
@@ -2217,7 +2353,9 @@ service cloud.firestore {
     }
 
     function isValidFirstInviteBonusTx(inc, ibc) {
-      return inc.uid == ibc.referrer_uid && inc.amount == ibc.amount;
+      return ibc is map &&
+        'referrer_uid' in ibc && inc.uid == ibc.referrer_uid &&
+        'amount' in ibc && inc.amount == ibc.amount;
     }
 
     // --- Collection: /invite_bonus_claims/{buyerUid} (Immutable once-per-member first-product invite bonus sentinel) ---

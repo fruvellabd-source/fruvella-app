@@ -2499,10 +2499,16 @@ async function run() {
           await promise;
         } catch (err) {
           const msg = String(err || '');
+          const lower = msg.toLowerCase();
           assert.equal(
-            msg.toLowerCase().includes('maximum of 1000 expressions'),
+            lower.includes('maximum of 1000 expressions'),
             false,
             `${label} hit Firestore 1000-expression limit: ${msg}`
+          );
+          assert.equal(
+            lower.includes('evaluation error'),
+            false,
+            `${label} hit Firestore Rules evaluation error: ${msg}`
           );
           return;
         }
@@ -2677,12 +2683,77 @@ async function run() {
         'cross-user profile update'
       );
 
-      // 2. Login bonus once (1000 -> 1150) & reset blocked
-      await assertSucceeds(updateDoc(doc(uDb, 'members', uid), {
+      // 2. Login bonus once atomically (members 1000 -> 1150 + transactions/LBN_{uid}) & tamper/replay blocked
+      await assertDeniedWithoutExprLimit(
+        setDoc(doc(uDb, 'transactions', `LBN_${uid}`), {
+          tx_number: `LBN_${uid}`,
+          uid,
+          type: 'login_bonus',
+          amount: 150,
+          balance_after: 1150,
+          status: 'completed',
+          reference_id: 'FRV-EXPR1',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        }),
+        'standalone LBN tx without member update'
+      );
+      await assertDeniedWithoutExprLimit(
+        setDoc(doc(uDb, 'transactions', `LBN_FAKE_${uid}`), {
+          tx_number: `LBN_FAKE_${uid}`,
+          uid,
+          type: 'login_bonus',
+          amount: 150,
+          balance_after: 1150,
+          status: 'completed',
+          reference_id: 'FRV-EXPR1',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        }),
+        'wrong LBN tx doc id'
+      );
+      const inflatedLbn = writeBatch(uDb);
+      inflatedLbn.update(doc(uDb, 'members', uid), {
+        wallet_balance: 1500,
+        login_bonus_awarded: 1,
+        updatedAt: serverTimestamp(),
+      });
+      inflatedLbn.set(doc(uDb, 'transactions', `LBN_${uid}`), {
+        tx_number: `LBN_${uid}`,
+        uid,
+        type: 'login_bonus',
+        amount: 500,
+        balance_after: 1500,
+        status: 'completed',
+        reference_id: 'FRV-EXPR1',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertDeniedWithoutExprLimit(inflatedLbn.commit(), 'inflated LBN bonus amount');
+
+      const lbnBatch = writeBatch(uDb);
+      lbnBatch.update(doc(uDb, 'members', uid), {
         wallet_balance: 1150,
         login_bonus_awarded: 1,
         updatedAt: serverTimestamp(),
-      }));
+      });
+      lbnBatch.set(doc(uDb, 'transactions', `LBN_${uid}`), {
+        tx_number: `LBN_${uid}`,
+        uid,
+        type: 'login_bonus',
+        amount: 150,
+        balance_after: 1150,
+        status: 'completed',
+        reference_id: 'FRV-EXPR1',
+        description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(lbnBatch.commit());
+      await assertDeniedWithoutExprLimit(
+        lbnBatch.commit(),
+        'LBN login bonus replay'
+      );
       await assertDeniedWithoutExprLimit(
         updateDoc(doc(uDb, 'members', uid), { login_bonus_awarded: 0, updatedAt: serverTimestamp() }),
         'login bonus reset'
