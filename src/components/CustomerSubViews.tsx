@@ -1305,9 +1305,12 @@ export function TopupFlowView({
       if (cashierLoadTimerRef.current) {
         window.clearTimeout(cashierLoadTimerRef.current);
       }
+      if (revealTimerRef.current) {
+        window.clearTimeout(revealTimerRef.current);
+      }
       setCashierValidationError('');
       setZoomGuideOpen(false);
-      setRevealingNumber(false);
+      setJustCopied(false);
       const hasReadyNumber = Boolean(activeDepositNumbers[topupChannel]);
       if (hasReadyNumber) {
         setCashierPageLoading(false);
@@ -1318,6 +1321,11 @@ export function TopupFlowView({
           cashierLoadTimerRef.current = null;
         }, 1200);
       }
+      setRevealingNumber(true);
+      revealTimerRef.current = window.setTimeout(() => {
+        setRevealingNumber(false);
+        revealTimerRef.current = null;
+      }, 1200);
     } else {
       if (cashierLoadTimerRef.current) {
         window.clearTimeout(cashierLoadTimerRef.current);
@@ -1342,7 +1350,7 @@ export function TopupFlowView({
         revealTimerRef.current = null;
       }
     };
-  }, [subView]);
+  }, [subView, topupChannel]);
 
   useEffect(() => {
     return () => {

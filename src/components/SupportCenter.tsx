@@ -33,6 +33,12 @@ import {
   uploadMediaDataUrlToFirestore,
 } from '../lib/firebaseMedia';
 import { localizeMessage, translateTicketStatus, useLang } from '../lib/i18n.tsx';
+import {
+  AGENT_HANDOFF_QUESTION_BN,
+  IMAGE_ACK_1_BN,
+  IMAGE_ACK_2_BN,
+  withSupportFooter,
+} from '../lib/clientSupportAi.ts';
 
 interface SupportCenterProps {
   mode?: 'customer' | 'guest' | 'guest_reset';
@@ -156,6 +162,7 @@ export function SupportCenter({
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mediaDataUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const lastUploadedImageRef = useRef<{ mediaUrl: string; dataUrl: string } | null>(null);
   const streamingRef = useRef(false);
   const flushingOutboxRef = useRef(false);
 
@@ -445,6 +452,7 @@ export function SupportCenter({
 
       if (uploaded.mediaUrl && isImage && dataUrl.startsWith('data:image/')) {
         mediaDataUrlCacheRef.current.set(uploaded.mediaUrl, dataUrl);
+        lastUploadedImageRef.current = { mediaUrl: uploaded.mediaUrl, dataUrl };
       }
 
       setPendingMedia({
@@ -487,18 +495,38 @@ export function SupportCenter({
       delivery_status: 'sent',
       created_at: new Date().toISOString(),
     };
+    const isBriefImageSend = activeMedia?.mediaType === 'image' && (!clean || clean.length < 8);
+    const lastAiBeforeSend = [...messages].reverse().find((m) => m.sender_type === 'ai');
+    const isFollowUpAfterImage = Boolean(
+      !activeMedia &&
+        clean &&
+        !['হ্যাঁ', 'না'].includes(clean) &&
+        lastUploadedImageRef.current &&
+        (lastAiBeforeSend?.content?.includes(IMAGE_ACK_2_BN) ||
+          lastAiBeforeSend?.content?.includes(IMAGE_ACK_1_BN))
+    );
     setMessages((prev) => [...prev, optimisticMsg]);
-    if (activeMedia?.mediaType === 'image') {
+    if (isBriefImageSend) {
+      const ackNow = new Date().toISOString();
       setMessages((prev) => [
         ...prev,
+        {
+          id: -999998,
+          ticket_id: ticket?.id || 0,
+          sender_type: 'ai',
+          sender_name: isBn ? 'FRUVELLA AI সহায়ক' : 'FRUVELLA AI Support',
+          content: withSupportFooter(IMAGE_ACK_1_BN),
+          is_unanswered_by_ai: 0,
+          created_at: ackNow,
+        },
         {
           id: -999999,
           ticket_id: ticket?.id || 0,
           sender_type: 'ai',
           sender_name: isBn ? 'FRUVELLA AI সহায়ক' : 'FRUVELLA AI Support',
-          content: isBn ? 'ছবি পাইছি, দেখতেছি একটু...' : 'Image received, checking it now...',
+          content: withSupportFooter(IMAGE_ACK_2_BN),
           is_unanswered_by_ai: 0,
-          created_at: new Date().toISOString(),
+          created_at: ackNow,
         },
       ]);
     }
@@ -513,6 +541,8 @@ export function SupportCenter({
       const cachedMediaDataUrl =
         activeMedia?.mediaType === 'image' && activeMedia.mediaUrl
           ? mediaDataUrlCacheRef.current.get(activeMedia.mediaUrl)
+          : isFollowUpAfterImage
+          ? lastUploadedImageRef.current?.dataUrl
           : undefined;
       const basePayload: Record<string, any> = {
         content: clean,
@@ -523,6 +553,11 @@ export function SupportCenter({
               mediaType: activeMedia.mediaType,
               mediaName: activeMedia.mediaName,
               ...(cachedMediaDataUrl ? { mediaDataUrl: cachedMediaDataUrl } : {}),
+            }
+          : isFollowUpAfterImage && lastUploadedImageRef.current
+          ? {
+              pendingImageUrl: lastUploadedImageRef.current.mediaUrl,
+              mediaDataUrl: lastUploadedImageRef.current.dataUrl,
             }
           : {}),
       };
@@ -620,6 +655,9 @@ export function SupportCenter({
                 upsertStreamingAi(parsed.text);
               } else if (eventName === 'done') {
                 completed = true;
+                if (isFollowUpAfterImage) {
+                  lastUploadedImageRef.current = null;
+                }
                 if (typeof parsed.guestSessionId === 'string') {
                   setGuestSupportId(parsed.guestSessionId);
                 }
@@ -629,11 +667,17 @@ export function SupportCenter({
                   setMessages(mergeWithQueued(parsed.messages));
                 } else {
                   setMessages((prev) => {
+                    const extraAi =
+                      Array.isArray(parsed.replyMessages) && parsed.replyMessages.length > 0
+                        ? parsed.replyMessages
+                        : parsed.replyMessage
+                        ? [parsed.replyMessage]
+                        : [];
                     const base = prev
-                      .filter((m) => m.id !== -999999 && m.id !== optimisticMsg.id)
+                      .filter((m) => m.id !== -999999 && m.id !== -999998 && m.id !== optimisticMsg.id)
                       .concat(
                         parsed.userMessage ? [parsed.userMessage] : [{ ...optimisticMsg, delivery_status: 'sent' as const }],
-                        parsed.replyMessage ? [parsed.replyMessage] : []
+                        extraAi
                       );
                     writeLocalMessages(cacheStorageKey, base);
                     return mergeWithQueued(base);
@@ -681,7 +725,7 @@ export function SupportCenter({
       writeLocalMessages(outboxStorageKey, [...existingOutbox, queuedMsg]);
       setMessages((prev) =>
         prev
-          .filter((m) => m.id !== -999999)
+          .filter((m) => m.id !== -999999 && m.id !== -999998)
           .map((m) => (m.id === optimisticMsg.id ? queuedMsg : m))
       );
       const rawMsg = String(err?.message || '');
@@ -1061,7 +1105,7 @@ export function SupportCenter({
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-[#F7FAF7]">
-            {messages.map((m) => {
+            {messages.map((m, idx) => {
               if (m.sender_type === 'system') {
                 return (
                   <div key={m.id} className="text-center">
@@ -1077,13 +1121,18 @@ export function SupportCenter({
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
-                  ? m.content.includes('পাসওয়ার্ড রিসেট')
+                  ? m.content.includes(AGENT_HANDOFF_QUESTION_BN)
+                    ? 'confirm_agent_handoff'
+                    : m.content.includes('পাসওয়ার্ড রিসেট')
                     ? 'forgot_password'
                     : m.content.includes('এজেন্টের সাথে কথা বলুন') ||
                       m.content.includes('এজেন্টের সঙ্গে কথা বলুন')
                     ? 'escalate_agent'
                     : null
                   : null);
+              const isLatestAiPrompt =
+                idx === messages.length - 1 ||
+                messages.slice(idx + 1).every((later) => later.sender_type === 'system');
 
               return (
                 <div key={m.id} className={`flex flex-col ${isMember ? 'items-end' : 'items-start'}`}>
@@ -1143,7 +1192,28 @@ export function SupportCenter({
                       </div>
                     )}
 
-                    {!isMember && actionType && (
+                    {!isMember && actionType === 'confirm_agent_handoff' && isLatestAiPrompt && !isAgentAccepted && !isAgentRequested && liveSupportEnabled && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleRequestAgent(undefined)}
+                          disabled={sending}
+                          className="inline-flex items-center justify-center min-w-[76px] px-4 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold shadow-xs"
+                        >
+                          হ্যাঁ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => sendChatMessage('না')}
+                          disabled={sending}
+                          className="inline-flex items-center justify-center min-w-[76px] px-4 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 disabled:opacity-60 text-slate-900 text-xs font-bold shadow-xs"
+                        >
+                          না
+                        </button>
+                      </div>
+                    )}
+
+                    {!isMember && actionType && actionType !== 'confirm_agent_handoff' && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-2">
                         {actionType === 'forgot_password' && !hidePasswordResetTab && (
                           <button
@@ -1187,7 +1257,7 @@ export function SupportCenter({
             {sending && !messages.some((m) => m.id === -999999) && (
               <div className="flex items-center gap-2 text-xs text-emerald-800 px-2">
                 <Clock className="w-3.5 h-3.5 animate-spin" />
-                <span>{isBn ? 'তাৎক্ষণিক উত্তর আসছে...' : 'Typing reply...'}</span>
+                <span>লিখছে...</span>
               </div>
             )}
             <div ref={bottomRef} />

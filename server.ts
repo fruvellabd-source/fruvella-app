@@ -49,12 +49,16 @@ import {
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
+  AGENT_HANDOFF_DONE_BN,
   analyzeSupportImageWithGemini,
   generateSupportReply,
   generateSupportReplyStream,
+  IMAGE_ACK_1_BN,
+  IMAGE_ACK_2_BN,
   parseImageDataUrl,
   sanitizeSecretContent,
   verifyRechargeScreenshotsWithGemini,
+  withSupportFooter,
 } from './server/ai.ts';
 import {
   advanceRechargeFlow,
@@ -4600,10 +4604,44 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
       .get(user.id) as { cnt?: number; total?: number } | undefined;
 
+    if (!rechargeStep.handled && media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
+      const ackNow1 = new Date().toISOString();
+      const ackNow2 = new Date(Date.now() + 2).toISOString();
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
+      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+      const messages = db
+        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+        .all(ticket.id);
+      return res.json({ ticket: updatedTicket, messages, showAgentRequestButton: false });
+    }
+
+    const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
+    const isFollowUpImg =
+      !media.mediaUrl &&
+      Boolean(rawText) &&
+      !['হ্যাঁ', 'না'].includes(rawText) &&
+      Boolean(lastAiRow?.content?.includes(IMAGE_ACK_2_BN) || lastAiRow?.content?.includes(IMAGE_ACK_1_BN));
+    const pendingImgRow = isFollowUpImg
+      ? (db
+          .prepare(
+            `SELECT media_url FROM support_messages WHERE ticket_id = ? AND sender_type = 'member' AND media_type = 'image' AND media_url IS NOT NULL ORDER BY id DESC LIMIT 1`
+          )
+          .get(ticket.id) as { media_url?: string } | undefined)
+      : undefined;
+
     const supportImage =
       parseImageDataUrl(req.body?.mediaDataUrl) ||
       (media.mediaType === 'image' && media.mediaUrl
         ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : pendingImgRow?.media_url
+        ? resolveSupportMediaFileAndHash(pendingImgRow.media_url).readBase64AndMime()
         : null);
 
     const aiUserPrompt = rawText
@@ -4841,10 +4879,45 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
       .get(user.id) as { cnt?: number; total?: number } | undefined;
 
+    if (!rechargeStep.handled && media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
+      const ackNow1 = new Date().toISOString();
+      const ackNow2 = new Date(Date.now() + 2).toISOString();
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
+      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+      const messages = db
+        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+        .all(ticket.id);
+      sendEvent('done', { ticket: updatedTicket, messages, showAgentRequestButton: false });
+      return res.end();
+    }
+
+    const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
+    const isFollowUpImg =
+      !media.mediaUrl &&
+      Boolean(rawText) &&
+      !['হ্যাঁ', 'না'].includes(rawText) &&
+      Boolean(lastAiRow?.content?.includes(IMAGE_ACK_2_BN) || lastAiRow?.content?.includes(IMAGE_ACK_1_BN));
+    const pendingImgRow = isFollowUpImg
+      ? (db
+          .prepare(
+            `SELECT media_url FROM support_messages WHERE ticket_id = ? AND sender_type = 'member' AND media_type = 'image' AND media_url IS NOT NULL ORDER BY id DESC LIMIT 1`
+          )
+          .get(ticket.id) as { media_url?: string } | undefined)
+      : undefined;
+
     const supportImage =
       parseImageDataUrl(req.body?.mediaDataUrl) ||
       (media.mediaType === 'image' && media.mediaUrl
         ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : pendingImgRow?.media_url
+        ? resolveSupportMediaFileAndHash(pendingImgRow.media_url).readBase64AndMime()
         : null);
 
     const aiUserPrompt = rawText
@@ -4860,7 +4933,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       canAnswer: boolean;
       needsAgent: boolean;
       topicKey: string;
-      suggestedAction?: 'forgot_password' | 'escalate_agent' | null;
+      suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null;
     };
     if (rechargeStep.handled) {
       const replyText = rechargeStep.replyBn || '';
@@ -5027,10 +5100,10 @@ app.post('/api/support/request-agent', requireAuth, (req: AuthenticatedRequest, 
 
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
-     VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?)`
   ).run(
     ticket.id,
-    'আপনার অ্যাকাউন্ট ও কথোপকথন লাইভ এজেন্টের কাছে পাঠানো হয়েছে। এজেন্ট যুক্ত হওয়ার আগ পর্যন্ত AI সহায়ক আপনাকে সহায়তা করবে।',
+    withSupportFooter(AGENT_HANDOFF_DONE_BN),
     now
   );
 
@@ -5234,9 +5307,8 @@ app.post('/api/support/guest/message', async (req, res) => {
       .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
       .all() as Array<any>;
 
-    const aiShareEnabled = getSetting('ai_referral_code_share_enabled', 'true') === 'true';
-    const activeAiAdminCodes = aiShareEnabled ? getActiveAdminReferralCodes(true) : [];
-    const primaryAdminCode = activeAiAdminCodes[0]?.code || null;
+    const aiShareEnabled = false;
+    const primaryAdminCode = null;
 
     const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
     const candidatePhone =
@@ -5257,6 +5329,24 @@ app.post('/api/support/guest/message', async (req, res) => {
       (media.mediaType === 'image' && media.mediaUrl
         ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
         : null);
+
+    if (media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
+      const ackNow1 = new Date().toISOString();
+      const ackNow2 = new Date(Date.now() + 2).toISOString();
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
+      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+      const messages = db
+        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+        .all(ticket.id);
+      return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
+    }
 
     const aiUserPrompt = rawText
       ? media.mediaUrl && !supportImage
@@ -5432,9 +5522,8 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
       .all() as Array<any>;
 
-    const aiShareEnabled = getSetting('ai_referral_code_share_enabled', 'true') === 'true';
-    const activeAiAdminCodes = aiShareEnabled ? getActiveAdminReferralCodes(true) : [];
-    const primaryAdminCode = activeAiAdminCodes[0]?.code || null;
+    const aiShareEnabled = false;
+    const primaryAdminCode = null;
 
     const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
     const candidatePhone =
@@ -5450,10 +5539,45 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
       : null;
 
+    if (media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
+      const ackNow1 = new Date().toISOString();
+      const ackNow2 = new Date(Date.now() + 2).toISOString();
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
+      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+      const messages = db
+        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+        .all(ticket.id);
+      sendEvent('done', { guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
+      return res.end();
+    }
+
+    const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
+    const isFollowUpImg =
+      !media.mediaUrl &&
+      Boolean(rawText) &&
+      !['হ্যাঁ', 'না'].includes(rawText) &&
+      Boolean(lastAiRow?.content?.includes(IMAGE_ACK_2_BN) || lastAiRow?.content?.includes(IMAGE_ACK_1_BN));
+    const pendingImgRow = isFollowUpImg
+      ? (db
+          .prepare(
+            `SELECT media_url FROM support_messages WHERE ticket_id = ? AND sender_type = 'member' AND media_type = 'image' AND media_url IS NOT NULL ORDER BY id DESC LIMIT 1`
+          )
+          .get(ticket.id) as { media_url?: string } | undefined)
+      : undefined;
+
     const supportImage =
       parseImageDataUrl(req.body?.mediaDataUrl) ||
       (media.mediaType === 'image' && media.mediaUrl
         ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
+        : pendingImgRow?.media_url
+        ? resolveSupportMediaFileAndHash(pendingImgRow.media_url).readBase64AndMime()
         : null);
 
     const aiUserPrompt = rawText
@@ -5571,10 +5695,10 @@ app.post('/api/support/guest/request-agent', (req, res) => {
 
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
-     VALUES (?, 'system', 'সিস্টেম', ?, ?)`
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?)`
   ).run(
     ticket.id,
-    'আপনার কথোপকথন লাইভ এজেন্টের কাছে পাঠানো হয়েছে। এজেন্ট যুক্ত হওয়ার আগ পর্যন্ত AI সহায়ক আপনাকে সহায়তা করবে।',
+    withSupportFooter(AGENT_HANDOFF_DONE_BN),
     now
   );
 

@@ -40,12 +40,35 @@ export interface ClientSupportAiResult {
   canAnswer: boolean;
   needsAgent: boolean;
   topicKey: string;
-  suggestedAction?: 'forgot_password' | 'escalate_agent' | null;
+  suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null;
   referralCodeIssued?: string | null;
   otpIssued?: boolean;
 }
 
+export const TELEGRAM_URL = 'https://t.me/fruvellaofficers';
 export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app3';
+export const REFERRAL_AGENT_REPLY_BN =
+  'রেফার কোডের জন্য আপনার এজেন্টের সাথে যোগাযোগ করে রেফার কোড নিন।';
+export const IMAGE_ACK_1_BN =
+  'আপনার ছবিটি পেয়েছি, আমরা যাচাই করতেছি, একটু অপেক্ষা করুন।';
+export const IMAGE_ACK_2_BN =
+  'আপনার সমস্যাটা কী, বিস্তারিত লিখে বলুন। তাহলে যাচাই করতে আমাদের সুবিধা হবে।';
+export const AGENT_HANDOFF_QUESTION_BN =
+  'আপনার এই সমস্যাটা কি আমাদের একজন কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব?';
+export const AGENT_HANDOFF_DONE_BN =
+  'ঠিক আছে, আপনার সমস্যাটা আমাদের প্রতিনিধির কাছে পাঠিয়ে দিয়েছি, একটু অপেক্ষা করুন।';
+
+export function withSupportFooter(text: string): string {
+  const base = String(text || '').trim();
+  const hasTelegram = base.includes(TELEGRAM_URL);
+  const hasDownload = base.includes(APP_DOWNLOAD_URL);
+  if (hasTelegram && hasDownload) return base;
+  const lines: string[] = [];
+  if (!hasTelegram) lines.push(`টেলিগ্রাম: ${TELEGRAM_URL}`);
+  if (!hasDownload) lines.push(`অ্যাপ ডাউনলোড: ${APP_DOWNLOAD_URL}`);
+  return `${base}\n\n${lines.join('\n')}`;
+}
+
 export const FRUVELLA_INFO_REPLY_BN = `প্রিয় সদস্য, আসসালামু আলাইকুম।
 
 আমাদের Fruvella অ্যাপটি চালু হয়েছে ১৭/১২/২০২৬ তারিখে।
@@ -61,7 +84,17 @@ ${APP_DOWNLOAD_URL}
 - Fruvella গ্রাহক সেবা`;
 const APP_LAUNCH_LONGEVITY_PATTERN =
   /(অ্যাপ\s*কবে|কবে\s*(?:থেকে\s*)?চালু|কবে\s*খুলেছে|কবে\s*শুরু|কত\s*তারিখ(?:ে)?\s*চালু|কত\s*দিন\s*থাকবে|কতদিন\s*থাকবে|কত\s*দিন\s*চলবে|কতদিন\s*চলবে|কয়\s*বছর|কয়\s*বছর|কত\s*বছর|দীর্ঘমেয়াদি|দীর্ঘমেয়াদি|বন্ধ\s*হবে|চলে\s*যাবে|পালিয়ে\s*যাবে|পালিয়ে\s*যাবে|বিশ্বাস|বিশ্বস্ত|আসল\s*নাকি|রিয়েল\s*নাকি|রিয়েল\s*নাকি|app\s*launch|launch\s*date|app\s*kobe|kobe\s*chalu|koto\s*din\s*thakbe|kotodin\s*thakbe|koy\s*bochor|bondho\s*hobe|chole\s*jabe|scam|fake)/i;
-export const ADMIN_SECRET_WARNING_BN = 'দুঃখিত, এডমিনের গোপন তথ্য দেওয়া যাবে না।';
+const SALAM_PATTERN =
+  /^(?:আসসালামু\s*আলাইকুম|আস্সালামু\s*আলাইকুম|সালাম|assalamu?\s*alaikum|as[-\s]?salamu?\s*alaikum|salam|slm)[\s!.,?।]*$/i;
+const HI_HELLO_PATTERN =
+  /^(?:হাই|হ্যালো|হেলো|hi+|hello+|hey+|hlw|yo)[\s!.,?।]*$/i;
+const HOW_ARE_YOU_PATTERN =
+  /(?:কেমন\s*আছেন|কেমন\s*আছো|কেমন\s*আছ|kemon\s*(?:achen|acho|aso|asen)|how\s*are\s*you|ki\s*khobor|কি\s*খবর)/i;
+const CONFUSED_OR_REPEAT_PATTERN =
+  /(?:বুঝিনি|বুঝতে\s*পারছি\s*না|বুঝলাম\s*না|বুঝি\s*নাই|হয়নি|হয়নি|হয়\s*নাই|হয়\s*নাই|কাজ\s*করছে\s*না|কাজ\s*করে\s*না|আবার\s*বলুন|বিস্তারিত\s*বলুন|সমাধান\s*হয়নি|সমাধান\s*হয়নি|still\s*(?:not\s*working|confused)|didn'?t\s*understand|dont\s*understand|not\s*working|same\s*problem|একই\s*সমস্যা)/i;
+const DECLINE_HANDOFF_PATTERN =
+  /^(?:না|না\s*ধন্যবাদ|দরকার\s*নেই|লাগবে\s*না|এখন\s*না|no|nope|nah|no\s*thanks)[\s!.,?।]*$/i;
+export const ADMIN_SECRET_WARNING_BN = 'দুঃখিত, এই তথ্য দেওয়া যাবে না।';
 export const OTHER_MEMBER_REFUSAL_BN =
   'দুঃখিত, অন্য কোনো সদস্যের তথ্য দেওয়া যাবে না। নিরাপত্তার জন্য আপনি শুধু নিজের অ্যাকাউন্টের তথ্যই দেখতে পারবেন।';
 
@@ -192,7 +225,43 @@ function buildFirstMessageGuide(ctx: ClientSupportAiContext): string {
 const OTHER_MEMBER_DETAILS_PATTERN =
   /(?:কার\s*নামে|কার\s*অ্যাকাউন্ট|ব্যালেন্স|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|frv|আইডি|তথ্য|বিস্তারিত|trxid|ট্রানজেকশন|নাম(?!্ব|ব)|\bname\b|balance|order|recharge|withdraw|target|bonus|info|details|account\s*holder|(?:^|\s)কার(?:\s|$|\?))/i;
 
+function buildSimpleReExplanation(ctx: ClientSupportAiContext): string {
+  const prevTopicMsgs = ctx.conversationHistory
+    .filter((m) => m.sender_type === 'member' && m.content.trim() && !DECLINE_HANDOFF_PATTERN.test(m.content.trim()))
+    .slice(-2)
+    .map((m) => m.content)
+    .join(' ');
+  const fee = ctx.withdrawFeePercent || '9';
+  const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
+  if (RECHARGE_GUIDE_PATTERN.test(prevTopicMsgs)) {
+    return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিন ও টাকার পরিমাণ লিখুন।\n৩. দেখানো নম্বরে টাকা পাঠিয়ে TrxID লিখে "নিশ্চিত" বাটনে চাপ দিন।\n৪. অ্যাডমিন যাচাই করে অনুমোদন দিলে টাকা আপনার ব্যালেন্সে যোগ হবে।';
+  }
+  if (WITHDRAW_QUESTION_PATTERN.test(prevTopicMsgs)) {
+    return `ঠিক আছে, আরও সহজ করে বলছি:\n১. "উত্তোলন" পেজে যান।\n২. আপনার বিকাশ বা নগদ নম্বর দিন।\n৩. সর্বনিম্ন ৳২০০ লিখে জমা দিন (ফি ${fee}%)।\n৪. অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।`;
+  }
+  if (PRODUCTS_QUESTION_PATTERN.test(prevTopicMsgs) || ORDER_CYCLE_PATTERN.test(prevTopicMsgs)) {
+    return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. হোম পেজ থেকে যেকোনো পণ্য বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার করুন।\n৩. ঠিক ২৪ ঘণ্টা পর "আমার পণ্য" পেজে গিয়ে লাভ সংগ্রহের বাটনে চাপ দিন।';
+  }
+  if (FORGOT_PASSWORD_PATTERN.test(prevTopicMsgs)) {
+    return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. লগইন পেজে "পাসওয়ার্ড ভুলে গেছেন" অপশনে চাপ দিন।\n২. আপনার মোবাইল নম্বর ও অ্যাকাউন্টের নাম লিখুন।\n৩. অ্যাডমিন থেকে ৩ মিনিটের OTP নিয়ে নতুন পাসওয়ার্ড সেট করুন।';
+  }
+  if (REFERRAL_REQUEST_PATTERN.test(prevTopicMsgs)) {
+    return REFERRAL_AGENT_REPLY_BN;
+  }
+  return 'ঠিক আছে, আমি সহজ করে আবার বুঝিয়ে বলছি। আপনার সমস্যাটা কোন জায়গায় হচ্ছে (রিচার্জ, উত্তোলন, অর্ডার, নাকি লগইন) — এক লাইনে লিখে বলুন, আমি ধাপে ধাপে কোন বাটনে চাপ দেবেন তা বলে দেব।';
+}
+
 export async function generateClientSupportReply(
+  ctx: ClientSupportAiContext
+): Promise<ClientSupportAiResult> {
+  const result = await generateClientSupportReplyCore(ctx);
+  return {
+    ...result,
+    replyBn: withSupportFooter(result.replyBn),
+  };
+}
+
+async function generateClientSupportReplyCore(
   ctx: ClientSupportAiContext
 ): Promise<ClientSupportAiResult> {
   const rawMsg = ctx.userMessage.trim();
@@ -374,6 +443,56 @@ export async function generateClientSupportReply(
     }
   }
 
+  // Rule 10: If user pressed "না" after the representative handoff question, re-explain simply
+  if (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) && DECLINE_HANDOFF_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: buildSimpleReExplanation(ctx),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 're_explained_simple',
+    };
+  }
+
+  // Rule 1: Warm greetings for Salam / Hi / Hello / How are you (runs even on first message!)
+  const hasSalam = SALAM_PATTERN.test(rawMsg) || /(আসসালামু\s*আলাইকুম|সালাম|assalamu?\s*alaikum|salam)/i.test(rawMsg);
+  const hasHowAreYou = HOW_ARE_YOU_PATTERN.test(rawMsg);
+  if (hasSalam && rawMsg.length <= 45) {
+    return {
+      replyBn: hasHowAreYou
+        ? 'ওয়ালাইকুমুস সালাম! ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?'
+        : 'ওয়ালাইকুমুস সালাম! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_salam',
+    };
+  }
+  if (HI_HELLO_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: 'হ্যালো! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_hello',
+    };
+  }
+  if (hasHowAreYou && rawMsg.length <= 40) {
+    return {
+      replyBn: 'ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি! আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_how_are_you',
+    };
+  }
+
+  // Rule 3: NEVER issue any referral code from customer support!
+  if (REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: REFERRAL_AGENT_REPLY_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'referral_agent_only',
+    };
+  }
+
   // Immediate Fruvella launch / longevity / download link reply (works even on the very first message)
   if (
     !OTP_REQUEST_PATTERN.test(rawMsg) &&
@@ -388,20 +507,10 @@ export async function generateClientSupportReply(
     };
   }
 
-  // Rule 3: First message → immediately send download link + usage rules
-  if (isFirstMessage) {
-    return {
-      replyBn: buildFirstMessageGuide(ctx),
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'first_message_welcome',
-    };
-  }
-
   // Rule 6: Strict guest gate — unregistered users never get private/secret/account info
   if (ctx.isGuest && PERSONAL_DATA_PATTERN.test(rawMsg)) {
     return {
-      replyBn: `দুঃখিত, রেজিস্ট্রেশন ও লগইন ছাড়া কোনো ব্যক্তিগত বা গোপন তথ্য দেওয়া যাবে না। শুধু সাধারণ তথ্য দেওয়া হয়। অনুগ্রহ করে আগে রেজিস্ট্রেশন করুন অথবা লগইন করুন।\n\nঅ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}`,
+      replyBn: 'দুঃখিত, রেজিস্ট্রেশন ও লগইন ছাড়া কোনো ব্যক্তিগত বা গোপন তথ্য দেওয়া যাবে না। শুধু সাধারণ তথ্য দেওয়া হয়। অনুগ্রহ করে আগে রেজিস্ট্রেশন করুন অথবা লগইন করুন।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'guest_restricted',
@@ -412,7 +521,7 @@ export async function generateClientSupportReply(
   if (FORGOT_PASSWORD_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'পাসওয়ার্ড রিসেট করতে নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিন এবং নিরাপত্তার জন্য আপনার রেজিস্টার করা মোবাইল নম্বর ও প্রয়োজনীয় তথ্য দিয়ে যাচাই সম্পন্ন করুন।',
+        'পাসওয়ার্ড রিসেট করার ধাপ:\n১. নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিন।\n২. আপনার রেজিস্টার করা মোবাইল নম্বর ও অ্যাকাউন্টের নাম লিখুন।\n৩. অ্যাডমিনের কাছ থেকে ৩ মিনিটের একবারের OTP নিয়ে নতুন পাসওয়ার্ড সেট করুন।',
       canAnswer: true,
       needsAgent: true,
       topicKey: 'forgot_password',
@@ -420,72 +529,31 @@ export async function generateClientSupportReply(
     };
   }
 
-  // Live Agent Request
-  if (AGENT_HANDOFF_PATTERN.test(rawMsg) && !REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
+  // Live Agent Request -> confirm with হ্যাঁ / না buttons
+  if (AGENT_HANDOFF_PATTERN.test(rawMsg)) {
     return {
-      replyBn:
-        'অবশ্যই! লাইভ এজেন্টের সাথে যুক্ত হতে নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন অথবা আপনার অ্যাপ-সংক্রান্ত সমস্যাটি লিখে জানান।',
+      replyBn: AGENT_HANDOFF_QUESTION_BN,
       canAnswer: true,
       needsAgent: true,
       topicKey: 'agent_handoff',
-      suggestedAction: 'escalate_agent',
+      suggestedAction: 'confirm_agent_handoff',
     };
   }
 
-  // Official Referral Code / Registration Guide
-  const wasWaitingForReferral =
-    lastAiMsg.includes('যাচাইয়ের জন্য আপনার নাম ও ১১ সংখ্যার মোবাইল নম্বর') ||
-    lastAiMsg.includes('যাচাইয়ের জন্য আপনার ১১ সংখ্যার মোবাইল নম্বর');
-  const hasPhoneInMsg = /\b01[3-9]\d{8}\b/.test(rawMsg.replace(/[\s\-+]/g, '').replace(/^88/, ''));
-
-  if (REFERRAL_REQUEST_PATTERN.test(rawMsg) || (ctx.isGuest && wasWaitingForReferral && hasPhoneInMsg)) {
-    if (!ctx.isGuest) {
-      return {
-        replyBn:
-          'আপনি ইতিমধ্যেই নিবন্ধিত সদস্য। আপনার নিজস্ব রেফার কোড ও আমন্ত্রণ লিংক হোম পেজের "বন্ধুদের আমন্ত্রণ" অপশনে পাবেন।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'referral_info',
-      };
-    }
-
-    if (!ctx.aiReferralShareEnabled || !ctx.activeAdminReferralCode) {
-      return {
-        replyBn:
-          `নতুন অ্যাকাউন্ট খুলতে রেফার কোডের জন্য নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন। অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}`,
-        canAnswer: true,
-        needsAgent: true,
-        topicKey: 'referral_agent',
-        suggestedAction: 'escalate_agent',
-      };
-    }
-
-    if (!ctx.verifiedGuestPhone) {
-      return {
-        replyBn:
-          `নিবন্ধন করতে রেফার কোড প্রয়োজন। রেফার কোড পেতে যাচাইয়ের জন্য আপনার নাম ও ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) লিখুন। অ্যাপ লিংক: ${APP_DOWNLOAD_URL}`,
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'referral_verify_needed',
-      };
-    }
-
-    if (ctx.isPhoneAlreadyRegistered) {
-      return {
-        replyBn:
-          'নতুন নিবন্ধন করতে একটি নতুন মোবাইল নম্বর ব্যবহার করুন; আগে থেকে নিবন্ধিত অ্যাকাউন্ট থাকলে সরাসরি লগইন করুন।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'referral_already_registered',
-      };
-    }
-
+  // Rule 8: Member says didn't understand / still has issue / repeats problem -> offer representative with হ্যাঁ / না
+  const lastMemberMsg =
+    [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'member')?.content?.trim() || '';
+  const isRepeatedSameQuestion =
+    Boolean(lastMemberMsg) &&
+    rawMsg.length >= 6 &&
+    lastMemberMsg.toLowerCase() === rawMsg.toLowerCase();
+  if (CONFUSED_OR_REPEAT_PATTERN.test(rawMsg) || isRepeatedSameQuestion) {
     return {
-      replyBn: `যাচাই সম্পন্ন হয়েছে। নিবন্ধন ফরমের রেফার কোড ঘরে এই কোডটি লিখুন: ${ctx.activeAdminReferralCode}`,
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'referral_issued',
-      referralCodeIssued: ctx.activeAdminReferralCode,
+      replyBn: `দুঃখিত, আপনার সমস্যাটি পুরোপুরি সমাধান হয়নি বলে মনে হচ্ছে। ${AGENT_HANDOFF_QUESTION_BN}`,
+      canAnswer: false,
+      needsAgent: true,
+      topicKey: 'confirm_handoff_repeat',
+      suggestedAction: 'confirm_agent_handoff',
     };
   }
 
@@ -522,11 +590,11 @@ export async function generateClientSupportReply(
     };
   }
 
-  // Common FRUVELLA App Q&As
+  // Common FRUVELLA App Q&As (step-by-step in simple Bengali)
   if (PRODUCTS_QUESTION_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'FRUVELLA-তে ১০টি প্রিমিয়াম বিদেশি ফল রয়েছে (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)। প্রতিটি অর্ডার/পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্সে যুক্ত হবে।',
+        'পণ্য কেনার ধাপ:\n১. হোম পেজে গিয়ে পছন্দের ফলটি বেছে নিন (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার নিশ্চিত করুন।\n৩. প্রতি ২৪ ঘণ্টা পর পর "আমার পণ্য" পেজে গিয়ে লভ্যাংশ সংগ্রহ করুন।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'products_info',
@@ -537,7 +605,7 @@ export async function generateClientSupportReply(
     const fee = ctx.withdrawFeePercent || '9';
     const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
     return {
-      replyBn: `উত্তোলনের সর্বনিম্ন পরিমাণ ৳২০০ এবং ফি ${fee}%। অনুমোদন সম্পন্ন হলে ${time}-এর মধ্যে আপনার বিকাশ বা নগদ নম্বরে টাকা পাঠানো হবে।`,
+      replyBn: `উত্তোলনের ধাপ:\n১. "উত্তোলন" পেজে যান।\n২. বিকাশ বা নগদ নির্বাচন করে আপনার নম্বর লিখুন।\n৩. সর্বনিম্ন ৳২০০ লিখে জমা দিন (ফি ${fee}%)।\n৪. অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
@@ -547,7 +615,7 @@ export async function generateClientSupportReply(
   if (ORDER_CYCLE_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'প্রতিটি অর্ডার/পণ্য সংগ্রহের ঠিক ২৪ ঘণ্টা পর থেকে লভ্যাংশ গ্রহণের বাটন উন্মুক্ত হয়। ২৪ ঘণ্টার আগে লভ্যাংশ নেওয়া যায় না।',
+        'লাভ সংগ্রহের ধাপ:\n১. পণ্য কেনার ঠিক ২৪ ঘণ্টা অপেক্ষা করুন।\n২. "আমার পণ্য" পেজে যান।\n৩. লভ্যাংশ সংগ্রহের বাটনে চাপ দিলে টাকা সরাসরি আপনার ব্যালেন্সে যোগ হবে।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'cycle_info',
@@ -556,7 +624,7 @@ export async function generateClientSupportReply(
 
   if (TARGET_BONUS_QUESTION_PATTERN.test(rawMsg)) {
     return {
-      replyBn: `টার্গেট বোনাস: নির্ধারিত রিচার্জ টার্গেট পূরণ করলেই বোনাস আনলক হয়। রেফার বোনাস ৳${ctx.referralBonusAmount} ও পণ্য বোনাস ৳${ctx.productBonusAmount}। বিস্তারিত দেখতে অ্যাপের টার্গেট পেজ খুলুন।`,
+      replyBn: `টার্গেট বোনাসের ধাপ:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. নির্ধারিত রিচার্জ টার্গেট পূরণ হলে বোনাস আনলক হবে (রেফার বোনাস ৳${ctx.referralBonusAmount}, পণ্য বোনাস ৳${ctx.productBonusAmount})।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'target_bonus_info',
@@ -566,27 +634,28 @@ export async function generateClientSupportReply(
   if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন। রিচার্জের পর TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে। সমস্যা হলে আপনার নিজের নাম্বার ও TrxID দিন।',
+        'রিচার্জ করার ধাপ:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন।\n৩. দেখানো নম্বরে টাকা পাঠিয়ে TrxID লিখে "নিশ্চিত" বাটনে চাপ দিন।\n৪. অ্যাডমিন যাচাই করে অনুমোদন দিলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'recharge_info',
     };
   }
 
-  // Rule 1: Strict app-only scope — refuse unrelated questions immediately
+  // Rule 11: When AI is unsure / cannot answer accurately, never fabricate — say "আমি নিশ্চিত না" and offer representative
   const isMediaMsg = rawMsg.includes('ছবি') || rawMsg.includes('ভিডিও') || rawMsg.includes('[ছবি') || rawMsg.includes('[ভিডিও');
   if (!APP_TOPIC_PATTERN.test(rawMsg) && !isMediaMsg) {
     return {
-      replyBn: `দুঃখিত, আমি শুধু FRUVELLA অ্যাপের বিষয়েই তথ্য দিতে পারি—যেমন অর্ডার, রিচার্জ, উত্তোলন, টার্গেট বোনাস, নিয়ম ও ডাউনলোড লিংক (${APP_DOWNLOAD_URL})।`,
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'off_topic_refused',
+      replyBn: `আমি নিশ্চিত না, এই বিষয়ে সঠিক তথ্য আমার কাছে নেই। ${AGENT_HANDOFF_QUESTION_BN}`,
+      canAnswer: false,
+      needsAgent: true,
+      topicKey: 'unsure_offer_agent',
+      suggestedAction: 'confirm_agent_handoff',
     };
   }
 
   const guestHint = ctx.isGuest ? ' অ্যাকাউন্ট সুবিধা পেতে আগে রেজিস্ট্রেশন করুন।' : '';
   return {
-    replyBn: `FRUVELLA গ্রাহক সেবায় স্বাগতম! অর্ডার, রিচার্জ, উত্তোলন, টার্গেট বোনাস বা নিয়ম সম্পর্কে আপনার প্রশ্ন লিখুন। অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}${guestHint}`,
+    replyBn: `FRUVELLA গ্রাহক সেবায় স্বাগতম! অর্ডার, রিচার্জ, উত্তোলন, টার্গেট বোনাস বা যেকোনো সমস্যা লিখে বলুন — আমি আপনাকে কীভাবে সাহায্য করতে পারি?${guestHint}`,
     canAnswer: true,
     needsAgent: false,
     topicKey: 'general',

@@ -424,13 +424,8 @@ async function handleClientStreamingResponse(
     async start(controller) {
       try {
         const fullText = result.replyMessage?.content || result.aiResult?.replyBn || '';
-        const words = fullText.split(' ');
-        let accumulated = '';
-        for (let i = 0; i < words.length; i++) {
-          accumulated += (i > 0 ? ' ' : '') + words[i];
-          const payload = JSON.stringify({ text: accumulated });
-          controller.enqueue(enc.encode(`event: delta\ndata: ${payload}\n\n`));
-          await new Promise((r) => setTimeout(r, 20));
+        if (fullText) {
+          controller.enqueue(enc.encode(`event: delta\ndata: ${JSON.stringify({ text: fullText })}\n\n`));
         }
 
         const messages =
@@ -442,6 +437,7 @@ async function handleClientStreamingResponse(
           ...(messages ? { messages } : {}),
           userMessage: result.userMessage,
           replyMessage: result.replyMessage,
+          ...(Array.isArray(result.replyMessages) ? { replyMessages: result.replyMessages } : {}),
           guestSessionId: result.guestSessionId,
         });
         controller.enqueue(enc.encode(`event: done\ndata: ${donePayload}\n\n`));

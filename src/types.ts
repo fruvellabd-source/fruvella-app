@@ -268,7 +268,7 @@ export interface SupportMessage {
   media_type?: 'image' | 'video' | null;
   media_name?: string | null;
   is_unanswered_by_ai: number;
-  action_type?: 'forgot_password' | 'escalate_agent' | null;
+  action_type?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null;
   is_archived?: number;
   is_hidden?: number;
   archived_at?: string | null;

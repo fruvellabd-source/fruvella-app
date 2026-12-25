@@ -35,9 +35,14 @@ import {
   verifyScryptPassword,
 } from './scryptVerifier.ts';
 import {
+  AGENT_HANDOFF_DONE_BN,
+  AGENT_HANDOFF_QUESTION_BN,
   generateClientSupportReply,
   generateClientSupportReplyStream,
+  IMAGE_ACK_1_BN,
+  IMAGE_ACK_2_BN,
   sanitizeSecretContent,
+  withSupportFooter,
 } from './clientSupportAi.ts';
 import {
   getMediaHashFromUrl,
@@ -4011,8 +4016,9 @@ export async function handleFirebaseApiRequest(
         });
 
     let aiReplyText = '';
+    let aiReplyTexts: string[] = [];
     let aiTopicKey = 'general';
-    let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | null = null;
+    let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null = null;
     let aiUnanswered = 0;
 
     if (rechargeFlowOut.handled) {
@@ -4026,7 +4032,7 @@ export async function handleFirebaseApiRequest(
           { merge: true }
         ).catch(() => {});
 
-        aiReplyText = rechargeFlowOut.replyBn || '';
+        aiReplyText = withSupportFooter(rechargeFlowOut.replyBn || '');
         aiTopicKey = rechargeFlowOut.topicKey || 'recharge_flow';
       } else {
         const nextState = rechargeFlowOut.nextState;
@@ -4078,10 +4084,12 @@ export async function handleFirebaseApiRequest(
         ).catch(() => {});
 
         if (queuedForAdmin) {
-          aiReplyText = `ধন্যবাদ! আপনার প্রেরকের নাম্বার, TrxID (${trxId}) এবং প্রমাণ অ্যাডমিন প্যানেলে পাঠানো হয়েছে। রিচার্জ অনুমোদন শুধুমাত্র অ্যাডমিন করবেন—অনুমোদন হলেই ৳${requestedAmount} ব্যালেন্সে যোগ হবে।`;
+          aiReplyText = withSupportFooter(
+            `ধন্যবাদ! আপনার প্রেরকের নাম্বার, TrxID (${trxId}) এবং প্রমাণ অ্যাডমিন প্যানেলে পাঠানো হয়েছে। রিচার্জ অনুমোদন শুধুমাত্র অ্যাডমিন করবেন—অনুমোদন হলেই ৳${requestedAmount} ব্যালেন্সে যোগ হবে।`
+          );
           aiTopicKey = 'recharge_queued_for_admin';
         } else {
-          aiReplyText = failureReason;
+          aiReplyText = withSupportFooter(failureReason);
           aiTopicKey = 'recharge_verification_failed';
         }
       }
@@ -4117,13 +4125,44 @@ export async function handleFirebaseApiRequest(
         }
       }
 
-      if (isImageMessage) {
+      const trimmedContent = String(content || '').trim();
+      const isBriefCaption = !trimmedContent || trimmedContent === '[ছবি সংযুক্ত]' || trimmedContent.length < 8;
+      const lastAiPrior = [...priorMsgs].reverse().find((m) => m.sender_type === 'ai');
+      const isAwaitingImageDescription = Boolean(
+        !isImageMessage &&
+          trimmedContent &&
+          !['হ্যাঁ', 'না'].includes(trimmedContent) &&
+          (lastAiPrior?.content?.includes(IMAGE_ACK_2_BN) || lastAiPrior?.content?.includes(IMAGE_ACK_1_BN))
+      );
+      const pendingImageMsg = isAwaitingImageDescription
+        ? [...priorMsgs].reverse().find((m) => m.sender_type === 'member' && m.media_type === 'image' && m.media_url)
+        : null;
+      const followUpMediaUrl =
+        isAwaitingImageDescription && (body?.pendingImageUrl || pendingImageMsg?.media_url || ticketDocData.pending_image_url)
+          ? String(body?.pendingImageUrl || pendingImageMsg?.media_url || ticketDocData.pending_image_url)
+          : '';
+
+      if (isImageMessage && isBriefCaption) {
+        aiReplyTexts = [withSupportFooter(IMAGE_ACK_1_BN), withSupportFooter(IMAGE_ACK_2_BN)];
+        aiReplyText = aiReplyTexts[1];
+        aiTopicKey = 'image_received_ask_details';
+        await setDoc(
+          ticketRef,
+          {
+            pending_image_url: mediaUrl || null,
+            pending_image_at: new Date().toISOString(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      } else if (isImageMessage || followUpMediaUrl) {
+        const targetMediaUrl = isImageMessage ? String(mediaUrl || '') : followUpMediaUrl;
         let resolvedImageDataUrl =
           typeof mediaDataUrl === 'string' && mediaDataUrl.startsWith('data:image/')
             ? mediaDataUrl
             : '';
-        if (!resolvedImageDataUrl && mediaUrl) {
-          const resolvedUrl = await resolveMediaUrl(String(mediaUrl)).catch(() => '');
+        if (!resolvedImageDataUrl && targetMediaUrl) {
+          const resolvedUrl = await resolveMediaUrl(targetMediaUrl).catch(() => '');
           if (resolvedUrl.startsWith('data:image/')) {
             resolvedImageDataUrl = resolvedUrl;
           } else if (resolvedUrl) {
@@ -4144,18 +4183,30 @@ export async function handleFirebaseApiRequest(
           }
         }
 
+        if (followUpMediaUrl) {
+          await setDoc(
+            ticketRef,
+            {
+              pending_image_url: null,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+
         if (!resolvedImageDataUrl.startsWith('data:image/')) {
-          aiReplyText =
-            'ছবিটি লোড করে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে ছবিটি পুনরায় আপলোড করুন অথবা নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।';
+          aiReplyText = withSupportFooter(
+            `আমি নিশ্চিত না, ছবিটি লোড করে বিশ্লেষণ করা যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`
+          );
           aiTopicKey = 'vision_image_missing';
-          aiSuggestedAction = 'escalate_agent';
+          aiSuggestedAction = 'confirm_agent_handoff';
           aiUnanswered = 1;
         } else {
           try {
             const firebaseIdToken = cur ? await cur.getIdToken().catch(() => null) : null;
             const visionRes = await callServerSupportVision({
               imageDataUrl: resolvedImageDataUrl,
-              userMessage: String(content || ''),
+              userMessage: trimmedContent,
               isGuest,
               firebaseIdToken,
               memberPhone: isGuest ? null : memberProfile?.phone || null,
@@ -4174,20 +4225,26 @@ export async function handleFirebaseApiRequest(
                 content: m.content,
               })),
             });
-            aiReplyText = visionRes.replyBn;
+            aiReplyText = withSupportFooter(visionRes.replyBn);
             aiTopicKey = visionRes.topicKey || 'image_analyzed';
             aiSuggestedAction =
-              visionRes.suggestedAction === 'forgot_password' || visionRes.suggestedAction === 'escalate_agent'
+              visionRes.suggestedAction === 'forgot_password' ||
+              visionRes.suggestedAction === 'escalate_agent' ||
+              visionRes.suggestedAction === 'confirm_agent_handoff'
                 ? visionRes.suggestedAction
                 : null;
           } catch (visErr: any) {
-            // Never reply with canned text-only fallback when an image was uploaded!
-            aiReplyText =
+            const rawErr =
               typeof visErr?.message === 'string' && visErr.message.trim()
                 ? visErr.message.trim()
-                : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন অথবা নিচের "এজেন্টের সাথে কথা বলুন" বাটনে চাপ দিন।';
+                : `আমি নিশ্চিত না, ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`;
+            aiReplyText = withSupportFooter(
+              rawErr.includes(AGENT_HANDOFF_QUESTION_BN)
+                ? rawErr
+                : `${rawErr}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+            );
             aiTopicKey = 'vision_error';
-            aiSuggestedAction = 'escalate_agent';
+            aiSuggestedAction = 'confirm_agent_handoff';
             aiUnanswered = 1;
           }
         }
@@ -4254,44 +4311,52 @@ export async function handleFirebaseApiRequest(
                 }
               : undefined,
         });
-        aiReplyText = aiRes.replyBn;
+        aiReplyText = withSupportFooter(aiRes.replyBn);
         aiTopicKey = aiRes.topicKey;
         aiSuggestedAction = aiRes.suggestedAction || null;
       }
     }
 
-    const aiTs = Math.max(Date.now(), msgTs + 2);
-    const aiMsgId = `msg_${aiTs}_ai`;
-    const aiIso = new Date(aiTs).toISOString();
-    const aiMsg: SupportMessage = {
-      id: aiTs,
-      doc_id: aiMsgId,
-      ticket_id: 1,
-      sender_type: 'ai',
-      sender_name: 'FRUVELLA AI সহায়ক',
-      content: aiReplyText,
-      is_unanswered_by_ai: aiUnanswered,
-      ...(aiSuggestedAction ? { action_type: aiSuggestedAction } : {}),
-      is_archived: 0,
-      is_hidden: 0,
-      created_at: aiIso,
-    };
+    const textsToSave = aiReplyTexts.length > 0 ? aiReplyTexts : [aiReplyText];
+    const createdAiMsgs: SupportMessage[] = [];
+    for (let i = 0; i < textsToSave.length; i++) {
+      const aiTs = Math.max(Date.now(), msgTs + 2 + i * 5);
+      const aiMsgId = `msg_${aiTs}_ai${i > 0 ? `_${i}` : ''}`;
+      const aiIso = new Date(aiTs).toISOString();
+      const aiMsgObj: SupportMessage = {
+        id: aiTs,
+        doc_id: aiMsgId,
+        ticket_id: 1,
+        sender_type: 'ai',
+        sender_name: 'FRUVELLA AI সহায়ক',
+        content: textsToSave[i],
+        is_unanswered_by_ai: aiUnanswered,
+        ...(i === textsToSave.length - 1 && aiSuggestedAction ? { action_type: aiSuggestedAction } : {}),
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: aiIso,
+      };
+      await setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
+        ...aiMsgObj,
+        createdAt: serverTimestamp(),
+      });
+      createdAiMsgs.push(aiMsgObj);
+    }
 
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
-      ...aiMsg,
-      createdAt: serverTimestamp(),
-    });
-
-    const fullMessages = await loadSortedSupportMessages(ticketId, false).catch(() => [userMsg, aiMsg]);
+    const lastAiMsg = createdAiMsgs[createdAiMsgs.length - 1];
+    const fullMessages = await loadSortedSupportMessages(ticketId, false).catch(() => [userMsg, ...createdAiMsgs]);
     if (!fullMessages.some((m) => m.doc_id === userMsgId)) fullMessages.push(userMsg);
-    if (!fullMessages.some((m) => m.doc_id === aiMsgId)) fullMessages.push(aiMsg);
+    for (const cm of createdAiMsgs) {
+      if (!fullMessages.some((m) => m.doc_id === cm.doc_id)) fullMessages.push(cm);
+    }
 
     return {
       ok: true,
       ticket: ticketDocData,
       messages: fullMessages,
       userMessage: userMsg,
-      replyMessage: aiMsg,
+      replyMessage: lastAiMsg,
+      replyMessages: createdAiMsgs,
       aiResult: { replyBn: aiReplyText, canAnswer: true, needsAgent: false, topicKey: aiTopicKey },
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
@@ -4328,14 +4393,15 @@ export async function handleFirebaseApiRequest(
       { merge: true }
     );
 
-    const sysId = `msg_${Date.now()}_sys`;
+    const sysTs = Date.now();
+    const sysId = `msg_${sysTs}_ai`;
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', sysId), {
-      id: Date.now(),
+      id: sysTs,
       doc_id: sysId,
       ticket_id: 1,
-      sender_type: 'system',
-      sender_name: 'সিস্টেম',
-      content: 'আপনার কথোপকথন লাইভ এজেন্টের কাছে পাঠানো হয়েছে। এজেন্ট যুক্ত হওয়ার আগ পর্যন্ত AI সহায়ক আপনাকে সহায়তা করবে।',
+      sender_type: 'ai',
+      sender_name: 'FRUVELLA AI সহায়ক',
+      content: withSupportFooter(AGENT_HANDOFF_DONE_BN),
       is_unanswered_by_ai: 0,
       is_archived: 0,
       is_hidden: 0,
