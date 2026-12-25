@@ -1638,7 +1638,6 @@ async function run() {
     await check('CLAIM_LEGACY_SAFE', 'Allow 4-doc claim for legacy member & legacy order (extra fields, string createdAt, missing/null counters) while blocking tampering', async () => {
       const legacyUid = 'legacy_claim_uid_1';
       const legacyOrderNum = 'ORD_LEGACY_CLAIM_1';
-      const legacySubOrdRef = doc(testEnv.authenticatedContext(legacyUid).firestore(), 'members', legacyUid, 'orders', legacyOrderNum);
 
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
         const adb = ctx.firestore();
@@ -1683,6 +1682,7 @@ async function run() {
       });
 
       const mDb = testEnv.authenticatedContext(legacyUid).firestore();
+      const legacySubOrdRef = doc(mDb, 'members', legacyUid, 'orders', legacyOrderNum);
 
       // Negative: Mutating extra legacy field on order or member MUST fail
       await assertFails(
