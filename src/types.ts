@@ -327,10 +327,13 @@ export interface ReferralHistoryItem {
   created_at: string;
 }
 
+export type MerchantAccountType = 'personal' | 'agent' | 'payment';
+
 export interface MerchantEntry {
   id: string;
   number: string;
   label?: string;
+  account_type?: MerchantAccountType;
   enabled: boolean;
   isPrimary?: boolean;
 }

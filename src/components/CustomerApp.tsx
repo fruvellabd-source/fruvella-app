@@ -77,6 +77,7 @@ import {
 } from '../lib/firebaseMaintenance.ts';
 import {
   DailyLedgerEntry,
+  MerchantAccountType,
   NotificationItem,
   OrderRecord,
   PaymentAccount,
@@ -227,6 +228,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     bkash: string;
     nagad: string;
   }>({ bkash: '', nagad: '' });
+  const [activeDepositTypes, setActiveDepositTypes] = useState<{
+    bkash: MerchantAccountType;
+    nagad: MerchantAccountType;
+  }>({ bkash: 'personal', nagad: 'personal' });
 
   // Withdraw form
   const [withdrawAmount, setWithdrawAmount] = useState('');
@@ -285,17 +290,26 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const lastReconcileAtRef = useRef<number>(0);
 
   const loadActiveTopupNumbers = useCallback(async (rotate = false) => {
+    const normType = (v: unknown): MerchantAccountType =>
+      v === 'agent' || v === 'payment' ? v : 'personal';
     try {
       const res = await apiFetch<{
         bkash?: string;
         nagad?: string;
+        bkashType?: MerchantAccountType;
+        nagadType?: MerchantAccountType;
         bkashEnabled?: boolean;
         nagadEnabled?: boolean;
         activeNumbers?: { bkash: string; nagad: string };
+        activeAccountTypes?: { bkash: MerchantAccountType; nagad: MerchantAccountType };
       }>(`/api/topups/active-numbers${rotate ? '?rotate=1' : ''}`);
       let next = res.activeNumbers || {
         bkash: res.bkash || '',
         nagad: res.nagad || '',
+      };
+      let nextTypes: { bkash: MerchantAccountType; nagad: MerchantAccountType } = {
+        bkash: normType(res.activeAccountTypes?.bkash ?? res.bkashType),
+        nagad: normType(res.activeAccountTypes?.nagad ?? res.nagadType),
       };
       let bkashOk = res.bkashEnabled !== false && Boolean(next.bkash);
       let nagadOk = res.nagadEnabled !== false && Boolean(next.nagad);
@@ -310,10 +324,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           const ngActive = fsChannels.nagad_enabled
             ? fsChannels.nagad_entries.filter((e) => e.enabled)
             : [];
-          const bkPick = bkActive.find((e) => e.isPrimary)?.number || bkActive[0]?.number || '';
-          const ngPick = ngActive.find((e) => e.isPrimary)?.number || ngActive[0]?.number || '';
-          if (bkPick || ngPick) {
-            next = { bkash: next.bkash || bkPick, nagad: next.nagad || ngPick };
+          const bkPick = bkActive.find((e) => e.isPrimary) || bkActive[0];
+          const ngPick = ngActive.find((e) => e.isPrimary) || ngActive[0];
+          if (bkPick?.number || ngPick?.number) {
+            next = { bkash: next.bkash || bkPick?.number || '', nagad: next.nagad || ngPick?.number || '' };
+            nextTypes = {
+              bkash: normType(bkPick?.account_type),
+              nagad: normType(ngPick?.account_type),
+            };
             bkashOk = fsChannels.bkash_enabled && Boolean(next.bkash);
             nagadOk = fsChannels.nagad_enabled && Boolean(next.nagad);
           }
@@ -321,6 +339,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
 
       setActiveDepositNumbers(next);
+      setActiveDepositTypes(nextTypes);
       setTopupChannel((prev) => {
         if (prev === 'bkash' && !bkashOk && nagadOk) return 'nagad';
         if (prev === 'nagad' && !nagadOk && bkashOk) return 'bkash';
@@ -1161,20 +1180,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
       return;
     }
-    if (!screenshotDataUrl) {
-      const msg = isBn
-        ? 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন — দয়া করে পেমেন্ট স্ক্রিনশট দিন।'
-        : 'Failed, please try again — Please attach your payment screenshot.';
-      setActionFeedback({ scope: 'topup', type: 'err', text: msg });
-      showToast('err', msg);
-      return;
-    }
     setActionFeedback(null);
     inFlightActionRef.current = true;
     setBusy(true);
     try {
       const submittedWalletNumber = activeDepositNumbers[topupChannel] || '';
       const clientRequestId = `top_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const cleanShot = typeof screenshotDataUrl === 'string' ? screenshotDataUrl.trim() : '';
       const res = await withActionTimeout(
         apiFetch<{ topup: TopupRequest }>('/api/topups', {
           method: 'POST',
@@ -1183,14 +1195,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             channel: topupChannel,
             trxId: topupTrxId,
             submittedWalletNumber,
-            screenshotUrl: screenshotDataUrl,
+            screenshotUrl: cleanShot,
             clientRequestId,
           }),
         })
       );
       const savedTopup: TopupRequest = {
         ...res.topup,
-        screenshot_url: res.topup?.screenshot_url || screenshotDataUrl,
+        screenshot_url: res.topup?.screenshot_url || cleanShot || null,
       };
       if (!isFirebaseDirectMode() && !isFirestoreAuthoritativePath('/api/topups') && auth.currentUser) {
         await withActionTimeout(syncMemberTopupToFirestore(auth.currentUser.uid, savedTopup));
@@ -1905,6 +1917,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             topupTrxId={topupTrxId}
             setTopupTrxId={setTopupTrxId}
             activeDepositNumbers={activeDepositNumbers}
+            activeDepositTypes={activeDepositTypes}
             settings={settings}
             activePendingTopup={activePendingTopup}
             setActivePendingTopup={setActivePendingTopup}

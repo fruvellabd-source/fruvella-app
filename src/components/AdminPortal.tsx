@@ -50,6 +50,7 @@ import {
 } from '../api.ts';
 import {
   AdminReferralCode,
+  MerchantAccountType,
   MerchantEntry,
   NotificationItem,
   OrderRecord,
@@ -317,11 +318,16 @@ export function AdminPortal({
     bkash: string;
     nagad: string;
   }>({ bkash: '', nagad: '' });
+  const [newChannelAccountType, setNewChannelAccountType] = useState<{
+    bkash: MerchantAccountType;
+    nagad: MerchantAccountType;
+  }>({ bkash: 'personal', nagad: 'personal' });
   const [editingMerchant, setEditingMerchant] = useState<{
     channel: 'bkash' | 'nagad';
     id: string;
     number: string;
     label: string;
+    account_type: MerchantAccountType;
   } | null>(null);
   const [editingOrder, setEditingOrder] = useState<OrderRecord | null>(null);
   const [editingNotice, setEditingNotice] = useState<NotificationItem | null>(null);
@@ -1445,6 +1451,10 @@ export function AdminPortal({
             id: String(e?.id || `${channel}-${idx + 1}`),
             number: String(e?.number || ''),
             label: String(e?.label || ''),
+            account_type:
+              e?.account_type === 'agent' || e?.account_type === 'payment'
+                ? e.account_type
+                : 'personal',
             enabled: e?.enabled !== false,
             isPrimary: Boolean(e?.isPrimary),
           }));
@@ -1462,6 +1472,7 @@ export function AdminPortal({
             id: `${channel}-${idx + 1}`,
             number: String(n),
             label: '',
+            account_type: 'personal' as MerchantAccountType,
             enabled: true,
             isPrimary: idx === 0,
           }));
@@ -1472,7 +1483,7 @@ export function AdminPortal({
     }
     const single = src?.[`${channel}_merchant`];
     return single
-      ? [{ id: `${channel}-1`, number: String(single), label: 'মূল নম্বর', enabled: true, isPrimary: true }]
+      ? [{ id: `${channel}-1`, number: String(single), label: 'মূল নম্বর', account_type: 'personal', enabled: true, isPrimary: true }]
       : [];
   }
 
@@ -7489,6 +7500,15 @@ export function AdminPortal({
                                 editingMerchant &&
                                 editingMerchant.channel === ch &&
                                 editingMerchant.id === entry.id;
+                              const entryType: MerchantAccountType =
+                                entry.account_type === 'agent' || entry.account_type === 'payment'
+                                  ? entry.account_type
+                                  : 'personal';
+                              const typeLabelMap: Record<MerchantAccountType, string> = {
+                                personal: 'পার্সোনাল',
+                                agent: 'এজেন্ট',
+                                payment: 'পেমেন্ট',
+                              };
 
                               return (
                                 <div
@@ -7523,8 +7543,29 @@ export function AdminPortal({
                                           })
                                         }
                                         placeholder="লেবেল (ঐচ্ছিক)"
-                                        className="flex-1 px-2.5 py-1 rounded-lg border border-slate-300 text-xs bg-white"
+                                        className="flex-1 min-w-[110px] px-2.5 py-1 rounded-lg border border-slate-300 text-xs bg-white"
                                       />
+                                      <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden">
+                                        {(['personal', 'agent', 'payment'] as const).map((opt) => (
+                                          <button
+                                            key={opt}
+                                            type="button"
+                                            onClick={() =>
+                                              setEditingMerchant({
+                                                ...editingMerchant,
+                                                account_type: opt,
+                                              })
+                                            }
+                                            className={`px-2 py-1 text-[11px] font-bold transition-colors ${
+                                              editingMerchant.account_type === opt
+                                                ? 'bg-[#C8102E] text-white'
+                                                : 'text-slate-700 hover:bg-slate-100'
+                                            }`}
+                                          >
+                                            {typeLabelMap[opt]}
+                                          </button>
+                                        ))}
+                                      </div>
                                       <button
                                         type="button"
                                         disabled={busy}
@@ -7538,6 +7579,7 @@ export function AdminPortal({
                                               id: entry.id,
                                               number: editingMerchant.number,
                                               label: editingMerchant.label,
+                                              account_type: editingMerchant.account_type,
                                             },
                                             'নম্বর সফলভাবে পরিবর্তন করা হয়েছে!'
                                           );
@@ -7561,6 +7603,9 @@ export function AdminPortal({
                                         <span className="font-mono-num font-extrabold text-sm text-slate-900">
                                           {entry.number}
                                         </span>
+                                        <span className="px-2 py-0.5 rounded-full bg-rose-100 text-[#C8102E] border border-rose-200 text-[10px] font-extrabold">
+                                          {typeLabelMap[entryType]}
+                                        </span>
                                         {entry.label && (
                                           <span className="text-[11px] text-slate-600">({entry.label})</span>
                                         )}
@@ -7581,6 +7626,36 @@ export function AdminPortal({
                                       </div>
 
                                       <div className="flex flex-wrap items-center gap-1.5">
+                                        <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden">
+                                          {(['personal', 'agent', 'payment'] as const).map((opt) => (
+                                            <button
+                                              key={opt}
+                                              type="button"
+                                              disabled={busy}
+                                              onClick={() => {
+                                                if (entryType === opt) return;
+                                                adminAction(
+                                                  '/api/admin/payment-channels',
+                                                  'POST',
+                                                  {
+                                                    channel: ch,
+                                                    action: 'set_account_type',
+                                                    id: entry.id,
+                                                    account_type: opt,
+                                                  },
+                                                  `নম্বর ${entry.number} এখন ${typeLabelMap[opt]} হিসেবে সেট হয়েছে।`
+                                                );
+                                              }}
+                                              className={`px-2 py-1 text-[10px] font-bold transition-colors ${
+                                                entryType === opt
+                                                  ? 'bg-[#C8102E] text-white'
+                                                  : 'text-slate-700 hover:bg-slate-100'
+                                              }`}
+                                            >
+                                              {typeLabelMap[opt]}
+                                            </button>
+                                          ))}
+                                        </div>
                                         <button
                                           type="button"
                                           disabled={busy}
@@ -7630,6 +7705,7 @@ export function AdminPortal({
                                               id: entry.id,
                                               number: entry.number,
                                               label: entry.label || '',
+                                              account_type: entryType,
                                             })
                                           }
                                           className="px-2 py-1 rounded-lg bg-blue-100 text-blue-900 font-bold"
@@ -7660,81 +7736,118 @@ export function AdminPortal({
                           </div>
                         )}
 
-                        {/* Add single or multiple comma-separated numbers */}
-                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1">
-                          <input
-                            type="text"
-                            value={newChannelNumber[ch]}
-                            onChange={(e) =>
-                              setNewChannelNumber({ ...newChannelNumber, [ch]: e.target.value })
-                            }
-                            placeholder={`নতুন ${ch.toUpperCase()} নম্বর (একাধিক দিতে কমা দিন: 017..., 018...)`}
-                            className="sm:col-span-6 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono-num"
-                          />
-                          <input
-                            type="text"
-                            value={newChannelLabel[ch]}
-                            onChange={(e) =>
-                              setNewChannelLabel({ ...newChannelLabel, [ch]: e.target.value })
-                            }
-                            placeholder="লেবেল (যেমন: এজেন্ট ১)"
-                            className="sm:col-span-4 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs"
-                          />
-                          <button
-                            type="button"
-                            disabled={busy || !newChannelNumber[ch].trim()}
-                            onClick={async () => {
-                              const rawParts = newChannelNumber[ch]
-                                .split(/[\n,]+/)
-                                .map((s) => s.trim())
-                                .filter(Boolean);
-                              if (rawParts.length === 0) return;
-                              if (rawParts.length === 1) {
-                                const res = await adminAction(
-                                  '/api/admin/payment-channels',
-                                  'POST',
-                                  {
-                                    channel: ch,
-                                    action: 'add_number',
-                                    number: rawParts[0],
-                                    label: newChannelLabel[ch].trim(),
-                                    enabled: true,
-                                  },
-                                  `নতুন ${ch.toUpperCase()} নম্বর যুক্ত হয়েছে!`
-                                );
-                                if (res) {
-                                  setNewChannelNumber({ ...newChannelNumber, [ch]: '' });
-                                  setNewChannelLabel({ ...newChannelLabel, [ch]: '' });
-                                }
-                              } else {
-                                const merged = [
-                                  ...entries,
-                                  ...rawParts
-                                    .filter((p) => !entries.some((e) => e.number === p))
-                                    .map((p, i) => ({
-                                      id: `${ch}-${Date.now()}-${i}`,
-                                      number: p,
-                                      label: newChannelLabel[ch].trim(),
-                                      enabled: true,
-                                      isPrimary: entries.length === 0 && i === 0,
-                                    })),
-                                ];
-                                const res = await adminAction(
-                                  '/api/admin/payment-channels',
-                                  'POST',
-                                  { channel: ch, action: 'bulk_save', entries: merged },
-                                  `একাধিক ${ch.toUpperCase()} নম্বর যুক্ত ও সংরক্ষিত হয়েছে!`
-                                );
-                                if (res) {
-                                  setNewChannelNumber({ ...newChannelNumber, [ch]: '' });
-                                  setNewChannelLabel({ ...newChannelLabel, [ch]: '' });
-                                }
+                        {/* Select account type (পার্সোনাল / এজেন্ট / পেমেন্ট) & Add single or multiple numbers */}
+                        <div className="space-y-2 pt-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[11px] font-bold text-slate-700">
+                              নম্বরের ধরন নির্বাচন করুন:
+                            </span>
+                            <div className="inline-flex rounded-xl border border-slate-300 bg-slate-50 p-0.5 gap-0.5">
+                              {(
+                                [
+                                  ['personal', 'পার্সোনাল'],
+                                  ['agent', 'এজেন্ট'],
+                                  ['payment', 'পেমেন্ট'],
+                                ] as const
+                              ).map(([optKey, optLabel]) => (
+                                <button
+                                  key={optKey}
+                                  type="button"
+                                  onClick={() =>
+                                    setNewChannelAccountType({
+                                      ...newChannelAccountType,
+                                      [ch]: optKey,
+                                    })
+                                  }
+                                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors ${
+                                    newChannelAccountType[ch] === optKey
+                                      ? 'bg-[#C8102E] text-white shadow-sm'
+                                      : 'text-slate-700 hover:bg-white'
+                                  }`}
+                                >
+                                  {optLabel}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                            <input
+                              type="text"
+                              value={newChannelNumber[ch]}
+                              onChange={(e) =>
+                                setNewChannelNumber({ ...newChannelNumber, [ch]: e.target.value })
                               }
-                            }}
-                            className="sm:col-span-2 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold"
-                          >
-                            + যোগ
-                          </button>
+                              placeholder={`নতুন ${ch.toUpperCase()} নম্বর (একাধিক দিতে কমা দিন: 017..., 018...)`}
+                              className="sm:col-span-6 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono-num"
+                            />
+                            <input
+                              type="text"
+                              value={newChannelLabel[ch]}
+                              onChange={(e) =>
+                                setNewChannelLabel({ ...newChannelLabel, [ch]: e.target.value })
+                              }
+                              placeholder="লেবেল (ঐচ্ছিক)"
+                              className="sm:col-span-4 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs"
+                            />
+                            <button
+                              type="button"
+                              disabled={busy || !newChannelNumber[ch].trim()}
+                              onClick={async () => {
+                                const rawParts = newChannelNumber[ch]
+                                  .split(/[\n,]+/)
+                                  .map((s) => s.trim())
+                                  .filter(Boolean);
+                                if (rawParts.length === 0) return;
+                                const chosenType = newChannelAccountType[ch] || 'personal';
+                                if (rawParts.length === 1) {
+                                  const res = await adminAction(
+                                    '/api/admin/payment-channels',
+                                    'POST',
+                                    {
+                                      channel: ch,
+                                      action: 'add_number',
+                                      number: rawParts[0],
+                                      label: newChannelLabel[ch].trim(),
+                                      account_type: chosenType,
+                                      enabled: true,
+                                    },
+                                    `নতুন ${ch.toUpperCase()} নম্বর যুক্ত হয়েছে!`
+                                  );
+                                  if (res) {
+                                    setNewChannelNumber({ ...newChannelNumber, [ch]: '' });
+                                    setNewChannelLabel({ ...newChannelLabel, [ch]: '' });
+                                  }
+                                } else {
+                                  const merged = [
+                                    ...entries,
+                                    ...rawParts
+                                      .filter((p) => !entries.some((e) => e.number === p))
+                                      .map((p, i) => ({
+                                        id: `${ch}-${Date.now()}-${i}`,
+                                        number: p,
+                                        label: newChannelLabel[ch].trim(),
+                                        account_type: chosenType,
+                                        enabled: true,
+                                        isPrimary: entries.length === 0 && i === 0,
+                                      })),
+                                  ];
+                                  const res = await adminAction(
+                                    '/api/admin/payment-channels',
+                                    'POST',
+                                    { channel: ch, action: 'bulk_save', entries: merged },
+                                    `একাধিক ${ch.toUpperCase()} নম্বর যুক্ত ও সংরক্ষিত হয়েছে!`
+                                  );
+                                  if (res) {
+                                    setNewChannelNumber({ ...newChannelNumber, [ch]: '' });
+                                    setNewChannelLabel({ ...newChannelLabel, [ch]: '' });
+                                  }
+                                }
+                              }}
+                              className="sm:col-span-2 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold"
+                            >
+                              + যোগ
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );

@@ -20,8 +20,8 @@ import {
   Sparkles,
   Users,
   Loader2,
-  Upload,
-  ImagePlus,
+  ZoomIn,
+  Check,
   Download,
   RefreshCw,
   AlertCircle,
@@ -41,6 +41,7 @@ import {
 import { isSafeClientLogoUrl } from './FruitVisual.tsx';
 import {
   DailyLedgerEntry,
+  MerchantAccountType,
   NotificationItem,
   OrderRecord,
   PaymentAccount,
@@ -1053,65 +1054,187 @@ export function MyProductsView({
   );
 }
 
-/* ============================================================================
- * 5. TOP-UP & CASHIER & HISTORY & DETAIL (Matches 09-07-06..40 + 11-24-44)
- * ========================================================================== */
-const SCREENSHOT_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
-
-async function compressPaymentScreenshotToDataUrl(file: File): Promise<string> {
-  const readAsDataUrl = () =>
-    new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') resolve(reader.result);
-        else reject(new Error('Invalid file read result'));
-      };
-      reader.onerror = () => reject(reader.error || new Error('File read failed'));
-      reader.readAsDataURL(file);
-    });
-
-  const rawDataUrl = await readAsDataUrl();
-
-  const loadImage = (src: string) =>
-    new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('Image decode failed'));
-      img.src = src;
-    });
-
-  try {
-    const img = await loadImage(rawDataUrl);
-    const attempts = [
-      { maxDim: 960, quality: 0.76 },
-      { maxDim: 800, quality: 0.62 },
-      { maxDim: 640, quality: 0.5 },
-    ];
-    for (const attempt of attempts) {
-      const scale = Math.min(1, attempt.maxDim / Math.max(img.width || 1, img.height || 1));
-      const targetW = Math.max(1, Math.round((img.width || 1) * scale));
-      const targetH = Math.max(1, Math.round((img.height || 1) * scale));
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) break;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, targetW, targetH);
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      const jpegUrl = canvas.toDataURL('image/jpeg', attempt.quality);
-      if (jpegUrl.length >= 30 && jpegUrl.length <= 650000 && SCREENSHOT_DATA_URL_RE.test(jpegUrl)) {
-        return jpegUrl;
-      }
-    }
-  } catch {
-    // Fallback to raw data URL below if within Firestore size & format rules
+function WalletChannelBadgeIcon({ channel }: { channel: 'bkash' | 'nagad' }) {
+  if (channel === 'nagad') {
+    return (
+      <div className="w-14 h-14 rounded-full bg-white flex flex-col items-center justify-center shrink-0 shadow-sm">
+        <svg viewBox="0 0 40 30" className="w-8 h-6" aria-hidden="true">
+          <path d="M20 3C13 3 8 8 8 15c0 4 2.2 7.5 5.4 9.5L17 16l4 7.5 4.2-6.5 2.5 5.8C30.4 20.8 32 18 32 15c0-7-5-12-12-12z" fill="#F15A22" />
+          <path d="M14 14.5l4-6.5 4 7 4-5.5" fill="none" stroke="#FFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span className="text-[10px] font-extrabold text-[#E94E1B] leading-none -mt-0.5">Nagad</span>
+      </div>
+    );
   }
+  return (
+    <div className="w-14 h-14 rounded-full bg-white flex items-center justify-center shrink-0 shadow-sm px-1">
+      <div className="flex items-center gap-0.5">
+        <span className="text-[11px] font-bold text-[#9C0A4B] tracking-tight">bKash</span>
+        <svg viewBox="0 0 36 32" className="w-6 h-6 shrink-0" aria-hidden="true">
+          <polygon points="4,4 21,9 14,17" fill="#E2136E" />
+          <polygon points="21,9 33,13 24,20" fill="#D1005E" />
+          <polygon points="14,17 24,20 15,30" fill="#B80054" />
+          <polygon points="24,20 30,22 26,28" fill="#8D003E" />
+          <polygon points="14,17 21,9 24,20" fill="#F03D8C" />
+        </svg>
+      </div>
+    </div>
+  );
+}
 
-  if (rawDataUrl.length >= 30 && rawDataUrl.length <= 650000 && SCREENSHOT_DATA_URL_RE.test(rawDataUrl)) {
-    return rawDataUrl;
-  }
-  throw new Error('স্ক্রিনশট প্রসেস করা যায়নি অথবা ফাইলটি অনেক বড়।');
+function WalletGuideGridCard({
+  accountType,
+  isZoomModal = false,
+}: {
+  accountType: MerchantAccountType;
+  isZoomModal?: boolean;
+}) {
+  const tiles: Array<{
+    id: string;
+    label: string;
+    highlightMatch?: MerchantAccountType;
+    renderIcon: () => React.ReactNode;
+  }> = [
+    {
+      id: 'send_money',
+      label: 'সেন্ড মানি',
+      highlightMatch: 'personal',
+      renderIcon: () => (
+        <svg viewBox="0 0 56 40" className={isZoomModal ? 'w-14 h-10' : 'w-11 h-8'} aria-hidden="true">
+          <line x1="4" y1="12" x2="18" y2="12" stroke="#E91E63" strokeWidth="2.2" strokeLinecap="round" />
+          <line x1="8" y1="20" x2="20" y2="20" stroke="#E91E63" strokeWidth="2.2" strokeLinecap="round" />
+          <line x1="4" y1="28" x2="17" y2="28" stroke="#E91E63" strokeWidth="2.2" strokeLinecap="round" />
+          <circle cx="34" cy="20" r="14" fill="#FCE4EC" stroke="#E91E63" strokeWidth="2" />
+          <text x="34" y="25" textAnchor="middle" fontSize="15" fontWeight="700" fill="#E91E63">
+            ৳
+          </text>
+        </svg>
+      ),
+    },
+    {
+      id: 'mobile_recharge',
+      label: 'মোবাইল রিচার্জ',
+      renderIcon: () => (
+        <svg viewBox="0 0 48 40" className={isZoomModal ? 'w-12 h-10' : 'w-10 h-8'} aria-hidden="true">
+          <rect x="13" y="4" width="22" height="32" rx="3.5" fill="#D1F2E1" stroke="#2E9E6B" strokeWidth="2" />
+          <rect x="16" y="8" width="16" height="22" rx="1.5" fill="#E8FAF0" />
+          <circle cx="24" cy="19" r="7" fill="none" stroke="#2E9E6B" strokeWidth="1.6" />
+          <text x="24" y="23" textAnchor="middle" fontSize="11" fontWeight="700" fill="#2E9E6B">
+            ৳
+          </text>
+          <circle cx="24" cy="33" r="1.4" fill="#2E9E6B" />
+        </svg>
+      ),
+    },
+    {
+      id: 'cash_out',
+      label: 'ক্যাশ আউট',
+      highlightMatch: 'agent',
+      renderIcon: () => (
+        <svg viewBox="0 0 56 40" className={isZoomModal ? 'w-14 h-10' : 'w-11 h-8'} aria-hidden="true">
+          <rect x="24" y="6" width="24" height="16" rx="2.5" transform="rotate(14 24 6)" fill="#B2EBF2" stroke="#00838F" strokeWidth="1.8" />
+          <circle cx="35" cy="16" r="3.5" fill="#4DD0E1" stroke="#00838F" strokeWidth="1.2" />
+          <path d="M8 14h10v16H8z" fill="#80DEEA" stroke="#00838F" strokeWidth="1.8" />
+          <path d="M18 16c6-2 11 1 15 4l8 4c2 1 2 4-1 5l-13 2c-4 0-6-1-9-2v-13z" fill="#80DEEA" stroke="#00838F" strokeWidth="1.8" />
+        </svg>
+      ),
+    },
+    {
+      id: 'payment',
+      label: 'পেমেন্ট',
+      highlightMatch: 'payment',
+      renderIcon: () => (
+        <svg viewBox="0 0 48 40" className={isZoomModal ? 'w-12 h-10' : 'w-10 h-8'} aria-hidden="true">
+          <path d="M18 13v-2a6 6 0 0112 0v2" fill="none" stroke="#EA9A56" strokeWidth="2.4" strokeLinecap="round" />
+          <path d="M12 13h24l2 22H10l2-22z" fill="#FDE6D2" stroke="#EA9A56" strokeWidth="2" strokeLinejoin="round" />
+          <circle cx="19" cy="18" r="1.4" fill="#EA9A56" />
+          <circle cx="29" cy="18" r="1.4" fill="#EA9A56" />
+        </svg>
+      ),
+    },
+    {
+      id: 'add_money',
+      label: 'অ্যাড মানি',
+      renderIcon: () => (
+        <svg viewBox="0 0 52 40" className={isZoomModal ? 'w-13 h-10' : 'w-11 h-8'} aria-hidden="true">
+          <rect x="14" y="10" width="28" height="22" rx="3.5" fill="#F3E5F5" stroke="#8E44AD" strokeWidth="2" />
+          <rect x="28" y="17" width="14" height="8" rx="2" fill="#E1BEE7" stroke="#8E44AD" strokeWidth="1.5" />
+          <circle cx="33" cy="21" r="1.5" fill="#8E44AD" />
+          <circle cx="13" cy="23" r="8" fill="#FFF" stroke="#8E44AD" strokeWidth="2" />
+          <path d="M13 19v8M9 23h8" stroke="#8E44AD" strokeWidth="2.2" strokeLinecap="round" />
+          <circle cx="42" cy="8" r="3" fill="#E91E63" />
+        </svg>
+      ),
+    },
+    {
+      id: 'pay_bill',
+      label: 'পে বিল',
+      renderIcon: () => (
+        <svg viewBox="0 0 48 40" className={isZoomModal ? 'w-12 h-10' : 'w-10 h-8'} aria-hidden="true">
+          <path d="M24 5a11 11 0 00-6.5 19.9c1.2.9 2 2.2 2.2 3.6h8.6c.2-1.4 1-2.7 2.2-3.6A11 11 0 0024 5z" fill="#E2E8F0" stroke="#64748B" strokeWidth="2" />
+          <path d="M25 11l-5 7h4l-1 6 5-7h-4l1-6z" fill="#22C55E" stroke="#15803D" strokeWidth="1" strokeLinejoin="round" />
+          <rect x="19" y="29" width="10" height="3" rx="1.2" fill="#94A3B8" />
+          <rect x="20.5" y="33" width="7" height="2.5" rx="1.2" fill="#64748B" />
+        </svg>
+      ),
+    },
+    {
+      id: 'savings',
+      label: 'সেভিংস',
+      renderIcon: () => (
+        <svg viewBox="0 0 52 40" className={isZoomModal ? 'w-13 h-10' : 'w-11 h-8'} aria-hidden="true">
+          <ellipse cx="28" cy="23" rx="13" ry="10" fill="#FCE7F3" stroke="#A62682" strokeWidth="2" />
+          <circle cx="37" cy="20" r="1.4" fill="#A62682" />
+          <path d="M41 21h3v4h-3M21 31v4M34 31v4" stroke="#A62682" strokeWidth="2" strokeLinecap="round" />
+          <circle cx="17" cy="11" r="6" fill="#A62682" />
+          <text x="17" y="14" textAnchor="middle" fontSize="8" fontWeight="700" fill="#FFF">
+            ৳
+          </text>
+        </svg>
+      ),
+    },
+    {
+      id: 'donation',
+      label: 'ডোনেশন',
+      renderIcon: () => (
+        <svg viewBox="0 0 54 40" className={isZoomModal ? 'w-13 h-10' : 'w-11 h-8'} aria-hidden="true">
+          <circle cx="37" cy="19" r="9.5" fill="#FDE8EC" stroke="#D9536F" strokeWidth="1.8" />
+          <path d="M37 23.5s-4.5-2.8-4.5-5.6a2.5 2.5 0 014.5-1.5 2.5 2.5 0 014.5 1.5c0 2.8-4.5 5.6-4.5 5.6z" fill="#E11D48" />
+          <rect x="6" y="15" width="7" height="12" rx="1" fill="#F8D7DF" stroke="#D9536F" strokeWidth="1.8" />
+          <path d="M13 17h11c2 0 4 2 5 3.5l5 2.5c1.5.8 1 3-1 3.5l-12 1.5c-3 0-6-1-8-2v-9z" fill="#F8D7DF" stroke="#D9536F" strokeWidth="1.8" />
+        </svg>
+      ),
+    },
+  ];
+
+  return (
+    <div className={`grid grid-cols-4 ${isZoomModal ? 'gap-2.5' : 'gap-1.5'}`}>
+      {tiles.map((tile) => {
+        const isHighlighted = tile.highlightMatch === accountType;
+        return (
+          <div
+            key={tile.id}
+            className={`flex flex-col items-center justify-center rounded-xl transition-all ${
+              isZoomModal ? 'py-3 px-2' : 'py-2 px-1'
+            } ${
+              isHighlighted
+                ? 'border-[2.5px] border-[#DC2626] bg-red-50/15 shadow-sm'
+                : 'border border-transparent'
+            }`}
+          >
+            <div className="flex items-center justify-center">{tile.renderIcon()}</div>
+            <span
+              className={`mt-1 text-center font-medium leading-tight text-slate-700 ${
+                isZoomModal ? 'text-xs' : 'text-[10.5px]'
+              }`}
+            >
+              {tile.label}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function TopupFlowView({
@@ -1124,6 +1247,7 @@ export function TopupFlowView({
   topupTrxId,
   setTopupTrxId,
   activeDepositNumbers,
+  activeDepositTypes,
   settings,
   activePendingTopup,
   setActivePendingTopup,
@@ -1148,6 +1272,7 @@ export function TopupFlowView({
   topupTrxId: string;
   setTopupTrxId: (v: string) => void;
   activeDepositNumbers: { bkash: string; nagad: string };
+  activeDepositTypes?: { bkash: MerchantAccountType; nagad: MerchantAccountType };
   settings: Record<string, string>;
   activePendingTopup: TopupRequest | null;
   setActivePendingTopup: (t: TopupRequest | null) => void;
@@ -1166,41 +1291,13 @@ export function TopupFlowView({
   const { isBn } = useLang();
   const [selectedTopupDetail, setSelectedTopupDetail] = useState<TopupRequest | null>(null);
   const [revealingNumber, setRevealingNumber] = useState(false);
-  const [cashierPageLoading, setCashierPageLoading] = useState(subView === 'cashier');
-  const [paymentScreenshotPreview, setPaymentScreenshotPreview] = useState<string | null>(null);
-  const [paymentScreenshotDataUrl, setPaymentScreenshotDataUrl] = useState<string | null>(null);
-  const [compressingScreenshot, setCompressingScreenshot] = useState(false);
-  const [paymentScreenshotName, setPaymentScreenshotName] = useState<string>('');
+  const [cashierPageLoading, setCashierPageLoading] = useState(false);
   const [cashierValidationError, setCashierValidationError] = useState<string>('');
+  const [zoomGuideOpen, setZoomGuideOpen] = useState(false);
+  const [justCopied, setJustCopied] = useState(false);
   const revealTimerRef = useRef<number | null>(null);
   const cashierLoadTimerRef = useRef<number | null>(null);
-  const screenshotInputRef = useRef<HTMLInputElement | null>(null);
-  const screenshotObjectUrlRef = useRef<string | null>(null);
-
-  const clearPaymentScreenshot = () => {
-    if (screenshotObjectUrlRef.current) {
-      URL.revokeObjectURL(screenshotObjectUrlRef.current);
-      screenshotObjectUrlRef.current = null;
-    }
-    setPaymentScreenshotPreview(null);
-    setPaymentScreenshotDataUrl(null);
-    setCompressingScreenshot(false);
-    setPaymentScreenshotName('');
-    if (screenshotInputRef.current) {
-      screenshotInputRef.current.value = '';
-    }
-  };
-
-  const triggerNumberRevealDelay = () => {
-    if (revealTimerRef.current) {
-      window.clearTimeout(revealTimerRef.current);
-    }
-    setRevealingNumber(true);
-    revealTimerRef.current = window.setTimeout(() => {
-      setRevealingNumber(false);
-      revealTimerRef.current = null;
-    }, 1500);
-  };
+  const copyFeedbackTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (subView === 'cashier') {
@@ -1208,13 +1305,18 @@ export function TopupFlowView({
         window.clearTimeout(cashierLoadTimerRef.current);
       }
       setCashierValidationError('');
-      clearPaymentScreenshot();
+      setZoomGuideOpen(false);
       setRevealingNumber(false);
-      setCashierPageLoading(true);
-      cashierLoadTimerRef.current = window.setTimeout(() => {
+      const hasReadyNumber = Boolean(activeDepositNumbers[topupChannel]);
+      if (hasReadyNumber) {
         setCashierPageLoading(false);
-        cashierLoadTimerRef.current = null;
-      }, 5000);
+      } else {
+        setCashierPageLoading(true);
+        cashierLoadTimerRef.current = window.setTimeout(() => {
+          setCashierPageLoading(false);
+          cashierLoadTimerRef.current = null;
+        }, 1200);
+      }
     } else {
       if (cashierLoadTimerRef.current) {
         window.clearTimeout(cashierLoadTimerRef.current);
@@ -1227,7 +1329,7 @@ export function TopupFlowView({
       setCashierPageLoading(false);
       setRevealingNumber(false);
       setCashierValidationError('');
-      clearPaymentScreenshot();
+      setZoomGuideOpen(false);
     }
     return () => {
       if (cashierLoadTimerRef.current) {
@@ -1243,61 +1345,22 @@ export function TopupFlowView({
 
   useEffect(() => {
     return () => {
-      if (screenshotObjectUrlRef.current) {
-        URL.revokeObjectURL(screenshotObjectUrlRef.current);
-        screenshotObjectUrlRef.current = null;
+      if (copyFeedbackTimerRef.current) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
       }
     };
   }, []);
 
-  const handlePaymentScreenshotChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
-      clearPaymentScreenshot();
-      return;
-    }
-    if (screenshotObjectUrlRef.current) {
-      URL.revokeObjectURL(screenshotObjectUrlRef.current);
-    }
-    const nextUrl = URL.createObjectURL(file);
-    screenshotObjectUrlRef.current = nextUrl;
-    setPaymentScreenshotPreview(nextUrl);
-    setPaymentScreenshotDataUrl(null);
-    setPaymentScreenshotName(file.name);
-    setCashierValidationError('');
-    setCompressingScreenshot(true);
-    try {
-      const compressedDataUrl = await compressPaymentScreenshotToDataUrl(file);
-      setPaymentScreenshotDataUrl(compressedDataUrl);
-      setPaymentScreenshotPreview(compressedDataUrl);
-      if (screenshotObjectUrlRef.current === nextUrl) {
-        URL.revokeObjectURL(nextUrl);
-        screenshotObjectUrlRef.current = null;
-      }
-    } catch {
-      clearPaymentScreenshot();
-      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
-    } finally {
-      setCompressingScreenshot(false);
-    }
-  };
-
   const handleCashierConfirmSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (cashierPageLoading || busy || revealingNumber || compressingScreenshot) return;
+    if (cashierPageLoading || busy || revealingNumber) return;
     const cleanTrx = topupTrxId.trim();
-    if (!cleanTrx) {
-      setCashierValidationError('দয়া করে TrxID দিন');
-      return;
-    }
-    if (!paymentScreenshotDataUrl || !SCREENSHOT_DATA_URL_RE.test(paymentScreenshotDataUrl)) {
-      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না');
+    if (!cleanTrx || cleanTrx.length < 4) {
+      setCashierValidationError('দয়া করে সঠিক TrxID নাম্বারটি লিখুন (কমপক্ষে ৪ অক্ষর)');
       return;
     }
     setCashierValidationError('');
-    onSubmitTopup(e, paymentScreenshotDataUrl);
+    onSubmitTopup(e, '');
   };
 
   const topupEnabled = settings.topup_enabled !== 'false';
@@ -1310,6 +1373,30 @@ export function TopupFlowView({
   const currentMerchant = isChannelAvailable(topupChannel)
     ? activeDepositNumbers[topupChannel] || ''
     : '';
+
+  const resolveAccountType = (): MerchantAccountType => {
+    try {
+      const rawCfg = settings[`${topupChannel}_merchants_config`];
+      if (rawCfg) {
+        const parsed = JSON.parse(rawCfg);
+        if (Array.isArray(parsed)) {
+          const matched =
+            parsed.find((e: any) => e && String(e.number || '').trim() === currentMerchant && e.enabled !== false) ||
+            parsed.find((e: any) => e && e.enabled !== false && e.isPrimary) ||
+            parsed.find((e: any) => e && e.enabled !== false);
+          if (matched?.account_type === 'agent' || matched?.account_type === 'payment' || matched?.account_type === 'personal') {
+            return matched.account_type;
+          }
+        }
+      }
+    } catch {
+      // ignore parse fallback
+    }
+    const propType = activeDepositTypes?.[topupChannel];
+    if (propType === 'agent' || propType === 'payment') return propType;
+    return 'personal';
+  };
+  const currentAccountType = resolveAccountType();
 
   if (selectedTopupDetail) {
     return (
@@ -1595,75 +1682,94 @@ export function TopupFlowView({
     }
 
     const isBkash = topupChannel === 'bkash';
+    const channelBn = isBkash ? 'বিকাশ' : 'নগদ';
+    const typeInfoMap: Record<
+      MerchantAccountType,
+      { typeLabel: string; actionLabel: string; possessiveLabel: string; doNotLine: string }
+    > = {
+      personal: {
+        typeLabel: 'পার্সোনাল',
+        actionLabel: 'সেন্ড মানি',
+        possessiveLabel: 'সেন্ড মানির',
+        doNotLine: 'কম বা বেশি সেন্ড মানি করবেন না',
+      },
+      agent: {
+        typeLabel: 'এজেন্ট',
+        actionLabel: 'ক্যাশ আউট',
+        possessiveLabel: 'ক্যাশ আউটের',
+        doNotLine: 'কম বা বেশি ক্যাশ আউট করবেন না',
+      },
+      payment: {
+        typeLabel: 'পেমেন্ট',
+        actionLabel: 'পেমেন্ট',
+        possessiveLabel: 'পেমেন্টের',
+        doNotLine: 'কম বা বেশি পেমেন্ট করবেন না',
+      },
+    };
+    const typeInfo = typeInfoMap[currentAccountType];
+
     return (
       <div className="min-h-[82vh] bg-white">
-        <SubPageHeader
-          title={isBn ? 'পেমেন্ট কনফার্ম করুন' : 'Confirm Payment'}
-          onBack={() => setSubView('topup')}
-        />
-
-        <div className="max-w-lg mx-auto p-4 space-y-4">
-          <div className="flex justify-between items-center">
+        {/* Top Dark Green Header matching screenshot */}
+        <div className="bg-[#006937] text-white px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-start gap-1.5 min-w-0">
             <button
               type="button"
-              onClick={() => {
-                triggerNumberRevealDelay();
-                onRotateNumbers();
-              }}
-              className="px-4 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700"
+              onClick={() => setSubView('topup')}
+              aria-label={isBn ? 'ফিরে যান' : 'Back'}
+              className="mt-0.5 p-1 -ml-1 rounded-full hover:bg-white/10 text-white/95 shrink-0"
             >
-              {isBn ? 'স্ট্যাটাস রিফ্রেশ করুন' : 'Refresh Number'}
+              <ChevronLeft className="w-5 h-5" />
             </button>
-          </div>
-
-          <div className="bg-[#0F764A] text-white rounded-2xl p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xl font-extrabold font-mono-num">BDT {topupAmount}</p>
-              <p className="text-xs text-emerald-100 mt-0.5">
-                {isBn ? 'কম বা বেশি টাকা পাঠান করবেন না' : 'Do not send less or more than exact amount'}
+            <div className="min-w-0">
+              <p className="text-[20px] font-bold tracking-tight leading-tight font-mono-num">
+                BDT {topupAmount}
+              </p>
+              <p className="text-[12.5px] font-medium text-white/95 leading-snug">
+                {typeInfo.doNotLine}
               </p>
             </div>
-            <span className="px-2.5 py-1 rounded bg-white text-[#0F764A] font-extrabold text-xs">
-              PAY SERVICE
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="bg-white text-[#006937] font-black text-[11px] px-1.5 py-0.5 rounded-[4px] leading-none">
+              PAY
+            </span>
+            <span className="text-white font-semibold text-[12px] tracking-[0.22em] leading-none">
+              SERVICE
             </span>
           </div>
+        </div>
 
-          <p className="text-xs font-bold text-[#C8102E]">
-            {isBn
-              ? `আপনি যদি টাকার পরিমাণ পরিবর্তন করেন (BDT ${topupAmount}), আপনি ক্রেডিট পেতে সক্ষম হবেন না।`
-              : `If you change the payment amount (BDT ${topupAmount}), credit cannot be approved.`}
+        <div className="max-w-lg mx-auto px-4 pt-3.5 pb-6 space-y-3.5">
+          {/* Red Warning Line */}
+          <p className="text-[14.5px] font-bold text-[#C61D23] leading-snug">
+            আপনি যদি টাকার পরিমাণ পরিবর্তন করেন (BDT {topupAmount}), আপনি ক্রেডিট পেতে সক্ষম হবেন না।
           </p>
 
+          {/* bKash / Nagad Deposit Banner */}
           <div
-            className={`rounded-2xl p-4 text-white flex items-center gap-3 font-bold text-base ${
-              isBkash ? 'bg-[#E2136E]' : 'bg-[#F36F21]'
+            className={`rounded-xl px-4 py-3 text-white flex items-center gap-3.5 shadow-sm ${
+              isBkash ? 'bg-[#BC008B]' : 'bg-[#F15A22]'
             }`}
           >
-            <span className="w-9 h-9 rounded-full bg-white text-slate-900 flex items-center justify-center font-extrabold text-xs uppercase">
-              {topupChannel}
+            <WalletChannelBadgeIcon channel={topupChannel} />
+            <span className="text-[17px] font-semibold tracking-wide">
+              {isBkash ? 'BKASH Deposit' : 'NAGAD Deposit'}
             </span>
-            <span>{isBkash ? 'BKASH Deposit' : 'NAGAD Deposit'}</span>
           </div>
 
-          <div className="space-y-2">
-            <p className="text-sm font-bold text-slate-900">
-              Wallet No <span className="text-[#C8102E]">*</span>
+          {/* Wallet No * + Dynamic Type Instruction */}
+          <div className="space-y-1.5">
+            <p className="text-[14px] font-medium text-slate-900">
+              Wallet No <span className="text-[#9333EA] font-bold">*</span>
             </p>
-            <p className="text-xs text-slate-700">
-              {isBn ? (
-                <>
-                  এই {topupChannel.toUpperCase()} নাম্বারে শুধুমাত্র{' '}
-                  <span className="text-[#C8102E] font-bold">সেন্ড মানি</span> গ্রহণ করা হয়
-                </>
-              ) : (
-                <>
-                  Only <span className="text-[#C8102E] font-bold">Send Money</span> is accepted on this{' '}
-                  {topupChannel.toUpperCase()} number
-                </>
-              )}
+            <p className="text-[14px] text-slate-900 leading-snug">
+              এই {channelBn} {typeInfo.typeLabel} অ্যাকাউন্টে অর্থ প্রদান করতে{' '}
+              <span className="text-[#E11D48] font-bold">{typeInfo.actionLabel}</span> ব্যবহার করুন
             </p>
+
             {revealingNumber ? (
-              <div className="rounded-xl bg-[#F4F5F7] px-4 py-3.5 flex items-center justify-center gap-2.5 border border-slate-200 text-xs font-bold text-slate-700">
+              <div className="rounded-xl bg-[#F4F5F7] px-4 py-3.5 flex items-center justify-center gap-2.5 text-xs font-bold text-slate-700">
                 <Loader2 className="w-4 h-4 animate-spin text-[#C8102E]" />
                 <span>
                   {isBn
@@ -1672,33 +1778,82 @@ export function TopupFlowView({
                 </span>
               </div>
             ) : currentMerchant ? (
-              <div className="rounded-xl bg-[#F4F5F7] px-4 py-3 flex items-center justify-between border border-slate-200">
-                <span className="font-mono-num font-bold text-base text-slate-900">
+              <div className="rounded-xl bg-[#F4F5F7] px-5 py-3.5 flex items-center justify-between gap-2">
+                <span className="w-5 shrink-0" aria-hidden="true" />
+                <span className="font-mono-num font-semibold text-[17px] tracking-wide text-slate-900 text-center">
                   {currentMerchant}
                 </span>
                 <button
                   type="button"
-                  onClick={() => onCopy(currentMerchant)}
-                  className="text-emerald-700 hover:text-emerald-900 inline-flex items-center gap-1 text-xs font-bold"
+                  aria-label={isBn ? 'নম্বর কপি করুন' : 'Copy wallet number'}
+                  onClick={() => {
+                    onCopy(currentMerchant);
+                    setJustCopied(true);
+                    if (copyFeedbackTimerRef.current) {
+                      window.clearTimeout(copyFeedbackTimerRef.current);
+                    }
+                    copyFeedbackTimerRef.current = window.setTimeout(() => {
+                      setJustCopied(false);
+                      copyFeedbackTimerRef.current = null;
+                    }, 1800);
+                  }}
+                  className="text-slate-600 hover:text-slate-900 p-1 rounded-lg active:scale-95 transition-all shrink-0"
                 >
-                  <Copy className="w-4 h-4" />
-                  {isBn ? 'কপি' : 'Copy'}
+                  {justCopied ? (
+                    <Check className="w-5 h-5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-5 h-5" />
+                  )}
                 </button>
               </div>
             ) : (
-              <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-bold text-red-700">
-                {isBn
-                  ? `এই ${topupChannel.toUpperCase()} চ্যানেল বা নম্বরটি অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।`
-                  : `This ${topupChannel.toUpperCase()} channel or number is temporarily unavailable.`}
+              <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-bold text-red-700 flex items-center justify-between gap-2">
+                <span>
+                  {isBn
+                    ? `এই ${topupChannel.toUpperCase()} চ্যানেল বা নম্বরটি অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।`
+                    : `This ${topupChannel.toUpperCase()} channel or number is temporarily unavailable.`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRotateNumbers()}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-red-300 text-[11px] font-bold text-[#C8102E] shrink-0"
+                >
+                  রিফ্রেশ
+                </button>
               </div>
             )}
           </div>
 
-          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-3 pt-2">
+          {/* 4x2 Mobile Wallet Menu Guide Card with Dynamic Red Highlight Box */}
+          <div>
+            <button
+              type="button"
+              onClick={() => setZoomGuideOpen(true)}
+              className="w-full text-left relative rounded-2xl bg-white border border-slate-100 shadow-[0_2px_12px_rgba(0,0,0,0.06)] p-2.5 hover:border-slate-200 active:scale-[0.995] transition-all"
+            >
+              <WalletGuideGridCard accountType={currentAccountType} />
+              <span
+                className="w-6 h-6 rounded-full bg-slate-600/85 text-white flex items-center justify-center absolute bottom-1.5 right-1.5 shadow"
+                aria-hidden="true"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomGuideOpen(true)}
+              className="block ml-auto mt-1 text-[11.5px] text-slate-500 hover:text-slate-700 font-medium"
+            >
+              ছবিতে ট্যাপ করে বড় করুন
+            </button>
+          </div>
+
+          {/* TrxID Input & Outlined "নিশ্চিত" Confirm Button */}
+          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-3.5 pt-0.5">
             <div>
-              <label className="block text-sm font-bold text-slate-900 mb-1.5">
-                {isBn ? 'সেন্ড মানির TrxID নাম্বারটি লিখুন' : 'Enter Send Money TrxID'}{' '}
-                <span className="text-[#C8102E]">{isBn ? '(প্রয়োজন)' : '(Required)'}</span>
+              <label className="block text-[14px] font-bold text-slate-900 mb-2">
+                {typeInfo.possessiveLabel} TrxID নাম্বারটি লিখুন
+                <span className="text-[#DC2626] font-bold">(প্রয়োজন)</span>
               </label>
               <input
                 type="text"
@@ -1708,76 +1863,9 @@ export function TopupFlowView({
                   setTopupTrxId(e.target.value);
                   if (cashierValidationError) setCashierValidationError('');
                 }}
-                placeholder={isBn ? 'TrxID অবশ্যই পূরণ করতে হবে!' : 'TrxID is required!'}
-                className="w-full px-4 py-3 rounded-xl border-2 border-[#C8102E] font-mono-num text-sm focus:outline-none disabled:bg-slate-100"
+                placeholder="DIWLD5KLQ9"
+                className="w-full px-4 py-3 rounded-xl border border-[#B91C1C] font-mono-num text-[15px] text-slate-900 placeholder:text-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-[#B91C1C]/25 disabled:bg-slate-100"
               />
-            </div>
-
-            <div>
-              <label className="block text-sm font-bold text-slate-900 mb-1.5">
-                {isBn ? 'পেমেন্ট স্ক্রিনশট' : 'Payment Screenshot'}{' '}
-                <span className="text-[#C8102E]">{isBn ? '(বাধ্যতামূলক)' : '(Required)'}</span>
-              </label>
-              <input
-                ref={screenshotInputRef}
-                type="file"
-                accept="image/*"
-                disabled={!topupEnabled || !currentMerchant || revealingNumber}
-                onChange={handlePaymentScreenshotChange}
-                className="hidden"
-              />
-
-              {paymentScreenshotPreview ? (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 flex items-center gap-3">
-                  <img
-                    src={paymentScreenshotPreview}
-                    alt={isBn ? 'পেমেন্ট স্ক্রিনশট প্রিভিউ' : 'Payment Screenshot Preview'}
-                    className="w-16 h-16 rounded-lg object-cover border border-slate-200 shrink-0 bg-white"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-bold text-emerald-800">
-                      {isBn ? 'স্ক্রিনশট নির্বাচিত হয়েছে' : 'Screenshot Selected'}
-                    </p>
-                    <p className="text-[11px] text-slate-600 truncate mt-0.5">
-                      {paymentScreenshotName || 'payment_screenshot.jpg'}
-                    </p>
-                    <div className="flex items-center gap-3 mt-1.5">
-                      <button
-                        type="button"
-                        disabled={busy || revealingNumber}
-                        onClick={() => screenshotInputRef.current?.click()}
-                        className="text-[11px] font-bold text-[#0F764A] hover:underline inline-flex items-center gap-1"
-                      >
-                        <Upload className="w-3 h-3" />
-                        {isBn ? 'পরিবর্তন করুন' : 'Change'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || revealingNumber}
-                        onClick={clearPaymentScreenshot}
-                        className="text-[11px] font-bold text-[#C8102E] hover:underline inline-flex items-center gap-1"
-                      >
-                        <X className="w-3 h-3" />
-                        {isBn ? 'মুছুন' : 'Remove'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!topupEnabled || !currentMerchant || revealingNumber}
-                  onClick={() => screenshotInputRef.current?.click()}
-                  className="w-full px-4 py-3.5 rounded-xl border-2 border-dashed border-slate-300 hover:border-[#C8102E] bg-[#F4F5F7] text-slate-700 flex items-center justify-center gap-2 text-xs font-bold transition-colors disabled:opacity-50"
-                >
-                  <ImagePlus className="w-4 h-4 text-[#C8102E]" />
-                  <span>
-                    {isBn
-                      ? 'গ্যালারি থেকে বিকাশ/নগদ পেমেন্ট স্ক্রিনশট বেছে নিন'
-                      : 'Choose bKash/Nagad Payment Screenshot from Gallery'}
-                  </span>
-                </button>
-              )}
             </div>
 
             {cashierValidationError && (
@@ -1808,29 +1896,61 @@ export function TopupFlowView({
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={busy || revealingNumber || compressingScreenshot || !topupEnabled || !currentMerchant}
-              className="w-full py-3.5 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
-            >
-              {compressingScreenshot ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>{isBn ? 'স্ক্রিনশট প্রস্তুত হচ্ছে...' : 'Preparing screenshot...'}</span>
-                </>
-              ) : busy ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>{isBn ? 'অপেক্ষা করুন...' : 'Please wait...'}</span>
-                </>
-              ) : isBn ? (
-                'কনফার্ম করুন'
-              ) : (
-                'Confirm Payment'
-              )}
-            </button>
+            <div className="flex justify-center pt-1">
+              <button
+                type="submit"
+                disabled={busy || revealingNumber || !topupEnabled || !currentMerchant}
+                className="min-w-[168px] py-2.5 px-8 rounded-lg border border-slate-700 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 text-slate-900 font-semibold text-[15px] inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                {busy ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>{isBn ? 'অপেক্ষা করুন...' : 'Please wait...'}</span>
+                  </>
+                ) : (
+                  'নিশ্চিত'
+                )}
+              </button>
+            </div>
           </form>
         </div>
+
+        {/* Enlarged Diagram Modal */}
+        {zoomGuideOpen && (
+          <div
+            className="fixed inset-0 z-[110] bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
+            onClick={() => setZoomGuideOpen(false)}
+          >
+            <div
+              className="w-full max-w-md rounded-2xl bg-white p-4 space-y-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <p className="text-sm font-bold text-slate-900">
+                  {channelBn} {typeInfo.typeLabel} — <span className="text-[#DC2626]">{typeInfo.actionLabel}</span> নির্বাচন করুন
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setZoomGuideOpen(false)}
+                  aria-label="বন্ধ করুন"
+                  className="p-1.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="rounded-xl border border-slate-200 p-2 bg-white">
+                <WalletGuideGridCard accountType={currentAccountType} isZoomModal />
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomGuideOpen(false)}
+                className="w-full py-2.5 rounded-xl bg-[#006937] text-white font-bold text-sm"
+              >
+                বুঝেছি
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

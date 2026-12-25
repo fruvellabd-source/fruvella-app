@@ -3027,12 +3027,19 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
   });
 });
 
+export type MerchantAccountType = 'personal' | 'agent' | 'payment';
+
 export interface MerchantEntry {
   id: string;
   number: string;
   label?: string;
+  account_type?: MerchantAccountType;
   enabled: boolean;
   isPrimary?: boolean;
+}
+
+function normalizeMerchantAccountType(v: unknown): MerchantAccountType {
+  return v === 'agent' || v === 'payment' ? v : 'personal';
 }
 
 function normalizeMerchantWalletNumber(raw: unknown): string | null {
@@ -3057,6 +3064,7 @@ function getChannelMerchantConfig(channel: 'bkash' | 'nagad'): MerchantEntry[] {
             id: String(item?.id || `${channel}-${idx + 1}`),
             number: String(item?.number || '').trim(),
             label: item?.label ? String(item.label).trim() : '',
+            account_type: normalizeMerchantAccountType(item?.account_type),
             enabled: item?.enabled !== false,
             isPrimary: Boolean(item?.isPrimary),
           }))
@@ -3078,6 +3086,7 @@ function getChannelMerchantConfig(channel: 'bkash' | 'nagad'): MerchantEntry[] {
             id: `${channel}-${idx + 1}`,
             number: String(x || '').trim(),
             label: idx === 0 ? 'প্রধান নম্বর' : `নম্বর ${idx + 1}`,
+            account_type: 'personal' as MerchantAccountType,
             enabled: true,
             isPrimary: idx === 0,
           }))
@@ -3090,7 +3099,7 @@ function getChannelMerchantConfig(channel: 'bkash' | 'nagad'): MerchantEntry[] {
 
   const fallbackVal = getSetting(`${channel}_merchant`, '').trim();
   return fallbackVal
-    ? [{ id: `${channel}-1`, number: fallbackVal, label: 'প্রধান নম্বর', enabled: true, isPrimary: true }]
+    ? [{ id: `${channel}-1`, number: fallbackVal, label: 'প্রধান নম্বর', account_type: 'personal', enabled: true, isPrimary: true }]
     : [];
 }
 
@@ -3105,6 +3114,7 @@ function saveChannelMerchantConfig(channel: 'bkash' | 'nagad', entries: Merchant
       id: String(e.id || `${channel}-${crypto.randomBytes(3).toString('hex')}`),
       number: num,
       label: String(e.label || '').trim(),
+      account_type: normalizeMerchantAccountType(e.account_type),
       enabled: e.enabled !== false,
       isPrimary: Boolean(e.isPrimary),
     });
@@ -3131,17 +3141,16 @@ function getChannelMerchantList(channel: 'bkash' | 'nagad'): string[] {
     .map((e) => e.number);
 }
 
-function getActiveRotatedMerchant(channel: 'bkash' | 'nagad', advance = false): string {
+function getActiveRotatedMerchantEntry(channel: 'bkash' | 'nagad', advance = false): MerchantEntry | null {
   if (getSetting(`${channel}_enabled`, 'true') !== 'true') {
-    return '';
+    return null;
   }
   const enabledEntries = getChannelMerchantConfig(channel).filter((e) => e.enabled);
-  if (enabledEntries.length === 0) return '';
+  if (enabledEntries.length === 0) return null;
 
   const mode = getSetting(`${channel}_selection_mode`, 'rotate');
   if (mode === 'primary') {
-    const primary = enabledEntries.find((e) => e.isPrimary) || enabledEntries[0];
-    return primary?.number || '';
+    return enabledEntries.find((e) => e.isPrimary) || enabledEntries[0] || null;
   }
 
   const idxKey = `${channel}_rotate_idx`;
@@ -3150,23 +3159,34 @@ function getActiveRotatedMerchant(channel: 'bkash' | 'nagad', advance = false): 
   if (advance && enabledEntries.length > 1) {
     setSetting(idxKey, String((currentIdx + 1) % enabledEntries.length));
   }
-  return chosen?.number || '';
+  return chosen || null;
+}
+
+function getActiveRotatedMerchant(channel: 'bkash' | 'nagad', advance = false): string {
+  return getActiveRotatedMerchantEntry(channel, advance)?.number || '';
 }
 
 app.get('/api/topups/active-numbers', requireAuth, (_req, res) => {
   const advance = _req.query.rotate === '1';
   const bkashEnabled = getSetting('bkash_enabled', 'true') === 'true';
   const nagadEnabled = getSetting('nagad_enabled', 'true') === 'true';
-  const bkash = getActiveRotatedMerchant('bkash', advance);
-  const nagad = getActiveRotatedMerchant('nagad', advance);
+  const bkEntry = getActiveRotatedMerchantEntry('bkash', advance);
+  const ngEntry = getActiveRotatedMerchantEntry('nagad', advance);
+  const bkash = bkEntry?.number || '';
+  const nagad = ngEntry?.number || '';
+  const bkashType = normalizeMerchantAccountType(bkEntry?.account_type);
+  const nagadType = normalizeMerchantAccountType(ngEntry?.account_type);
   res.json({
     bkash,
     nagad,
+    bkashType,
+    nagadType,
     bkashEnabled,
     nagadEnabled,
     bkashSelectionMode: getSetting('bkash_selection_mode', 'rotate'),
     nagadSelectionMode: getSetting('nagad_selection_mode', 'rotate'),
     activeNumbers: { bkash, nagad },
+    activeAccountTypes: { bkash: bkashType, nagad: nagadType },
   });
 });
 
@@ -3214,10 +3234,11 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
     return res.status(400).json({ error: 'স্ক্রিনশট ফাইলটি অনেক বড়। অনুগ্রহ করে ছোট ছবি আপলোড করুন।' });
   }
   if (
-    cleanScreenshot.length < 30 ||
-    !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot)
+    cleanScreenshot.length > 0 &&
+    (cleanScreenshot.length < 30 ||
+      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot))
   ) {
-    return res.status(400).json({ error: 'দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না' });
+    return res.status(400).json({ error: 'সঠিক পেমেন্ট স্ক্রিনশট ফরম্যাট দিন।' });
   }
   const cleanSender = senderNumber ? normalizeBdPhone(String(senderNumber)) || String(senderNumber).trim() : null;
 
@@ -8080,7 +8101,7 @@ app.post(
   requireAdmin,
   requireAdminPermission('settings'),
   (req: AuthenticatedRequest, res) => {
-    const { channel, action, id, number, label, enabled, isPrimary, mode, entries } = req.body || {};
+    const { channel, action, id, number, label, account_type, enabled, isPrimary, mode, entries } = req.body || {};
     if (!['bkash', 'nagad'].includes(channel)) {
       return res.status(400).json({ error: 'শুধুমাত্র bKash অথবা Nagad চ্যানেল নির্বাচন করুন।' });
     }
@@ -8129,6 +8150,7 @@ app.post(
         id: `${ch}-${crypto.randomBytes(4).toString('hex')}`,
         number: cleanNum,
         label: String(label || '').trim(),
+        account_type: normalizeMerchantAccountType(account_type),
         enabled: enabled !== false,
         isPrimary: Boolean(isPrimary) || current.length === 0,
       };
@@ -8141,6 +8163,7 @@ app.post(
       logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_ADD', 'payment_channel', ch, {
         number: cleanNum,
         label: nextEntry.label,
+        account_type: nextEntry.account_type,
         enabled: nextEntry.enabled,
       });
       return res.json({
@@ -8169,6 +8192,10 @@ app.post(
             ...e,
             number: nextNum,
             label: label !== undefined ? String(label).trim() : e.label,
+            account_type:
+              account_type !== undefined
+                ? normalizeMerchantAccountType(account_type)
+                : normalizeMerchantAccountType(e.account_type),
             enabled: enabled !== undefined ? Boolean(enabled) : e.enabled,
             isPrimary: makePrimary,
           };
@@ -8182,6 +8209,27 @@ app.post(
         id,
         from: current[idx].number,
         to: nextNum,
+      });
+      return res.json({
+        ok: true,
+        entries: getChannelMerchantConfig(ch),
+        settings: sanitizeAdminSettings(getAllSettings()),
+      });
+    }
+
+    if (action === 'set_account_type') {
+      const idx = current.findIndex((e) => e.id === String(id || ''));
+      if (idx === -1) {
+        return res.status(404).json({ error: 'নম্বরটি খুঁজে পাওয়া যায়নি।' });
+      }
+      const nextType = normalizeMerchantAccountType(account_type);
+      const updated = current.map((e, i) => (i === idx ? { ...e, account_type: nextType } : e));
+      saveChannelMerchantConfig(ch, updated);
+      bumpConfigVersion();
+      saveConfigSnapshot(req.authUser!.name, `${ch.toUpperCase()} নম্বর ধরন (${nextType})`);
+      logAdminAudit(req.authUser!.id, req.authUser!.name, 'PAYMENT_NUMBER_TYPE', 'payment_channel', ch, {
+        number: current[idx].number,
+        account_type: nextType,
       });
       return res.json({
         ok: true,
@@ -8264,6 +8312,7 @@ app.post(
           id: String(item?.id || `${ch}-${crypto.randomBytes(4).toString('hex')}`),
           number: num,
           label: String(item?.label || '').trim(),
+          account_type: normalizeMerchantAccountType(item?.account_type),
           enabled: item?.enabled !== false,
           isPrimary: Boolean(item?.isPrimary),
         });

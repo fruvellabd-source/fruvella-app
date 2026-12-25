@@ -715,6 +715,21 @@ async function run() {
           updatedAt: serverTimestamp(),
         })
       );
+      await assertSucceeds(
+        setDoc(doc(db, 'topup_requests', 'TOP_1002'), {
+          request_number: 'TOP_1002',
+          uid,
+          amount: 10000,
+          method: 'bkash',
+          channel: 'bkash',
+          trx_id: 'DIWLD5KLQ9',
+          screenshot_url: '',
+          status: 'pending',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     });
 
     await check('N2', 'Normal member 3-doc atomic withdrawal request with balance deduction and TXW_ succeeds', async () => {

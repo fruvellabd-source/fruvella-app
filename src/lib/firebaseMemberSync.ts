@@ -1215,7 +1215,6 @@ export async function syncMemberTopupToFirestore(
     /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(rawScreenshot)
       ? rawScreenshot
       : '';
-  if (!cleanScreenshot) return;
   try {
     const ref = doc(db, 'topup_requests', reqNum);
     const snap = await getDoc(ref);

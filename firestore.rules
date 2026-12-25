@@ -1735,14 +1735,21 @@ service cloud.firestore {
         (!('sender_number' in incoming()) || incoming().sender_number == null || (incoming().sender_number is string && incoming().sender_number.size() <= 24)) &&
         (!('payment_status' in incoming()) || incoming().payment_status == null || (incoming().payment_status is string && incoming().payment_status.size() <= 40)) &&
         incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
-        incoming().screenshot_url is string &&
-        incoming().screenshot_url.size() >= 30 &&
-        incoming().screenshot_url.size() <= 700000 &&
-        incoming().screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$') &&
+        (
+          !('screenshot_url' in incoming()) ||
+          incoming().screenshot_url == null ||
+          incoming().screenshot_url == '' ||
+          (
+            incoming().screenshot_url is string &&
+            incoming().screenshot_url.size() >= 30 &&
+            incoming().screenshot_url.size() <= 700000 &&
+            incoming().screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+          )
+        ) &&
         (!('created_at' in incoming()) || (incoming().created_at is string && incoming().created_at.size() <= 64)) &&
         incoming().createdAt == request.time &&
         (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
-        incoming().keys().hasAll(['request_number', 'uid', 'amount', 'method', 'trx_id', 'screenshot_url', 'status', 'createdAt']) &&
+        incoming().keys().hasAll(['request_number', 'uid', 'amount', 'method', 'trx_id', 'status', 'createdAt']) &&
         incoming().keys().hasOnly([
           'request_number',
           'uid',

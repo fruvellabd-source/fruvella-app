@@ -516,6 +516,11 @@ function parseEntriesForFirestore(rawCfg?: string, channel: 'bkash' | 'nagad' = 
         id: String(e?.id || `${channel}-${idx + 1}`).slice(0, 48),
         number: String(e?.number || '').trim().slice(0, 20),
         label: String(e?.label || '').trim().slice(0, 80),
+        account_type: (
+          e?.account_type === 'agent' || e?.account_type === 'payment'
+            ? e.account_type
+            : 'personal'
+        ) as 'personal' | 'agent' | 'payment',
         enabled: e?.enabled !== false,
         isPrimary: Boolean(e?.isPrimary),
       }))

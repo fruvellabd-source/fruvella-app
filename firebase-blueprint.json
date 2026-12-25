@@ -410,7 +410,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["request_number", "uid", "member_code", "amount", "method", "trx_id", "screenshot_url", "status", "createdAt"]
+      "required": ["request_number", "uid", "member_code", "amount", "method", "trx_id", "status", "createdAt"]
     },
     "UsedRechargeProof": {
       "title": "UsedRechargeProof",

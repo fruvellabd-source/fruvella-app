@@ -27,7 +27,7 @@ import {
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db, withAuthPersistenceRetry } from '../firebase.ts';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
+import type { MerchantAccountType, MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
   generateClientCaptcha,
   sha256Hex,
@@ -391,10 +391,10 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   bkash_selection_mode: 'rotate',
   nagad_selection_mode: 'rotate',
   bkash_merchants_config: JSON.stringify([
-    { id: 'bk1', number: '01750060973', label: 'মূল বিকাশ', enabled: true, isPrimary: true },
+    { id: 'bk1', number: '01750060973', label: 'মূল বিকাশ', account_type: 'personal', enabled: true, isPrimary: true },
   ]),
   nagad_merchants_config: JSON.stringify([
-    { id: 'ng1', number: '01750060973', label: 'মূল নগদ', enabled: true, isPrimary: true },
+    { id: 'ng1', number: '01750060973', label: 'মূল নগদ', account_type: 'personal', enabled: true, isPrimary: true },
   ]),
   apk_version: '1.7',
   apk_version_code: '8',
@@ -2366,8 +2366,41 @@ export async function handleFirebaseApiRequest(
 
   // 13. Topup Active Numbers (Strictly Admin configured numbers only)
   if (cleanPath === '/api/topups/active-numbers') {
+    const normType = (v: unknown): MerchantAccountType =>
+      v === 'agent' || v === 'payment' ? v : 'personal';
+    const advance = path.includes('rotate=1');
+    const pickActiveEntry = (entries: any[], mode: string, ch: 'bkash' | 'nagad') => {
+      const active = entries.filter((e: any) => e && e.enabled !== false && String(e.number || '').trim());
+      if (active.length === 0) return null;
+      if (mode === 'primary') {
+        return active.find((e: any) => e.isPrimary) || active[0];
+      }
+      const rotKey = `fruvella_rot_idx_${ch}`;
+      let idx = 0;
+      try {
+        idx = Number(sessionStorage.getItem(rotKey) || '0') || 0;
+      } catch {
+        idx = 0;
+      }
+      const primaryIdx = active.findIndex((e: any) => e.isPrimary);
+      if (idx === 0 && !advance && primaryIdx >= 0) {
+        return active[primaryIdx];
+      }
+      const chosen = active[idx % active.length] || active[0];
+      if (advance && active.length > 1) {
+        try {
+          sessionStorage.setItem(rotKey, String((idx + 1) % active.length));
+        } catch {
+          // ignore
+        }
+      }
+      return chosen;
+    };
+
     let bkash = '';
     let nagad = '';
+    let bkashType: MerchantAccountType = 'personal';
+    let nagadType: MerchantAccountType = 'personal';
     let bkashEnabled = true;
     let nagadEnabled = true;
     try {
@@ -2376,24 +2409,67 @@ export async function handleFirebaseApiRequest(
         const d = snap.data();
         bkashEnabled = d.bkash_enabled !== false;
         nagadEnabled = d.nagad_enabled !== false;
-        const bkActive = (d.bkash_entries || []).filter((e: any) => e && e.enabled !== false);
-        const ngActive = (d.nagad_entries || []).filter((e: any) => e && e.enabled !== false);
-        const bk = bkActive.find((e: any) => e.isPrimary) || bkActive[0];
-        const ng = ngActive.find((e: any) => e.isPrimary) || ngActive[0];
-        if (bk) bkash = String(bk.number || '').trim();
-        if (ng) nagad = String(ng.number || '').trim();
+        const bkMode = d.bkash_selection_mode === 'primary' ? 'primary' : 'rotate';
+        const ngMode = d.nagad_selection_mode === 'primary' ? 'primary' : 'rotate';
+        const bk = pickActiveEntry(Array.isArray(d.bkash_entries) ? d.bkash_entries : [], bkMode, 'bkash');
+        const ng = pickActiveEntry(Array.isArray(d.nagad_entries) ? d.nagad_entries : [], ngMode, 'nagad');
+        if (bk) {
+          bkash = String(bk.number || '').trim();
+          bkashType = normType(bk.account_type);
+        }
+        if (ng) {
+          nagad = String(ng.number || '').trim();
+          nagadType = normType(ng.account_type);
+        }
       }
     } catch {
       // fallback
     }
     if (!bkash || !nagad) {
-      const s = await loadMergedAppSettings();
-      if (!bkash && s.bkash_merchant) bkash = s.bkash_merchant;
-      if (!nagad && s.nagad_merchant) nagad = s.nagad_merchant;
+      const s = await loadMergedAppSettings(true);
+      if (!bkash) {
+        try {
+          const parsedBk = JSON.parse(s.bkash_merchants_config || '[]');
+          const bk = Array.isArray(parsedBk)
+            ? pickActiveEntry(parsedBk, s.bkash_selection_mode === 'primary' ? 'primary' : 'rotate', 'bkash')
+            : null;
+          if (bk?.number) {
+            bkash = String(bk.number).trim();
+            bkashType = normType(bk.account_type);
+          }
+        } catch {
+          // ignore
+        }
+        if (!bkash && s.bkash_merchant) bkash = s.bkash_merchant;
+      }
+      if (!nagad) {
+        try {
+          const parsedNg = JSON.parse(s.nagad_merchants_config || '[]');
+          const ng = Array.isArray(parsedNg)
+            ? pickActiveEntry(parsedNg, s.nagad_selection_mode === 'primary' ? 'primary' : 'rotate', 'nagad')
+            : null;
+          if (ng?.number) {
+            nagad = String(ng.number).trim();
+            nagadType = normType(ng.account_type);
+          }
+        } catch {
+          // ignore
+        }
+        if (!nagad && s.nagad_merchant) nagad = s.nagad_merchant;
+      }
       if (s.bkash_enabled !== undefined) bkashEnabled = s.bkash_enabled !== 'false';
       if (s.nagad_enabled !== undefined) nagadEnabled = s.nagad_enabled !== 'false';
     }
-    return { bkash, nagad, bkashEnabled, nagadEnabled, activeNumbers: { bkash, nagad } };
+    return {
+      bkash,
+      nagad,
+      bkashType,
+      nagadType,
+      bkashEnabled,
+      nagadEnabled,
+      activeNumbers: { bkash, nagad },
+      activeAccountTypes: { bkash: bkashType, nagad: nagadType },
+    };
   }
 
   // 14. Topup Submit (Idempotent on clientRequestId)
@@ -2414,10 +2490,11 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('স্ক্রিনশট ফাইলটি অনেক বড়। অনুগ্রহ করে ছোট ছবি আপলোড করুন।'), { status: 400 });
     }
     if (
-      cleanScreenshot.length < 30 ||
-      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot)
+      cleanScreenshot.length > 0 &&
+      (cleanScreenshot.length < 30 ||
+        !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot))
     ) {
-      throw Object.assign(new Error('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া টাকা যোগ হবে না'), { status: 400 });
+      throw Object.assign(new Error('সঠিক পেমেন্ট স্ক্রিনশট ফরম্যাট দিন।'), { status: 400 });
     }
 
     const payChannel: 'bkash' | 'nagad' = (channel || payMethod) === 'nagad' ? 'nagad' : 'bkash';
@@ -5301,8 +5378,10 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
 
-    const { channel, action, id, number, label, enabled, isPrimary, mode, entries } = body || {};
-    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings()) };
+    const { channel, action, id, number, label, account_type, enabled, isPrimary, mode, entries } = body || {};
+    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings(true)) };
+    const normalizeAccountType = (v: unknown): MerchantAccountType =>
+      v === 'agent' || v === 'payment' ? v : 'personal';
 
     const normalizeMerchantNum = (raw: unknown): string | null => {
       const cleaned = String(raw || '').trim();
@@ -5322,6 +5401,7 @@ export async function handleFirebaseApiRequest(
               id: String(e?.id || `${ch}-${idx + 1}`),
               number: String(e?.number || '').trim(),
               label: e?.label ? String(e.label).trim() : '',
+              account_type: normalizeAccountType(e?.account_type),
               enabled: e?.enabled !== false,
               isPrimary: Boolean(e?.isPrimary),
             }))
@@ -5375,6 +5455,7 @@ export async function handleFirebaseApiRequest(
           id: `${ch}-${Date.now().toString(36)}`,
           number: cleanNum,
           label: String(label || '').trim(),
+          account_type: normalizeAccountType(account_type),
           enabled: enabled !== false,
           isPrimary: Boolean(isPrimary) || current.length === 0,
         };
@@ -5400,6 +5481,7 @@ export async function handleFirebaseApiRequest(
               ...e,
               number: nextNum,
               label: label !== undefined ? String(label).trim() : e.label,
+              account_type: account_type !== undefined ? normalizeAccountType(account_type) : normalizeAccountType(e.account_type),
               enabled: enabled !== undefined ? Boolean(enabled) : e.enabled,
               isPrimary: makePrimary,
             };
@@ -5408,6 +5490,13 @@ export async function handleFirebaseApiRequest(
         });
         resultEntries = writeChannelEntries(ch, updated);
         summaryLabel = `${ch.toUpperCase()} নম্বর পরিবর্তন (${nextNum})`;
+      } else if (action === 'set_account_type') {
+        const idx = current.findIndex((e) => e.id === String(id || ''));
+        if (idx === -1) throw Object.assign(new Error('নম্বরটি খুঁজে পাওয়া যায়নি।'), { status: 404 });
+        const nextType = normalizeAccountType(account_type);
+        const updated = current.map((e, i) => (i === idx ? { ...e, account_type: nextType } : e));
+        resultEntries = writeChannelEntries(ch, updated);
+        summaryLabel = `${ch.toUpperCase()} নম্বর ধরন (${nextType})`;
       } else if (action === 'toggle_number') {
         const idx = current.findIndex((e) => e.id === String(id || ''));
         if (idx === -1) throw Object.assign(new Error('নম্বরটি খুঁজে পাওয়া যায়নি।'), { status: 404 });
@@ -5440,6 +5529,7 @@ export async function handleFirebaseApiRequest(
             id: String(item?.id || `${ch}-${normalizedList.length + 1}`),
             number: num,
             label: String(item?.label || '').trim(),
+            account_type: normalizeAccountType(item?.account_type),
             enabled: item?.enabled !== false,
             isPrimary: Boolean(item?.isPrimary),
           });
@@ -5474,6 +5564,7 @@ export async function handleFirebaseApiRequest(
         { status: 403 }
       );
     }
+    invalidateFirebaseReadCaches({ settings: true, overview: true, snapshots: true });
     await saveConfigSnapshotToFirestore({
       settings: mergedSettings,
       products,
