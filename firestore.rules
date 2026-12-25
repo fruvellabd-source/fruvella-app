@@ -16,10 +16,6 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function authUid() {
-      return request.auth.uid;
-    }
-      
     function hasIncomingMap() {
       return request.resource != null && request.resource.data is map;
     }
@@ -55,9 +51,16 @@ service cloud.firestore {
       return data is map && data.get('uid', null) == uid;
     }
 
+    function refHasUid(ref, uid) {
+      return exists(ref) && get(ref).data is map && get(ref).data.get('uid', null) == uid;
+    }
+
+    function refAfterHasUid(ref, uid) {
+      return existsAfter(ref) && getAfter(ref).data is map && getAfter(ref).data.get('uid', null) == uid;
+    }
+
     function isPrimaryAdminUid(uid) {
-      let regRef = /databases/$(database)/documents/admin_registry/primary_v2;
-      return isValidId(uid) && (exists(/databases/$(database)/documents/admin_registry/primary_admin) ? docHasUid(get(/databases/$(database)/documents/admin_registry/primary_admin).data, uid) : false);
+      return refHasUid(/databases/$(database)/documents/admin_registry/primary_v2, uid);
     }
 
     function isAdmin() {
@@ -81,8 +84,7 @@ service cloud.firestore {
     }
 
     function isDeletedPhoneMatch(phone, uid) {
-      let ref = /databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone));
-      return exists(ref) ? docHasUid(get(ref).data, uid) : false;
+      return refHasUid(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone)), uid);
     }
 
     function isDeletedPhoneSameUid(phone, uid) {
@@ -166,39 +168,33 @@ service cloud.firestore {
         ]);
     }
 
-    function isValidMemberCreate(d, uid) {
+    function isValidMemberCreateChecked(d, uid) {
       return d is map &&
-        d.get('wallet_balance', -1) == 0 &&
-        d.get('topup_wallet_balance', -1) == 0 &&
-        d.get('pending_amount', -1) == 0 &&
-        d.get('received_amount', -1) == 0 &&
-        d.get('referral_bonus_total', -1) == 0 &&
-        d.get('product_bonus_total', -1) == 0 &&
-        d.get('login_bonus_awarded', true) == false &&
-        d.get('status', '') == 'active' &&
-        d.get('role', '') == 'member' &&
-        d.get('uid', '') == uid &&
-        d.get('createdAt', null) == request.time &&
-        d.get('updatedAt', null) == request.time &&
         isValidId(uid) &&
         isValidMemberCreateKeys(d.keys()) &&
-        d.member_code is string &&
-        d.member_code.size() >= 3 &&
-        d.member_code.size() <= 32 &&
-        d.member_code.matches('^[a-zA-Z0-9_\\-]+$') &&
-        d.name is string &&
-        d.name.size() >= 2 &&
-        d.name.size() <= 120 &&
-        d.referral_code is string &&
-        d.referral_code.size() >= 3 &&
-        d.referral_code.size() <= 32 &&
-        d.referral_code.matches('^[a-zA-Z0-9_\\-]+$') &&
+        d.get('member_code', null) is string &&
+        d.get('member_code', '').size() >= 3 &&
+        d.get('member_code', '').size() <= 32 &&
+        d.get('member_code', '').matches('^[a-zA-Z0-9_-]+$') &&
+        d.get('name', null) is string &&
+        d.get('name', '').size() >= 2 &&
+        d.get('name', '').size() <= 120 &&
+        d.get('referral_code', null) is string &&
+        d.get('referral_code', '').size() >= 3 &&
+        d.get('referral_code', '').size() <= 32 &&
+        d.get('referral_code', '').matches('^[a-zA-Z0-9_-]+$') &&
+        'phone' in d &&
         isValidPhone(d.phone) &&
         isValidMemberCreateOptionals(d) &&
         !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
         !isDeletedPhoneMatch(d.phone, uid) &&
-        existsAfter(/databases/$(database)/documents/phone_index/$(d.phone)) &&
-        docHasUid(getAfter(/databases/$(database)/documents/phone_index/$(d.phone)).data, uid);
+        refAfterHasUid(/databases/$(database)/documents/phone_index/$(d.phone), uid);
+    }
+
+    function isValidMemberCreate(uid) {
+      return request.resource != null &&
+        request.resource.data is map &&
+        isValidMemberCreateChecked(request.resource.data, uid);
     }
 
     function productMaxPerUser(prod) {
@@ -212,26 +208,35 @@ service cloud.firestore {
       return (v is number && v >= 0) ? int(v) : 0;
     }
 
-    function orderMatchesCatalogProduct(ord, prod) {
+    function orderMatchesCatalogProductChecked(ord, prod) {
       let maxPerUser = productMaxPerUser(prod);
       let cycleDays = ('cycle_days' in prod && prod.cycle_days is number && prod.cycle_days >= 1) ? prod.cycle_days : 1;
       let dailyRet = ('daily_return' in prod && prod.daily_return is number && prod.daily_return >= 0) ? prod.daily_return : 0;
       let uploadBonus = ('upload_bonus' in prod && prod.upload_bonus is number && prod.upload_bonus >= 0) ? prod.upload_bonus : 0;
       return ('price' in prod && prod.price is number && prod.price >= 0) &&
-        ord.days_claimed == 0 &&
-        ord.product_price == prod.price &&
-        ord.quantity >= 1 &&
-        ord.quantity <= maxPerUser &&
-        ord.total_amount >= (prod.price * ord.quantity) - 0.02 &&
-        ord.total_amount <= (prod.price * ord.quantity) + 0.02 &&
-        ord.total_days >= 1 &&
-        ord.total_days <= cycleDays &&
-        ord.daily_payout_amount <= ((dailyRet > 0 ? dailyRet : prod.price) * ord.quantity) + 0.02 &&
-        (!('product_bonus_amount' in ord) || ord.product_bonus_amount <= (uploadBonus * ord.quantity) + 0.02);
+        ord.get('days_claimed', -1) == 0 &&
+        ord.get('product_price', -1) == prod.price &&
+        ord.get('quantity', 0) is number &&
+        ord.get('quantity', 0) >= 1 &&
+        ord.get('quantity', 0) <= maxPerUser &&
+        ord.get('total_amount', -1) is number &&
+        ord.get('total_amount', -1) >= (prod.price * ord.quantity) - 0.02 &&
+        ord.get('total_amount', -1) <= (prod.price * ord.quantity) + 0.02 &&
+        ord.get('total_days', 0) is number &&
+        ord.get('total_days', 0) >= 1 &&
+        ord.get('total_days', 0) <= cycleDays &&
+        ord.get('daily_payout_amount', -1) is number &&
+        ord.get('daily_payout_amount', -1) <= ((dailyRet > 0 ? dailyRet : prod.price) * ord.quantity) + 0.02 &&
+        (!('product_bonus_amount' in ord) || (ord.product_bonus_amount is number && ord.product_bonus_amount <= (uploadBonus * ord.quantity) + 0.02));
+    }
+
+    function orderMatchesCatalogProduct(ord, prod) {
+      return ord is map && prod is map && orderMatchesCatalogProductChecked(ord, prod);
     }
 
     function isValidCatalogOrderForMember(ord) {
-      return ('product_slug' in ord) &&
+      return ord is map &&
+        'product_slug' in ord &&
         isValidId(ord.product_slug) &&
         exists(/databases/$(database)/documents/products/$(ord.product_slug)) &&
         orderMatchesCatalogProduct(ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data);
@@ -274,23 +279,24 @@ service cloud.firestore {
         : (ord.daily_payout_amount * ord.total_days);
     }
 
-    function memberOrderCreateDeltaOk(inc, ex, uid, ord) {
+    function memberOrderCreateDeltaOkMap(inc, ex, uid, ord) {
       let exTopup = safeNonNegNum(ex, 'topup_wallet_balance');
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
       let exBonus = safeNonNegNum(ex, 'product_bonus_total');
       let exPending = safeNonNegNum(ex, 'pending_amount');
       let bonusAmt = ('product_bonus_amount' in ord && ord.product_bonus_amount is number) ? ord.product_bonus_amount : 0;
-      let hasValidOrderNums = (
-        ord is map &&
-        'uid' in ord && ord.uid == uid &&
+      return 'uid' in ord && ord.uid == uid &&
         'days_claimed' in ord && ord.days_claimed == 0 &&
         'quantity' in ord && ord.quantity is number && ord.quantity >= 1 &&
         'total_amount' in ord && ord.total_amount is number && ord.total_amount >= 0 &&
         'daily_payout_amount' in ord && ord.daily_payout_amount is number && ord.daily_payout_amount >= 0 &&
         'total_days' in ord && ord.total_days is number && ord.total_days >= 1 &&
-        bonusAmt >= 0
-      );
-      return hasValidOrderNums && memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord);
+        bonusAmt >= 0 &&
+        memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord);
+    }
+
+    function memberOrderCreateDeltaOk(inc, ex, uid, ord) {
+      return ord is map && memberOrderCreateDeltaOkMap(inc, ex, uid, ord);
     }
 
     function memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord) {
@@ -769,21 +775,26 @@ service cloud.firestore {
                     );
     }
 
-    function memberOwnerUpdateOk(inc, ex, uid) {
+    function memberOwnerUpdateOkMap(inc, ex, uid) {
       return inc is map &&
         ex is map &&
         inc.get('updatedAt', null) == request.time &&
         memberOwnerUpdateRoute(inc, ex, uid, inc.diff(ex).affectedKeys());
     }
 
-    function memberInviteBonusDeltaOk(inc, ex, uid, ibc) {
+    function memberOwnerUpdateOk(uid) {
+      return resource != null &&
+        request.resource != null &&
+        memberOwnerUpdateOkMap(request.resource.data, resource.data, uid);
+    }
+
+    function memberInviteBonusDeltaOkMap(inc, ex, uid, ibc) {
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
       let exRefBonus = safeNonNegNum(ex, 'referral_bonus_total');
-      let amt = (ibc is map) ? ibc.get('amount', 0) : 0;
+      let amt = ibc.get('amount', 0);
       let newBal = inc.get('wallet_balance', -1);
       let newRef = inc.get('referral_bonus_total', -1);
-      return ibc is map &&
-        ibc.get('referrer_uid', null) == uid &&
+      return ibc.get('referrer_uid', null) == uid &&
         amt is number &&
         amt > 0 &&
         amt <= 100000 &&
@@ -795,7 +806,11 @@ service cloud.firestore {
         newRef <= exRefBonus + amt + 0.01;
     }
 
-    function memberInviteBonusCreditOk(inc, ex, uid) {
+    function memberInviteBonusDeltaOk(inc, ex, uid, ibc) {
+      return inc is map && ex is map && ibc is map && memberInviteBonusDeltaOkMap(inc, ex, uid, ibc);
+    }
+
+    function memberInviteBonusCreditOkMap(inc, ex, uid) {
       let ibcRef = /databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid);
       return isValidId(request.auth.uid) &&
         inc is map &&
@@ -807,6 +822,12 @@ service cloud.firestore {
         !exists(ibcRef) &&
         existsAfter(ibcRef) &&
         memberInviteBonusDeltaOk(inc, ex, uid, getAfter(ibcRef).data);
+    }
+
+    function memberInviteBonusCreditOk(uid) {
+      return resource != null &&
+        request.resource != null &&
+        memberInviteBonusCreditOkMap(request.resource.data, resource.data, uid);
     }
 
     function isValidTeamMemberEdge(uplineUid, childUid, data) {
@@ -865,18 +886,25 @@ service cloud.firestore {
         (tier == 'D' && isValidTeamTierD(uplineUid, bIdx));
     }
 
-    function isValidTeamMemberChainFromChild(uplineUid, edgeData, childMem) {
+    function isValidTeamMemberChainFromChildMap(uplineUid, edgeData, childMem) {
       let bCode = edgeData.referred_by_code;
       let bIdxRef = /databases/$(database)/documents/member_referral_index/$(bCode);
       return childMem is map &&
         ('referred_by_code' in childMem) &&
         childMem.referred_by_code is string &&
         childMem.referred_by_code.upper() == bCode &&
-        'name' in childMem && edgeData.name == childMem.name &&
-        'member_code' in childMem && edgeData.member_code == childMem.member_code &&
-        'phone' in childMem && edgeData.phone == childMem.phone &&
+        'name' in childMem && edgeData.get('name', null) == childMem.name &&
+        'member_code' in childMem && edgeData.get('member_code', null) == childMem.member_code &&
+        'phone' in childMem && edgeData.get('phone', null) == childMem.phone &&
         exists(bIdxRef) &&
-        isValidTeamMemberChainFromB(uplineUid, edgeData.tier, get(bIdxRef).data);
+        isValidTeamMemberChainFromB(uplineUid, edgeData.get('tier', ''), get(bIdxRef).data);
+    }
+
+    function isValidTeamMemberChainFromChild(uplineUid, edgeData, childMem) {
+      return edgeData is map &&
+        'referred_by_code' in edgeData &&
+        isValidId(edgeData.referred_by_code) &&
+        isValidTeamMemberChainFromChildMap(uplineUid, edgeData, childMem);
     }
 
     function isValidTeamMemberChain(uplineUid, childUid, edgeData) {
@@ -1129,26 +1157,27 @@ service cloud.firestore {
         ]);
     }
 
-    function isValidPhoneIndexPayload(d) {
-      let ks = d.keys();
-      return ks.size() >= 6 &&
+    function isValidPhoneIndexKeys(ks) {
+      return ks is list &&
+        ks.size() >= 6 &&
         ks.size() <= 8 &&
         ks.hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
-        ks.hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']) &&
-        d.member_code is string &&
-        d.member_code.size() >= 3 &&
-        d.member_code.size() <= 32 &&
-        d.member_code.matches('^[A-Z0-9_\\-]+$') &&
-        ((d.get('auth_email', null) == null) || (d.get('auth_email', '') is string && d.get('auth_email', '').size() <= 160)) &&
-        ((d.get('name_hash', null) == null) || (d.get('name_hash', '') is string && d.get('name_hash', '').size() == 64));
+        ks.hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']);
     }
 
-    function canCreatePhoneIndex(d, phoneId, uid) {
+    function isValidPhoneIndexPayload(d) {
       return d is map &&
-        d.get('uid', null) == uid &&
-        d.get('status', '') == 'active' &&
-        d.get('phone', '') == phoneId &&
-        d.get('createdAt', null) == request.time &&
+        isValidPhoneIndexKeys(d.keys()) &&
+        d.get('member_code', null) is string &&
+        d.get('member_code', '').size() >= 3 &&
+        d.get('member_code', '').size() <= 32 &&
+        d.get('member_code', '').matches('^[A-Z0-9_-]+$') &&
+        (!('auth_email' in d) || d.get('auth_email', null) == null || (d.get('auth_email', null) is string && d.get('auth_email', '').size() <= 160)) &&
+        (!('name_hash' in d) || d.get('name_hash', null) == null || (d.get('name_hash', null) is string && d.get('name_hash', '').size() == 64));
+    }
+
+    function canCreatePhoneIndexMap(d, phoneId, uid) {
+      return d.get('createdAt', null) == request.time &&
         d.get('updatedAt', null) == request.time &&
         isValidId(uid) &&
         isValidPhoneIndexPayload(d) &&
@@ -1157,8 +1186,13 @@ service cloud.firestore {
         !isDeletedPhoneMatch(phoneId, uid);
     }
 
-    function canUpdatePhoneIndexBranch(inc, ex, phoneId, uid) {
-      let exUid = ex.get('uid', '');
+    function canCreatePhoneIndex(phoneId, uid) {
+      return request.resource != null &&
+        request.resource.data is map &&
+        canCreatePhoneIndexMap(request.resource.data, phoneId, uid);
+    }
+
+    function canUpdatePhoneIndexBranchMap(inc, ex, phoneId, uid, exUid) {
       return (
         exUid == uid &&
         inc.get('uid', null) == exUid &&
@@ -1183,7 +1217,7 @@ service cloud.firestore {
       );
     }
 
-    function canUpdatePhoneIndex(inc, ex, phoneId, uid) {
+    function canUpdatePhoneIndexMap(inc, ex, phoneId, uid) {
       return inc is map &&
         ex is map &&
         inc.get('phone', '') == phoneId &&
@@ -1193,7 +1227,13 @@ service cloud.firestore {
         inc.get('createdAt', null) is timestamp &&
         isValidId(inc.get('uid', '')) &&
         isValidPhoneIndexPayload(inc) &&
-        canUpdatePhoneIndexBranch(inc, ex, phoneId, uid);
+        canUpdatePhoneIndexBranchMap(inc, ex, phoneId, uid, ex.get('uid', ''));
+    }
+
+    function canUpdatePhoneIndex(phoneId, uid) {
+      return resource != null &&
+        request.resource != null &&
+        canUpdatePhoneIndexMap(request.resource.data, resource.data, phoneId, uid);
     }
 
     function isValidMemberOrderSnapshot(data, uid, orderNumber) {
@@ -1745,7 +1785,11 @@ service cloud.firestore {
         request.resource != null &&
         isValidPhone(phoneId) &&
         canCreatePhoneIndex(request.resource.data, phoneId, request.auth.uid);
-       allow update: if resource == null ? false : (request.auth != null && request.resource != null && isValidPhone(phoneId) && canUpdatePhoneIndex(incoming(), existing(), phoneId, authUid()));
+      allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        isValidPhone(phoneId) &&
+        canUpdatePhoneIndex(request.resource.data, resource.data, phoneId, request.auth.uid);
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
@@ -1792,7 +1836,8 @@ service cloud.firestore {
       allow update: if resource != null &&
         request.resource != null &&
         resource.data is map &&
-        hasIncomingMap() && (isAdmin() || (
+        request.resource.data is map && (
+        isAdmin() || (
           isSignedIn() &&
           existing().get('is_active', false) == true &&
           existing().get('used_count', -1) is number &&
@@ -1845,14 +1890,15 @@ service cloud.firestore {
         request.resource != null &&
         isValidMemberCreate(request.resource.data, uid);
 
-      
-  allow update: if resource == null ? false : (request.auth != null &&
+      allow update: if resource != null &&
+        request.auth != null &&
         request.resource != null &&
         isValidId(uid) && (
-          (authUid() == uid && memberOwnerUpdateOk(incoming(), existing(), uid)) ||
-          (authUid() != uid && memberInviteBonusCreditOk(incoming(), existing(), uid)) ||
+          (request.auth.uid == uid && memberOwnerUpdateOk(request.resource.data, resource.data, uid)) ||
+          (request.auth.uid != uid && memberInviteBonusCreditOk(request.resource.data, resource.data, uid)) ||
           isAdmin()
-       ));
+        );
+
       allow delete: if isValidId(uid) && isAdmin();
 
       // --- Subcollection: /members/{uid}/orders/{orderNumber} (Master Gate) ---
