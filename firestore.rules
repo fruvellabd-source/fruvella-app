@@ -53,7 +53,7 @@ service cloud.firestore {
 
     function isPrimaryAdminUid(uid) {
       let regRef = /databases/$(database)/documents/admin_registry/primary_v2;
-      return exists(regRef) && docHasUid(get(regRef).data, uid);
+      return isValidId(uid) && (exists(/databases/$(database)/documents/admin_registry/primary_admin) ? docHasUid(get(/databases/$(database)/documents/admin_registry/primary_admin).data, uid) : false);
     }
 
     function isAdmin() {
