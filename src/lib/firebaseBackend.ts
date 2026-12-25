@@ -2629,7 +2629,9 @@ export async function handleFirebaseApiRequest(
         return; // Idempotent replay on reconnect retry
       }
       if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
-      const curBal = Number(mSnap.data().wallet_balance || 0);
+      const mData = mSnap.data();
+      const rawBal = Number(mData.wallet_balance ?? 0);
+      const curBal = Number.isFinite(rawBal) && rawBal >= 0 ? rawBal : 0;
       if (curBal < numAmt) {
         throw new Error('আপনার ব্যালেন্স ওয়ালেটে পর্যাপ্ত অর্থ নেই।');
       }
@@ -2638,6 +2640,7 @@ export async function handleFirebaseApiRequest(
       updatedWalletBal = nextBal;
       tx.update(memRef, {
         wallet_balance: nextBal,
+        last_withdraw_req_num: reqNum,
         updatedAt: serverTimestamp(),
       });
 

@@ -1700,6 +1700,7 @@ export async function syncCustomerWithdrawToFirestore(
 
       tx.update(memRef, {
         wallet_balance: nextBal,
+        last_withdraw_req_num: reqNum,
         updatedAt: serverTimestamp(),
       });
       tx.set(wRef, {

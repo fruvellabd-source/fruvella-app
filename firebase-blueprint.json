@@ -27,6 +27,7 @@
         "migration_verified": { "type": "boolean" },
         "last_order_num": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_claim_order_num": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "last_withdraw_req_num": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_weekly_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_target_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -373,10 +374,11 @@
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "admin_note": { "type": "string", "maxLength": 300 },
         "processed_at": { "type": "string" },
+        "created_at": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["request_number", "uid", "member_code", "amount", "method", "account_number", "status", "createdAt"]
+      "required": ["request_number", "uid", "amount", "fee_amount", "net_amount", "method", "account_number", "status", "createdAt"]
     },
     "TopupRequest": {
       "title": "TopupRequest",

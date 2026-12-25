@@ -717,7 +717,7 @@ async function run() {
       );
     });
 
-    await check('N2', 'Normal member withdrawal request with atomic balance deduction succeeds', async () => {
+    await check('N2', 'Normal member 3-doc atomic withdrawal request with balance deduction and TXW_ succeeds', async () => {
       const uid = 'normal_member_wdr';
       await seedExistingMember(testEnv, uid, '01744444444', 'FRV-444444', {
         wallet_balance: 3000,
@@ -727,15 +727,33 @@ async function run() {
       const b = writeBatch(db);
       b.update(doc(db, 'members', uid), {
         wallet_balance: 2000,
+        last_withdraw_req_num: 'WDR_1001',
         updatedAt: serverTimestamp(),
       });
       b.set(doc(db, 'withdraw_requests', 'WDR_1001'), {
         request_number: 'WDR_1001',
         uid,
         amount: 1000,
+        fee_amount: 90,
+        net_amount: 910,
         method: 'nagad',
         account_number: '01744444444',
+        account_holder: 'সদস্য',
         status: 'pending',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      b.set(doc(db, 'transactions', 'TXW_WDR_1001'), {
+        tx_number: 'TXW_WDR_1001',
+        uid,
+        type: 'withdraw',
+        amount: -1000,
+        balance_after: 2000,
+        status: 'pending',
+        reference_id: 'WDR_1001',
+        description_bn: 'প্রত্যাহার অনুরোধ (NAGAD - 01744444444)',
+        created_at: new Date().toISOString(),
         createdAt: serverTimestamp(),
       });
       await assertSucceeds(b.commit());
@@ -1772,6 +1790,345 @@ async function run() {
         createdAt: serverTimestamp(),
       });
       await assertFails(day2EarlyBatch.commit());
+    });
+
+    // =========================================================================
+    // TEST WITHDRAW_3DOC_AND_LEGACY: Full 3-doc atomic withdrawal for legacy & hardened security
+    // =========================================================================
+    await check('WITHDRAW_3DOC_AND_LEGACY', 'Allow 3-doc atomic withdraw for legacy member (10061.49 -> 5000, 9% fee -> 4550) while blocking over-balance, wrong deduction, replay, cross-user, fee/net tamper, and self-approve', async () => {
+      const legacyWdrUid = 'legacy_wdr_uid_1';
+      const attackerUid = 'other_wdr_attacker';
+      const reqNum1 = 'WDR_LEG_5000';
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        await setDoc(doc(adb, 'members', legacyWdrUid), {
+          uid: legacyWdrUid,
+          member_code: 'FRV-LEGWDR1',
+          name: 'পুরোনো উত্তোলন সদস্য',
+          phone: '01755556677',
+          role: 'member',
+          status: 'active',
+          referral_code: 'OLDWDR1',
+          wallet_balance: 10061.49,
+          pending_amount: null,
+          // received_amount intentionally omitted
+          legacy_member_tag: 'sqlite_imported_member',
+          old_region: 'chattogram',
+          createdAt: '2024-02-01T00:00:00.000Z',
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'members', attackerUid), {
+          uid: attackerUid,
+          member_code: 'FRV-ATK999',
+          name: 'আক্রমণকারী',
+          phone: '01799998877',
+          role: 'member',
+          status: 'active',
+          referral_code: 'ATKWDR9',
+          wallet_balance: 20000,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+      });
+
+      const wDb = testEnv.authenticatedContext(legacyWdrUid).firestore();
+      const atkDb = testEnv.authenticatedContext(attackerUid).firestore();
+
+      // 1. Positive: Legacy member 3-doc atomic withdrawal (5000 from 10061.49, fee 9% = 450, net = 4550, BKASH) -> PASS
+      const okBatch = writeBatch(wDb);
+      okBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 5061.49,
+        last_withdraw_req_num: reqNum1,
+        updatedAt: serverTimestamp(),
+      });
+      okBatch.set(doc(wDb, 'withdraw_requests', reqNum1), {
+        request_number: reqNum1,
+        uid: legacyWdrUid,
+        amount: 5000,
+        fee_amount: 450,
+        net_amount: 4550,
+        method: 'bkash',
+        account_number: '01755556677',
+        account_holder: 'পুরোনো উত্তোলন সদস্য',
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      okBatch.set(doc(wDb, 'transactions', `TXW_${reqNum1}`), {
+        tx_number: `TXW_${reqNum1}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -5000,
+        balance_after: 5061.49,
+        status: 'pending',
+        reference_id: reqNum1,
+        description_bn: 'প্রত্যাহার অনুরোধ (BKASH - 01755556677)',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(okBatch.commit());
+
+      // Verify persisted values & preserved extra legacy fields
+      const postMem = await getDoc(doc(wDb, 'members', legacyWdrUid));
+      const postWdr = await getDoc(doc(wDb, 'withdraw_requests', reqNum1));
+      assert.equal(postMem.data()?.wallet_balance, 5061.49);
+      assert.equal(postMem.data()?.legacy_member_tag, 'sqlite_imported_member');
+      assert.equal(postWdr.data()?.status, 'pending');
+      assert.equal(postWdr.data()?.amount, 5000);
+      assert.equal(postWdr.data()?.net_amount, 4550);
+
+      // 2. Negative: Over-balance withdrawal (6000 when remaining balance is 5061.49) -> FAIL
+      const overBalReq = 'WDR_LEG_OVER';
+      const overBalBatch = writeBatch(wDb);
+      overBalBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 0,
+        last_withdraw_req_num: overBalReq,
+        updatedAt: serverTimestamp(),
+      });
+      overBalBatch.set(doc(wDb, 'withdraw_requests', overBalReq), {
+        request_number: overBalReq,
+        uid: legacyWdrUid,
+        amount: 6000,
+        fee_amount: 540,
+        net_amount: 5460,
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      overBalBatch.set(doc(wDb, 'transactions', `TXW_${overBalReq}`), {
+        tx_number: `TXW_${overBalReq}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -6000,
+        balance_after: 0,
+        status: 'pending',
+        reference_id: overBalReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(overBalBatch.commit());
+
+      // Balance must remain unchanged after failed withdrawal
+      const memAfterOverFail = await getDoc(doc(wDb, 'members', legacyWdrUid));
+      assert.equal(memAfterOverFail.data()?.wallet_balance, 5061.49);
+
+      // 3. Negative: Wrong wallet deduction (withdraw 1000, deduct only 990 -> 4071.49) -> FAIL
+      const wrongDedReq = 'WDR_LEG_WRONG_DED';
+      const wrongDedBatch = writeBatch(wDb);
+      wrongDedBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 4071.49,
+        last_withdraw_req_num: wrongDedReq,
+        updatedAt: serverTimestamp(),
+      });
+      wrongDedBatch.set(doc(wDb, 'withdraw_requests', wrongDedReq), {
+        request_number: wrongDedReq,
+        uid: legacyWdrUid,
+        amount: 1000,
+        fee_amount: 90,
+        net_amount: 910,
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      wrongDedBatch.set(doc(wDb, 'transactions', `TXW_${wrongDedReq}`), {
+        tx_number: `TXW_${wrongDedReq}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -1000,
+        balance_after: 4071.49,
+        status: 'pending',
+        reference_id: wrongDedReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(wrongDedBatch.commit());
+
+      // 4. Negative: Duplicate / replay same reqNum -> FAIL
+      const replayBatch = writeBatch(wDb);
+      replayBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 61.49,
+        last_withdraw_req_num: reqNum1,
+        updatedAt: serverTimestamp(),
+      });
+      replayBatch.set(doc(wDb, 'withdraw_requests', reqNum1), {
+        request_number: reqNum1,
+        uid: legacyWdrUid,
+        amount: 5000,
+        fee_amount: 450,
+        net_amount: 4550,
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      replayBatch.set(doc(wDb, 'transactions', `TXW_${reqNum1}`), {
+        tx_number: `TXW_${reqNum1}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -5000,
+        balance_after: 61.49,
+        status: 'pending',
+        reference_id: reqNum1,
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(replayBatch.commit());
+
+      // 5. Negative: Cross-user withdrawal (attacker trying to submit on behalf of legacyWdrUid) -> FAIL
+      const crossReq = 'WDR_CROSS_ATK';
+      const crossBatch = writeBatch(atkDb);
+      crossBatch.update(doc(atkDb, 'members', legacyWdrUid), {
+        wallet_balance: 4061.49,
+        last_withdraw_req_num: crossReq,
+        updatedAt: serverTimestamp(),
+      });
+      crossBatch.set(doc(atkDb, 'withdraw_requests', crossReq), {
+        request_number: crossReq,
+        uid: legacyWdrUid,
+        amount: 1000,
+        fee_amount: 90,
+        net_amount: 910,
+        method: 'bkash',
+        account_number: '01799998877',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      crossBatch.set(doc(atkDb, 'transactions', `TXW_${crossReq}`), {
+        tx_number: `TXW_${crossReq}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -1000,
+        balance_after: 4061.49,
+        status: 'pending',
+        reference_id: crossReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(crossBatch.commit());
+
+      // 6. Negative: Inflated net_amount / bypassed 9% fee -> FAIL
+      const tamperNetReq = 'WDR_TAMPER_NET';
+      const tamperNetBatch = writeBatch(wDb);
+      tamperNetBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 4061.49,
+        last_withdraw_req_num: tamperNetReq,
+        updatedAt: serverTimestamp(),
+      });
+      tamperNetBatch.set(doc(wDb, 'withdraw_requests', tamperNetReq), {
+        request_number: tamperNetReq,
+        uid: legacyWdrUid,
+        amount: 1000,
+        fee_amount: 0,
+        net_amount: 1500, // tampered!
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      tamperNetBatch.set(doc(wDb, 'transactions', `TXW_${tamperNetReq}`), {
+        tx_number: `TXW_${tamperNetReq}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -1000,
+        balance_after: 4061.49,
+        status: 'pending',
+        reference_id: tamperNetReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(tamperNetBatch.commit());
+
+      // 7. Negative: Self-approving on create or updating pending request to approved -> FAIL
+      const selfAppReq = 'WDR_SELF_APP';
+      const selfAppBatch = writeBatch(wDb);
+      selfAppBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 4061.49,
+        last_withdraw_req_num: selfAppReq,
+        updatedAt: serverTimestamp(),
+      });
+      selfAppBatch.set(doc(wDb, 'withdraw_requests', selfAppReq), {
+        request_number: selfAppReq,
+        uid: legacyWdrUid,
+        amount: 1000,
+        fee_amount: 90,
+        net_amount: 910,
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'approved', // cannot self-approve!
+        createdAt: serverTimestamp(),
+      });
+      selfAppBatch.set(doc(wDb, 'transactions', `TXW_${selfAppReq}`), {
+        tx_number: `TXW_${selfAppReq}`,
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -1000,
+        balance_after: 4061.49,
+        status: 'pending',
+        reference_id: selfAppReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(selfAppBatch.commit());
+      await assertFails(
+        updateDoc(doc(wDb, 'withdraw_requests', reqNum1), {
+          status: 'approved',
+        })
+      );
+
+      // 8. Negative: Partial write (withdraw_requests without TXW_ or mutating extra legacy field) -> FAIL
+      const partialReq = 'WDR_PARTIAL';
+      const partialBatch = writeBatch(wDb);
+      partialBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 4061.49,
+        last_withdraw_req_num: partialReq,
+        updatedAt: serverTimestamp(),
+      });
+      partialBatch.set(doc(wDb, 'withdraw_requests', partialReq), {
+        request_number: partialReq,
+        uid: legacyWdrUid,
+        amount: 1000,
+        fee_amount: 90,
+        net_amount: 910,
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(partialBatch.commit());
+
+      const tamperLegacyFieldBatch = writeBatch(wDb);
+      tamperLegacyFieldBatch.update(doc(wDb, 'members', legacyWdrUid), {
+        wallet_balance: 4061.49,
+        last_withdraw_req_num: 'WDR_TAMPER_FIELD',
+        legacy_member_tag: 'hacked',
+        updatedAt: serverTimestamp(),
+      });
+      tamperLegacyFieldBatch.set(doc(wDb, 'withdraw_requests', 'WDR_TAMPER_FIELD'), {
+        request_number: 'WDR_TAMPER_FIELD',
+        uid: legacyWdrUid,
+        amount: 1000,
+        fee_amount: 90,
+        net_amount: 910,
+        method: 'bkash',
+        account_number: '01755556677',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+      tamperLegacyFieldBatch.set(doc(wDb, 'transactions', 'TXW_WDR_TAMPER_FIELD'), {
+        tx_number: 'TXW_WDR_TAMPER_FIELD',
+        uid: legacyWdrUid,
+        type: 'withdraw',
+        amount: -1000,
+        balance_after: 4061.49,
+        status: 'pending',
+        reference_id: 'WDR_TAMPER_FIELD',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(tamperLegacyFieldBatch.commit());
     });
 
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);

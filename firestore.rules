@@ -117,6 +117,7 @@ service cloud.firestore {
           'auth_email',
           'last_order_num',
           'last_claim_order_num',
+          'last_withdraw_req_num',
           'last_weekly_claim_id',
           'last_target_claim_id',
           'createdAt',
@@ -156,6 +157,7 @@ service cloud.firestore {
         (!('id' in data) || data.id is number) &&
         (!('last_order_num' in data) || isValidId(data.last_order_num)) &&
         (!('last_claim_order_num' in data) || isValidId(data.last_claim_order_num)) &&
+        (!('last_withdraw_req_num' in data) || isValidId(data.last_withdraw_req_num)) &&
         (!('last_weekly_claim_id' in data) || isValidId(data.last_weekly_claim_id)) &&
         (!('last_target_claim_id' in data) || isValidId(data.last_target_claim_id)) &&
         data.createdAt is timestamp &&
@@ -548,6 +550,72 @@ service cloud.firestore {
         );
     }
 
+    function withdrawFeePercent(cfg, hasCfg) {
+      return (
+        hasCfg &&
+        'withdraw_fee_percent' in cfg &&
+        cfg.withdraw_fee_percent is number &&
+        cfg.withdraw_fee_percent >= 0 &&
+        cfg.withdraw_fee_percent <= 100
+      ) ? cfg.withdraw_fee_percent : 9;
+    }
+
+    function withdrawMinAmount(cfg, hasCfg) {
+      return (
+        hasCfg &&
+        'min_withdraw' in cfg &&
+        cfg.min_withdraw is number &&
+        cfg.min_withdraw >= 1
+      ) ? cfg.min_withdraw : 200;
+    }
+
+    function memberWithdrawActionOk(inc, ex, uid, changed) {
+      let reqNum = inc.last_withdraw_req_num;
+      let wRef = /databases/$(database)/documents/withdraw_requests/$(reqNum);
+      let txId = 'TXW_' + reqNum;
+      let txRef = /databases/$(database)/documents/transactions/$(txId);
+      let wAfter = getAfter(wRef).data;
+      let txAfter = getAfter(txRef).data;
+      let exWallet = safeNonNegNum(ex, 'wallet_balance');
+      return (!('uid' in ex) || ex.uid == uid) &&
+        (!('role' in ex) || ex.role == 'member') &&
+        (!('status' in ex) || ex.status == 'active') &&
+        !isUidDeleted(uid) &&
+        changed.hasOnly([
+          'wallet_balance',
+          'last_withdraw_req_num',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        (
+          !('createdAt' in changed) ||
+          ((!('createdAt' in ex) || !(ex.createdAt is timestamp)) && inc.createdAt == request.time)
+        ) &&
+        isValidId(reqNum) &&
+        !exists(wRef) &&
+        existsAfter(wRef) &&
+        !exists(txRef) &&
+        existsAfter(txRef) &&
+        wAfter.uid == uid &&
+        wAfter.status == 'pending' &&
+        wAfter.amount is number &&
+        wAfter.amount > 0 &&
+        exWallet >= wAfter.amount &&
+        inc.wallet_balance is number && inc.wallet_balance >= 0 && inc.wallet_balance <= 100000000 &&
+        inc.wallet_balance >= exWallet - wAfter.amount - 0.01 &&
+        inc.wallet_balance <= exWallet - wAfter.amount + 0.01 &&
+        txAfter.uid == uid &&
+        txAfter.type == 'withdraw' &&
+        txAfter.status == 'pending' &&
+        txAfter.reference_id == reqNum &&
+        txAfter.amount is number &&
+        txAfter.amount >= -wAfter.amount - 0.01 &&
+        txAfter.amount <= -wAfter.amount + 0.01 &&
+        txAfter.balance_after is number &&
+        txAfter.balance_after >= inc.wallet_balance - 0.01 &&
+        txAfter.balance_after <= inc.wallet_balance + 0.01;
+    }
+
     function memberOwnerUpdateOk(inc, ex, uid) {
       let changed = inc.diff(ex).affectedKeys();
       return inc.updatedAt == request.time && (
@@ -570,9 +638,15 @@ service cloud.firestore {
           ]) &&
           memberDailyClaimActionOk(inc, ex, uid, changed)
         ) ||
-        // Actions 1, 4, 5, 6 (Standard profile/withdraw/weekly/target/login bonus)
+        // Action 4 (Legacy-safe Withdrawal Request): triggers only when last_withdraw_req_num changed
         (
-          !changed.hasAny(['last_order_num', 'last_claim_order_num']) &&
+          'last_withdraw_req_num' in inc &&
+          'last_withdraw_req_num' in changed &&
+          memberWithdrawActionOk(inc, ex, uid, changed)
+        ) ||
+        // Actions 1, 5, 6 (Standard profile/weekly/target/login bonus)
+        (
+          !changed.hasAny(['last_order_num', 'last_claim_order_num', 'last_withdraw_req_num']) &&
           memberStandardActionsOk(inc, ex, uid, changed)
         )
       );
@@ -646,6 +720,100 @@ service cloud.firestore {
         postOrd.days_claimed is int &&
         postOrd.days_claimed == preDays + 1 &&
         txNumber == ('PAY_' + inc.reference_id + '_D' + string(postOrd.days_claimed));
+    }
+
+    function isValidWithdrawCreate(reqNum, inc, uid) {
+      let cfgRef = /databases/$(database)/documents/public_config/app_settings;
+      let hasCfg = exists(cfgRef);
+      let cfg = hasCfg ? get(cfgRef).data : {};
+      let minWdr = withdrawMinAmount(cfg, hasCfg);
+      let feePct = withdrawFeePercent(cfg, hasCfg);
+      let memRef = /databases/$(database)/documents/members/$(uid);
+      let memPre = get(memRef).data;
+      let memPost = getAfter(memRef).data;
+      let txId = 'TXW_' + reqNum;
+      let txRef = /databases/$(database)/documents/transactions/$(txId);
+      let exBal = safeNonNegNum(memPre, 'wallet_balance');
+      return isValidId(reqNum) &&
+        !isUidDeleted(uid) &&
+        !exists(/databases/$(database)/documents/withdraw_requests/$(reqNum)) &&
+        inc.keys().hasAll([
+          'request_number', 'uid', 'amount', 'fee_amount', 'net_amount',
+          'method', 'account_number', 'status', 'createdAt'
+        ]) &&
+        inc.keys().hasOnly([
+          'request_number', 'uid', 'amount', 'fee_amount', 'net_amount',
+          'method', 'account_number', 'account_holder', 'status',
+          'created_at', 'createdAt', 'updatedAt'
+        ]) &&
+        inc.uid == uid &&
+        inc.request_number == reqNum &&
+        inc.status == 'pending' &&
+        inc.method in ['bkash', 'nagad'] &&
+        isValidPhone(inc.account_number) &&
+        (!('account_holder' in inc) || (inc.account_holder is string && inc.account_holder.size() <= 120)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        inc.createdAt == request.time &&
+        (!('updatedAt' in inc) || inc.updatedAt == request.time) &&
+        (!hasCfg || !('withdraw_enabled' in cfg) || cfg.withdraw_enabled != false) &&
+        inc.amount is number &&
+        inc.amount >= minWdr &&
+        inc.amount <= 10000000 &&
+        inc.fee_amount is number &&
+        inc.fee_amount >= (inc.amount * feePct / 100.0) - 0.02 &&
+        inc.fee_amount <= (inc.amount * feePct / 100.0) + 0.02 &&
+        inc.net_amount is number &&
+        inc.net_amount >= (inc.amount - (inc.amount * feePct / 100.0)) - 0.02 &&
+        inc.net_amount <= (inc.amount - (inc.amount * feePct / 100.0)) + 0.02 &&
+        exists(memRef) &&
+        existsAfter(memRef) &&
+        (!('status' in memPre) || memPre.status == 'active') &&
+        exBal >= inc.amount &&
+        memPost.last_withdraw_req_num == reqNum &&
+        memPost.wallet_balance >= exBal - inc.amount - 0.01 &&
+        memPost.wallet_balance <= exBal - inc.amount + 0.01 &&
+        !exists(txRef) &&
+        existsAfter(txRef);
+    }
+
+    function isValidWithdrawTx(txNumber, inc, uid) {
+      let reqNum = inc.reference_id;
+      let wRef = /databases/$(database)/documents/withdraw_requests/$(reqNum);
+      let wAfter = getAfter(wRef).data;
+      let memRef = /databases/$(database)/documents/members/$(uid);
+      let memPre = get(memRef).data;
+      let memPost = getAfter(memRef).data;
+      let exBal = safeNonNegNum(memPre, 'wallet_balance');
+      return isValidId(txNumber) &&
+        txNumber == ('TXW_' + reqNum) &&
+        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
+        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
+        inc.tx_number == txNumber &&
+        inc.uid == uid &&
+        inc.type == 'withdraw' &&
+        inc.status == 'pending' &&
+        ('reference_id' in inc) &&
+        isValidId(reqNum) &&
+        inc.amount is number &&
+        inc.amount < 0 &&
+        inc.balance_after is number && inc.balance_after >= 0 && inc.balance_after <= 100000000 &&
+        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        inc.createdAt == request.time &&
+        !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        !exists(wRef) &&
+        existsAfter(wRef) &&
+        exists(memRef) &&
+        existsAfter(memRef) &&
+        wAfter.uid == uid &&
+        wAfter.status == 'pending' &&
+        inc.amount >= -wAfter.amount - 0.01 &&
+        inc.amount <= -wAfter.amount + 0.01 &&
+        memPost.last_withdraw_req_num == reqNum &&
+        memPost.wallet_balance >= exBal - wAfter.amount - 0.01 &&
+        memPost.wallet_balance <= exBal - wAfter.amount + 0.01 &&
+        inc.balance_after >= memPost.wallet_balance - 0.01 &&
+        inc.balance_after <= memPost.wallet_balance + 0.01;
     }
 
     function isValidOrderClaimUpdate(inc, ex, uid, orderNumber) {
@@ -1524,16 +1692,10 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow create: if isValidId(reqNum) &&
-        isSignedIn() &&
-        !isUidDeleted(request.auth.uid) &&
-        incoming().uid == request.auth.uid &&
-        incoming().request_number == reqNum &&
-        incoming().status == 'pending' &&
-        incoming().amount is number && incoming().amount >= 200 && incoming().amount <= 10000000 &&
-        incoming().method in ['bkash', 'nagad'] &&
-        isValidPhone(incoming().account_number) &&
-        incoming().createdAt == request.time;
+      allow create: if isSignedIn() && (
+        (isValidId(reqNum) && isAdmin() && incoming().request_number == reqNum) ||
+        isValidWithdrawCreate(reqNum, incoming(), request.auth.uid)
+      );
       // Double processing prevented: ONLY transitions from 'pending' to 'approved' or 'rejected'
       allow update: if isValidId(reqNum) &&
         isSignedIn() &&
@@ -1921,7 +2083,10 @@ service cloud.firestore {
           (
             ('reference_id' in incoming()) &&
             isValidId(incoming().reference_id) &&
-            isValidDailyPayoutTx(txNumber, incoming(), request.auth.uid)
+            (
+              (incoming().type == 'daily_payout' && isValidDailyPayoutTx(txNumber, incoming(), request.auth.uid)) ||
+              (incoming().type == 'withdraw' && isValidWithdrawTx(txNumber, incoming(), request.auth.uid))
+            )
           )
         )
       );
