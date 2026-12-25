@@ -194,7 +194,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   // Modals
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [noticesModalOpen, setNoticesModalOpen] = useState(false);
-  const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [bonusModalOpen, setBonusModalOpen] = useState(false);
   const [timedBonusStatus, setTimedBonusStatus] = useState<{
     activeCode: string | null;
@@ -2076,9 +2075,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     </span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setTelegramModalOpen(true)}
+                  <a
+                    href="https://t.me/fruvellaofficers"
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/10 transition-colors"
                   >
                     <div className="w-11 h-11 rounded-full bg-[#C8102E] flex items-center justify-center">
@@ -2087,7 +2087,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                     <span className="text-[11px] sm:text-xs font-medium text-center leading-tight truncate max-w-full px-1">
                       {isBn ? 'টেলিগ্রাম' : 'Telegram'}
                     </span>
-                  </button>
+                  </a>
 
                   <button
                     type="button"
@@ -2921,32 +2921,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               type="button"
               onClick={() => setRulesModalOpen(false)}
               className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm"
-            >
-              {isBn ? 'বন্ধ' : 'Close'}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Telegram / Official Channel Info Modal */}
-      {telegramModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white rounded-3xl p-6 space-y-4 text-center">
-            <div className="w-12 h-12 rounded-full bg-[#C8102E] text-white mx-auto flex items-center justify-center">
-              <Send className="w-6 h-6" />
-            </div>
-            <h3 className="font-bold text-lg text-slate-900">
-              {isBn ? 'FRUVELLA অফিসিয়াল তথ্য ও টেলিগ্রাম' : 'FRUVELLA Official Info & Telegram'}
-            </h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              {isBn
-                ? 'সর্বশেষ আপডেট ও অফিসিয়াল নোটিশের জন্য অ্যাপের সংবাদ বিভাগে নজর রাখুন।'
-                : 'Check the News tab regularly for official announcements and updates.'}
-            </p>
-            <button
-              type="button"
-              onClick={() => setTelegramModalOpen(false)}
-              className="w-full py-2.5 rounded-full bg-[#C8102E] text-white font-bold text-xs"
             >
               {isBn ? 'বন্ধ' : 'Close'}
             </button>
