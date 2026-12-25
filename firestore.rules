@@ -260,23 +260,39 @@ service cloud.firestore {
         inc.pending_amount <= exPending + pendingCap + 0.02;
     }
 
+    function safeNonNegNum(d, key) {
+      return (key in d && d[key] is number && d[key] >= 0) ? d[key] : 0;
+    }
+
+    function safeOrderDaysClaimed(ord) {
+      return ('days_claimed' in ord && ord.days_claimed is number && ord.days_claimed >= 0)
+        ? int(ord.days_claimed)
+        : 0;
+    }
+
     function memberDailyClaimActionOk(inc, ex, uid) {
+      let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num);
       return inc.diff(ex).affectedKeys().hasOnly([
           'wallet_balance',
           'pending_amount',
           'received_amount',
           'last_claim_order_num',
+          'createdAt',
           'updatedAt'
         ]) &&
+        (
+          !('createdAt' in inc.diff(ex).affectedKeys()) ||
+          ((!('createdAt' in ex) || !(ex.createdAt is timestamp)) && inc.createdAt == request.time)
+        ) &&
         ('last_claim_order_num' in inc) &&
         isValidId(inc.last_claim_order_num) &&
-        exists(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)) &&
-        existsAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)) &&
+        exists(ordRef) &&
+        existsAfter(ordRef) &&
         isValidDailyClaimDelta(
           inc,
           ex,
-          get(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)).data,
-          getAfter(/databases/$(database)/documents/members/$(uid)/orders/$(inc.last_claim_order_num)).data
+          get(ordRef).data,
+          getAfter(ordRef).data
         );
     }
 
@@ -330,23 +346,55 @@ service cloud.firestore {
         inc.updatedAt == request.time;
     }
 
+    function claimWindowHours() {
+      return (
+        exists(/databases/$(database)/documents/public_config/app_settings) &&
+        'first_window_hours' in get(/databases/$(database)/documents/public_config/app_settings).data &&
+        get(/databases/$(database)/documents/public_config/app_settings).data.first_window_hours is number &&
+        get(/databases/$(database)/documents/public_config/app_settings).data.first_window_hours >= 1 &&
+        get(/databases/$(database)/documents/public_config/app_settings).data.first_window_hours <= 168
+      ) ? int(get(/databases/$(database)/documents/public_config/app_settings).data.first_window_hours) : 24;
+    }
+
     function orderClaimWindowElapsed(ord) {
-      return ord.createdAt is timestamp &&
-        request.time >= ord.createdAt + duration.value(int(ord.days_claimed + 1) * 24, 'h');
+      let winHours = claimWindowHours();
+      let claimed = safeOrderDaysClaimed(ord);
+      return (
+        ('createdAt' in ord && ord.createdAt is timestamp &&
+          request.time >= ord.createdAt + duration.value(int(claimed + 1) * winHours, 'h')) ||
+        (
+          !('createdAt' in ord && ord.createdAt is timestamp) &&
+          (
+            claimed == 0 ||
+            ('updatedAt' in ord && ord.updatedAt is timestamp &&
+              request.time >= ord.updatedAt + duration.value(winHours, 'h'))
+          )
+        )
+      );
     }
 
     function isValidDailyClaimDelta(inc, ex, preOrd, postOrd) {
+      let preDays = safeOrderDaysClaimed(preOrd);
+      let payout = safeNonNegNum(preOrd, 'daily_payout_amount');
+      let exWallet = safeNonNegNum(ex, 'wallet_balance');
+      let exPending = safeNonNegNum(ex, 'pending_amount');
+      let exReceived = safeNonNegNum(ex, 'received_amount');
       return preOrd.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-        preOrd.days_claimed < preOrd.total_days &&
-        postOrd.days_claimed == preOrd.days_claimed + 1 &&
+        'total_days' in preOrd && preOrd.total_days is number && preOrd.total_days >= 1 &&
+        preDays < preOrd.total_days &&
+        postOrd.days_claimed is int &&
+        postOrd.days_claimed == preDays + 1 &&
         orderClaimWindowElapsed(preOrd) &&
         postOrd.updatedAt == request.time &&
-        inc.wallet_balance >= ex.wallet_balance &&
-        inc.wallet_balance <= ex.wallet_balance + preOrd.daily_payout_amount + 0.02 &&
-        inc.received_amount >= ex.received_amount &&
-        inc.received_amount <= ex.received_amount + preOrd.daily_payout_amount + 0.02 &&
-        inc.pending_amount <= ex.pending_amount &&
-        inc.pending_amount >= ex.pending_amount - preOrd.daily_payout_amount - 0.02;
+        inc.wallet_balance is number && inc.wallet_balance >= 0 && inc.wallet_balance <= 100000000 &&
+        inc.received_amount is number && inc.received_amount >= 0 && inc.received_amount <= 100000000 &&
+        inc.pending_amount is number && inc.pending_amount >= 0 && inc.pending_amount <= 100000000 &&
+        inc.wallet_balance >= exWallet &&
+        inc.wallet_balance <= exWallet + payout + 0.02 &&
+        inc.received_amount >= exReceived &&
+        inc.received_amount <= exReceived + payout + 0.02 &&
+        inc.pending_amount <= exPending &&
+        inc.pending_amount >= exPending - payout - 0.02;
     }
 
     function isValidWeeklySalaryClaimDoc(data, claimId, uid) {
@@ -469,14 +517,68 @@ service cloud.firestore {
 
     function isValidDailyPayoutTx(txNumber, inc, uid) {
       let orderRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.reference_id);
-      return inc.type == 'daily_payout' &&
+      let preOrd = get(orderRef).data;
+      let postOrd = getAfter(orderRef).data;
+      let preDays = safeOrderDaysClaimed(preOrd);
+      let payout = safeNonNegNum(preOrd, 'daily_payout_amount');
+      return isValidId(txNumber) &&
+        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
+        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
+        inc.tx_number == txNumber &&
+        inc.uid == uid &&
+        inc.type == 'daily_payout' &&
         inc.status == 'completed' &&
+        ('reference_id' in inc) &&
+        isValidId(inc.reference_id) &&
+        inc.amount is number &&
+        inc.amount >= 0 &&
+        inc.balance_after is number && inc.balance_after >= 0 && inc.balance_after <= 100000000 &&
+        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        inc.createdAt == request.time &&
         exists(orderRef) &&
         existsAfter(orderRef) &&
         !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
-        get(orderRef).data.daily_payout_amount == inc.amount &&
-        txNumber == ('PAY_' + inc.reference_id + '_D' + string(getAfter(orderRef).data.days_claimed)) &&
-        getAfter(orderRef).data.days_claimed == get(orderRef).data.days_claimed + 1;
+        ('total_days' in preOrd) && preOrd.total_days is number &&
+        preDays < preOrd.total_days &&
+        inc.amount >= payout - 0.01 &&
+        inc.amount <= payout + 0.01 &&
+        postOrd.days_claimed is int &&
+        postOrd.days_claimed == preDays + 1 &&
+        txNumber == ('PAY_' + inc.reference_id + '_D' + string(postOrd.days_claimed));
+    }
+
+    function isValidOrderClaimUpdate(inc, ex, uid, orderNumber) {
+      let exDays = safeOrderDaysClaimed(ex);
+      return ('uid' in ex) &&
+        ex.uid == uid &&
+        inc.uid == uid &&
+        (!('order_number' in ex) || ex.order_number == inc.order_number) &&
+        (!('createdAt' in ex) || !(ex.createdAt is timestamp) || inc.createdAt == ex.createdAt) &&
+        inc.updatedAt == request.time &&
+        ('status' in ex) &&
+        ex.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+        inc.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+        ('total_days' in ex) && ex.total_days is number && ex.total_days >= 1 && ex.total_days <= 3650 &&
+        ('daily_payout_amount' in ex) && ex.daily_payout_amount is number && ex.daily_payout_amount >= 0 &&
+        exDays < ex.total_days &&
+        inc.days_claimed is int &&
+        inc.days_claimed == exDays + 1 &&
+        (inc.days_claimed < ex.total_days || inc.status == 'completed') &&
+        (!('claimed_at' in inc) || inc.claimed_at == null || (inc.claimed_at is string && inc.claimed_at.size() <= 64)) &&
+        (!('payout_verified_at' in inc) || inc.payout_verified_at == null || (inc.payout_verified_at is string && inc.payout_verified_at.size() <= 64)) &&
+        (!('first_24h_ends_at' in inc) || (inc.first_24h_ends_at is string && inc.first_24h_ends_at.size() <= 64)) &&
+        (!('second_24h_ends_at' in inc) || (inc.second_24h_ends_at is string && inc.second_24h_ends_at.size() <= 64)) &&
+        orderClaimWindowElapsed(ex) &&
+        inc.diff(ex).affectedKeys().hasOnly([
+          'days_claimed',
+          'status',
+          'claimed_at',
+          'payout_verified_at',
+          'first_24h_ends_at',
+          'second_24h_ends_at',
+          'updatedAt'
+        ]);
     }
 
     function isValidPhoneIndex(data, phoneId) {
@@ -1185,6 +1287,29 @@ service cloud.firestore {
             memberOrderCreateActionOk(incoming(), existing(), uid)
           ) ||
           (
+            // Action 3 (Legacy-safe Daily Profit Claim): preserves untouched legacy extra fields, accepts non-timestamp createdAt, and safely defaults missing/null balance counters
+            isOwner(uid) &&
+            'last_claim_order_num' in incoming() &&
+            incoming().diff(existing()).affectedKeys().hasAny([
+              'wallet_balance',
+              'pending_amount',
+              'received_amount',
+              'last_claim_order_num'
+            ]) &&
+            !isUidDeleted(uid) &&
+            (!('uid' in existing()) || incoming().uid == existing().uid) &&
+            (!('phone' in existing()) || incoming().phone == existing().phone) &&
+            (!('member_code' in existing()) || incoming().member_code == existing().member_code) &&
+            (!('referral_code' in existing()) || incoming().referral_code == existing().referral_code) &&
+            (!('role' in existing()) || incoming().role == existing().role) &&
+            (!('role' in incoming()) || incoming().role == 'member') &&
+            (!('status' in existing()) || existing().status != 'suspended' || incoming().status == 'suspended') &&
+            (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || existing().referral_bonus_awarded == 0 || incoming().referral_bonus_awarded == true || incoming().referral_bonus_awarded == 1) &&
+            (!('login_bonus_awarded' in existing()) || existing().login_bonus_awarded == false || existing().login_bonus_awarded == 0 || incoming().login_bonus_awarded == true || incoming().login_bonus_awarded == 1) &&
+            incoming().updatedAt == request.time &&
+            memberDailyClaimActionOk(incoming(), existing(), uid)
+          ) ||
+          (
             isOwner(uid) &&
             isValidMemberProfile(incoming(), uid) &&
             incoming().uid == existing().uid &&
@@ -1223,8 +1348,6 @@ service cloud.firestore {
                   'updatedAt'
                 ])
               ) ||
-              // Action 3: Daily Profit Claim (atomic proof against existing order days_claimed + 1)
-              memberDailyClaimActionOk(incoming(), existing(), uid) ||
               // Action 4: Weekly Salary / Daily Bonus Code Claim (atomic proof against weekly_salary_claims)
               memberWeeklyClaimActionOk(incoming(), existing(), uid) ||
               // Action 5: Target Bonus Claim (atomic proof against target_claims)
@@ -1279,27 +1402,9 @@ service cloud.firestore {
         allow update: if isValidId(uid) && isValidId(orderNumber) && (isOwner(uid) || isAdmin()) && (
           isAdmin() ||
           (
+            !isUidDeleted(uid) &&
             exists(/databases/$(database)/documents/members/$(uid)) &&
-            isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
-            incoming().uid == existing().uid &&
-            incoming().order_number == existing().order_number &&
-            incoming().createdAt == existing().createdAt &&
-            incoming().updatedAt == request.time &&
-            existing().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-            incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
-            existing().days_claimed < existing().total_days &&
-            incoming().days_claimed == existing().days_claimed + 1 &&
-            (incoming().days_claimed < existing().total_days || incoming().status == 'completed') &&
-            orderClaimWindowElapsed(existing()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'days_claimed',
-              'status',
-              'claimed_at',
-              'payout_verified_at',
-              'first_24h_ends_at',
-              'second_24h_ends_at',
-              'updatedAt'
-            ])
+            isValidOrderClaimUpdate(incoming(), existing(), uid, orderNumber)
           )
         );
 
@@ -1784,27 +1889,8 @@ service cloud.firestore {
       allow update: if isValidId(orderNumber) && isSignedIn() && (
         isAdmin() ||
         (
-          existing().uid == request.auth.uid &&
-          incoming().uid == existing().uid &&
-          incoming().order_number == existing().order_number &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
-          existing().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-          incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
-          existing().days_claimed < existing().total_days &&
-          incoming().days_claimed == existing().days_claimed + 1 &&
-          (incoming().days_claimed < existing().total_days || incoming().status == 'completed') &&
-          orderClaimWindowElapsed(existing()) &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'days_claimed',
-            'status',
-            'claimed_at',
-            'payout_verified_at',
-            'first_24h_ends_at',
-            'second_24h_ends_at',
-            'updatedAt'
-          ])
+          !isUidDeleted(request.auth.uid) &&
+          isValidOrderClaimUpdate(incoming(), existing(), request.auth.uid, orderNumber)
         )
       );
       allow delete: if isAdmin();
@@ -1821,6 +1907,7 @@ service cloud.firestore {
         isAdmin()
       );
       allow create: if isAdmin() || (
+        isValidId(txNumber) &&
         isSignedIn() &&
         incoming().uid == request.auth.uid &&
         (
@@ -1832,7 +1919,11 @@ service cloud.firestore {
             incoming().type == 'referral_bonus' &&
             incoming().amount == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount
           ) ||
-          isValidDailyPayoutTx(txNumber, incoming(), request.auth.uid)
+          (
+            ('reference_id' in incoming()) &&
+            isValidId(incoming().reference_id) &&
+            isValidDailyPayoutTx(txNumber, incoming(), request.auth.uid)
+          )
         )
       );
       allow update: if isAdmin();

@@ -1440,6 +1440,340 @@ async function run() {
       await assertSucceeds(okBatch2.commit());
     });
 
+    // =========================================================================
+    // TEST CLAIM_4DOC_ATOMIC: Full 4-doc atomic claim immediately after window & negative tampering tests
+    // =========================================================================
+    await check('CLAIM_4DOC_ATOMIC', 'Full 4-doc atomic claim passes right after window elapses and blocks early, double, inflated, and cross-user claims', async () => {
+      const uid = 'claim_full_uid';
+      const attackerUid = 'claim_attacker_uid';
+      await seedExistingMember(testEnv, uid, '01711112233', 'FRV-200011', {
+        wallet_balance: 500,
+        topup_wallet_balance: 0,
+        pending_amount: 1500,
+        received_amount: 0,
+      });
+      await seedExistingMember(testEnv, attackerUid, '01711112244', 'FRV-200012', {
+        wallet_balance: 500,
+        topup_wallet_balance: 0,
+        pending_amount: 1500,
+        received_amount: 0,
+      });
+
+      const orderNum = 'ORD_4DOC_DUE';
+      const earlyOrderNum = 'ORD_4DOC_EARLY';
+      const justElapsedTs = Timestamp.fromMillis(Date.now() - (24 * 3600 + 10) * 1000);
+      const justBeforeTs = Timestamp.fromMillis(Date.now() - (24 * 3600 - 30) * 1000);
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        const duePayload = {
+          ...makeOrderPayload(uid, orderNum, 1),
+          createdAt: justElapsedTs,
+          updatedAt: justElapsedTs,
+        };
+        const earlyPayload = {
+          ...makeOrderPayload(uid, earlyOrderNum, 1),
+          createdAt: justBeforeTs,
+          updatedAt: justBeforeTs,
+        };
+        await setDoc(doc(adb, 'members', uid, 'orders', orderNum), duePayload);
+        await setDoc(doc(adb, 'orders', orderNum), duePayload);
+        await setDoc(doc(adb, 'members', uid, 'orders', earlyOrderNum), earlyPayload);
+        await setDoc(doc(adb, 'orders', earlyOrderNum), earlyPayload);
+      });
+
+      const mDb = testEnv.authenticatedContext(uid).firestore();
+      const atkDb = testEnv.authenticatedContext(attackerUid).firestore();
+
+      // 1. Negative: Claiming before 24h window opens -> FAIL
+      const earlyBatch = writeBatch(mDb);
+      earlyBatch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 650,
+        pending_amount: 1350,
+        received_amount: 150,
+        last_claim_order_num: earlyOrderNum,
+        updatedAt: serverTimestamp(),
+      });
+      earlyBatch.update(doc(mDb, 'members', uid, 'orders', earlyOrderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      earlyBatch.update(doc(mDb, 'orders', earlyOrderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      earlyBatch.set(doc(mDb, 'transactions', `PAY_${earlyOrderNum}_D1`), {
+        tx_number: `PAY_${earlyOrderNum}_D1`,
+        uid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 650,
+        status: 'completed',
+        reference_id: earlyOrderNum,
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(earlyBatch.commit());
+
+      // 2. Negative: Attacker modifying another user's order -> FAIL
+      await assertFails(
+        updateDoc(doc(atkDb, 'members', uid, 'orders', orderNum), {
+          days_claimed: 1,
+          status: 'waiting_24h',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(atkDb, 'orders', orderNum), {
+          days_claimed: 1,
+          status: 'waiting_24h',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // 3. Negative: Inflated payout amount in member update or transaction -> FAIL
+      const inflatedBatch = writeBatch(mDb);
+      inflatedBatch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 1500, // inflated +1000 instead of +150
+        pending_amount: 1350,
+        received_amount: 150,
+        last_claim_order_num: orderNum,
+        updatedAt: serverTimestamp(),
+      });
+      inflatedBatch.update(doc(mDb, 'members', uid, 'orders', orderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        updatedAt: serverTimestamp(),
+      });
+      inflatedBatch.update(doc(mDb, 'orders', orderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        updatedAt: serverTimestamp(),
+      });
+      inflatedBatch.set(doc(mDb, 'transactions', `PAY_${orderNum}_D1`), {
+        tx_number: `PAY_${orderNum}_D1`,
+        uid,
+        type: 'daily_payout',
+        amount: 1000, // inflated
+        balance_after: 1500,
+        status: 'completed',
+        reference_id: orderNum,
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(inflatedBatch.commit());
+
+      // 4. Positive: Valid 4-doc atomic claim right after window elapses -> PASS
+      const nextIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+      const okBatch = writeBatch(mDb);
+      okBatch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 650,
+        pending_amount: 1350,
+        received_amount: 150,
+        last_claim_order_num: orderNum,
+        updatedAt: serverTimestamp(),
+      });
+      okBatch.update(doc(mDb, 'members', uid, 'orders', orderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        first_24h_ends_at: nextIso,
+        updatedAt: serverTimestamp(),
+      });
+      okBatch.update(doc(mDb, 'orders', orderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        first_24h_ends_at: nextIso,
+        updatedAt: serverTimestamp(),
+      });
+      okBatch.set(doc(mDb, 'transactions', `PAY_${orderNum}_D1`), {
+        tx_number: `PAY_${orderNum}_D1`,
+        uid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 650,
+        status: 'completed',
+        reference_id: orderNum,
+        description_bn: 'দিন ১/১০ অর্থ গ্রহণ',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(okBatch.commit());
+
+      // 5. Negative: Double claim same day (both replaying D1 or jumping early to D2) -> FAIL
+      const replayBatch = writeBatch(mDb);
+      replayBatch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 800,
+        pending_amount: 1200,
+        received_amount: 300,
+        last_claim_order_num: orderNum,
+        updatedAt: serverTimestamp(),
+      });
+      replayBatch.update(doc(mDb, 'members', uid, 'orders', orderNum), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        updatedAt: serverTimestamp(),
+      });
+      replayBatch.set(doc(mDb, 'transactions', `PAY_${orderNum}_D1_FAKE`), {
+        tx_number: `PAY_${orderNum}_D1_FAKE`,
+        uid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 800,
+        status: 'completed',
+        reference_id: orderNum,
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(replayBatch.commit());
+    });
+
+    // =========================================================================
+    // TEST CLAIM_LEGACY_SAFE: Legacy member + legacy order 4-doc claim & extra-field preservation
+    // =========================================================================
+    await check('CLAIM_LEGACY_SAFE', 'Allow 4-doc claim for legacy member & legacy order (extra fields, string createdAt, missing/null counters) while blocking tampering', async () => {
+      const legacyUid = 'legacy_claim_uid_1';
+      const legacyOrderNum = 'ORD_LEGACY_CLAIM_1';
+      const legacySubOrdRef = doc(testEnv.authenticatedContext(legacyUid).firestore(), 'members', legacyUid, 'orders', legacyOrderNum);
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        await setDoc(doc(adb, 'members', legacyUid), {
+          uid: legacyUid,
+          member_code: 'FRV-LEGCLM1',
+          name: 'পুরোনো আয় সদস্য',
+          phone: '01722223344',
+          role: 'member',
+          status: 'active',
+          referral_code: 'OLDCLM1',
+          wallet_balance: 100,
+          pending_amount: null,
+          // received_amount intentionally omitted
+          legacy_member_tag: 'imported_v1',
+          old_region: 'dhaka',
+          createdAt: '2024-02-01T00:00:00.000Z',
+          updatedAt: Timestamp.now(),
+        });
+        const legOrder = {
+          uid: legacyUid,
+          order_number: legacyOrderNum,
+          product_id: 2,
+          product_slug: PRODUCT_SLUG,
+          product_name_bn: 'লিগ্যাসি আম',
+          product_price: 1500,
+          quantity: 1,
+          total_amount: 1500,
+          daily_payout_amount: 150,
+          total_days: 5,
+          days_claimed: 0,
+          status: 'waiting_24h',
+          ordered_at: '2024-02-02T00:00:00.000Z',
+          first_24h_ends_at: '2024-02-03T00:00:00.000Z',
+          legacy_order_note: 'sqlite_row_88',
+          imported_flag: true,
+          createdAt: '2024-02-02T00:00:00.000Z',
+          updatedAt: Timestamp.fromMillis(Date.now() - 36 * 3600 * 1000),
+        };
+        await setDoc(doc(adb, 'members', legacyUid, 'orders', legacyOrderNum), legOrder);
+        await setDoc(doc(adb, 'orders', legacyOrderNum), legOrder);
+      });
+
+      const mDb = testEnv.authenticatedContext(legacyUid).firestore();
+
+      // Negative: Mutating extra legacy field on order or member MUST fail
+      await assertFails(
+        updateDoc(legacySubOrdRef, {
+          days_claimed: 1,
+          status: 'waiting_24h',
+          legacy_order_note: 'hacked',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(mDb, 'members', legacyUid), {
+          wallet_balance: 250,
+          pending_amount: 0,
+          received_amount: 150,
+          last_claim_order_num: legacyOrderNum,
+          legacy_member_tag: 'hacked',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Positive: Full 4-doc atomic claim for legacy member + legacy order -> PASS
+      const okLegacyBatch = writeBatch(mDb);
+      okLegacyBatch.update(doc(mDb, 'members', legacyUid), {
+        wallet_balance: 250,
+        pending_amount: 0,
+        received_amount: 150,
+        last_claim_order_num: legacyOrderNum,
+        updatedAt: serverTimestamp(),
+      });
+      okLegacyBatch.update(legacySubOrdRef, {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        first_24h_ends_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      okLegacyBatch.update(doc(mDb, 'orders', legacyOrderNum), {
+        days_claimed: 1,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        first_24h_ends_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      okLegacyBatch.set(doc(mDb, 'transactions', `PAY_${legacyOrderNum}_D1`), {
+        tx_number: `PAY_${legacyOrderNum}_D1`,
+        uid: legacyUid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 250,
+        status: 'completed',
+        reference_id: legacyOrderNum,
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(okLegacyBatch.commit());
+
+      // Verify legacy extra fields remained intact
+      const postOrdSnap = await getDoc(legacySubOrdRef);
+      const postMemSnap = await getDoc(doc(mDb, 'members', legacyUid));
+      assert.equal(postOrdSnap.data()?.legacy_order_note, 'sqlite_row_88');
+      assert.equal(postMemSnap.data()?.legacy_member_tag, 'imported_v1');
+
+      // Negative: Immediate Day 2 claim on legacy order before 24h from previous claim -> FAIL
+      const day2EarlyBatch = writeBatch(mDb);
+      day2EarlyBatch.update(doc(mDb, 'members', legacyUid), {
+        wallet_balance: 400,
+        pending_amount: 0,
+        received_amount: 300,
+        last_claim_order_num: legacyOrderNum,
+        updatedAt: serverTimestamp(),
+      });
+      day2EarlyBatch.update(legacySubOrdRef, {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        updatedAt: serverTimestamp(),
+      });
+      day2EarlyBatch.set(doc(mDb, 'transactions', `PAY_${legacyOrderNum}_D2`), {
+        tx_number: `PAY_${legacyOrderNum}_D2`,
+        uid: legacyUid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 400,
+        status: 'completed',
+        reference_id: legacyOrderNum,
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(day2EarlyBatch.commit());
+    });
+
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);
   } finally {
     await testEnv.cleanup();

@@ -403,6 +403,40 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   apk_disable_logo: '',
 };
 
+let _serverClockOffsetMs = 0;
+let _serverClockSyncedAt = 0;
+
+async function syncServerClockOffset(force = false): Promise<number> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return 0;
+  if (!force && _serverClockSyncedAt > 0 && Date.now() - _serverClockSyncedAt < 60_000) {
+    return _serverClockOffsetMs;
+  }
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+    const reqStarted = Date.now();
+    const res = await fetch(`${window.location.origin}/?clock_sync=${reqStarted}`, {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    const reqEnded = Date.now();
+    if (timer) clearTimeout(timer);
+    const dateHdr = res.headers.get('date');
+    if (dateHdr) {
+      const srvMs = Date.parse(dateHdr);
+      if (Number.isFinite(srvMs)) {
+        const midpointMs = Math.round((reqStarted + reqEnded) / 2);
+        _serverClockOffsetMs = srvMs - midpointMs;
+        _serverClockSyncedAt = reqEnded;
+      }
+    }
+  } catch {
+    // Keep last known offset (0 if never synced)
+  }
+  return _serverClockOffsetMs;
+}
+
 function generateUniqueId(prefix = 'FRV'): string {
   const rand = Math.floor(100000 + Math.random() * 900000);
   return `${prefix}-${rand}`;
@@ -1981,14 +2015,19 @@ export async function handleFirebaseApiRequest(
     let ordersFetchFailed = false;
     try {
       const terminalOrderStatuses = new Set(['completed', 'cancelled', 'refunded', 'missed_window']);
-      const [subRes, topRes] = await Promise.all([
+      const [subRes, topRes, liveSettingsForMe, clockOffsetMs] = await Promise.all([
         getDocs(collection(db, 'members', cur.uid, 'orders'))
           .then((snap) => ({ ok: true as const, snap }))
           .catch(() => ({ ok: false as const, snap: null })),
         getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid)))
           .then((snap) => ({ ok: true as const, snap }))
           .catch(() => ({ ok: false as const, snap: null })),
+        loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
+        syncServerClockOffset().catch(() => 0),
       ]);
+      const rawWinH = Number(liveSettingsForMe?.first_window_hours || '24');
+      const liveFirstHours = Number.isFinite(rawWinH) && rawWinH >= 1 && rawWinH <= 168 ? Math.floor(rawWinH) : 24;
+      const liveSecondHours = Number(liveSettingsForMe?.second_window_hours || '24') || 24;
       if (!subRes.ok) {
         ordersFetchFailed = true;
       }
@@ -2022,15 +2061,30 @@ export async function handleFirebaseApiRequest(
       ingestDocs(topRes.snap);
       orders = Array.from(orderByNum.values()).map((od, i) => {
         const orderedAtMs = new Date(od.ordered_at || Date.now()).getTime();
+        const claimedDays = Math.max(0, Math.floor(Number(od.days_claimed || 0) || 0));
+        const storedFirstMs = od.first_24h_ends_at ? new Date(od.first_24h_ends_at).getTime() : NaN;
+        const createdTsMs = typeof od.createdAt?.toDate === 'function' ? od.createdAt.toDate().getTime() : NaN;
+        const serverScheduleMs = Number.isFinite(createdTsMs)
+          ? createdTsMs + (claimedDays + 1) * liveFirstHours * 3600 * 1000 + 2000
+          : NaN;
+        const canonicalFirstMs = Number.isFinite(serverScheduleMs)
+          ? (Number.isFinite(storedFirstMs) ? Math.max(storedFirstMs, serverScheduleMs) : serverScheduleMs)
+          : (Number.isFinite(storedFirstMs) ? storedFirstMs : orderedAtMs + liveFirstHours * 3600 * 1000);
+        const displayFirstIso = new Date(canonicalFirstMs - clockOffsetMs).toISOString();
+        const storedSecondMs = od.second_24h_ends_at ? new Date(od.second_24h_ends_at).getTime() : NaN;
+        const canonicalSecondMs = Number.isFinite(storedSecondMs)
+          ? Math.max(storedSecondMs, canonicalFirstMs)
+          : canonicalFirstMs + liveSecondHours * 3600 * 1000;
+        const displaySecondIso = new Date(canonicalSecondMs - clockOffsetMs).toISOString();
         return {
           id: i + 1,
           user_id: user.id,
           product_name_en: od.product_name_bn || '',
           product_bonus_amount: Number(od.product_bonus_amount || 0),
           bonus_eligible: 1,
-          first_24h_ends_at: od.first_24h_ends_at || new Date(orderedAtMs + 24 * 3600 * 1000).toISOString(),
-          second_24h_ends_at: od.second_24h_ends_at || new Date(orderedAtMs + 48 * 3600 * 1000).toISOString(),
           ...(od as any),
+          first_24h_ends_at: displayFirstIso,
+          second_24h_ends_at: displaySecondIso,
           order_number: String(od.order_number || ''),
         };
       });
@@ -2804,12 +2858,14 @@ export async function handleFirebaseApiRequest(
     let finalTotalAmount = Math.round(prod.price * qty * 100) / 100;
     const cleanClientReqId = String(clientRequestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
     const orderNum = cleanClientReqId ? `FRV_${cleanClientReqId}` : generateUniqueId('FRV');
-    const now = new Date();
-    const orderedAtIso = now.toISOString();
-    const firstHours = Number(liveSettings.first_window_hours || '24') || 24;
+    const clockOffsetMs = await syncServerClockOffset().catch(() => 0);
+    const serverNowMs = Date.now() + clockOffsetMs;
+    const orderedAtIso = new Date(serverNowMs).toISOString();
+    const rawFirstHours = Number(liveSettings.first_window_hours || '24');
+    const firstHours = Number.isFinite(rawFirstHours) && rawFirstHours >= 1 && rawFirstHours <= 168 ? Math.floor(rawFirstHours) : 24;
     const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
-    const firstEndsIso = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
-    const secondEndsIso = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
+    const firstEndsIso = new Date(serverNowMs + firstHours * 3600 * 1000).toISOString();
+    const secondEndsIso = new Date(serverNowMs + (firstHours + secondHours) * 3600 * 1000).toISOString();
     // Permanent Upgrade Bonus rule: 1st product unit gives NO bonus; 2nd product unit onward gives upgrade bonus
     const eligibleUpgradeBonusQty = priorValidUnits >= 1 ? qty : Math.max(0, qty - 1);
     let finalUploadBonusAmt = Math.round(Number(prod.upload_bonus || 0) * eligibleUpgradeBonusQty * 100) / 100;
@@ -3210,11 +3266,28 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
     }
 
-    const orderNum = String(matchedDoc.data().order_number || matchedDoc.id);
-    const liveSettings = await loadMergedAppSettings();
-    const firstHours = Number(liveSettings.first_window_hours || '24') || 24;
+    const subOrderDocId = matchedDoc.id;
+    const orderNum = String(matchedDoc.data().order_number || subOrderDocId).trim() || subOrderDocId;
+    const [liveSettings, clockOffsetMs] = await Promise.all([
+      loadMergedAppSettings(),
+      syncServerClockOffset(true).catch(() => 0),
+    ]);
+    const rawFirstHours = Number(liveSettings.first_window_hours || '24');
+    const firstHours = Number.isFinite(rawFirstHours) && rawFirstHours >= 1 && rawFirstHours <= 168 ? Math.floor(rawFirstHours) : 24;
     const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
     let outcomeMsg = '২৪ ঘণ্টার লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যুক্ত হয়েছে।';
+    const claimDiagRef: {
+      current: {
+        uid: string;
+        subOrderDocId: string;
+        globalOrderId: string;
+        mData: Record<string, any>;
+        oData: Record<string, any>;
+        memberUpdate: Record<string, any>;
+        orderPatch: Record<string, any>;
+        txPayload: Record<string, any>;
+      } | null;
+    } = { current: null };
 
     try {
       await runTransaction(db, async (tx) => {
@@ -3227,46 +3300,65 @@ export async function handleFirebaseApiRequest(
         }
         const oData = oSnap.data();
         const mData = mSnap.data();
-        const orderedAtMs = new Date(oData.ordered_at || Date.now()).getTime();
-        const firstEndsIso = oData.first_24h_ends_at || new Date(orderedAtMs + firstHours * 3600 * 1000).toISOString();
-        const firstEndsMs = new Date(firstEndsIso).getTime();
-        const now = new Date();
-        const nowMs = now.getTime();
-        const nowIso = now.toISOString();
-
-        if (!Number.isFinite(firstEndsMs) || nowMs < firstEndsMs) {
-          throw new Error('২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না।');
-        }
+        const toSafeNonNeg = (v: unknown, fallback = 0): number => {
+          const n = Number(v);
+          return Number.isFinite(n) && n >= 0 ? n : fallback;
+        };
         if (['completed', 'cancelled', 'refunded', 'missed_window'].includes(String(oData.status))) {
           throw new Error('এই পণ্যটি ইতিমধ্যে সম্পন্ন বা বন্ধ রয়েছে।');
         }
 
-        const totalDays = Math.max(1, Number(oData.total_days || 1));
-        const curDays = Number(oData.days_claimed || 0);
+        const totalDays = Math.max(1, Math.floor(toSafeNonNeg(oData.total_days, 1)));
+        const curDays = Math.max(0, Math.floor(toSafeNonNeg(oData.days_claimed, 0)));
         if (curDays >= totalDays) {
           throw new Error('এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
         }
+
+        const effectiveNowMs = Date.now() + clockOffsetMs;
+        const nowIso = new Date(effectiveNowMs).toISOString();
+        const orderedAtMs = new Date(oData.ordered_at || effectiveNowMs).getTime();
+        const storedFirstMs = oData.first_24h_ends_at
+          ? new Date(oData.first_24h_ends_at).getTime()
+          : orderedAtMs + firstHours * 3600 * 1000;
+        const createdTsMs = typeof oData.createdAt?.toDate === 'function' ? oData.createdAt.toDate().getTime() : NaN;
+        const serverScheduleMs = Number.isFinite(createdTsMs)
+          ? createdTsMs + (curDays + 1) * firstHours * 3600 * 1000
+          : NaN;
+        const effectiveFirstEndsMs = Number.isFinite(serverScheduleMs)
+          ? Math.max(Number.isFinite(storedFirstMs) ? storedFirstMs : 0, serverScheduleMs)
+          : storedFirstMs;
+
+        if (!Number.isFinite(effectiveFirstEndsMs) || effectiveNowMs < effectiveFirstEndsMs) {
+          const waitSec = Number.isFinite(effectiveFirstEndsMs)
+            ? Math.max(1, Math.ceil((effectiveFirstEndsMs - effectiveNowMs) / 1000))
+            : 0;
+          throw new Error(
+            waitSec > 0 && waitSec <= 300
+              ? `২৪ ঘণ্টা পূর্ণ হতে আর মাত্র ${waitSec} সেকেন্ড বাকি আছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।`
+              : '২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না।'
+          );
+        }
+
         const nextDaysClaimed = Math.min(totalDays, curDays + 1);
         const isFinalDay = nextDaysClaimed >= totalDays;
-        const payoutAmt = Number(oData.daily_payout_amount || 0);
-        const newWallet = Math.round((Number(mData.wallet_balance || 0) + payoutAmt) * 100) / 100;
-        const newPending = Math.max(0, Math.round((Number(mData.pending_amount || 0) - payoutAmt) * 100) / 100);
-        const newReceived = Math.round((Number(mData.received_amount || 0) + payoutAmt) * 100) / 100;
+        const payoutAmt = toSafeNonNeg(oData.daily_payout_amount, 0);
+        const newWallet = Math.round((toSafeNonNeg(mData.wallet_balance, 0) + payoutAmt) * 100) / 100;
+        const newPending = Math.max(0, Math.round((toSafeNonNeg(mData.pending_amount, 0) - payoutAmt) * 100) / 100);
+        const newReceived = Math.round((toSafeNonNeg(mData.received_amount, 0) + payoutAmt) * 100) / 100;
 
-        tx.update(memRef, {
+        const memberUpdate: Record<string, any> = {
           wallet_balance: newWallet,
           pending_amount: newPending,
           received_amount: newReceived,
-          last_claim_order_num: orderNum,
+          last_claim_order_num: subOrderDocId,
           updatedAt: serverTimestamp(),
-        });
+        };
 
-        // Fixed-schedule 24h progression: anchor next cycle to scheduled boundary (first_24h_ends_at + 24h)
-        // rather than claim time, so late claims preserve the original clock schedule.
+        // Fixed-schedule 24h progression anchored to server schedule
         const firstIntervalMs = firstHours * 3600 * 1000;
         const secondIntervalMs = secondHours * 3600 * 1000;
-        let nextFirstEndsMs = firstEndsMs + firstIntervalMs;
-        while (nextFirstEndsMs <= nowMs) {
+        let nextFirstEndsMs = effectiveFirstEndsMs + firstIntervalMs;
+        while (nextFirstEndsMs <= effectiveNowMs) {
           nextFirstEndsMs += firstIntervalMs;
         }
         const nextSecondEndsMs = nextFirstEndsMs + secondIntervalMs;
@@ -3288,38 +3380,71 @@ export async function handleFirebaseApiRequest(
               updatedAt: serverTimestamp(),
             };
 
-        tx.update(ordRef, nextOrderPatch);
-        if (gSnap.exists()) {
-          tx.update(globalOrdRef, nextOrderPatch);
-        }
-
-        const payoutTx = `PAY_${orderNum}_D${nextDaysClaimed}`;
-        tx.set(doc(db, 'transactions', payoutTx), {
+        const payoutTx = `PAY_${subOrderDocId}_D${nextDaysClaimed}`;
+        const txPayload: Record<string, any> = {
           tx_number: payoutTx,
           uid: cur.uid,
           type: 'daily_payout',
           amount: payoutAmt,
           balance_after: newWallet,
           status: 'completed',
-          reference_id: orderNum,
+          reference_id: subOrderDocId,
           description_bn: `পণ্য সংগ্রহ #${orderNum} — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
           created_at: nowIso,
           createdAt: serverTimestamp(),
-        });
+        };
+
+        claimDiagRef.current = {
+          uid: cur.uid,
+          subOrderDocId,
+          globalOrderId: orderNum,
+          mData,
+          oData,
+          memberUpdate,
+          orderPatch: nextOrderPatch,
+          txPayload,
+        };
+
+        tx.update(memRef, memberUpdate);
+        tx.update(ordRef, nextOrderPatch);
+        if (gSnap.exists()) {
+          tx.update(globalOrdRef, nextOrderPatch);
+        }
+        tx.set(doc(db, 'transactions', payoutTx), txPayload);
 
         outcomeMsg = isFinalDay
           ? `৳${payoutAmt} সফলভাবে ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
           : `৳${payoutAmt} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর পাবেন।`;
       });
     } catch (err: any) {
+      const errCode = err?.code ? String(err.code) : '';
+      let diagDetail = '';
+      if (errCode === 'permission-denied' && claimDiagRef.current) {
+        const { uid: dUid, subOrderDocId: dSubId, mData: exM, oData: exO } = claimDiagRef.current;
+        const fails: string[] = [];
+        if (exO.uid !== dUid) fails.push(`order.uid (${String(exO.uid)}) != auth.uid (${dUid})`);
+        if (!['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(String(exO.status))) {
+          fails.push(`order.status (${String(exO.status)}) invalid`);
+        }
+        const exCreatedMs = typeof exO.createdAt?.toDate === 'function' ? exO.createdAt.toDate().getTime() : NaN;
+        if (Number.isFinite(exCreatedMs)) {
+          const curDaysNum = Math.max(0, Math.floor(Number(exO.days_claimed || 0) || 0));
+          const neededMs = exCreatedMs + (curDaysNum + 1) * firstHours * 3600 * 1000;
+          if (Date.now() + clockOffsetMs < neededMs) {
+            fails.push(`server window not elapsed (deltaMs=${Math.round(Date.now() + clockOffsetMs - neededMs)})`);
+          }
+        }
+        if (exM.uid !== dUid) fails.push(`member.uid (${String(exM.uid)}) != auth.uid`);
+        diagDetail = fails.length ? fails.join('; ') : `subOrder=${dSubId} (check deployed rules / clock skew)`;
+        console.error('[FRUVELLA Claim Rule Diagnostic]', diagDetail);
+      }
       logErrorToFirestore({
         source: 'firebaseBackend',
         action: 'order_claim',
         severity: 'error',
         message: err?.code ? `[${err.code}] ${err?.message || 'Order claim failed'}` : err?.message || 'Order claim failed',
-        details: { orderNum, code: err?.code || null },
+        details: { orderNum, subOrderDocId, code: err?.code || null, diagnostic: diagDetail || null },
       }).catch(() => {});
-      const errCode = err?.code ? String(err.code) : '';
       const rawMsg = String(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।');
       const fullMsg = errCode && !rawMsg.includes(errCode) ? `[${errCode}] ${rawMsg}` : rawMsg;
       throw Object.assign(new Error(fullMsg), {
