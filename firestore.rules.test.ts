@@ -2489,6 +2489,373 @@ async function run() {
       await assertFails(getDocs(collection(dbOut, 'members', uidA, 'team_members')));
     });
 
+    // =========================================================================
+    // TEST EXPR_BUDGET_1: Every hot path stays far under 1000-expression limit
+    // (Positive paths succeed; negative paths fail on policy, NEVER expr limit)
+    // =========================================================================
+    await check('EXPR_BUDGET_1', 'Verify profile, purchase, daily claim, withdraw, login/weekly/target bonus, team_members, and invite bonus credit stay under 1000 expressions and preserve security', async () => {
+      const assertDeniedWithoutExprLimit = async (promise: Promise<unknown>, label: string) => {
+        try {
+          await promise;
+        } catch (err) {
+          const msg = String(err || '');
+          assert.equal(
+            msg.toLowerCase().includes('maximum of 1000 expressions'),
+            false,
+            `${label} hit Firestore 1000-expression limit: ${msg}`
+          );
+          return;
+        }
+        throw new Error(`${label} unexpectedly succeeded`);
+      };
+
+      const uid = 'expr_mem_uid_1';
+      const legacyUid = 'expr_legacy_uid_1';
+      const refUid = 'expr_ref_uid_1';
+      const atkUid = 'expr_atk_uid_1';
+      const slug = 'expr_pack_1';
+      const weekKey = '2026-12-21';
+      const weeklyId = `wsc_${uid}_${weekKey}_5`;
+      const dueOrderNum = 'EXPR_ORD_DUE_1';
+      const earlyOrderNum = 'EXPR_ORD_EARLY_1';
+      const past25h = Timestamp.fromMillis(Date.now() - 25 * 3600 * 1000);
+      const past1h = Timestamp.fromMillis(Date.now() - 1 * 3600 * 1000);
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        await setDoc(doc(adb, 'public_config', 'app_settings'), {
+          login_bonus_enabled: true,
+          login_bonus_amount: 150,
+          target_bonus_amount: 1200,
+          first_window_hours: 24,
+          withdraw_fee_percent: 9,
+          min_withdraw: 200,
+          withdraw_enabled: true,
+          config_version: 'expr_v1',
+          updatedByUid: 'real_admin_uid',
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'products', slug), {
+          ...PRODUCT_DOC,
+          id: 77,
+          slug,
+          price: 100,
+          daily_return: 15,
+          total_return: 150,
+          duration_days: 10,
+          cycle_days: 10,
+          max_per_user: 2,
+          upload_bonus: 0,
+        });
+        await setDoc(doc(adb, 'members', uid), {
+          uid,
+          member_code: 'FRV-EXPR1',
+          name: 'টেস্ট সদস্য',
+          phone: '01730000001',
+          role: 'member',
+          status: 'active',
+          referral_code: 'EXPRCODE1',
+          referred_by_code: 'EXPRREFA1',
+          wallet_balance: 1000,
+          topup_wallet_balance: 500,
+          pending_amount: 300,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: 0,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'members', legacyUid), {
+          uid: legacyUid,
+          member_code: 'FRV-EXPRL',
+          name: 'পুরানো সদস্য',
+          phone: '01730000002',
+          role: 'member',
+          status: 'active',
+          referral_code: 'EXPRLEG1',
+          wallet_balance: 600,
+          legacy_note: 'old_v0',
+          createdAt: '2024-01-01T00:00:00.000Z',
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'members', refUid), {
+          uid: refUid,
+          member_code: 'FRV-EXPRF',
+          name: 'রেফারার এক্স',
+          phone: '01730000003',
+          role: 'member',
+          status: 'active',
+          referral_code: 'EXPRREFA1',
+          wallet_balance: 0,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'member_referral_index', 'EXPRREFA1'), {
+          uid: refUid,
+          name: 'রেফারার এক্স',
+          member_code: 'FRV-EXPRF',
+          createdAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'members', atkUid), {
+          uid: atkUid,
+          member_code: 'FRV-EXPA1',
+          name: 'অ্যাটাকার',
+          phone: '01730000009',
+          role: 'member',
+          status: 'active',
+          referral_code: 'EXPRATK1',
+          wallet_balance: 0,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'members', uid, 'target_eligibility', '0'), {
+          cycleIndex: 1,
+          eligible: true,
+          reward: 500,
+          updatedAt: Timestamp.now(),
+        });
+        const dueOrd = {
+          ...makeOrderPayload(uid, dueOrderNum, 1, {
+            product_id: 77,
+            product_slug: slug,
+            product_price: 100,
+            total_amount: 100,
+            daily_payout_amount: 15,
+            total_days: 10,
+          }),
+          createdAt: past25h,
+          updatedAt: past25h,
+        };
+        const earlyOrd = {
+          ...makeOrderPayload(uid, earlyOrderNum, 1, {
+            product_id: 77,
+            product_slug: slug,
+            product_price: 100,
+            total_amount: 100,
+            daily_payout_amount: 15,
+            total_days: 10,
+          }),
+          createdAt: past1h,
+          updatedAt: past1h,
+        };
+        await setDoc(doc(adb, 'members', uid, 'orders', dueOrderNum), dueOrd);
+        await setDoc(doc(adb, 'orders', dueOrderNum), dueOrd);
+        await setDoc(doc(adb, 'members', uid, 'orders', earlyOrderNum), earlyOrd);
+        await setDoc(doc(adb, 'orders', earlyOrderNum), earlyOrd);
+      });
+
+      const uDb = testEnv.authenticatedContext(uid).firestore();
+      const lDb = testEnv.authenticatedContext(legacyUid).firestore();
+      const atkDb = testEnv.authenticatedContext(atkUid).firestore();
+
+      // 1. Member profile update (modern + legacy) & security blocks
+      await assertSucceeds(updateDoc(doc(uDb, 'members', uid), { name: 'নতুন নাম ১', updatedAt: serverTimestamp() }));
+      await assertSucceeds(updateDoc(doc(lDb, 'members', legacyUid), { name: 'পুরানো আপডেট', updatedAt: serverTimestamp() }));
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(uDb, 'members', uid), { wallet_balance: 99999, updatedAt: serverTimestamp() }),
+        'profile balance tamper'
+      );
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(lDb, 'members', legacyUid), { legacy_note: 'hacked', updatedAt: serverTimestamp() }),
+        'legacy field tamper'
+      );
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(atkDb, 'members', uid), { name: 'হ্যাকড', updatedAt: serverTimestamp() }),
+        'cross-user profile update'
+      );
+
+      // 2. Login bonus once (1000 -> 1150) & reset blocked
+      await assertSucceeds(updateDoc(doc(uDb, 'members', uid), {
+        wallet_balance: 1150,
+        login_bonus_awarded: 1,
+        updatedAt: serverTimestamp(),
+      }));
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(uDb, 'members', uid), { login_bonus_awarded: 0, updatedAt: serverTimestamp() }),
+        'login bonus reset'
+      );
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(uDb, 'members', uid), { wallet_balance: 1300, login_bonus_awarded: 1, updatedAt: serverTimestamp() }),
+        'login bonus duplicate'
+      );
+
+      // 3. Weekly salary claim (1150 -> 1550) & duplicate blocked
+      const wscBatch = writeBatch(uDb);
+      wscBatch.update(doc(uDb, 'members', uid), {
+        wallet_balance: 1550,
+        last_weekly_claim_id: weeklyId,
+        updatedAt: serverTimestamp(),
+      });
+      wscBatch.set(doc(uDb, 'weekly_salary_claims', weeklyId), {
+        uid,
+        tierCount: 5,
+        reward: 400,
+        weekKey,
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(wscBatch.commit());
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(uDb, 'members', uid), { wallet_balance: 2000, last_weekly_claim_id: `wsc_${uid}_${weekKey}_10`, updatedAt: serverTimestamp() }),
+        'weekly bonus without claim doc'
+      );
+
+      // 4. Target bonus claim (1550 -> 2050) & duplicate blocked
+      const tgBatch = writeBatch(uDb);
+      tgBatch.update(doc(uDb, 'members', uid), {
+        wallet_balance: 2050,
+        last_target_claim_id: '0',
+        updatedAt: serverTimestamp(),
+      });
+      tgBatch.set(doc(uDb, 'members', uid, 'target_claims', '0'), {
+        cycleIndex: 1,
+        reward: 500,
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(tgBatch.commit());
+      await assertDeniedWithoutExprLimit(
+        setDoc(doc(uDb, 'members', uid, 'target_claims', '0'), {
+          cycleIndex: 1,
+          reward: 500,
+          createdAt: serverTimestamp(),
+        }),
+        'duplicate target claim'
+      );
+
+      // 5. Product purchase (create counter -> 1, update counter -> 2, block 3rd over max_per_user=2)
+      const ord1 = 'EXPR_BUY_1';
+      const ord1Data = makeOrderPayload(uid, ord1, 1, {
+        product_id: 77, product_slug: slug, product_price: 100, total_amount: 100, daily_payout_amount: 15, total_days: 10,
+      });
+      const buy1 = writeBatch(uDb);
+      buy1.update(doc(uDb, 'members', uid), {
+        topup_wallet_balance: 400,
+        wallet_balance: 2050,
+        product_bonus_total: 0,
+        pending_amount: 450,
+        last_order_num: ord1,
+        updatedAt: serverTimestamp(),
+      });
+      buy1.set(doc(uDb, 'members', uid, 'orders', ord1), ord1Data);
+      buy1.set(doc(uDb, 'orders', ord1), ord1Data);
+      buy1.set(doc(uDb, 'members', uid, 'product_purchase_counts', slug), {
+        uid, product_slug: slug, count: 1, last_order_num: ord1, updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(buy1.commit());
+
+      const ord2 = 'EXPR_BUY_2';
+      const ord2Data = makeOrderPayload(uid, ord2, 1, {
+        product_id: 77, product_slug: slug, product_price: 100, total_amount: 100, daily_payout_amount: 15, total_days: 10,
+      });
+      const buy2 = writeBatch(uDb);
+      buy2.update(doc(uDb, 'members', uid), {
+        topup_wallet_balance: 300,
+        wallet_balance: 2050,
+        product_bonus_total: 0,
+        pending_amount: 600,
+        last_order_num: ord2,
+        updatedAt: serverTimestamp(),
+      });
+      buy2.set(doc(uDb, 'members', uid, 'orders', ord2), ord2Data);
+      buy2.set(doc(uDb, 'orders', ord2), ord2Data);
+      buy2.update(doc(uDb, 'members', uid, 'product_purchase_counts', slug), {
+        uid, product_slug: slug, count: 2, last_order_num: ord2, updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(buy2.commit());
+
+      const ord3 = 'EXPR_BUY_3_OVER';
+      const ord3Data = makeOrderPayload(uid, ord3, 1, {
+        product_id: 77, product_slug: slug, product_price: 100, total_amount: 100, daily_payout_amount: 15, total_days: 10,
+      });
+      const buy3 = writeBatch(uDb);
+      buy3.update(doc(uDb, 'members', uid), {
+        topup_wallet_balance: 200,
+        wallet_balance: 2050,
+        product_bonus_total: 0,
+        pending_amount: 750,
+        last_order_num: ord3,
+        updatedAt: serverTimestamp(),
+      });
+      buy3.set(doc(uDb, 'members', uid, 'orders', ord3), ord3Data);
+      buy3.set(doc(uDb, 'orders', ord3), ord3Data);
+      buy3.update(doc(uDb, 'members', uid, 'product_purchase_counts', slug), {
+        uid, product_slug: slug, count: 3, last_order_num: ord3, updatedAt: serverTimestamp(),
+      });
+      await assertDeniedWithoutExprLimit(buy3.commit(), 'over max_per_user purchase');
+
+      // 6. Daily claim (4-doc atomic) & early claim blocked
+      const earlyClm = writeBatch(uDb);
+      earlyClm.update(doc(uDb, 'members', uid), {
+        wallet_balance: 2065, pending_amount: 585, received_amount: 15, last_claim_order_num: earlyOrderNum, updatedAt: serverTimestamp(),
+      });
+      earlyClm.update(doc(uDb, 'members', uid, 'orders', earlyOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
+      earlyClm.update(doc(uDb, 'orders', earlyOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
+      earlyClm.set(doc(uDb, 'transactions', `PAY_${earlyOrderNum}_D1`), {
+        tx_number: `PAY_${earlyOrderNum}_D1`, uid, type: 'daily_payout', amount: 15, balance_after: 2065,
+        status: 'completed', reference_id: earlyOrderNum, createdAt: serverTimestamp(),
+      });
+      await assertDeniedWithoutExprLimit(earlyClm.commit(), 'early daily claim');
+
+      const okClm = writeBatch(uDb);
+      okClm.update(doc(uDb, 'members', uid), {
+        wallet_balance: 2065, pending_amount: 585, received_amount: 15, last_claim_order_num: dueOrderNum, updatedAt: serverTimestamp(),
+      });
+      okClm.update(doc(uDb, 'members', uid, 'orders', dueOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
+      okClm.update(doc(uDb, 'orders', dueOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
+      okClm.set(doc(uDb, 'transactions', `PAY_${dueOrderNum}_D1`), {
+        tx_number: `PAY_${dueOrderNum}_D1`, uid, type: 'daily_payout', amount: 15, balance_after: 2065,
+        status: 'completed', reference_id: dueOrderNum, createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(okClm.commit());
+
+      // 7. Withdrawal (3-doc atomic) & replay blocked
+      const wReq = 'EXPR_WDR_1';
+      const wBatch = writeBatch(uDb);
+      wBatch.update(doc(uDb, 'members', uid), { wallet_balance: 1565, last_withdraw_req_num: wReq, updatedAt: serverTimestamp() });
+      wBatch.set(doc(uDb, 'withdraw_requests', wReq), {
+        request_number: wReq, uid, amount: 500, fee_amount: 45, net_amount: 455, method: 'bkash', account_number: '01730000001',
+        status: 'pending', createdAt: serverTimestamp(),
+      });
+      wBatch.set(doc(uDb, 'transactions', `TXW_${wReq}`), {
+        tx_number: `TXW_${wReq}`, uid, type: 'withdraw', amount: -500, balance_after: 1565, status: 'pending', reference_id: wReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(wBatch.commit());
+      await assertDeniedWithoutExprLimit(wBatch.commit(), 'duplicate withdraw replay');
+
+      // 8. Referral team_members join + profile update
+      await assertSucceeds(setDoc(doc(uDb, 'members', refUid, 'team_members', uid), {
+        uid, upline_uid: refUid, tier: 'B', name: 'নতুন নাম ১', member_code: 'FRV-EXPR1',
+        phone: '01730000001', referred_by_code: 'EXPRREFA1', createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+      }));
+
+      // 9. Cross-user invite bonus credit (valid atomic passes; forged without sentinel fails)
+      await assertDeniedWithoutExprLimit(
+        updateDoc(doc(uDb, 'members', refUid), { wallet_balance: 50, referral_bonus_total: 50, updatedAt: serverTimestamp() }),
+        'forged invite bonus credit'
+      );
+      const ibcBatch = writeBatch(uDb);
+      ibcBatch.set(doc(uDb, 'invite_bonus_claims', uid), {
+        buyer_uid: uid, referrer_uid: refUid, order_number: ord1, product_id: 77, amount: 50, createdAt: serverTimestamp(),
+      });
+      ibcBatch.update(doc(uDb, 'members', refUid), {
+        wallet_balance: 50, referral_bonus_total: 50, updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(ibcBatch.commit());
+    });
+
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);
   } finally {
     await testEnv.cleanup();
