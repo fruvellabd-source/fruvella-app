@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   initializeTestEnvironment,
-  assertFails,
+  assertFails as rawAssertFails,
   assertSucceeds,
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
@@ -18,6 +18,22 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
+
+async function assertFails<T>(pr: Promise<T>): Promise<any> {
+  const err = await rawAssertFails(pr);
+  const lower = String(err || '').toLowerCase();
+  assert.equal(
+    lower.includes('maximum of 1000 expressions'),
+    false,
+    `Denied path hit Firestore 1000-expression limit: ${String(err)}`
+  );
+  assert.equal(
+    lower.includes('evaluation error'),
+    false,
+    `Denied path hit Firestore Rules evaluation error: ${String(err)}`
+  );
+  return err;
+}
 
 const PROJECT_ID = 'fruvella-rules-test';
 
