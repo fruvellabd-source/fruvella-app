@@ -467,6 +467,18 @@ service cloud.firestore {
       );
     }
 
+    function isValidDailyPayoutTx(txNumber, inc, uid) {
+      let orderRef = /databases/$(database)/documents/members/$(uid)/orders/$(inc.reference_id);
+      return inc.type == 'daily_payout' &&
+        inc.status == 'completed' &&
+        exists(orderRef) &&
+        existsAfter(orderRef) &&
+        !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        get(orderRef).data.daily_payout_amount == inc.amount &&
+        txNumber == ('PAY_' + inc.reference_id + '_D' + string(getAfter(orderRef).data.days_claimed)) &&
+        getAfter(orderRef).data.days_claimed == get(orderRef).data.days_claimed + 1;
+    }
+
     function isValidPhoneIndex(data, phoneId) {
       return data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']) &&
@@ -1182,7 +1194,7 @@ service cloud.firestore {
             incoming().role == existing().role &&
             incoming().createdAt == existing().createdAt &&
             incoming().updatedAt == request.time &&
-            (existing().status != 'suspended' || incoming().status == 'suspended') &&
+            incoming().status == existing().status &&
             (!('referral_bonus_awarded' in existing()) || existing().referral_bonus_awarded == false || incoming().referral_bonus_awarded == true) &&
             (!('login_bonus_awarded' in existing()) || existing().login_bonus_awarded == false || existing().login_bonus_awarded == 0 || incoming().login_bonus_awarded == true || incoming().login_bonus_awarded == 1) &&
             (
@@ -1808,16 +1820,19 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow create: if isSignedIn() && (
-        incoming().uid == request.auth.uid ||
-        isAdmin() ||
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        incoming().uid == request.auth.uid &&
         (
-          txNumber == ('RFB_FIRST_' + request.auth.uid) &&
-          !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
-          existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
-          incoming().uid == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.referrer_uid &&
-          incoming().type == 'referral_bonus' &&
-          incoming().amount == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount
+          (
+            txNumber == ('RFB_FIRST_' + request.auth.uid) &&
+            !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+            existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+            incoming().uid == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.referrer_uid &&
+            incoming().type == 'referral_bonus' &&
+            incoming().amount == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.amount
+          ) ||
+          isValidDailyPayoutTx(txNumber, incoming(), request.auth.uid)
         )
       );
       allow update: if isAdmin();

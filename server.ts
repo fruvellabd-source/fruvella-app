@@ -2406,12 +2406,39 @@ app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: Aut
     return res.status(400).json({ error: 'অবৈধ সাপ্তাহিক বোনাস ধাপ।' });
   }
 
-  const nowDate = new Date();
-  const dayOfWeek = nowDate.getUTCDay();
-  const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-  const monday = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() + diffToMon));
-  const weekStartIso = monday.toISOString();
-  const weekKey = monday.toISOString().slice(0, 10);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour12: false,
+  }).formatToParts(new Date());
+
+  const map: Record<string, string> = {};
+  for (const p of parts) map[p.type] = p.value;
+
+  const y = parseInt(map.year, 10);
+  const m = parseInt(map.month, 10) - 1;
+  const d = parseInt(map.day, 10);
+  const weekday = map.weekday;
+
+  const dayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const dow = dayMap[weekday] ?? 0;
+  const diffToMon = dow === 0 ? -6 : 1 - dow;
+
+  const monDate = new Date(Date.UTC(y, m, d + diffToMon, 0, 0, 0));
+  const weekStartUtcMs = monDate.getTime() - 6 * 3600 * 1000;
+  const weekStartIso = new Date(weekStartUtcMs).toISOString();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const weekKey = `${monDate.getUTCFullYear()}-${pad(monDate.getUTCMonth() + 1)}-${pad(monDate.getUTCDate())}`;
+
+  const existingClaimAny = db
+    .prepare(`SELECT id FROM weekly_salary_claims WHERE user_id = ? AND week_key = ?`)
+    .get(req.authUser!.id, weekKey);
+  if (existingClaimAny) {
+    return res.status(400).json({ error: 'আপনি এই সপ্তাহের বোনাস ইতিমধ্যে গ্রহণ করেছেন। প্রতি সপ্তাহে একবারই সাপ্তাহিক বোনাস নেওয়া যায়।' });
+  }
 
   const weeklyInviteCount = (
     db
@@ -2421,15 +2448,8 @@ app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: Aut
 
   if (weeklyInviteCount < tierCount) {
     return res.status(400).json({
-      error: `এই পুরস্কারটি পেতে এই সপ্তাহে কমপক্ষে ${tierCount} জন নতুন সদস্য আমন্ত্রণ জানাতে হবে (বর্তমানে ${weeklyInviteCount} জন)।`,
+      error: `আপনি এই বোনাসের জন্য যোগ্য নন। এই ধাপটি আনলক করতে এই সপ্তাহে কমপক্ষে ${tierCount} জন নতুন সদস্য আমন্ত্রণ জানাতে হবে (আপনার এই সপ্তাহের আমন্ত্রণ: ${weeklyInviteCount} জন)।`,
     });
-  }
-
-  const existingClaim = db
-    .prepare(`SELECT id FROM weekly_salary_claims WHERE user_id = ? AND week_key = ? AND tier_count = ?`)
-    .get(req.authUser!.id, weekKey, tierCount);
-  if (existingClaim) {
-    return res.status(400).json({ error: 'এই সপ্তাহের জন্য এই পুরস্কারটি ইতিমধ্যে গ্রহণ করা হয়েছে।' });
   }
 
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
