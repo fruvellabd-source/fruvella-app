@@ -76,16 +76,38 @@ service cloud.firestore {
       return isValidId(uid) && exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid)));
     }
 
-    function isDeletedPhoneSameUid(phone, uid) {
-      return isValidPhone(phone) &&
-        exists(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))) &&
-        docHasUid(get(/databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone))).data, uid);
+    function isDeletedPhoneMatch(phone, uid) {
+      let ref = /databases/$(database)/documents/deleted_members/$(deletedPhoneDocId(phone));
+      return exists(ref) && docHasUid(get(ref).data, uid);
     }
 
-    // --- Validation Blueprints (Create + Update) ---
-    function isValidMemberProfile(data, uid) {
-      return data is map &&
-        data.keys().hasAll([
+    function isDeletedPhoneSameUid(phone, uid) {
+      return isValidPhone(phone) && isDeletedPhoneMatch(phone, uid);
+    }
+
+    // --- Validation Blueprints (Deduplicated, fail-fast) ---
+    function isValidMemberCreateOptionals(d) {
+      return (!('suspension_reason' in d) || (d.suspension_reason is string && d.suspension_reason.size() <= 300)) &&
+        (!('referred_by_code' in d) || (d.referred_by_code is string && d.referred_by_code.size() <= 32)) &&
+        (!('referred_by_admin' in d) || d.referred_by_admin is bool || d.referred_by_admin is number) &&
+        (!('referral_bonus_awarded' in d) || d.referral_bonus_awarded is bool || d.referral_bonus_awarded is number) &&
+        (!('login_bonus_awarded' in d) || d.login_bonus_awarded is bool || d.login_bonus_awarded is number) &&
+        (!('is_migrated' in d) || d.is_migrated is bool || d.is_migrated is number) &&
+        (!('legacy_member_id' in d) || (d.legacy_member_id is string && d.legacy_member_id.size() <= 64)) &&
+        (!('migration_verified' in d) || d.migration_verified is bool || d.migration_verified is number) &&
+        (!('must_change_password' in d) || d.must_change_password is number || d.must_change_password is bool) &&
+        (!('id' in d) || d.id is number) &&
+        (!('last_order_num' in d) || isValidId(d.last_order_num)) &&
+        (!('last_claim_order_num' in d) || isValidId(d.last_claim_order_num)) &&
+        (!('last_withdraw_req_num' in d) || isValidId(d.last_withdraw_req_num)) &&
+        (!('last_weekly_claim_id' in d) || isValidId(d.last_weekly_claim_id)) &&
+        (!('last_target_claim_id' in d) || isValidId(d.last_target_claim_id));
+    }
+
+    function isValidMemberCreateKeys(ks) {
+      return ks.size() >= 16 &&
+        ks.size() <= 33 &&
+        ks.hasAll([
           'uid',
           'member_code',
           'name',
@@ -103,7 +125,7 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ]) &&
-        data.keys().hasOnly([
+        ks.hasOnly([
           'uid',
           'member_code',
           'name',
@@ -137,46 +159,41 @@ service cloud.firestore {
           'last_target_claim_id',
           'createdAt',
           'updatedAt'
-        ]) &&
-        isValidId(data.uid) &&
-        data.uid == uid &&
-        data.member_code is string &&
-        data.member_code.size() >= 3 &&
-        data.member_code.size() <= 32 &&
-        data.member_code.matches('^[a-zA-Z0-9_\\-]+$') &&
-        data.name is string &&
-        data.name.size() >= 2 &&
-        data.name.size() <= 120 &&
-        isValidPhone(data.phone) &&
-        data.role == 'member' &&
-        data.status in ['active', 'suspended'] &&
-        (!('suspension_reason' in data) || (data.suspension_reason is string && data.suspension_reason.size() <= 300)) &&
-        data.referral_code is string &&
-        data.referral_code.size() >= 3 &&
-        data.referral_code.size() <= 32 &&
-        data.referral_code.matches('^[a-zA-Z0-9_\\-]+$') &&
-        (!('referred_by_code' in data) || (data.referred_by_code is string && data.referred_by_code.size() <= 32)) &&
-        (!('referred_by_admin' in data) || data.referred_by_admin is bool || data.referred_by_admin is number) &&
-        data.wallet_balance is number && data.wallet_balance >= 0 && data.wallet_balance <= 100000000 &&
-        data.topup_wallet_balance is number && data.topup_wallet_balance >= 0 && data.topup_wallet_balance <= 100000000 &&
-        data.pending_amount is number && data.pending_amount >= 0 && data.pending_amount <= 100000000 &&
-        data.received_amount is number && data.received_amount >= 0 && data.received_amount <= 100000000 &&
-        data.referral_bonus_total is number && data.referral_bonus_total >= 0 && data.referral_bonus_total <= 100000000 &&
-        data.product_bonus_total is number && data.product_bonus_total >= 0 && data.product_bonus_total <= 100000000 &&
-        (!('referral_bonus_awarded' in data) || data.referral_bonus_awarded is bool || data.referral_bonus_awarded is number) &&
-        (!('login_bonus_awarded' in data) || data.login_bonus_awarded is bool || data.login_bonus_awarded is number) &&
-        (!('is_migrated' in data) || data.is_migrated is bool || data.is_migrated is number) &&
-        (!('legacy_member_id' in data) || (data.legacy_member_id is string && data.legacy_member_id.size() <= 64)) &&
-        (!('migration_verified' in data) || data.migration_verified is bool || data.migration_verified is number) &&
-        (!('must_change_password' in data) || data.must_change_password is number || data.must_change_password is bool) &&
-        (!('id' in data) || data.id is number) &&
-        (!('last_order_num' in data) || isValidId(data.last_order_num)) &&
-        (!('last_claim_order_num' in data) || isValidId(data.last_claim_order_num)) &&
-        (!('last_withdraw_req_num' in data) || isValidId(data.last_withdraw_req_num)) &&
-        (!('last_weekly_claim_id' in data) || isValidId(data.last_weekly_claim_id)) &&
-        (!('last_target_claim_id' in data) || isValidId(data.last_target_claim_id)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        ]);
+    }
+
+    function isValidMemberCreate(d, uid) {
+      return d is map &&
+        d.get('wallet_balance', -1) == 0 &&
+        d.get('topup_wallet_balance', -1) == 0 &&
+        d.get('pending_amount', -1) == 0 &&
+        d.get('received_amount', -1) == 0 &&
+        d.get('referral_bonus_total', -1) == 0 &&
+        d.get('product_bonus_total', -1) == 0 &&
+        d.get('status', '') == 'active' &&
+        d.get('role', '') == 'member' &&
+        d.get('uid', '') == uid &&
+        d.get('createdAt', null) == request.time &&
+        d.get('updatedAt', null) == request.time &&
+        isValidId(uid) &&
+        isValidMemberCreateKeys(d.keys()) &&
+        d.member_code is string &&
+        d.member_code.size() >= 3 &&
+        d.member_code.size() <= 32 &&
+        d.member_code.matches('^[a-zA-Z0-9_\\-]+$') &&
+        d.name is string &&
+        d.name.size() >= 2 &&
+        d.name.size() <= 120 &&
+        d.referral_code is string &&
+        d.referral_code.size() >= 3 &&
+        d.referral_code.size() <= 32 &&
+        d.referral_code.matches('^[a-zA-Z0-9_\\-]+$') &&
+        isValidPhone(d.phone) &&
+        isValidMemberCreateOptionals(d) &&
+        !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
+        !isDeletedPhoneMatch(d.phone, uid) &&
+        existsAfter(/databases/$(database)/documents/phone_index/$(d.phone)) &&
+        docHasUid(getAfter(/databases/$(database)/documents/phone_index/$(d.phone)).data, uid);
     }
 
     function productMaxPerUser(prod) {
@@ -1107,22 +1124,71 @@ service cloud.firestore {
         ]);
     }
 
-    function isValidPhoneIndex(data, phoneId) {
-      return data is map &&
-        data.keys().hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']) &&
-        isValidId(data.uid) &&
-        isValidPhone(data.phone) &&
-        data.phone == phoneId &&
-        data.member_code is string &&
-        data.member_code.size() >= 3 &&
-        data.member_code.size() <= 32 &&
-        data.member_code.matches('^[A-Z0-9_\\-]+$') &&
-        (!('auth_email' in data) || data.auth_email == null || (data.auth_email is string && data.auth_email.size() <= 160)) &&
-        (!('name_hash' in data) || data.name_hash == null || (data.name_hash is string && data.name_hash.size() == 64)) &&
-        data.status in ['active', 'suspended'] &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+    function isValidPhoneIndexPayload(d) {
+      let ks = d.keys();
+      return ks.size() >= 6 &&
+        ks.size() <= 8 &&
+        ks.hasAll(['uid', 'phone', 'member_code', 'status', 'createdAt', 'updatedAt']) &&
+        ks.hasOnly(['uid', 'phone', 'member_code', 'auth_email', 'name_hash', 'status', 'createdAt', 'updatedAt']) &&
+        d.member_code is string &&
+        d.member_code.size() >= 3 &&
+        d.member_code.size() <= 32 &&
+        d.member_code.matches('^[A-Z0-9_\\-]+$') &&
+        (!('auth_email' in d) || d.auth_email == null || (d.auth_email is string && d.auth_email.size() <= 160)) &&
+        (!('name_hash' in d) || d.name_hash == null || (d.name_hash is string && d.name_hash.size() == 64));
+    }
+
+    function canCreatePhoneIndex(d, phoneId, uid) {
+      return d is map &&
+        d.get('uid', null) == uid &&
+        d.get('status', '') == 'active' &&
+        d.get('phone', '') == phoneId &&
+        d.get('createdAt', null) == request.time &&
+        d.get('updatedAt', null) == request.time &&
+        isValidId(uid) &&
+        isValidPhoneIndexPayload(d) &&
+        !exists(/databases/$(database)/documents/phone_index/$(phoneId)) &&
+        !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
+        !isDeletedPhoneMatch(phoneId, uid);
+    }
+
+    function canUpdatePhoneIndexBranch(inc, ex, phoneId, uid) {
+      let exUid = ex.get('uid', '');
+      return (
+        exUid == uid &&
+        inc.get('uid', null) == exUid &&
+        inc.get('createdAt', null) == ex.get('createdAt', null) &&
+        ex.get('status', '') == 'active' &&
+        inc.get('status', '') == 'active' &&
+        inc.diff(ex).affectedKeys().hasOnly(['member_code', 'auth_email', 'name_hash', 'updatedAt'])
+      ) || (
+        exUid != uid &&
+        inc.get('uid', null) == uid &&
+        inc.get('status', '') == 'active' &&
+        inc.get('createdAt', null) == request.time &&
+        isValidId(uid) &&
+        isValidId(exUid) &&
+        !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
+        !isDeletedPhoneMatch(phoneId, uid) &&
+        !exists(/databases/$(database)/documents/members/$(exUid))
+      ) || (
+        isAdmin() &&
+        inc.get('uid', null) == exUid &&
+        inc.get('createdAt', null) == ex.get('createdAt', null)
+      );
+    }
+
+    function canUpdatePhoneIndex(inc, ex, phoneId, uid) {
+      return inc is map &&
+        ex is map &&
+        inc.get('phone', '') == phoneId &&
+        inc.get('phone', null) == ex.get('phone', null) &&
+        inc.get('updatedAt', null) == request.time &&
+        inc.get('status', '') in ['active', 'suspended'] &&
+        inc.get('createdAt', null) is timestamp &&
+        isValidId(inc.get('uid', '')) &&
+        isValidPhoneIndexPayload(inc) &&
+        canUpdatePhoneIndexBranch(inc, ex, phoneId, uid);
     }
 
     function isValidMemberOrderSnapshot(data, uid, orderNumber) {
@@ -1580,16 +1646,18 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
           existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid))
         );
-      allow update: if hasExistingMap() &&
-        hasIncomingMap() &&
-        isSignedIn() &&
+      allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        resource.data is map &&
+        request.resource.data is map &&
         isAdmin() &&
-        isValidAdminPrimary(incoming()) &&
-        incoming().get('uid', null) == existing().get('uid', null) &&
-        incoming().get('role', null) == existing().get('role', null) &&
-        incoming().get('createdAt', null) == existing().get('createdAt', null) &&
-        incoming().get('updatedAt', null) == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'email', 'updatedAt']);
+        isValidAdminPrimary(request.resource.data) &&
+        request.resource.data.get('uid', null) == resource.data.get('uid', null) &&
+        request.resource.data.get('role', null) == resource.data.get('role', null) &&
+        request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null) &&
+        request.resource.data.get('updatedAt', null) == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['phone', 'email', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -1668,48 +1736,15 @@ service cloud.firestore {
         isAdmin()
       );
       allow list: if isAdmin();
-      allow create: if isValidPhone(phoneId) &&
-        isSignedIn() &&
-        hasIncomingMap() &&
-        isValidPhoneIndex(incoming(), phoneId) &&
-        incoming().get('uid', null) == request.auth.uid &&
-        incoming().get('status', '') == 'active' &&
-        incoming().get('createdAt', null) == request.time &&
-        incoming().get('updatedAt', null) == request.time &&
-        !isUidDeleted(request.auth.uid) &&
-        !isDeletedPhoneSameUid(phoneId, request.auth.uid) &&
-        !exists(/databases/$(database)/documents/phone_index/$(phoneId));
-      allow update: if isValidPhone(phoneId) &&
-        isSignedIn() &&
-        hasExistingMap() &&
-        hasIncomingMap() &&
-        isValidPhoneIndex(incoming(), phoneId) &&
-        incoming().get('phone', null) == existing().get('phone', null) &&
-        incoming().get('updatedAt', null) == request.time && (
-          (
-            isAdmin() &&
-            incoming().get('uid', null) == existing().get('uid', null) &&
-            incoming().get('createdAt', null) == existing().get('createdAt', null)
-          ) ||
-          (
-            docHasUid(existing(), request.auth.uid) &&
-            incoming().get('uid', null) == existing().get('uid', null) &&
-            incoming().get('createdAt', null) == existing().get('createdAt', null) &&
-            existing().get('status', '') == 'active' &&
-            incoming().get('status', '') == existing().get('status', '') &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['member_code', 'auth_email', 'name_hash', 'updatedAt'])
-          ) ||
-          (
-            // Safe reclaim ONLY when previous member profile was already permanently deleted
-            !isUidDeleted(request.auth.uid) &&
-            !isDeletedPhoneSameUid(phoneId, request.auth.uid) &&
-            isValidId(existing().get('uid', '')) &&
-            !exists(/databases/$(database)/documents/members/$(existing().get('uid', ''))) &&
-            incoming().get('uid', null) == request.auth.uid &&
-            incoming().get('status', '') == 'active' &&
-            incoming().get('createdAt', null) == request.time
-          )
-        );
+      allow create: if request.auth != null &&
+        request.resource != null &&
+        isValidPhone(phoneId) &&
+        canCreatePhoneIndex(request.resource.data, phoneId, request.auth.uid);
+      allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        isValidPhone(phoneId) &&
+        canUpdatePhoneIndex(request.resource.data, resource.data, phoneId, request.auth.uid);
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
@@ -1730,9 +1765,11 @@ service cloud.firestore {
       );
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) && isAdmin();
-      allow update: if isValidPhone(phoneId) &&
-        hasExistingMap() &&
-        hasIncomingMap() && (
+      allow update: if resource != null &&
+        request.resource != null &&
+        isValidPhone(phoneId) &&
+        resource.data is map &&
+        request.resource.data is map && (
         isAdmin() ||
         (
           isSignedIn() &&
@@ -1751,7 +1788,10 @@ service cloud.firestore {
       allow get: if isValidId(code);
       allow list: if isAdmin();
       allow create: if isValidId(code) && isAdmin();
-      allow update: if hasExistingMap() && hasIncomingMap() && (
+      allow update: if resource != null &&
+        request.resource != null &&
+        resource.data is map &&
+        request.resource.data is map && (
         isAdmin() || (
           isSignedIn() &&
           existing().get('is_active', false) == true &&
@@ -1767,7 +1807,7 @@ service cloud.firestore {
     match /member_referral_index/{code} {
       allow get: if isValidId(code);
       allow list: if isAdmin();
-      allow create: if isValidId(code) && isSignedIn() && hasIncomingMap() && (
+      allow create: if isValidId(code) && request.auth != null && request.resource != null && request.resource.data is map && (
         (
           docHasUid(incoming(), request.auth.uid) &&
           !('phone' in incoming()) &&
@@ -1781,7 +1821,7 @@ service cloud.firestore {
         ) ||
         isAdmin()
       );
-      allow update: if isValidId(code) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
+      allow update: if resource != null && request.auth != null && request.resource != null && isValidId(code) && resource.data is map && request.resource.data is map && (
         (
           docHasUid(existing(), request.auth.uid) &&
           docHasUid(incoming(), request.auth.uid) &&
@@ -1800,31 +1840,17 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (resource == null || isOwner(uid) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && resource != null && resource.data.uid == request.auth.uid);
 
-      allow create: if isValidId(uid) &&
-        isOwner(uid) &&
-        hasIncomingMap() &&
-        isValidMemberProfile(incoming(), uid) &&
-        incoming().get('status', '') == 'active' &&
-        incoming().get('wallet_balance', -1) == 0 &&
-        incoming().get('topup_wallet_balance', -1) == 0 &&
-        incoming().get('pending_amount', -1) == 0 &&
-        incoming().get('received_amount', -1) == 0 &&
-        incoming().get('referral_bonus_total', -1) == 0 &&
-        incoming().get('product_bonus_total', -1) == 0 &&
-        incoming().get('createdAt', null) == request.time &&
-        incoming().get('updatedAt', null) == request.time &&
-        !isUidDeleted(uid) &&
-        isValidPhone(incoming().get('phone', '')) &&
-        !isDeletedPhoneSameUid(incoming().get('phone', ''), uid) &&
-        existsAfter(/databases/$(database)/documents/phone_index/$(incoming().get('phone', ''))) &&
-        docHasUid(getAfter(/databases/$(database)/documents/phone_index/$(incoming().get('phone', ''))).data, request.auth.uid);
+      allow create: if request.auth != null &&
+        request.auth.uid == uid &&
+        request.resource != null &&
+        isValidMemberCreate(request.resource.data, uid);
 
-      allow update: if isValidId(uid) &&
-        isSignedIn() &&
-        hasExistingMap() &&
-        hasIncomingMap() && (
-          (request.auth.uid == uid && memberOwnerUpdateOk(incoming(), existing(), uid)) ||
-          (request.auth.uid != uid && memberInviteBonusCreditOk(incoming(), existing(), uid)) ||
+      allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        isValidId(uid) && (
+          (request.auth.uid == uid && memberOwnerUpdateOk(request.resource.data, resource.data, uid)) ||
+          (request.auth.uid != uid && memberInviteBonusCreditOk(request.resource.data, resource.data, uid)) ||
           isAdmin()
         );
 
@@ -1854,12 +1880,12 @@ service cloud.firestore {
             (isAdmin() && !isUidDeleted(uid) && exists(/databases/$(database)/documents/members/$(uid)))
           );
 
-        allow update: if isValidId(uid) && isValidId(orderNumber) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
+        allow update: if resource != null && request.auth != null && request.resource != null && isValidId(uid) && isValidId(orderNumber) && (
           (
             request.auth.uid == uid &&
             !isUidDeleted(uid) &&
             exists(/databases/$(database)/documents/members/$(uid)) &&
-            isValidOrderClaimUpdate(incoming(), existing(), uid, orderNumber)
+            isValidOrderClaimUpdate(request.resource.data, resource.data, uid, orderNumber)
           ) ||
           isAdmin()
         );
@@ -1871,12 +1897,12 @@ service cloud.firestore {
       match /product_purchase_counts/{productSlug} {
         allow get: if isValidId(uid) && isValidId(productSlug) && (isOwner(uid) || isAdmin());
         allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
-        allow create: if isValidId(uid) && isValidId(productSlug) && isSignedIn() && hasIncomingMap() && (
-          (request.auth.uid == uid && canCreateMemberProductCounter(uid, productSlug, incoming())) ||
+        allow create: if request.auth != null && request.resource != null && isValidId(uid) && isValidId(productSlug) && (
+          (request.auth.uid == uid && canCreateMemberProductCounter(uid, productSlug, request.resource.data)) ||
           isAdmin()
         );
-        allow update: if isValidId(uid) && isValidId(productSlug) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
-          (request.auth.uid == uid && canUpdateMemberProductCounter(uid, productSlug, incoming(), existing())) ||
+        allow update: if resource != null && request.auth != null && request.resource != null && isValidId(uid) && isValidId(productSlug) && (
+          (request.auth.uid == uid && canUpdateMemberProductCounter(uid, productSlug, request.resource.data, resource.data)) ||
           isAdmin()
         );
         allow delete: if isValidId(uid) && isValidId(productSlug) && isAdmin();
@@ -1981,7 +2007,7 @@ service cloud.firestore {
           ) ||
           (isAdmin() && incoming().get('createdAt', null) == request.time && isValidTeamMemberEdge(uid, childUid, incoming()))
         );
-        allow update: if isValidId(uid) && isValidId(childUid) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
+        allow update: if resource != null && request.auth != null && request.resource != null && isValidId(uid) && isValidId(childUid) && (
           (
             childUid == request.auth.uid &&
             uid != childUid &&
@@ -2018,10 +2044,12 @@ service cloud.firestore {
         (isValidId(reqNum) && 'request_number' in incoming() && incoming().request_number == reqNum && isAdmin())
       );
       // Double processing prevented: ONLY transitions from 'pending' to 'approved' or 'rejected'
-      allow update: if isValidId(reqNum) &&
-        hasExistingMap() &&
-        hasIncomingMap() &&
-        isSignedIn() &&
+      allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        isValidId(reqNum) &&
+        resource.data is map &&
+        request.resource.data is map &&
         isAdmin() &&
         existing().get('status', '') == 'pending' &&
         incoming().get('status', '') in ['approved', 'rejected'] &&
@@ -2041,84 +2069,94 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow create: if isValidId(reqNum) &&
-        isSignedIn() &&
-        !isUidDeleted(request.auth.uid) &&
-        !exists(/databases/$(database)/documents/topup_requests/$(reqNum)) &&
-        incoming().keys().hasAll(['request_number', 'uid', 'amount', 'method', 'trx_id', 'status', 'createdAt']) &&
-        incoming().keys().hasOnly([
-          'request_number',
-          'uid',
-          'member_code',
-          'amount',
-          'method',
-          'payment_method',
-          'channel',
-          'target_number',
-          'wallet_number',
-          'receiver_number',
-          'sender_number',
-          'payment_status',
-          'trx_id',
-          'screenshot_url',
-          'status',
-          'created_at',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        incoming().uid == request.auth.uid &&
-        incoming().request_number == reqNum &&
-        incoming().status == 'pending' &&
-        incoming().amount is number && incoming().amount >= 200 && incoming().amount <= 10000000 &&
-        incoming().method in ['bkash', 'nagad'] &&
-        (!('payment_method' in incoming()) || incoming().payment_method == null || (incoming().payment_method is string && incoming().payment_method.size() <= 40)) &&
-        (!('channel' in incoming()) || incoming().channel in ['bkash', 'nagad']) &&
-        (!('target_number' in incoming()) || incoming().target_number == null || (incoming().target_number is string && incoming().target_number.size() <= 24)) &&
-        (!('wallet_number' in incoming()) || incoming().wallet_number == null || (incoming().wallet_number is string && incoming().wallet_number.size() <= 24)) &&
-        (!('receiver_number' in incoming()) || incoming().receiver_number == null || (incoming().receiver_number is string && incoming().receiver_number.size() <= 24)) &&
-        (!('sender_number' in incoming()) || incoming().sender_number == null || (incoming().sender_number is string && incoming().sender_number.size() <= 24)) &&
-        (!('payment_status' in incoming()) || incoming().payment_status == null || (incoming().payment_status is string && incoming().payment_status.size() <= 40)) &&
-        incoming().trx_id is string && incoming().trx_id.size() >= 4 && incoming().trx_id.size() <= 80 &&
-        (
-          !('screenshot_url' in incoming()) ||
-          incoming().screenshot_url == null ||
-          incoming().screenshot_url == '' ||
+      function isValidTopupCreate(d, reqNum, uid) {
+        let ks = d.keys();
+        return d is map &&
+          d.get('uid', null) == uid &&
+          d.get('request_number', null) == reqNum &&
+          d.get('status', '') == 'pending' &&
+          d.get('createdAt', null) == request.time &&
+          d.get('amount', -1) is number && d.get('amount', -1) >= 200 && d.get('amount', -1) <= 10000000 &&
+          d.get('method', '') in ['bkash', 'nagad'] &&
+          ks.size() >= 7 &&
+          ks.size() <= 18 &&
+          ks.hasAll(['request_number', 'uid', 'amount', 'method', 'trx_id', 'status', 'createdAt']) &&
+          ks.hasOnly([
+            'request_number',
+            'uid',
+            'member_code',
+            'amount',
+            'method',
+            'payment_method',
+            'channel',
+            'target_number',
+            'wallet_number',
+            'receiver_number',
+            'sender_number',
+            'payment_status',
+            'trx_id',
+            'screenshot_url',
+            'status',
+            'created_at',
+            'createdAt',
+            'updatedAt'
+          ]) &&
+          (!('payment_method' in d) || d.payment_method == null || (d.payment_method is string && d.payment_method.size() <= 40)) &&
+          (!('channel' in d) || d.channel in ['bkash', 'nagad']) &&
+          (!('target_number' in d) || d.target_number == null || (d.target_number is string && d.target_number.size() <= 24)) &&
+          (!('wallet_number' in d) || d.wallet_number == null || (d.wallet_number is string && d.wallet_number.size() <= 24)) &&
+          (!('receiver_number' in d) || d.receiver_number == null || (d.receiver_number is string && d.receiver_number.size() <= 24)) &&
+          (!('sender_number' in d) || d.sender_number == null || (d.sender_number is string && d.sender_number.size() <= 24)) &&
+          (!('payment_status' in d) || d.payment_status == null || (d.payment_status is string && d.payment_status.size() <= 40)) &&
+          d.trx_id is string && d.trx_id.size() >= 4 && d.trx_id.size() <= 80 &&
           (
-            incoming().screenshot_url is string &&
-            incoming().screenshot_url.size() >= 30 &&
-            incoming().screenshot_url.size() <= 700000 &&
-            incoming().screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
-          )
-        ) &&
-        (!('created_at' in incoming()) || (incoming().created_at is string && incoming().created_at.size() <= 64)) &&
-        incoming().createdAt == request.time &&
-        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
-      allow update: if isValidId(reqNum) &&
-        hasExistingMap() &&
-        hasIncomingMap() &&
-        isSignedIn() && (
-          (
-            isAdmin() &&
-            existing().get('status', '') == 'pending' &&
-            incoming().get('status', '') in ['approved', 'rejected'] &&
-            incoming().get('uid', null) == existing().get('uid', null) &&
-            incoming().get('amount', null) == existing().get('amount', null) &&
-            (!('request_number' in existing()) || incoming().get('request_number', null) == existing().get('request_number', null)) &&
-            (!('verified_by' in incoming()) || incoming().get('verified_by', '') == 'ADMIN')
-          ) ||
-          (
-            docHasUid(existing(), request.auth.uid) &&
-            existing().get('status', '') == 'pending' &&
-            incoming().get('status', '') == 'pending' &&
-            incoming().get('uid', null) == existing().get('uid', null) &&
-            incoming().get('amount', null) == existing().get('amount', null) &&
-            incoming().get('request_number', null) == existing().get('request_number', null) &&
-            incoming().get('trx_id', null) is string && incoming().get('trx_id', '').size() >= 4 && incoming().get('trx_id', '').size() <= 80 &&
-            (!('sender_number' in incoming()) || incoming().get('sender_number', null) == null || (incoming().get('sender_number', null) is string && incoming().get('sender_number', '').size() <= 24)) &&
-            incoming().get('updatedAt', null) == request.time &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
-          )
-        );
+            !('screenshot_url' in d) ||
+            d.screenshot_url == null ||
+            d.screenshot_url == '' ||
+            (
+              d.screenshot_url is string &&
+              d.screenshot_url.size() >= 30 &&
+              d.screenshot_url.size() <= 700000 &&
+              d.screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+            )
+          ) &&
+          (!('created_at' in d) || (d.created_at is string && d.created_at.size() <= 64)) &&
+          (!('updatedAt' in d) || d.updatedAt == request.time) &&
+          !isUidDeleted(uid) &&
+          !exists(/databases/$(database)/documents/topup_requests/$(reqNum));
+      }
+      function canUpdateTopup(inc, ex, uid) {
+        return inc is map &&
+          ex is map &&
+          ex.get('status', '') == 'pending' &&
+          inc.get('uid', null) == ex.get('uid', null) &&
+          inc.get('amount', null) == ex.get('amount', null) && (
+            (
+              ex.get('uid', null) == uid &&
+              inc.get('status', '') == 'pending' &&
+              inc.get('request_number', null) == ex.get('request_number', null) &&
+              inc.get('trx_id', null) is string && inc.get('trx_id', '').size() >= 4 && inc.get('trx_id', '').size() <= 80 &&
+              (!('sender_number' in inc) || inc.get('sender_number', null) == null || (inc.get('sender_number', null) is string && inc.get('sender_number', '').size() <= 24)) &&
+              inc.get('updatedAt', null) == request.time &&
+              inc.diff(ex).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
+            ) ||
+            (
+              isAdmin() &&
+              inc.get('status', '') in ['approved', 'rejected'] &&
+              (!('request_number' in ex) || inc.get('request_number', null) == ex.get('request_number', null)) &&
+              (!('verified_by' in inc) || inc.get('verified_by', '') == 'ADMIN')
+            )
+          );
+      }
+      allow create: if request.auth != null &&
+        request.resource != null &&
+        isValidId(reqNum) &&
+        isValidTopupCreate(request.resource.data, reqNum, request.auth.uid);
+      allow update: if resource != null &&
+        request.auth != null &&
+        request.resource != null &&
+        isValidId(reqNum) &&
+        canUpdateTopup(request.resource.data, resource.data, request.auth.uid);
       allow delete: if isAdmin();
     }
 
@@ -2157,52 +2195,60 @@ service cloud.firestore {
           resource.data.userId == request.auth.uid
         ))
       );
-      allow create: if isValidId(otpId) && isSignedIn() &&
-        incoming().keys().hasAll(['otpId', 'uid', 'phone', 'purpose', 'code_hash', 'expires_at', 'failed_attempts', 'max_attempts', 'createdAt']) &&
-        incoming().keys().hasOnly([
-          'otpId',
-          'uid',
-          'userId',
-          'phone',
-          'member_code',
-          'member_name',
-          'purpose',
-          'code_hash',
-          'used_at',
-          'failed_attempts',
-          'max_attempts',
-          'revoked_at',
-          'expires_at',
-          'approval_status',
-          'created_at',
-          'createdAt'
-        ]) &&
-        incoming().otpId == otpId &&
-        isValidId(incoming().uid) &&
-        isValidPhone(incoming().phone) &&
-        incoming().purpose in ['payment_account_change', 'password_change', 'admin_password_reset'] &&
-        incoming().code_hash is string &&
-        incoming().code_hash.size() == 64 &&
-        incoming().expires_at is string &&
-        incoming().expires_at.size() >= 10 &&
-        incoming().expires_at.size() <= 64 &&
-        incoming().failed_attempts == 0 &&
-        incoming().max_attempts == 3 &&
-        (!('used_at' in incoming()) || incoming().used_at == null) &&
-        (!('revoked_at' in incoming()) || incoming().revoked_at == null) &&
-        (!('member_code' in incoming()) || (incoming().member_code is string && incoming().member_code.size() <= 32)) &&
-        (!('member_name' in incoming()) || (incoming().member_name is string && incoming().member_name.size() <= 120)) &&
-        (!('approval_status' in incoming()) || incoming().approval_status in ['admin_issued', 'ai_issued']) &&
-        incoming().createdAt == request.time && (
-          isAdmin() ||
-          (
-            incoming().uid == request.auth.uid &&
-            incoming().purpose in ['payment_account_change', 'password_change'] &&
-            (!('approval_status' in incoming()) || incoming().approval_status == 'ai_issued')
-          )
-        );
-      allow update: if isValidId(otpId) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
-        isAdmin() ||
+      function canCreateOtp(d, otpId, uid) {
+        let ks = d.keys();
+        return d is map &&
+          d.get('otpId', null) == otpId &&
+          d.get('failed_attempts', -1) == 0 &&
+          d.get('max_attempts', -1) == 3 &&
+          d.get('createdAt', null) == request.time &&
+          d.get('purpose', '') in ['payment_account_change', 'password_change', 'admin_password_reset'] &&
+          ks.size() >= 9 &&
+          ks.size() <= 16 &&
+          ks.hasAll(['otpId', 'uid', 'phone', 'purpose', 'code_hash', 'expires_at', 'failed_attempts', 'max_attempts', 'createdAt']) &&
+          ks.hasOnly([
+            'otpId',
+            'uid',
+            'userId',
+            'phone',
+            'member_code',
+            'member_name',
+            'purpose',
+            'code_hash',
+            'used_at',
+            'failed_attempts',
+            'max_attempts',
+            'revoked_at',
+            'expires_at',
+            'approval_status',
+            'created_at',
+            'createdAt'
+          ]) &&
+          isValidId(d.uid) &&
+          isValidPhone(d.phone) &&
+          d.code_hash is string &&
+          d.code_hash.size() == 64 &&
+          d.expires_at is string &&
+          d.expires_at.size() >= 10 &&
+          d.expires_at.size() <= 64 &&
+          (!('used_at' in d) || d.used_at == null) &&
+          (!('revoked_at' in d) || d.revoked_at == null) &&
+          (!('member_code' in d) || (d.member_code is string && d.member_code.size() <= 32)) &&
+          (!('member_name' in d) || (d.member_name is string && d.member_name.size() <= 120)) &&
+          (!('approval_status' in d) || d.approval_status in ['admin_issued', 'ai_issued']) && (
+            (
+              d.uid == uid &&
+              d.purpose in ['payment_account_change', 'password_change'] &&
+              (!('approval_status' in d) || d.approval_status == 'ai_issued')
+            ) ||
+            isAdmin()
+          );
+      }
+      allow create: if request.auth != null &&
+        request.resource != null &&
+        isValidId(otpId) &&
+        canCreateOtp(request.resource.data, otpId, request.auth.uid);
+      allow update: if resource != null && request.auth != null && request.resource != null && isValidId(otpId) && resource.data is map && request.resource.data is map && (
         (
           (existing().get('uid', null) == request.auth.uid ||
            existing().get('userId', null) == request.auth.uid) &&
@@ -2210,7 +2256,8 @@ service cloud.firestore {
           existing().get('revoked_at', null) == null &&
           (!('failed_attempts' in incoming()) || (incoming().get('failed_attempts', -1) is number && incoming().get('failed_attempts', -1) >= 0 && incoming().get('failed_attempts', -1) <= 3)) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
-        )
+        ) ||
+        isAdmin()
       );
       allow delete: if isAdmin();
     }
@@ -2255,37 +2302,40 @@ service cloud.firestore {
         incoming().name_hash is string && incoming().name_hash.size() == 64 &&
         incoming().max_attempts == 3 &&
         incoming().updatedAt == request.time;
-      allow update: if isValidPhone(phoneId) && hasExistingMap() && hasIncomingMap() && (
-        isAdmin() ||
-        (
-          incoming().keys().hasOnly(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'used_at', 'revoked_at', 'failed_attempts', 'max_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
-          incoming().get('otpId', null) == existing().get('otpId', null) &&
-          incoming().get('uid', null) == existing().get('uid', null) &&
-          incoming().get('phone', null) == existing().get('phone', null) &&
-          incoming().get('name_hash', null) == existing().get('name_hash', null) &&
-          incoming().get('code_hash', null) == existing().get('code_hash', null) &&
-          incoming().get('purpose', '') == 'admin_password_reset' &&
-          incoming().get('expires_at', null) == existing().get('expires_at', null) &&
-          incoming().get('max_attempts', 0) == 3 &&
-          existing().get('used_at', null) == null &&
-          existing().get('revoked_at', null) == null &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'revoked_at', 'failed_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
-          incoming().get('updatedAt', null) == request.time &&
+      function canUpdateForgotOtpSlot(inc, ex) {
+        return inc is map &&
+          ex is map &&
+          inc.get('updatedAt', null) == request.time &&
+          inc.get('purpose', '') == 'admin_password_reset' &&
+          inc.get('max_attempts', 0) == 3 &&
+          ex.get('used_at', null) == null &&
+          ex.get('revoked_at', null) == null &&
+          inc.get('otpId', null) == ex.get('otpId', null) &&
+          inc.get('uid', null) == ex.get('uid', null) &&
+          inc.get('phone', null) == ex.get('phone', null) &&
+          inc.get('name_hash', null) == ex.get('name_hash', null) &&
+          inc.get('code_hash', null) == ex.get('code_hash', null) &&
+          inc.get('expires_at', null) == ex.get('expires_at', null) &&
+          inc.keys().hasOnly(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'used_at', 'revoked_at', 'failed_attempts', 'max_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          inc.diff(ex).affectedKeys().hasOnly(['used_at', 'revoked_at', 'failed_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
           (
             (
-              incoming().get('used_at', null) == null &&
-              existing().get('failed_attempts', -1) is number &&
-              incoming().get('failed_attempts', -1) == existing().get('failed_attempts', 0) + 1 &&
-              incoming().get('failed_attempts', -1) <= 3
+              inc.get('used_at', null) == null &&
+              ex.get('failed_attempts', -1) is number &&
+              inc.get('failed_attempts', -1) == ex.get('failed_attempts', 0) + 1 &&
+              inc.get('failed_attempts', -1) <= 3
             ) ||
             (
-              incoming().get('used_at', null) is string &&
-              incoming().get('used_at', '').size() >= 10 &&
-              incoming().get('failed_attempts', -1) == 0 &&
-              (!('blocked_until' in incoming()) || incoming().get('blocked_until', null) == null)
+              inc.get('used_at', null) is string &&
+              inc.get('used_at', '').size() >= 10 &&
+              inc.get('failed_attempts', -1) == 0 &&
+              (!('blocked_until' in inc) || inc.get('blocked_until', null) == null)
             )
-          )
-        )
+          );
+      }
+      allow update: if resource != null && request.resource != null && isValidPhone(phoneId) && (
+        canUpdateForgotOtpSlot(request.resource.data, resource.data) ||
+        isAdmin()
       );
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
@@ -2309,7 +2359,7 @@ service cloud.firestore {
             get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data.get('otpId', null) == incoming().otpId
           )
         );
-      allow update: if isValidId(tokenId) && hasExistingMap() && hasIncomingMap() && (
+      allow update: if resource != null && request.resource != null && isValidId(tokenId) && resource.data is map && request.resource.data is map && (
         isAdmin() ||
         (
           existing().get('used_at', null) == null &&
@@ -2335,9 +2385,9 @@ service cloud.firestore {
         docHasUid(incoming(), request.auth.uid) &&
         incoming().get('method', '') in ['bkash', 'nagad'] &&
         isValidPhone(incoming().get('account_number', ''));
-      allow update: if isSignedIn() && hasExistingMap() && hasIncomingMap() && (
-        isAdmin() ||
-        (docHasUid(existing(), request.auth.uid) && docHasUid(incoming(), request.auth.uid))
+      allow update: if resource != null && request.auth != null && request.resource != null && resource.data is map && request.resource.data is map && (
+        (docHasUid(existing(), request.auth.uid) && docHasUid(incoming(), request.auth.uid)) ||
+        isAdmin()
       );
       allow delete: if isAdmin() || (
         isSignedIn() && resource != null && docHasUid(existing(), request.auth.uid)
@@ -2382,11 +2432,11 @@ service cloud.firestore {
         ) ||
         isAdmin()
       );
-      allow update: if isValidId(orderNumber) && isSignedIn() && hasExistingMap() && hasIncomingMap() && (
+      allow update: if resource != null && request.auth != null && request.resource != null && isValidId(orderNumber) && resource.data is map && request.resource.data is map && (
         (
-          docHasUid(existing(), request.auth.uid) &&
+          docHasUid(resource.data, request.auth.uid) &&
           !isUidDeleted(request.auth.uid) &&
-          isValidOrderClaimUpdate(incoming(), existing(), request.auth.uid, orderNumber)
+          isValidOrderClaimUpdate(request.resource.data, resource.data, request.auth.uid, orderNumber)
         ) ||
         isAdmin()
       );
@@ -2521,10 +2571,10 @@ service cloud.firestore {
         (isSignedIn() && docHasUid(incoming(), request.auth.uid) && ticketId == ('tkt_mem_' + request.auth.uid)) ||
         (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && incoming().get('uid', 'invalid') == null && incoming().get('guest_session_id', null) is string)
       );
-      allow update: if isValidId(ticketId) && hasExistingMap() && hasIncomingMap() && (
-        isAdmin() ||
-        (isSignedIn() && docHasUid(existing(), request.auth.uid)) ||
-        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && existing().get('uid', 'invalid') == null)
+      allow update: if resource != null && request.resource != null && isValidId(ticketId) && resource.data is map && request.resource.data is map && (
+        (isSignedIn() && docHasUid(resource.data, request.auth.uid)) ||
+        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && resource.data.get('uid', 'invalid') == null) ||
+        isAdmin()
       );
       allow delete: if isValidId(ticketId) && isAdmin();
 
@@ -2545,17 +2595,50 @@ service cloud.firestore {
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
           ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
         );
-        allow update: if isValidId(ticketId) && isValidId(msgId) &&
-          hasExistingMap() &&
-          hasIncomingMap() &&
+        allow update: if resource != null &&
+          request.resource != null &&
+          isValidId(ticketId) &&
+          isValidId(msgId) &&
+          resource.data is map &&
+          request.resource.data is map &&
           isAdmin() &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['is_archived', 'is_hidden', 'archived_at', 'archived_by']);
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_archived', 'is_hidden', 'archived_at', 'archived_by']);
         allow delete: if isValidId(ticketId) && isValidId(msgId) && isAdmin();
       }
     }
 
     // --- Collection: /support_media/{mediaId} (Ticket-scoped: Guest own chat, Member own chat + Admin replies, Admin all; List/Update/Delete Admin only) ---
     match /support_media/{mediaId} {
+      function canCreateSupportMedia(d, mediaId) {
+        let ks = d.keys();
+        return d is map &&
+          d.get('mediaId', null) == mediaId &&
+          d.get('mediaType', '') in ['image', 'video'] &&
+          d.get('createdAt', null) == request.time &&
+          ks.size() >= 7 &&
+          ks.size() <= 11 &&
+          ks.hasAll(['mediaId', 'uid', 'ticketId', 'mediaType', 'mimeType', 'fileName', 'createdAt']) &&
+          ks.hasOnly(['mediaId', 'uid', 'ticketId', 'mediaType', 'mimeType', 'fileName', 'dataUrl', 'imageHash', 'chunkCount', 'totalBytes', 'createdAt']) &&
+          d.ticketId is string && d.ticketId.size() >= 10 && d.ticketId.size() <= 120 &&
+          d.fileName is string && d.fileName.size() <= 120 &&
+          d.mimeType is string && d.mimeType.size() <= 80 &&
+          (!('dataUrl' in d) || (d.dataUrl is string && d.dataUrl.size() <= 750000)) &&
+          (!('imageHash' in d) || (d.imageHash is string && d.imageHash.size() <= 128)) &&
+          (!('chunkCount' in d) || (d.chunkCount is number && d.chunkCount >= 1 && d.chunkCount <= 100)) &&
+          (!('totalBytes' in d) || (d.totalBytes is number && d.totalBytes >= 1 && d.totalBytes <= 21000000)) && (
+            (isSignedIn() &&
+              d.uid == request.auth.uid &&
+              d.ticketId == ('tkt_mem_' + request.auth.uid) &&
+              !isUidDeleted(request.auth.uid)) ||
+            (!isSignedIn() &&
+              d.uid == null &&
+              d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$')) ||
+            (isAdmin() &&
+              d.uid == request.auth.uid &&
+              (d.ticketId.matches('^tkt_mem_[a-zA-Z0-9_\\-]+$') ||
+                d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$')))
+          );
+      }
       allow get: if isValidId(mediaId) && (
         isAdmin() ||
         (isSignedIn() && resource != null && (
@@ -2568,32 +2651,9 @@ service cloud.firestore {
           resource.data.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$'))
       );
       allow list: if isAdmin();
-      allow create: if isValidId(mediaId) &&
-        incoming().keys().hasAll(['mediaId', 'uid', 'ticketId', 'mediaType', 'mimeType', 'fileName', 'createdAt']) &&
-        incoming().keys().hasOnly(['mediaId', 'uid', 'ticketId', 'mediaType', 'mimeType', 'fileName', 'dataUrl', 'imageHash', 'chunkCount', 'totalBytes', 'createdAt']) &&
-        incoming().mediaId == mediaId &&
-        incoming().mediaType in ['image', 'video'] &&
-        incoming().ticketId is string && incoming().ticketId.size() >= 10 && incoming().ticketId.size() <= 120 &&
-        incoming().fileName is string && incoming().fileName.size() <= 120 &&
-        incoming().mimeType is string && incoming().mimeType.size() <= 80 &&
-        (!('dataUrl' in incoming()) || (incoming().dataUrl is string && incoming().dataUrl.size() <= 750000)) &&
-        (!('imageHash' in incoming()) || (incoming().imageHash is string && incoming().imageHash.size() <= 128)) &&
-        (!('chunkCount' in incoming()) || (incoming().chunkCount is number && incoming().chunkCount >= 1 && incoming().chunkCount <= 100)) &&
-        (!('totalBytes' in incoming()) || (incoming().totalBytes is number && incoming().totalBytes >= 1 && incoming().totalBytes <= 21000000)) &&
-        incoming().createdAt == request.time &&
-        (
-          (isAdmin() &&
-            incoming().uid == request.auth.uid &&
-            (incoming().ticketId.matches('^tkt_mem_[a-zA-Z0-9_\\-]+$') ||
-              incoming().ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$'))) ||
-          (isSignedIn() &&
-            !isUidDeleted(request.auth.uid) &&
-            incoming().uid == request.auth.uid &&
-            incoming().ticketId == ('tkt_mem_' + request.auth.uid)) ||
-          (!isSignedIn() &&
-            incoming().uid == null &&
-            incoming().ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$'))
-        );
+      allow create: if request.resource != null &&
+        isValidId(mediaId) &&
+        canCreateSupportMedia(request.resource.data, mediaId);
       allow update, delete: if isAdmin();
 
       // Subcollection: /support_media/{mediaId}/chunks/{chunkIdx} (Master Gate matching parent ticket)
