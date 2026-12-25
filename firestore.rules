@@ -9,15 +9,15 @@ service cloud.firestore {
 
     // --- Hardened Global Primitives ---
     function incoming() {
-      return request.resource == null ? {} : request.resource.data;
+      return request.resource.data;
     }
 
     function existing() {
-      return resource == null ? {} : resource.data;
+      return resource.data;
     }
 
     function authUid() {
-      return request.auth == null ? '' : request.auth.uid;
+      return request.auth.uid;
     }
       
     function hasIncomingMap() {
