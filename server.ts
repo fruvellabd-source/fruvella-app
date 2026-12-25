@@ -1144,10 +1144,11 @@ app.post('/api/auth/register', async (req, res) => {
   };
 
   if (cleanInvite) {
-    resolvedRef = resolveValidReferralCode(cleanInvite);
+    resolvedRef = resolveValidReferralCode(cleanInvite.toUpperCase());
     if (!resolvedRef.valid) {
-      // If code is invalid, instead of blocking registration, allow registration as standalone member without referrer
-      resolvedRef = { valid: true, isAdminCode: false };
+      return res.status(400).json({
+        error: resolvedRef.reason || 'অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।',
+      });
     }
   }
 

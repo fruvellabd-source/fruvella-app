@@ -585,6 +585,7 @@ export function TeamAndInviteView({
                     <div>
                       <p className="font-semibold text-slate-900">{r.name}</p>
                       <p className="text-xs text-slate-500 font-mono-num">
+                        {r.phone ? `${r.phone} · ` : ''}
                         {r.member_code} · {formatDateTimeBn(r.created_at, isBn)}
                       </p>
                     </div>

@@ -671,6 +671,80 @@ service cloud.firestore {
         inc.referral_bonus_total <= ex.referral_bonus_total + ibc.amount + 0.01;
     }
 
+    function isValidTeamMemberEdge(uplineUid, childUid, data) {
+      return isValidId(uplineUid) &&
+        isValidId(childUid) &&
+        uplineUid != childUid &&
+        data.keys().hasAll(['uid', 'upline_uid', 'tier', 'name', 'member_code', 'phone', 'referred_by_code', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'upline_uid', 'tier', 'name', 'member_code', 'phone', 'referred_by_code', 'created_at', 'createdAt', 'updatedAt']) &&
+        data.uid == childUid &&
+        data.upline_uid == uplineUid &&
+        data.tier in ['B', 'C', 'D'] &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.member_code is string && data.member_code.size() >= 3 && data.member_code.size() <= 32 &&
+        data.member_code.matches('^[a-zA-Z0-9_\\-]+$') &&
+        isValidPhone(data.phone) &&
+        isValidId(data.referred_by_code) &&
+        (!('created_at' in data) || (data.created_at is string && data.created_at.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isTeamIndexOwnedBy(refCode, uplineUid) {
+      let ref = /databases/$(database)/documents/member_referral_index/$(refCode);
+      return exists(ref) && get(ref).data.uid == uplineUid;
+    }
+
+    function isValidTeamTierC(uplineUid, bIdx) {
+      return bIdx.uid != uplineUid &&
+        ('parent_ref_code' in bIdx) &&
+        isValidId(bIdx.parent_ref_code) &&
+        isTeamIndexOwnedBy(bIdx.parent_ref_code, uplineUid);
+    }
+
+    function isValidTeamTierDFromC(uplineUid, cIdx) {
+      return cIdx.uid != uplineUid &&
+        ('parent_ref_code' in cIdx) &&
+        isValidId(cIdx.parent_ref_code) &&
+        isTeamIndexOwnedBy(cIdx.parent_ref_code, uplineUid);
+    }
+
+    function isValidTeamTierDFromCCode(uplineUid, cCode) {
+      let cIdxRef = /databases/$(database)/documents/member_referral_index/$(cCode);
+      return exists(cIdxRef) && isValidTeamTierDFromC(uplineUid, get(cIdxRef).data);
+    }
+
+    function isValidTeamTierD(uplineUid, bIdx) {
+      return bIdx.uid != uplineUid &&
+        ('parent_ref_code' in bIdx) &&
+        isValidId(bIdx.parent_ref_code) &&
+        isValidTeamTierDFromCCode(uplineUid, bIdx.parent_ref_code);
+    }
+
+    function isValidTeamMemberChainFromB(uplineUid, tier, bIdx) {
+      return (tier == 'B' && bIdx.uid == uplineUid) ||
+        (tier == 'C' && isValidTeamTierC(uplineUid, bIdx)) ||
+        (tier == 'D' && isValidTeamTierD(uplineUid, bIdx));
+    }
+
+    function isValidTeamMemberChainFromChild(uplineUid, edgeData, childMem) {
+      let bCode = edgeData.referred_by_code;
+      let bIdxRef = /databases/$(database)/documents/member_referral_index/$(bCode);
+      return ('referred_by_code' in childMem) &&
+        childMem.referred_by_code is string &&
+        childMem.referred_by_code.upper() == bCode &&
+        edgeData.name == childMem.name &&
+        edgeData.member_code == childMem.member_code &&
+        edgeData.phone == childMem.phone &&
+        exists(bIdxRef) &&
+        isValidTeamMemberChainFromB(uplineUid, edgeData.tier, get(bIdxRef).data);
+    }
+
+    function isValidTeamMemberChain(uplineUid, childUid, edgeData) {
+      let childRef = /databases/$(database)/documents/members/$(childUid);
+      return exists(childRef) && isValidTeamMemberChainFromChild(uplineUid, edgeData, get(childRef).data);
+    }
+
     function isValidTargetBonusReward(reward) {
       return reward is number && reward >= 0 && (
         (
@@ -1494,10 +1568,12 @@ service cloud.firestore {
         (
           request.auth.uid == incoming().uid &&
           incoming().keys().hasAll(['uid', 'name', 'member_code', 'createdAt']) &&
-          incoming().keys().hasOnly(['uid', 'name', 'member_code', 'createdAt']) &&
+          incoming().keys().hasOnly(['uid', 'name', 'member_code', 'parent_ref_code', 'createdAt']) &&
           !('phone' in incoming()) &&
           isValidId(incoming().uid) &&
           incoming().name is string && incoming().name.size() <= 120 &&
+          incoming().member_code is string && incoming().member_code.size() >= 3 && incoming().member_code.size() <= 32 &&
+          (!('parent_ref_code' in incoming()) || (isValidId(incoming().parent_ref_code) && incoming().parent_ref_code != code)) &&
           incoming().createdAt == request.time
         )
       );
@@ -1507,7 +1583,9 @@ service cloud.firestore {
           request.auth.uid == existing().uid &&
           incoming().uid == existing().uid &&
           !('phone' in incoming()) &&
-          incoming().keys().hasOnly(['uid', 'name', 'member_code', 'createdAt', 'updatedAt'])
+          incoming().keys().hasOnly(['uid', 'name', 'member_code', 'parent_ref_code', 'createdAt', 'updatedAt']) &&
+          (!('parent_ref_code' in incoming()) || (isValidId(incoming().parent_ref_code) && incoming().parent_ref_code != code)) &&
+          (!('parent_ref_code' in existing()) || existing().parent_ref_code == '' || (('parent_ref_code' in incoming()) && incoming().parent_ref_code == existing().parent_ref_code))
         )
       );
       allow delete: if isAdmin();
@@ -1679,6 +1757,48 @@ service cloud.firestore {
           incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000000 &&
           incoming().verified_at is string && incoming().verified_at.size() <= 64;
         allow delete: if isValidId(uid) && isValidId(reqNum) && isAdmin();
+      }
+
+      // --- Subcollection: /members/{uid}/team_members/{childUid} (Private B/C/D downline directory; Owner+Admin list only) ---
+      match /team_members/{childUid} {
+        allow get: if isValidId(uid) && isValidId(childUid) &&
+          (isOwner(uid) || isOwner(childUid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
+          exists(/databases/$(database)/documents/members/$(uid));
+        allow create: if isValidId(uid) && isValidId(childUid) && (
+          (isAdmin() && isValidTeamMemberEdge(uid, childUid, incoming()) && incoming().createdAt == request.time) ||
+          (
+            isSignedIn() &&
+            childUid == request.auth.uid &&
+            uid != childUid &&
+            !isUidDeleted(childUid) &&
+            isValidTeamMemberEdge(uid, childUid, incoming()) &&
+            incoming().createdAt == request.time &&
+            exists(/databases/$(database)/documents/members/$(uid)) &&
+            isValidTeamMemberChain(uid, childUid, incoming())
+          )
+        );
+        allow update: if isValidId(uid) && isValidId(childUid) && (
+          (isAdmin() && isValidTeamMemberEdge(uid, childUid, incoming())) ||
+          (
+            isSignedIn() &&
+            childUid == request.auth.uid &&
+            uid != childUid &&
+            !isUidDeleted(childUid) &&
+            isValidTeamMemberEdge(uid, childUid, incoming()) &&
+            incoming().uid == existing().uid &&
+            incoming().upline_uid == existing().upline_uid &&
+            incoming().tier == existing().tier &&
+            incoming().referred_by_code == existing().referred_by_code &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'member_code', 'phone', 'updatedAt']) &&
+            exists(/databases/$(database)/documents/members/$(uid)) &&
+            isValidTeamMemberChain(uid, childUid, incoming())
+          )
+        );
+        allow delete: if isValidId(uid) && isValidId(childUid) && isAdmin();
       }
     }
 

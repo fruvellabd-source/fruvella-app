@@ -1913,6 +1913,9 @@ export async function backfillTeamTargetRechargesByAdmin(): Promise<BackfillTeam
     }
   }
 
+  // Also backfill member_referral_index.parent_ref_code and members/{uplineUid}/team_members/{childUid} (non-destructive)
+  await backfillTeamMembersByAdmin().catch(() => {});
+
   return {
     ok: true,
     scannedTopups,
@@ -1926,6 +1929,185 @@ export async function backfillTeamTargetRechargesByAdmin(): Promise<BackfillTeam
     totalTopupTxDocs,
     txStatuses,
     readErrors: readErrors || undefined,
+  };
+}
+
+export interface BackfillTeamMembersResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  indexedRefs: number;
+  edgesWritten: number;
+  edgesSkipped: number;
+  failed: number;
+}
+
+/**
+ * Idempotently backfills member_referral_index/{referral_code} (including write-once parent_ref_code)
+ * and members/{uplineUid}/team_members/{childUid} for all existing members (Tier B, C, D).
+ * Strictly non-destructive: NEVER modifies wallet balances or orders.
+ */
+export async function backfillTeamMembersByAdmin(): Promise<BackfillTeamMembersResult> {
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !isFirebaseAdminSessionEmail(adminUser.email)) {
+    return {
+      ok: false,
+      error: 'অ্যাডমিন অনুমোদন প্রয়োজন।',
+      scannedMembers: 0,
+      indexedRefs: 0,
+      edgesWritten: 0,
+      edgesSkipped: 0,
+      failed: 0,
+    };
+  }
+
+  let scannedMembers = 0;
+  let indexedRefs = 0;
+  let edgesWritten = 0;
+  let edgesSkipped = 0;
+  let failed = 0;
+
+  type MemRec = {
+    uid: string;
+    name: string;
+    member_code: string;
+    phone: string;
+    referral_code: string;
+    referred_by_code: string;
+    referred_by_admin: boolean;
+    created_at: string;
+  };
+  const byUid = new Map<string, MemRec>();
+  const byRefCode = new Map<string, MemRec>();
+
+  try {
+    const memSnap = await getDocs(query(collection(db, 'members'), limit(2000)));
+    scannedMembers = memSnap.size;
+    for (const md of memSnap.docs) {
+      const d = md.data() as Record<string, any>;
+      const uid = md.id;
+      const refCode = String(d.referral_code || '').trim().toUpperCase();
+      const rawReferredBy = String(d.referred_by_code || '').trim().toUpperCase();
+      const createdAtIso =
+        typeof d.createdAt?.toDate === 'function'
+          ? d.createdAt.toDate().toISOString()
+          : String(d.created_at || new Date().toISOString()).slice(0, 64);
+      const rec: MemRec = {
+        uid,
+        name: String(d.name || 'সদস্য').trim().slice(0, 120) || 'সদস্য',
+        member_code: String(d.member_code || '').trim().toUpperCase().slice(0, 32),
+        phone: String(d.phone || '').trim(),
+        referral_code: refCode,
+        referred_by_code: rawReferredBy && rawReferredBy !== refCode ? rawReferredBy : '',
+        referred_by_admin: Boolean(d.referred_by_admin) || rawReferredBy.startsWith('ADM-'),
+        created_at: createdAtIso,
+      };
+      byUid.set(uid, rec);
+      if (refCode) {
+        byRefCode.set(refCode, rec);
+      }
+    }
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'Members read failed',
+      scannedMembers,
+      indexedRefs,
+      edgesWritten,
+      edgesSkipped,
+      failed: 1,
+    };
+  }
+
+  for (const m of byUid.values()) {
+    const validParent =
+      !m.referred_by_admin && m.referred_by_code && byRefCode.has(m.referred_by_code) && byRefCode.get(m.referred_by_code)!.uid !== m.uid
+        ? m.referred_by_code
+        : '';
+
+    // 1. Ensure member_referral_index/{referral_code} exists with parent_ref_code (zero phone PII)
+    if (m.referral_code && m.member_code && m.referral_code.length >= 3) {
+      try {
+        const refIdxRef = doc(db, 'member_referral_index', m.referral_code);
+        const refIdxSnap = await getDoc(refIdxRef);
+        if (!refIdxSnap.exists()) {
+          const idxPayload: Record<string, any> = {
+            uid: m.uid,
+            name: m.name,
+            member_code: m.member_code,
+            createdAt: serverTimestamp(),
+          };
+          if (validParent && validParent !== m.referral_code) {
+            idxPayload.parent_ref_code = validParent;
+          }
+          await setDoc(refIdxRef, idxPayload);
+          indexedRefs++;
+        } else {
+          const ex = refIdxSnap.data() as Record<string, any>;
+          const exParent = String(ex.parent_ref_code || '').trim().toUpperCase();
+          if (!exParent && validParent && validParent !== m.referral_code) {
+            await updateDoc(refIdxRef, {
+              parent_ref_code: validParent,
+              updatedAt: serverTimestamp(),
+            });
+            indexedRefs++;
+          }
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    // 2. Link up to 3 upline tiers (B, C, D) in members/{uplineUid}/team_members/{childUid}
+    if (!validParent || !/^01[0-9]{9}$/.test(m.phone) || !m.member_code) continue;
+    const visited = new Set<string>([m.uid]);
+    let curCode = validParent;
+    const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
+
+    for (const tier of tiers) {
+      const upline = byRefCode.get(curCode);
+      if (!upline || visited.has(upline.uid)) break;
+      visited.add(upline.uid);
+
+      try {
+        const edgeRef = doc(db, 'members', upline.uid, 'team_members', m.uid);
+        const edgeSnap = await getDoc(edgeRef);
+        if (!edgeSnap.exists()) {
+          await setDoc(edgeRef, {
+            uid: m.uid,
+            upline_uid: upline.uid,
+            tier,
+            name: m.name,
+            member_code: m.member_code,
+            phone: m.phone,
+            referred_by_code: validParent,
+            created_at: m.created_at,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          edgesWritten++;
+        } else {
+          edgesSkipped++;
+        }
+      } catch {
+        failed++;
+      }
+
+      if (upline.referred_by_admin || !upline.referred_by_code || upline.referred_by_code.startsWith('ADM-')) {
+        break;
+      }
+      curCode = upline.referred_by_code;
+    }
+  }
+
+  return {
+    ok: failed === 0,
+    scannedMembers,
+    indexedRefs,
+    edgesWritten,
+    edgesSkipped,
+    failed,
   };
 }
 

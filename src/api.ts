@@ -304,6 +304,8 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
   if (!cleanPath.startsWith('/api/')) return false;
   if (cleanPath === '/api/me') return true;
+  if (cleanPath === '/api/auth/register') return true;
+  if (cleanPath.startsWith('/api/auth/referral-preview/')) return true;
   if (cleanPath === '/api/auth/change-password') return true;
   if (cleanPath === '/api/auth/otp/ai-issue') return true;
   if (

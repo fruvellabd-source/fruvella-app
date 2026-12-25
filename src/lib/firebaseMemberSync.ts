@@ -269,7 +269,7 @@ function sanitizeMemberDocPayload(uid: string, user: UserProfile) {
     base.suspension_reason = String(user.suspension_reason).trim().slice(0, 300);
   }
   if (user.referred_by_code && String(user.referred_by_code).trim()) {
-    base.referred_by_code = String(user.referred_by_code).trim().slice(0, 32);
+    base.referred_by_code = String(user.referred_by_code).trim().toUpperCase().slice(0, 32);
   }
   if (user.legacy_member_id && String(user.legacy_member_id).trim()) {
     base.legacy_member_id = String(user.legacy_member_id).trim().slice(0, 64);
@@ -308,11 +308,16 @@ export async function registerFirebaseMember(
           code: 'fruvella/phone-in-use',
         });
       }
+      hasStaleIndexOrDeleted = true;
+    } else if (delPhoneSnap?.exists()) {
+      hasStaleIndexOrDeleted = true;
     }
-    hasStaleIndexOrDeleted = Boolean(delPhoneSnap?.exists() || phoneIdxSnap?.exists());
+  } else if (VALID_PHONE_RE.test(cleanPhone)) {
+    const delPhoneSnap = await getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null);
+    hasStaleIndexOrDeleted = Boolean(delPhoneSnap?.exists());
   }
 
-  // If this phone previously belonged to a deleted member (or stale deleted index), allocate a fresh auth email so a brand-new UID is created
+  // Only allocate a fresh auth email when the phone previously belonged to a deleted member (or confirmed stale deleted index)
   let chosenEmail = hasStaleIndexOrDeleted
     ? toFreshMemberAuthEmail(cleanPhone)
     : toMemberAuthEmail(cleanPhone);
@@ -322,10 +327,14 @@ export async function registerFirebaseMember(
       const idToken = await cred.user.getIdToken();
       return { user: cred.user, uid: cred.user.uid, idToken, authEmail: chosenEmail };
     } catch (err: any) {
-      if (String(err?.code || '') === 'auth/email-already-in-use' && attempt < 2) {
-        // phone_index is free or stale-deleted, so retry cleanly with a fresh auth email
-        chosenEmail = toFreshMemberAuthEmail(cleanPhone);
-        continue;
+      if (String(err?.code || '') === 'auth/email-already-in-use') {
+        if (hasStaleIndexOrDeleted && attempt < 2) {
+          chosenEmail = toFreshMemberAuthEmail(cleanPhone);
+          continue;
+        }
+        throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। অনুগ্রহ করে লগইন করুন।'), {
+          code: 'fruvella/phone-in-use',
+        });
       }
       throw err;
     }
@@ -645,6 +654,7 @@ export function subscribeMemberLiveCollections(
   let sawFirstWithdraws = false;
   let sawFirstTarget = false;
   let sawFirstNotifs = false;
+  let sawFirstTeam = false;
 
   const scheduleData = () => {
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -720,6 +730,19 @@ export function subscribeMemberLiveCollections(
         () => {
           if (!sawFirstNotifs) {
             sawFirstNotifs = true;
+            return;
+          }
+          scheduleData();
+        },
+        () => {}
+      )
+    );
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'members', uid, 'team_members'), limit(100)),
+        () => {
+          if (!sawFirstTeam) {
+            sawFirstTeam = true;
             return;
           }
           scheduleData();
@@ -979,9 +1002,18 @@ export async function syncMemberSnapshotToFirestoreDetailed(
           }
           batch.set(phoneRef, phoneDocData);
         }
+        // Hardened firestore.rules requires ALL 6 balance fields strictly 0 on member create.
+        // Never attempt to seed wallet_balance: 200 on create; bonuses/topups come from atomic transactions or Admin.
         batch.set(memberRef, {
           ...payload,
           status: 'active',
+          wallet_balance: 0,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1070,26 +1102,343 @@ export async function syncMemberSnapshotToFirestoreDetailed(
     return { ok: false, reason: 'create-error' };
   }
 
-  // Ensure this member's unique referral code is indexed in member_referral_index so referral links always resolve
-  try {
-    const refIdxRef = doc(db, 'member_referral_index', payload.referral_code);
-    const refIdxSnap = await getDoc(refIdxRef);
-    if (!refIdxSnap.exists()) {
-      await setDoc(refIdxRef, {
-        uid,
-        name: payload.name,
-        member_code: payload.member_code,
-        createdAt: serverTimestamp(),
-      });
-    }
-  } catch (err: any) {
-    console.warn(`Firestore referral index mirror skipped (${payload.referral_code}):`, err?.message || err);
-  }
+  // Ensure this member's unique referral code is indexed in member_referral_index (with parent_ref_code for Level C/D)
+  await ensureMemberReferralTreeInFirestore(uid, {
+    name: payload.name,
+    member_code: payload.member_code,
+    phone: payload.phone,
+    referral_code: payload.referral_code,
+    referred_by_code: payload.referred_by_code || null,
+    referred_by_admin: Boolean(payload.referred_by_admin),
+    created_at: user.created_at,
+  }).catch(() => {});
 
   // Orders are synchronized strictly atomically via syncCustomerOrderToFirestore / syncCustomerOrderClaimToFirestore.
   // Never push stale local order arrays inside syncMemberSnapshotToFirestore.
   void orders;
   return { ok: true, reason: 'ok' };
+}
+
+export function getCurrentWeekStartUtc(nowMs = Date.now()): Date {
+  const d = new Date(nowMs);
+  const utcDay = d.getUTCDay(); // 0 = Sun, 1 = Mon, ...
+  const diffToMon = (utcDay + 6) % 7;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diffToMon, 0, 0, 0, 0));
+}
+
+export function getCurrentWeekKeyUtc(nowMs = Date.now()): string {
+  return getCurrentWeekStartUtc(nowMs).toISOString().slice(0, 10);
+}
+
+const lastReferralTreeFingerprintMap = new Map<string, string>();
+const REF_TREE_STORAGE_PREFIX = 'fruvella_reftree_ok_v1_';
+
+function normalizeRefCodeClient(raw?: string | null): string {
+  const clean = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_\-]/g, '')
+    .slice(0, 32);
+  return clean.length >= 3 ? clean : '';
+}
+
+export interface EnsureReferralTreeResult {
+  ok: boolean;
+  indexedSelf: boolean;
+  linkedParentRef: boolean;
+  linkedTiers: Array<'B' | 'C' | 'D'>;
+  errors: string[];
+}
+
+/**
+ * Idempotently guarantees:
+ * 1. member_referral_index/{referral_code} exists with zero phone PII and write-once parent_ref_code (when referred by a member).
+ * 2. Up to 3 upline levels (B -> C -> D) receive a deduplicated members/{uplineUid}/team_members/{uid} edge.
+ * Strictly non-destructive: never touches wallet balances or orders.
+ */
+export async function ensureMemberReferralTreeInFirestore(
+  uid: string,
+  member: {
+    name?: string | null;
+    member_code?: string | null;
+    phone?: string | null;
+    referral_code?: string | null;
+    referred_by_code?: string | null;
+    referred_by_admin?: boolean | number | null;
+    created_at?: string | null;
+  },
+  opts?: { force?: boolean }
+): Promise<EnsureReferralTreeResult> {
+  const result: EnsureReferralTreeResult = {
+    ok: false,
+    indexedSelf: false,
+    linkedParentRef: false,
+    linkedTiers: [],
+    errors: [],
+  };
+  if (!uid || !VALID_ID_RE.test(uid) || !auth.currentUser || auth.currentUser.uid !== uid) {
+    return result;
+  }
+
+  const myRefCode = normalizeRefCodeClient(member.referral_code);
+  const myMemberCode = normalizeRefCodeClient(member.member_code);
+  const myName = String(member.name || 'সদস্য').trim().slice(0, 120) || 'সদস্য';
+  const myPhone = normalizeBdPhoneClient(String(member.phone || '')) || '';
+  const rawReferredBy = normalizeRefCodeClient(member.referred_by_code);
+  const referredByCode =
+    rawReferredBy && rawReferredBy !== myRefCode ? rawReferredBy : '';
+  const isAdminRef = Boolean(member.referred_by_admin) || referredByCode.startsWith('ADM-');
+
+  const fingerprint = JSON.stringify([myRefCode, myMemberCode, myName, myPhone, referredByCode, isAdminRef ? 1 : 0]);
+  if (!opts?.force) {
+    if (lastReferralTreeFingerprintMap.get(uid) === fingerprint) {
+      return { ...result, ok: true };
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage.getItem(REF_TREE_STORAGE_PREFIX + uid) === fingerprint) {
+        lastReferralTreeFingerprintMap.set(uid, fingerprint);
+        return { ...result, ok: true };
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  let verifiedParentIdxData: Record<string, any> | null = null;
+  let validMemberParentCode = '';
+
+  if (referredByCode && !isAdminRef) {
+    try {
+      const parentIdxSnap = await getDoc(doc(db, 'member_referral_index', referredByCode));
+      if (parentIdxSnap.exists()) {
+        const pd = parentIdxSnap.data() as Record<string, any>;
+        const parentUid = String(pd.uid || '').trim();
+        if (parentUid && parentUid !== uid) {
+          verifiedParentIdxData = pd;
+          validMemberParentCode = referredByCode;
+        }
+      }
+    } catch (err: any) {
+      result.errors.push(`parent_ref_read:${err?.code || err?.message || err}`);
+    }
+  }
+
+  // 1. Ensure self member_referral_index doc exists (with parent_ref_code if valid member referrer)
+  if (myRefCode && myMemberCode) {
+    try {
+      const selfIdxRef = doc(db, 'member_referral_index', myRefCode);
+      const selfIdxSnap = await getDoc(selfIdxRef);
+      if (!selfIdxSnap.exists()) {
+        const selfPayload: Record<string, any> = {
+          uid,
+          name: myName,
+          member_code: myMemberCode,
+          createdAt: serverTimestamp(),
+        };
+        if (validMemberParentCode && validMemberParentCode !== myRefCode) {
+          selfPayload.parent_ref_code = validMemberParentCode;
+          result.linkedParentRef = true;
+        }
+        await setDoc(selfIdxRef, selfPayload);
+        result.indexedSelf = true;
+      } else {
+        const existingIdx = selfIdxSnap.data() as Record<string, any>;
+        if (String(existingIdx.uid || '') === uid) {
+          result.indexedSelf = true;
+          const patch: Record<string, any> = {};
+          const existingParent = normalizeRefCodeClient(existingIdx.parent_ref_code);
+          if (!existingParent && validMemberParentCode && validMemberParentCode !== myRefCode) {
+            patch.parent_ref_code = validMemberParentCode;
+            result.linkedParentRef = true;
+          }
+          if (myName && String(existingIdx.name || '') !== myName) {
+            patch.name = myName;
+          }
+          if (myMemberCode && String(existingIdx.member_code || '') !== myMemberCode) {
+            patch.member_code = myMemberCode;
+          }
+          if (Object.keys(patch).length > 0) {
+            patch.updatedAt = serverTimestamp();
+            await updateDoc(selfIdxRef, patch);
+          }
+        }
+      }
+    } catch (err: any) {
+      result.errors.push(`self_ref_idx:${err?.code || err?.message || err}`);
+    }
+  }
+
+  // 2. Link up to 3 uplines (Tier B, C, D) in members/{uplineUid}/team_members/{uid}
+  if (validMemberParentCode && verifiedParentIdxData && VALID_PHONE_RE.test(myPhone) && myMemberCode) {
+    const visitedUids = new Set<string>([uid]);
+    const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
+    let curIdxData: Record<string, any> | null = verifiedParentIdxData;
+    const createdAtIso = String(member.created_at || new Date().toISOString()).slice(0, 64);
+
+    for (const tier of tiers) {
+      if (!curIdxData) break;
+      const uplineUid = String(curIdxData.uid || '').trim();
+      if (!uplineUid || !VALID_ID_RE.test(uplineUid) || visitedUids.has(uplineUid)) {
+        break;
+      }
+      visitedUids.add(uplineUid);
+
+      try {
+        const edgeRef = doc(db, 'members', uplineUid, 'team_members', uid);
+        const edgeSnap = await getDoc(edgeRef);
+        if (!edgeSnap.exists()) {
+          await setDoc(edgeRef, {
+            uid,
+            upline_uid: uplineUid,
+            tier,
+            name: myName,
+            member_code: myMemberCode,
+            phone: myPhone,
+            referred_by_code: validMemberParentCode,
+            created_at: createdAtIso,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          result.linkedTiers.push(tier);
+        } else {
+          const ex = edgeSnap.data() as Record<string, any>;
+          if (
+            String(ex.name || '') !== myName ||
+            String(ex.member_code || '') !== myMemberCode ||
+            String(ex.phone || '') !== myPhone
+          ) {
+            await updateDoc(edgeRef, {
+              name: myName,
+              member_code: myMemberCode,
+              phone: myPhone,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          result.linkedTiers.push(tier);
+        }
+      } catch (err: any) {
+        result.errors.push(`tier_${tier}:${err?.code || err?.message || err}`);
+      }
+
+      if (tier === 'D') break;
+      const nextParentCode = normalizeRefCodeClient(curIdxData.parent_ref_code);
+      if (!nextParentCode || nextParentCode.startsWith('ADM-')) break;
+      try {
+        const nextSnap = await getDoc(doc(db, 'member_referral_index', nextParentCode));
+        curIdxData = nextSnap.exists() ? (nextSnap.data() as Record<string, any>) : null;
+      } catch {
+        curIdxData = null;
+      }
+    }
+  }
+
+  result.ok = result.errors.length === 0;
+  // Cache ONLY when fully succeeded (or standalone member with no referrer) so transient failures retry next load
+  if (result.ok && (!validMemberParentCode || result.linkedTiers.includes('B'))) {
+    lastReferralTreeFingerprintMap.set(uid, fingerprint);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(REF_TREE_STORAGE_PREFIX + uid, fingerprint);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return result;
+}
+
+export interface TeamMemberDirectoryEntry {
+  id: number;
+  uid: string;
+  member_code: string;
+  name: string;
+  phone: string;
+  tier: 'B' | 'C' | 'D';
+  referred_by_code: string;
+  referral_bonus_awarded: number;
+  created_at: string;
+}
+
+export async function fetchMemberTeamTiersFromFirestore(uid: string): Promise<{
+  referrals: TeamMemberDirectoryEntry[];
+  B: TeamMemberDirectoryEntry[];
+  C: TeamMemberDirectoryEntry[];
+  D: TeamMemberDirectoryEntry[];
+  weeklyInviteCount: number;
+  weekKey: string;
+}> {
+  const weekStart = getCurrentWeekStartUtc();
+  const weekStartMs = weekStart.getTime();
+  const weekKey = weekStart.toISOString().slice(0, 10);
+  const empty = {
+    referrals: [] as TeamMemberDirectoryEntry[],
+    B: [] as TeamMemberDirectoryEntry[],
+    C: [] as TeamMemberDirectoryEntry[],
+    D: [] as TeamMemberDirectoryEntry[],
+    weeklyInviteCount: 0,
+    weekKey,
+  };
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return empty;
+
+  try {
+    const snap = await getDocs(query(collection(db, 'members', uid, 'team_members'), limit(500)));
+    const seenByTier: Record<'B' | 'C' | 'D', Set<string>> = {
+      B: new Set<string>(),
+      C: new Set<string>(),
+      D: new Set<string>(),
+    };
+    const tiers: Record<'B' | 'C' | 'D', TeamMemberDirectoryEntry[]> = { B: [], C: [], D: [] };
+    let seq = 1;
+
+    for (const d of snap.docs) {
+      const td = d.data() as Record<string, any>;
+      const childUid = String(td.uid || d.id).trim();
+      const rawTier = String(td.tier || 'B').trim().toUpperCase();
+      const tier: 'B' | 'C' | 'D' = rawTier === 'C' ? 'C' : rawTier === 'D' ? 'D' : 'B';
+      if (!childUid || childUid === uid || seenByTier[tier].has(childUid)) continue;
+      seenByTier[tier].add(childUid);
+
+      const createdIso =
+        typeof td.createdAt?.toDate === 'function'
+          ? td.createdAt.toDate().toISOString()
+          : String(td.created_at || new Date().toISOString());
+
+      tiers[tier].push({
+        id: seq++,
+        uid: childUid,
+        member_code: String(td.member_code || ''),
+        name: String(td.name || 'সদস্য'),
+        phone: String(td.phone || ''),
+        tier,
+        referred_by_code: String(td.referred_by_code || ''),
+        referral_bonus_awarded: td.referral_bonus_awarded ? 1 : 0,
+        created_at: createdIso,
+      });
+    }
+
+    const sortNewest = (arr: TeamMemberDirectoryEntry[]) =>
+      arr.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    sortNewest(tiers.B);
+    sortNewest(tiers.C);
+    sortNewest(tiers.D);
+
+    const weeklyInviteCount = tiers.B.filter((m) => {
+      const ms = Date.parse(m.created_at);
+      return Number.isFinite(ms) && ms >= weekStartMs;
+    }).length;
+
+    return {
+      referrals: tiers.B,
+      B: tiers.B,
+      C: tiers.C,
+      D: tiers.D,
+      weeklyInviteCount,
+      weekKey,
+    };
+  } catch (err: any) {
+    console.warn(`Firestore team_members fetch failed (members/${uid}/team_members):`, err?.code || err?.message || err);
+    return empty;
+  }
 }
 
 export async function syncMemberSnapshotToFirestore(

@@ -11,6 +11,7 @@ import {
 } from './api.ts';
 import { auth, authPersistenceReady } from './firebase.ts';
 import {
+  ensureMemberReferralTreeInFirestore,
   fetchMemberFromFirestoreDetailed,
   fetchMemberPaymentAccountsFromFirestore,
   fetchMemberTopupsFromFirestore,
@@ -285,6 +286,7 @@ function AppContent() {
                       )
                       .catch(() => {});
                   }
+                  void ensureMemberReferralTreeInFirestore(fbUser.uid, fsProfile).catch(() => {});
                 } else if (cachedProfile && cachedProfile.phone === res.user.phone) {
                   // Preserve last known authoritative Firestore balances on transient read error
                   effectiveUser = {

@@ -2146,6 +2146,349 @@ async function run() {
       await assertFails(tamperLegacyFieldBatch.commit());
     });
 
+    // =========================================================================
+    // TEST REFERRAL_TREE_AND_REGISTER: 0-create -> Action 6 bonus -> Buy + A->B->C->D team_members & PII isolation
+    // =========================================================================
+    await check('REFERRAL_TREE_AND_REGISTER', 'Allow 0-create -> login bonus -> immediate buy and chain-verified A->B->C->D team_members while blocking self-ref, forged edges, phone PII in public index, and outsider reads', async () => {
+      const uidA = 'ref_chain_a';
+      const uidB = 'ref_chain_b';
+      const uidC = 'ref_chain_c';
+      const uidD = 'ref_chain_d';
+      const uidOutsider = 'ref_outsider_x';
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        await setDoc(doc(adb, 'public_config', 'app_settings'), {
+          login_bonus_enabled: true,
+          login_bonus_amount: 200,
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'products', 'starter_100'), {
+          ...PRODUCT_DOC,
+          id: 50,
+          slug: 'starter_100',
+          price: 100,
+          daily_return: 15,
+          total_return: 150,
+          duration_days: 10,
+          max_per_user: 5,
+        });
+        await setDoc(doc(adb, 'members', uidA), {
+          uid: uidA,
+          member_code: 'FRV-REFA',
+          name: 'রেফারার এ',
+          phone: '01700000001',
+          role: 'member',
+          status: 'active',
+          referral_code: 'CODEAAA',
+          wallet_balance: 0,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'member_referral_index', 'CODEAAA'), {
+          uid: uidA,
+          name: 'রেফারার এ',
+          member_code: 'FRV-REFA',
+          createdAt: Timestamp.now(),
+        });
+        await setDoc(doc(adb, 'members', uidOutsider), {
+          uid: uidOutsider,
+          member_code: 'FRV-OUTX',
+          name: 'বহিরাগত',
+          phone: '01700000099',
+          role: 'member',
+          status: 'active',
+          referral_code: 'CODEOUT',
+          wallet_balance: 0,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+      });
+
+      const registerMember = async (
+        uid: string,
+        phone: string,
+        memberCode: string,
+        refCode: string,
+        parentRefCode: string,
+        name: string
+      ) => {
+        const uDb = testEnv.authenticatedContext(uid).firestore();
+        const batch = writeBatch(uDb);
+        batch.set(doc(uDb, 'phone_index', phone), {
+          uid,
+          phone,
+          member_code: memberCode,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(uDb, 'members', uid), {
+          uid,
+          member_code: memberCode,
+          name,
+          phone,
+          role: 'member',
+          status: 'active',
+          referral_code: refCode,
+          referred_by_code: parentRefCode,
+          referred_by_admin: false,
+          wallet_balance: 0,
+          topup_wallet_balance: 0,
+          pending_amount: 0,
+          received_amount: 0,
+          referral_bonus_total: 0,
+          product_bonus_total: 0,
+          login_bonus_awarded: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(uDb, 'member_referral_index', refCode), {
+          uid,
+          name,
+          member_code: memberCode,
+          parent_ref_code: parentRefCode,
+          createdAt: serverTimestamp(),
+        });
+        await assertSucceeds(batch.commit());
+        return uDb;
+      };
+
+      // Negative: Cannot put phone PII in member_referral_index
+      const dbB = testEnv.authenticatedContext(uidB).firestore();
+      await assertFails(
+        setDoc(doc(dbB, 'member_referral_index', 'CODEBADPII'), {
+          uid: uidB,
+          name: 'খারাপ',
+          member_code: 'FRV-BAD1',
+          phone: '01700000002',
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      // Register B under A -> C under B -> D under C
+      await registerMember(uidB, '01700000002', 'FRV-REFB', 'CODEBBB', 'CODEAAA', 'সদস্য বি');
+      const dbC = await registerMember(uidC, '01700000003', 'FRV-REFC', 'CODECCC', 'CODEBBB', 'সদস্য সি');
+      const dbD = await registerMember(uidD, '01700000004', 'FRV-REFD', 'CODEDDD', 'CODECCC', 'সদস্য ডি');
+
+      // Negative: B cannot overwrite parent_ref_code once set (write-once)
+      await assertFails(
+        updateDoc(doc(dbB, 'member_referral_index', 'CODEBBB'), {
+          parent_ref_code: 'CODEOUT',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Positive: B claims Action 6 login bonus (0 -> 200) and immediately buys starter_100
+      const bonusBatch = writeBatch(dbB);
+      bonusBatch.update(doc(dbB, 'members', uidB), {
+        wallet_balance: 200,
+        login_bonus_awarded: 1,
+        updatedAt: serverTimestamp(),
+      });
+      bonusBatch.set(doc(dbB, 'transactions', `LBN_${uidB}`), {
+        tx_number: `LBN_${uidB}`,
+        uid: uidB,
+        type: 'login_bonus',
+        amount: 200,
+        balance_after: 200,
+        status: 'completed',
+        reference_id: 'FRV-REFB',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(bonusBatch.commit());
+
+      const ordNum = 'FRV_REF_BUY_1';
+      const ordPayload = makeOrderPayload(uidB, ordNum, 1, {
+        product_id: 50,
+        product_slug: 'starter_100',
+        product_name_bn: 'স্টার্টার ১০০',
+        product_name_en: 'Starter 100',
+        product_price: 100,
+        total_amount: 100,
+        daily_payout_amount: 15,
+        total_days: 10,
+      });
+      const buyBatch = writeBatch(dbB);
+      buyBatch.update(doc(dbB, 'members', uidB), {
+        wallet_balance: 100,
+        topup_wallet_balance: 0,
+        pending_amount: 150,
+        product_bonus_total: 0,
+        last_order_num: ordNum,
+        updatedAt: serverTimestamp(),
+      });
+      buyBatch.set(doc(dbB, 'members', uidB, 'orders', ordNum), ordPayload);
+      buyBatch.set(doc(dbB, 'orders', ordNum), ordPayload);
+      buyBatch.set(doc(dbB, 'members', uidB, 'product_purchase_counts', 'starter_100'), {
+        uid: uidB,
+        product_slug: 'starter_100',
+        count: 1,
+        last_order_num: ordNum,
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(buyBatch.commit());
+
+      // Positive: B writes Tier B edge under A
+      await assertSucceeds(
+        setDoc(doc(dbB, 'members', uidA, 'team_members', uidB), {
+          uid: uidB,
+          upline_uid: uidA,
+          tier: 'B',
+          name: 'সদস্য বি',
+          member_code: 'FRV-REFB',
+          phone: '01700000002',
+          referred_by_code: 'CODEAAA',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Positive: C writes Tier B under B and Tier C under A
+      await assertSucceeds(
+        setDoc(doc(dbC, 'members', uidB, 'team_members', uidC), {
+          uid: uidC,
+          upline_uid: uidB,
+          tier: 'B',
+          name: 'সদস্য সি',
+          member_code: 'FRV-REFC',
+          phone: '01700000003',
+          referred_by_code: 'CODEBBB',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(dbC, 'members', uidA, 'team_members', uidC), {
+          uid: uidC,
+          upline_uid: uidA,
+          tier: 'C',
+          name: 'সদস্য সি',
+          member_code: 'FRV-REFC',
+          phone: '01700000003',
+          referred_by_code: 'CODEBBB',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Positive: D writes Tier B under C, Tier C under B, Tier D under A
+      await assertSucceeds(
+        setDoc(doc(dbD, 'members', uidC, 'team_members', uidD), {
+          uid: uidD,
+          upline_uid: uidC,
+          tier: 'B',
+          name: 'সদস্য ডি',
+          member_code: 'FRV-REFD',
+          phone: '01700000004',
+          referred_by_code: 'CODECCC',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(dbD, 'members', uidB, 'team_members', uidD), {
+          uid: uidD,
+          upline_uid: uidB,
+          tier: 'C',
+          name: 'সদস্য ডি',
+          member_code: 'FRV-REFD',
+          phone: '01700000004',
+          referred_by_code: 'CODECCC',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(dbD, 'members', uidA, 'team_members', uidD), {
+          uid: uidD,
+          upline_uid: uidA,
+          tier: 'D',
+          name: 'সদস্য ডি',
+          member_code: 'FRV-REFD',
+          phone: '01700000004',
+          referred_by_code: 'CODECCC',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Negative: Self-referral edge blocked
+      await assertFails(
+        setDoc(doc(dbB, 'members', uidB, 'team_members', uidB), {
+          uid: uidB,
+          upline_uid: uidB,
+          tier: 'B',
+          name: 'সদস্য বি',
+          member_code: 'FRV-REFB',
+          phone: '01700000002',
+          referred_by_code: 'CODEBBB',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Negative: Forged phone / wrong upline / outsider write blocked
+      const dbOut = testEnv.authenticatedContext(uidOutsider).firestore();
+      await assertFails(
+        setDoc(doc(dbOut, 'members', uidA, 'team_members', uidOutsider), {
+          uid: uidOutsider,
+          upline_uid: uidA,
+          tier: 'B',
+          name: 'বহিরাগত',
+          member_code: 'FRV-OUTX',
+          phone: '01700000099',
+          referred_by_code: 'CODEAAA',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(dbD, 'members', uidOutsider, 'team_members', uidD), {
+          uid: uidD,
+          upline_uid: uidOutsider,
+          tier: 'B',
+          name: 'সদস্য ডি',
+          member_code: 'FRV-REFD',
+          phone: '01700000004',
+          referred_by_code: 'CODECCC',
+          created_at: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Privacy / PII isolation: Owner A can list all 3 (B, C, D); child B can get own edge only, CANNOT list A's team; outsider CANNOT get or list
+      const dbA = testEnv.authenticatedContext(uidA).firestore();
+      const aList = await assertSucceeds(getDocs(collection(dbA, 'members', uidA, 'team_members')));
+      assert.equal(aList.size, 3);
+      await assertSucceeds(getDoc(doc(dbB, 'members', uidA, 'team_members', uidB)));
+      await assertFails(getDocs(collection(dbB, 'members', uidA, 'team_members')));
+      await assertFails(getDoc(doc(dbOut, 'members', uidA, 'team_members', uidB)));
+      await assertFails(getDocs(collection(dbOut, 'members', uidA, 'team_members')));
+    });
+
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);
   } finally {
     await testEnv.cleanup();

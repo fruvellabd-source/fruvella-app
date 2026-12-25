@@ -17,16 +17,15 @@ import {
   cacheMemberAuthEmail,
   clearCachedMemberAuthEmail,
   enrollLegacyFirebaseMember,
+  ensureMemberReferralTreeInFirestore,
   fetchMemberFromFirestore,
   fetchMemberFromFirestoreDetailed,
   fetchOrdersFromFirestore,
   isDeletedMemberInFirestore,
   normalizeBdPhoneClient,
   normalizeFirebaseAuthErrorMessage,
-  registerFirebaseMember,
   signInFirebaseMember,
   signOutFirebaseMember,
-  syncMemberSnapshotToFirestore,
   syncMemberSnapshotToFirestoreDetailed,
 } from '../lib/firebaseMemberSync.ts';
 import { UserProfile } from '../types.ts';
@@ -155,18 +154,25 @@ export function AuthViews({
   }, [initialInviteCode]);
 
   useEffect(() => {
-    const clean = regInvite.trim();
+    const clean = regInvite.trim().toUpperCase();
     if (clean.length < 3) {
       setReferralPreview(null);
       return;
     }
     const timer = setTimeout(() => {
-      apiFetch<{ valid: boolean; referrerName?: string; isAdminCode?: boolean }>(
+      apiFetch<{ valid: boolean; referrerName?: string; label?: string; isAdminCode?: boolean }>(
         `/api/auth/referral-preview/${encodeURIComponent(clean)}`,
         {},
         null
       )
-        .then((res) => setReferralPreview({ checkedCode: clean, ...res }))
+        .then((res) =>
+          setReferralPreview({
+            checkedCode: clean,
+            valid: res.valid,
+            referrerName: res.referrerName || res.label,
+            isAdminCode: res.isAdminCode,
+          })
+        )
         .catch(() => setReferralPreview(null));
     }, 250);
     return () => clearTimeout(timer);
@@ -403,10 +409,16 @@ export function AuthViews({
         } = { ok: true, reason: 'ok' };
 
         if (!fetchRes.snapshot && !fetchRes.errorCode && !fetchRes.exists) {
+          const isDelBeforeCreate = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
+          if (isDelBeforeCreate) {
+            throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+          }
+          // Safe recovery for stuck accounts created under older flows: syncMemberSnapshotToFirestoreDetailed
+          // strictly sets all 6 balances to 0 on create and never overwrites existing docs.
           syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
             signOutIfDeleted: false,
             forceVerifyDoc: true,
-            allowCreate: !res.user.firebase_uid,
+            allowCreate: true,
           });
           if (syncRes.reason === 'deleted') {
             throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
@@ -467,6 +479,7 @@ export function AuthViews({
           product_bonus_total: Math.max(0, Number(fetchRes.snapshot.product_bonus_total || 0)),
           login_bonus_awarded: fetchRes.snapshot.login_bonus_awarded ? 1 : 0,
         };
+        void ensureMemberReferralTreeInFirestore(activeUid, fetchRes.snapshot).catch(() => {});
       }
 
       if (rememberPassword) {
@@ -497,11 +510,10 @@ export function AuthViews({
     setError('');
     setSuccessMsg('');
     setLoading(true);
-    let createdFirebaseUser: import('firebase/auth').User | null = null;
     try {
       const cleanName = regName.trim();
       const cleanPhone = normalizeBdPhoneClient(regPhone);
-      const cleanInvite = regInvite.trim();
+      const cleanInvite = regInvite.trim().toUpperCase();
 
       if (cleanName.length < 2) {
         throw new Error('অনুগ্রহ করে আপনার সঠিক নাম লিখুন।');
@@ -512,8 +524,11 @@ export function AuthViews({
       if (!regPassword || regPassword.length < 6) {
         throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
       }
+      if (!cleanInvite) {
+        throw new Error('রেফার কোড দিতে হবে।');
+      }
 
-      // Check duplicate mobile number via API BEFORE provisioning Firebase Auth user
+      // Check duplicate mobile number BEFORE registering
       const phoneCheck = await apiFetch<{ valid: boolean; exists: boolean; available?: boolean }>(
         `/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`,
         {},
@@ -523,31 +538,9 @@ export function AuthViews({
         throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
       }
 
-      // Create permanent Firebase Auth user (skipping redundant direct Firestore phone_index check; /api/auth/check-phone already verified)
-      let fbUid = '';
-      let fbToken = '';
-      let fbAuthEmail = '';
-      try {
-        const fbCreated = await registerFirebaseMember(cleanPhone, regPassword, { trustedApiCheck: true });
-        createdFirebaseUser = fbCreated.user;
-        fbUid = fbCreated.uid;
-        fbToken = fbCreated.idToken;
-        fbAuthEmail = fbCreated.authEmail;
-      } catch (fbErr: any) {
-        const code = String(fbErr?.code || '');
-        if (code === 'fruvella/stale-deleted-phone') {
-          throw new Error(fbErr.message);
-        }
-        if (code === 'auth/email-already-in-use' || code === 'fruvella/phone-in-use') {
-          throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। অনুগ্রহ করে লগইন করুন।');
-        }
-        if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
-          console.warn('Firebase Email/Password provider not yet enabled in Firebase Console; using server session.');
-        } else {
-          throw new Error(fbErr?.message || 'Firebase অ্যাকাউন্ট তৈরি করা যায়নি। আবার চেষ্টা করুন।');
-        }
-      }
-
+      // Authoritative Firestore registration: creates Auth user, validates phone_index & referrer,
+      // writes members/{uid} (strictly 0 on create), claims Action 6 login bonus, verifies read-back,
+      // and links Level B/C/D team_members edges immediately.
       const res = await apiFetch<{ token: string; user: UserProfile }>(
         '/api/auth/register',
         {
@@ -556,17 +549,47 @@ export function AuthViews({
             name: cleanName,
             phone: cleanPhone,
             password: regPassword,
-            inviteCode: cleanInvite || undefined,
-            firebaseIdToken: fbToken || undefined,
-            firebaseAuthEmail: fbAuthEmail || undefined,
+            inviteCode: cleanInvite,
           }),
         },
         null
       );
 
-      if (fbUid) {
-        await syncMemberSnapshotToFirestore(fbUid, res.user);
+      // Strictly confirm active Firebase session + persisted members/{uid} before entering the app
+      const activeFbUser = auth.currentUser;
+      const registeredUid = String(res.user?.firebase_uid || activeFbUser?.uid || '').trim();
+      if (!activeFbUser || !registeredUid || activeFbUser.uid !== registeredUid) {
+        throw new Error('রেজিস্ট্রেশনের পর লগইন সেশন নিশ্চিত করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
       }
+      const verifyProfile = await fetchMemberFromFirestoreDetailed(activeFbUser.uid);
+      if (!verifyProfile.snapshot) {
+        throw new Error('সদস্য প্রোফাইল Firestore-এ যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+      }
+      if (activeFbUser.email) {
+        cacheMemberAuthEmail(cleanPhone, activeFbUser.email);
+      }
+
+      // Adopt verified Firestore snapshot fields
+      res.user = {
+        ...res.user,
+        firebase_uid: activeFbUser.uid,
+        name: verifyProfile.snapshot.name || res.user.name,
+        phone: verifyProfile.snapshot.phone || cleanPhone,
+        member_code: verifyProfile.snapshot.member_code || res.user.member_code,
+        referral_code: verifyProfile.snapshot.referral_code || res.user.referral_code,
+        referred_by_code: verifyProfile.snapshot.referred_by_code ?? res.user.referred_by_code,
+        wallet_balance: Math.max(0, Number(verifyProfile.snapshot.wallet_balance || 0)),
+        topup_wallet_balance: Math.max(0, Number(verifyProfile.snapshot.topup_wallet_balance || 0)),
+        pending_amount: Math.max(0, Number(verifyProfile.snapshot.pending_amount || 0)),
+        received_amount: Math.max(0, Number(verifyProfile.snapshot.received_amount || 0)),
+        referral_bonus_total: Math.max(0, Number(verifyProfile.snapshot.referral_bonus_total || 0)),
+        product_bonus_total: Math.max(0, Number(verifyProfile.snapshot.product_bonus_total || 0)),
+        login_bonus_awarded: verifyProfile.snapshot.login_bonus_awarded ? 1 : 0,
+      };
+
+      // Best-effort non-blocking referral tree ensure
+      void ensureMemberReferralTreeInFirestore(activeFbUser.uid, verifyProfile.snapshot).catch(() => {});
+
       try {
         window.sessionStorage.removeItem('fruvella_pending_ref');
       } catch {
@@ -578,10 +601,7 @@ export function AuthViews({
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
-      if (createdFirebaseUser) {
-        await createdFirebaseUser.delete().catch(() => {});
-      }
-      setError(err.message);
+      setError(normalizeFirebaseAuthErrorMessage(err, err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'));
     } finally {
       setLoading(false);
     }

@@ -597,6 +597,24 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["req_num", "tier", "amount", "verified_at", "createdAt"]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Private referral downline record stored under each upline member (Level B/C/D). Listable strictly by upline owner or Admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "upline_uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tier": { "type": "string", "enum": ["B", "C", "D"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "member_code": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^01[0-9]{9}$" },
+        "referred_by_code": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "upline_uid", "tier", "name", "member_code", "phone", "referred_by_code", "createdAt"]
     }
   },
   "firestore": {
@@ -619,6 +637,10 @@
     "/members/{uid}/team_target_recharges/{reqNum}": {
       "schema": { "$ref": "#/entities/TeamTargetRecharge" },
       "description": "Zero-PII approved recharge records propagated by Admin to upline B/C/D members for target bonus parity."
+    },
+    "/members/{uid}/team_members/{childUid}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Private Level B/C/D referral downline records strictly isolated to upline owner and Admin."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminDoc" },

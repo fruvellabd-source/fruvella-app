@@ -52,6 +52,8 @@ import {
 } from './rechargeFlowShared.ts';
 import {
   cacheMemberAuthEmail,
+  ensureMemberReferralTreeInFirestore,
+  fetchMemberTeamTiersFromFirestore,
   isDeletedMemberInFirestore,
   normalizeBdPhoneClient,
   normalizeFirebaseAuthErrorMessage,
@@ -526,7 +528,7 @@ function toFirestoreMemberDoc(uid: string, user: UserProfile, isAdminRef = false
     updatedAt: serverTimestamp(),
   };
   if (user.referred_by_code && String(user.referred_by_code).trim()) {
-    payload.referred_by_code = String(user.referred_by_code).trim().slice(0, 32);
+    payload.referred_by_code = String(user.referred_by_code).trim().toUpperCase().slice(0, 32);
   }
   return payload;
 }
@@ -1089,30 +1091,44 @@ export async function handleFirebaseApiRequest(
       const admSnap = await getDoc(doc(db, 'admin_referral_codes', rawCode));
       if (admSnap.exists()) {
         const d = admSnap.data();
+        const label = String(d.label || 'প্রধান অফিসিয়াল কোড');
         return {
           valid: Boolean(d.is_active),
           code: rawCode,
-          label: d.label || 'প্রধান অফিসিয়াল কোড',
+          label,
+          referrerName: label,
           type: 'admin',
+          isAdminCode: true,
         };
       }
       const memSnap = await getDoc(doc(db, 'member_referral_index', rawCode));
       if (memSnap.exists()) {
         const d = memSnap.data();
+        const name = String(d.name || 'সদস্য');
+        const label = `${name} (${d.member_code || ''})`;
         return {
           valid: true,
           code: rawCode,
-          label: `${d.name || 'সদস্য'} (${d.member_code || ''})`,
+          label,
+          referrerName: name,
           type: 'member',
+          isAdminCode: false,
         };
       }
     } catch {
       // fallback
     }
     if (rawCode === 'ADM-620935') {
-      return { valid: true, code: 'ADM-620935', label: 'প্রধান অফিসিয়াল কোড', type: 'admin' };
+      return {
+        valid: true,
+        code: 'ADM-620935',
+        label: 'প্রধান অফিসিয়াল কোড',
+        referrerName: 'প্রধান অফিসিয়াল কোড',
+        type: 'admin',
+        isAdminCode: true,
+      };
     }
-    return { valid: false, code: rawCode };
+    return { valid: false, code: rawCode, isAdminCode: false };
   }
 
   // 5. Check Phone
@@ -1233,6 +1249,7 @@ export async function handleFirebaseApiRequest(
     }
 
     let userCred: { user: import('firebase/auth').User; uid: string; idToken: string; authEmail: string };
+    let createdNewAuthUser = false;
     const preCreatedFbUser = auth.currentUser;
     const preCreatedEmail = String(preCreatedFbUser?.email || body?.firebaseAuthEmail || '').trim().toLowerCase();
     const preCreatedMatchesPhone =
@@ -1250,6 +1267,7 @@ export async function handleFirebaseApiRequest(
     } else {
       try {
         userCred = await registerFirebaseMember(cleanPhone, password);
+        createdNewAuthUser = true;
       } catch (err: any) {
         if (err?.code === 'fruvella/stale-deleted-phone') {
           throw Object.assign(new Error(err.message), { status: 409 });
@@ -1262,14 +1280,42 @@ export async function handleFirebaseApiRequest(
     }
 
     const uid = userCred.uid;
-    if (referrerUid && referrerUid === uid) {
-      resolvedRefCode = '';
+
+    // Now signed in as uid: verify phone_index does not belong to another live member & block self-referral
+    const cleanupNewAuth = async () => {
+      if (createdNewAuthUser) {
+        await userCred.user.delete().catch(() => {});
+        await signOut(auth).catch(() => {});
+      }
+    };
+
+    try {
+      const postAuthPhoneSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+      if (postAuthPhoneSnap?.exists()) {
+        const idxUid = String(postAuthPhoneSnap.data()?.uid || '').trim();
+        const idxStatus = String(postAuthPhoneSnap.data()?.status || '').trim().toLowerCase();
+        const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
+        const isStaleDeletedIndex =
+          idxStatus === 'deleted' ||
+          (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
+        if (!isStaleDeletedIndex && idxUid && idxUid !== uid) {
+          await cleanupNewAuth();
+          throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে। অনুগ্রহ করে লগইন করুন।'), { status: 409 });
+        }
+      }
+      if (referrerUid && referrerUid === uid) {
+        await cleanupNewAuth();
+        throw Object.assign(new Error('নিজের রেফার কোড ব্যবহার করা যাবে না।'), { status: 400 });
+      }
+    } catch (verifyErr: any) {
+      if (verifyErr?.status === 409 || verifyErr?.status === 400) throw verifyErr;
     }
+
     const memberCode = `FRV-${Math.floor(200000 + Math.random() * 800000)}`;
     const refCode = await allocateUniqueReferralCode();
     const token = userCred.idToken;
     // Tightened security rule requires all new member balance/bonus totals to start strictly at 0 on create.
-    // Self-credited login bonuses are blocked by firestore.rules; login bonuses require Admin/server credit.
+    // Self-credited login bonuses are blocked on create; Action 6 claims the configured amount immediately after.
     const loginBonusAmt = 0;
 
     const userProfile: UserProfile = {
@@ -1282,7 +1328,7 @@ export async function handleFirebaseApiRequest(
       status: 'active',
       referral_code: refCode,
       referred_by_admin: isAdminRef ? 1 : 0,
-      referred_by_code: resolvedRefCode || rawInvite || '',
+      referred_by_code: resolvedRefCode || '',
       wallet_balance: 0,
       topup_wallet_balance: 0,
       pending_amount: 0,
@@ -1297,6 +1343,16 @@ export async function handleFirebaseApiRequest(
 
     // Atomic write conforming strictly to firestore.rules isValidMemberProfile (NO phone PII in public referral index!)
     const phoneNameHash = await computePhoneNameHash(cleanPhone, userProfile.name);
+    const refIdxDoc: Record<string, any> = {
+      uid,
+      name: userProfile.name,
+      member_code: memberCode,
+      createdAt: serverTimestamp(),
+    };
+    if (!isAdminRef && resolvedRefCode && resolvedRefCode !== refCode) {
+      refIdxDoc.parent_ref_code = resolvedRefCode;
+    }
+
     const regBatch = writeBatch(db);
     regBatch.set(doc(db, 'phone_index', cleanPhone), {
       uid,
@@ -1309,12 +1365,7 @@ export async function handleFirebaseApiRequest(
       updatedAt: serverTimestamp(),
     });
     regBatch.set(doc(db, 'members', uid), toFirestoreMemberDoc(uid, userProfile, isAdminRef));
-    regBatch.set(doc(db, 'member_referral_index', refCode), {
-      uid,
-      name: userProfile.name,
-      member_code: memberCode,
-      createdAt: serverTimestamp(),
-    });
+    regBatch.set(doc(db, 'member_referral_index', refCode), refIdxDoc);
     if (loginBonusAmt > 0) {
       const lbnNum = `LBN-${Date.now()}`;
       regBatch.set(doc(db, 'transactions', lbnNum), {
@@ -1341,7 +1392,15 @@ export async function handleFirebaseApiRequest(
       createdAt: serverTimestamp(),
     });
 
-    await regBatch.commit();
+    try {
+      await regBatch.commit();
+    } catch (commitErr: any) {
+      await cleanupNewAuth();
+      throw Object.assign(
+        new Error(commitErr?.message || 'অ্যাকাউন্ট প্রোফাইল তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'),
+        { status: commitErr?.code === 'permission-denied' ? 403 : 500 }
+      );
+    }
 
     // Safe one-time signup login bonus (Rule Action 6):
     // Member profile MUST be created with all 6 balances strictly 0 above; then if
@@ -1380,6 +1439,16 @@ export async function handleFirebaseApiRequest(
       console.warn('[FRUVELLA Signup Login Bonus Skipped]', bonusErr);
     }
 
+    // Read-back verification so registration never silently returns success without members/{uid}
+    const verifySnap = await getDoc(doc(db, 'members', uid)).catch(() => null);
+    if (!verifySnap?.exists()) {
+      await cleanupNewAuth();
+      throw Object.assign(new Error('সদস্য প্রোফাইল যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'), { status: 500 });
+    }
+
+    // Link Level B / C / D team_members edges immediately (deduplicated by childUid)
+    await ensureMemberReferralTreeInFirestore(uid, userProfile, { force: true }).catch(() => {});
+
     if (isAdminRef && resolvedRefCode) {
       await updateDoc(doc(db, 'admin_referral_codes', resolvedRefCode), {
         used_count: increment(1),
@@ -1387,6 +1456,7 @@ export async function handleFirebaseApiRequest(
       }).catch(() => {});
     }
 
+    _meCache.delete(uid);
     return { ok: true, user: userProfile, token };
   }
 
@@ -1576,6 +1646,8 @@ export async function handleFirebaseApiRequest(
         })
       )
       .catch(() => {});
+
+    void ensureMemberReferralTreeInFirestore(uid, loadedProfile).catch(() => {});
 
     return {
       ok: true,
@@ -1989,10 +2061,16 @@ export async function handleFirebaseApiRequest(
       return cachedMe.data;
     }
 
-    const [memSnap, isDel] = await Promise.all([
-      getDoc(doc(db, 'members', cur.uid)),
-      isDeletedMemberInFirestore(cur.uid, null),
-    ]);
+    let memSnap: import('firebase/firestore').DocumentSnapshot;
+    try {
+      memSnap = await getDoc(doc(db, 'members', cur.uid));
+    } catch (readErr: any) {
+      throw Object.assign(
+        new Error(readErr?.message || 'প্রোফাইল লোড করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।'),
+        { status: 503 }
+      );
+    }
+    const isDel = await isDeletedMemberInFirestore(cur.uid, null).catch(() => false);
     if (isDel || !memSnap.exists()) {
       _meCache.delete(cur.uid);
       await signOut(auth).catch(() => {});
@@ -2009,6 +2087,8 @@ export async function handleFirebaseApiRequest(
         )
         .catch(() => {});
     }
+    // Non-destructive self-heal of referral index & upline B/C/D team edges (fingerprint-cached)
+    void ensureMemberReferralTreeInFirestore(cur.uid, user).catch(() => {});
 
     // Orders (merge members/{uid}/orders + top-level /orders; never silently cache empty on read error)
     let orders: OrderRecord[] = [];
@@ -2302,7 +2382,10 @@ export async function handleFirebaseApiRequest(
       // ignore
     }
 
-    const liveSettings = await loadMergedAppSettings();
+    const [liveSettings, teamData] = await Promise.all([
+      loadMergedAppSettings(),
+      fetchMemberTeamTiersFromFirestore(cur.uid),
+    ]);
 
     const mePayload = {
       user,
@@ -2313,11 +2396,11 @@ export async function handleFirebaseApiRequest(
       transactions,
       topups,
       withdrawals,
-      referrals: [],
+      referrals: teamData.referrals,
       teamTiers: {
-        B: [],
-        C: [],
-        D: [],
+        B: teamData.B,
+        C: teamData.C,
+        D: teamData.D,
         percents: {
           B: Number(liveSettings.referral_tier_b_percent || 15),
           C: Number(liveSettings.referral_tier_c_percent || 7),
@@ -2348,8 +2431,8 @@ export async function handleFirebaseApiRequest(
       todayReceived,
       yesterdayReceived,
       weeklySalary: {
-        weekKey: new Date().toISOString().slice(0, 10),
-        weeklyInviteCount: 0,
+        weekKey: teamData.weekKey,
+        weeklyInviteCount: teamData.weeklyInviteCount,
         claimedTiers,
       },
       productPurchaseCounts,
