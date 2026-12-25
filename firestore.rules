@@ -1846,21 +1846,13 @@ service cloud.firestore {
         isValidMemberCreate(request.resource.data, uid);
 
       
-  allow update: if resource != null &&
-        request.auth != null &&
+  allow update: if resource == null ? false : (request.auth != null &&
         request.resource != null &&
         isValidId(uid) && (
           (authUid() == uid && memberOwnerUpdateOk(incoming(), existing(), uid)) ||
           (authUid() != uid && memberInviteBonusCreditOk(incoming(), existing(), uid)) ||
           isAdmin()
-        );
-        
-        
-          
-          
-          
-        
-
+       ));
       allow delete: if isValidId(uid) && isAdmin();
 
       // --- Subcollection: /members/{uid}/orders/{orderNumber} (Master Gate) ---
