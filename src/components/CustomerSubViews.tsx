@@ -764,6 +764,8 @@ export function MyProductsView({
   todayReceived,
   receivedAmount,
   nowMs,
+  firstWindowHours = 24,
+  secondWindowHours = 24,
   busy,
   feedback,
   onClaimOrder,
@@ -775,6 +777,8 @@ export function MyProductsView({
   todayReceived: number;
   receivedAmount: number;
   nowMs: number;
+  firstWindowHours?: number;
+  secondWindowHours?: number;
   busy: boolean;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
   onClaimOrder: (orderId: number | string) => void;
@@ -784,10 +788,27 @@ export function MyProductsView({
   const { isBn } = useLang();
   const [filter, setFilter] = useState<'active' | 'expired'>('active');
 
+  const isOrderExpired = (o: OrderRecord): boolean => {
+    if (['completed', 'missed_window', 'cancelled', 'refunded'].includes(String(o.status || ''))) {
+      return true;
+    }
+    const tDays = Math.max(1, Math.floor(Number(o.total_days || 1) || 1));
+    const cDays = Math.max(0, Math.floor(Number(o.days_claimed || 0) || 0));
+    if (cDays >= tDays) return true;
+    const explicitEndMs = o.term_ends_at ? new Date(o.term_ends_at).getTime() : NaN;
+    const orderedMs = o.ordered_at ? new Date(o.ordered_at).getTime() : NaN;
+    const fallbackEndMs = Number.isFinite(orderedMs)
+      ? orderedMs + (tDays * firstWindowHours + secondWindowHours) * 3600 * 1000
+      : NaN;
+    const effectiveEndMs = Number.isFinite(explicitEndMs) ? explicitEndMs : fallbackEndMs;
+    return Number.isFinite(effectiveEndMs) && nowMs >= effectiveEndMs;
+  };
+
   const filtered = orders.filter((o) =>
     filter === 'active'
-      ? ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(o.status)
-      : ['completed', 'missed_window', 'cancelled', 'refunded'].includes(o.status)
+      ? !isOrderExpired(o) &&
+        ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(o.status)
+      : isOrderExpired(o)
   );
 
   return (
@@ -795,7 +816,7 @@ export function MyProductsView({
       <SubPageHeader title={isBn ? 'আমার পণ্য' : 'My Products'} onBack={onBack} crimson />
 
       {/* Crimson Stats Banner matching screenshot */}
-      <div className="bg-[#C8102E] text-white px-5 pb-5 pt-2 space-y-2">
+      <div className="bg-[#C8102E] text-white px-5 pb-4 pt-1.5 space-y-1.5">
         <div className="flex justify-between items-center text-sm">
           <span className="text-rose-100">{isBn ? 'আজকের আয়' : "Today's Income"}</span>
           <span className="font-bold font-mono-num text-lg">{formatBdt(todayReceived)}</span>
@@ -806,7 +827,7 @@ export function MyProductsView({
         </div>
       </div>
 
-      <div className="w-full px-4 py-4 space-y-4">
+      <div className="w-full px-4 py-3.5 space-y-3">
         {feedback && (
           <div
             role="status"
@@ -825,11 +846,11 @@ export function MyProductsView({
           </div>
         )}
         {/* Two Pill Filter Tabs matching screenshot */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={() => setFilter('active')}
-            className={`py-2.5 px-3 rounded-full text-xs sm:text-sm font-bold transition-colors ${
+            className={`py-2 px-3 rounded-full text-xs sm:text-sm font-bold transition-colors ${
               filter === 'active'
                 ? 'bg-[#C8102E] text-white shadow-sm'
                 : 'bg-slate-200 text-slate-600'
@@ -840,7 +861,7 @@ export function MyProductsView({
           <button
             type="button"
             onClick={() => setFilter('expired')}
-            className={`py-2.5 px-3 rounded-full text-xs sm:text-sm font-bold transition-colors ${
+            className={`py-2 px-3 rounded-full text-xs sm:text-sm font-bold transition-colors ${
               filter === 'expired'
                 ? 'bg-[#C8102E] text-white shadow-sm'
                 : 'bg-slate-200 text-slate-600'
@@ -864,127 +885,165 @@ export function MyProductsView({
             </button>
           </div>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-2.5">
             {filtered.map((ord) => {
               const prod = products.find((pr) => pr.id === ord.product_id);
               const displayTitle = isBn
                 ? ord.product_name_bn
                 : ord.product_name_en || prod?.name_en || ord.product_name_bn;
               const firstLeft = formatCountdown(ord.first_24h_ends_at, nowMs);
-              const totalDays = ord.total_days || 1;
-              const claimedDays = ord.days_claimed || 0;
+              const totalDays = Math.max(1, Number(ord.total_days || 1));
+              const claimedDays = Math.max(0, Number(ord.days_claimed || 0));
               const earnedSoFar = Math.round(claimedDays * ord.daily_payout_amount * 100) / 100;
               const totalExpected = Math.round(totalDays * ord.daily_payout_amount * 100) / 100;
+              const expired = isOrderExpired(ord);
 
               return (
                 <div
                   key={ord.id}
-                  className="bg-slate-200/70 rounded-2xl p-4 space-y-3 border border-slate-200"
+                  className="bg-slate-200/70 rounded-2xl p-2.5 sm:p-3 space-y-2 border border-slate-200"
                 >
-                  <div className="flex items-start gap-3.5">
+                  <div className="flex items-start gap-2.5 sm:gap-3">
                     <div className="relative shrink-0">
                       <FruitVisual
                         imageKey={prod?.image_key || 'miyazaki_mango'}
                         customImageUrl={prod?.custom_image_url}
                         nameBn={displayTitle}
-                        className="w-24 h-24 rounded-2xl"
+                        className="w-20 h-20 sm:w-22 sm:h-22 rounded-xl"
                       />
-                      <span className="absolute bottom-1 left-1 right-1 text-center bg-black/70 text-white text-[10px] font-bold rounded-lg px-1 py-0.5 truncate">
-                        {displayTitle}
-                      </span>
+                      {!expired && (
+                        <span className="absolute bottom-1 left-1 right-1 text-center bg-black/70 text-white text-[9px] sm:text-[10px] font-bold rounded-md px-1 py-0.5 truncate">
+                          {displayTitle}
+                        </span>
+                      )}
                     </div>
 
-                    <div className="flex-1 min-w-0 space-y-1.5 text-xs sm:text-sm">
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">{isBn ? 'দাম' : 'Price'}</span>
-                        <span className="font-bold font-mono-num text-slate-900">
-                          {formatBdt(ord.total_amount)}
-                        </span>
+                    {expired ? (
+                      <div className="flex-1 min-w-0 space-y-1 text-[11px] sm:text-xs leading-tight">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-bold text-slate-900 text-[13px] sm:text-sm truncate">
+                            {displayTitle}
+                          </h3>
+                          <span className="px-2 py-0.5 rounded-full bg-slate-700 text-white text-[10px] font-bold shrink-0">
+                            {isBn ? 'মেয়াদোত্তীর্ণ' : 'Expired'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'দাম' : 'Price'}</span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            {formatBdt(ord.total_amount)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'মেয়াদ কতদিন ছিল' : 'Cycle Duration'}</span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            {totalDays} {isBn ? 'দিন' : 'days'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'মোট আয় পেয়েছেন' : 'Total Earned'}</span>
+                          <span className="font-bold font-mono-num text-[#C8102E]">
+                            {formatBdt(earnedSoFar)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">{isBn ? 'প্রতি ২৪ ঘণ্টা' : 'Every 24 Hours'}</span>
-                        <span className="font-bold font-mono-num text-slate-900">
-                          {formatBdt(ord.daily_payout_amount)}
-                        </span>
+                    ) : (
+                      <div className="flex-1 min-w-0 space-y-0.5 text-[11px] sm:text-xs leading-tight">
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'দাম' : 'Price'}</span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            {formatBdt(ord.total_amount)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'প্রতি ২৪ ঘণ্টা' : 'Every 24 Hours'}</span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            {formatBdt(ord.daily_payout_amount)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'মেয়াদ' : 'Cycle'}</span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            {claimedDays}/{totalDays} {isBn ? 'দিন' : 'days'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'মোট রাজস্ব' : 'Total Return'}</span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            {formatBdt(totalExpected)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">{isBn ? 'প্রাপ্ত আয়' : 'Earned'}</span>
+                          <span className="font-bold font-mono-num text-[#C8102E]">
+                            {formatBdt(earnedSoFar)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">{isBn ? 'মেয়াদ' : 'Cycle'}</span>
-                        <span className="font-bold font-mono-num text-slate-900">
-                          {claimedDays}/{totalDays} {isBn ? 'দিন' : 'days'}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">{isBn ? 'মোট রাজস্ব' : 'Total Return'}</span>
-                        <span className="font-bold font-mono-num text-slate-900">
-                          {formatBdt(totalExpected)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">{isBn ? 'প্রাপ্ত আয়' : 'Earned'}</span>
-                        <span className="font-bold font-mono-num text-[#C8102E]">
-                          {formatBdt(earnedSoFar)}
-                        </span>
-                      </div>
-                    </div>
+                    )}
                   </div>
 
-                  {(() => {
-                    const firstEndsMs = new Date(ord.first_24h_ends_at).getTime();
-                    const isReadyToClaim =
-                      ord.status === 'claim_window_open' ||
-                      (ord.status === 'waiting_24h' && Number.isFinite(firstEndsMs) && nowMs >= firstEndsMs);
-                    if (isReadyToClaim) {
-                      return (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => onClaimOrder(ord.order_number || ord.id)}
-                          className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-sm transition-colors inline-flex items-center justify-center gap-1.5"
-                        >
-                          {busy ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                              <span>{isBn ? 'অপেক্ষা করুন...' : 'Please wait...'}</span>
-                            </>
-                          ) : (
-                            <span>
-                              {isBn ? 'গ্রহণ করুন' : 'Claim'} ({formatBdt(ord.daily_payout_amount)})
-                            </span>
-                          )}
-                        </button>
-                      );
-                    }
-                    if (ord.status === 'waiting_24h') {
-                      return (
-                        <button
-                          type="button"
-                          disabled
-                          className="w-full py-3 rounded-full bg-slate-500/70 text-white font-bold text-sm font-mono-num"
-                        >
-                          {firstLeft}
-                        </button>
-                      );
-                    }
-                    return null;
-                  })()}
+                  {!expired &&
+                    claimedDays < totalDays &&
+                    (() => {
+                      const firstEndsMs = new Date(ord.first_24h_ends_at).getTime();
+                      const isReadyToClaim =
+                        ord.status === 'claim_window_open' ||
+                        (ord.status === 'waiting_24h' && Number.isFinite(firstEndsMs) && nowMs >= firstEndsMs);
+                      if (isReadyToClaim) {
+                        return (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onClaimOrder(ord.order_number || ord.id)}
+                            className="w-full py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-xs sm:text-sm transition-colors inline-flex items-center justify-center gap-1.5"
+                          >
+                            {busy ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>{isBn ? 'অপেক্ষা করুন...' : 'Please wait...'}</span>
+                              </>
+                            ) : (
+                              <span>
+                                {isBn ? 'গ্রহণ করুন' : 'Claim'} ({formatBdt(ord.daily_payout_amount)})
+                              </span>
+                            )}
+                          </button>
+                        );
+                      }
+                      if (ord.status === 'waiting_24h') {
+                        return (
+                          <button
+                            type="button"
+                            disabled
+                            className="w-full py-2 rounded-full bg-slate-500/70 text-white font-bold text-xs sm:text-sm font-mono-num"
+                          >
+                            {firstLeft}
+                          </button>
+                        );
+                      }
+                      return null;
+                    })()}
 
-                  {ord.status === 'completed' && (
-                    <div className="text-center text-xs font-bold text-emerald-700 py-1">
-                      {isBn
-                        ? `✓ সম্পন্ন (${formatDateTimeBn(ord.claimed_at, true)})`
-                        : `✓ Completed (${formatDateTimeBn(ord.claimed_at, false)})`}
-                    </div>
-                  )}
-
-                  {ord.status === 'refunded' && (
-                    <div className="text-center text-xs font-bold text-slate-600 py-1">
-                      {isBn ? 'ফেরত / সমন্বিত' : 'Refunded / Adjusted'}
+                  {expired && (
+                    <div className="text-center text-[11px] font-bold py-0.5 text-slate-600">
+                      {ord.status === 'refunded' ? (
+                        <span>{isBn ? 'ফেরত / সমন্বিত' : 'Refunded / Adjusted'}</span>
+                      ) : ord.status === 'cancelled' ? (
+                        <span>{isBn ? 'বাতিলকৃত' : 'Cancelled'}</span>
+                      ) : (
+                        <span className="text-emerald-700">
+                          {isBn
+                            ? `✓ মেয়াদ শেষ${ord.claimed_at ? ` (${formatDateTimeBn(ord.claimed_at, true)})` : ''} · আর আয় আসবে না`
+                            : `✓ Expired${ord.claimed_at ? ` (${formatDateTimeBn(ord.claimed_at, false)})` : ''} · No further income`}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
               );
             })}
-            <p className="text-center text-xs text-slate-500 pt-2">
+            <p className="text-center text-xs text-slate-500 pt-1">
               {isBn ? 'এইটুকুই।' : 'That is all.'}
             </p>
           </div>

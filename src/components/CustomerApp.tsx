@@ -1853,6 +1853,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             todayReceived={todayReceived}
             receivedAmount={user.received_amount}
             nowMs={nowMs}
+            firstWindowHours={Number(settings.first_window_hours || '24') || 24}
+            secondWindowHours={Number(settings.second_window_hours || '24') || 24}
             busy={busy}
             feedback={
               actionFeedback && (actionFeedback.scope === 'order' || actionFeedback.scope === 'claim')
@@ -2329,7 +2331,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 )}
 
                 {/* Product Cards */}
-                <div className="grid grid-cols-1 gap-4">
+                <div className="grid grid-cols-1 gap-2.5">
                   {filteredProducts.map((p) => {
                     const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
                     const maxPerUser = Math.max(1, Number(p.max_per_user || 1));
@@ -2358,26 +2360,26 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         }}
                         className="rounded-2xl bg-white border border-slate-200 shadow-sm hover:border-[#C8102E]/50 transition-all overflow-hidden cursor-pointer flex flex-col justify-between"
                       >
-                        <div className="p-4 space-y-3.5">
-                          <div className="flex items-start gap-3.5">
+                        <div className="p-2.5 sm:p-3 space-y-2">
+                          <div className="flex items-start gap-2.5 sm:gap-3">
                             <div className="relative shrink-0">
                               <FruitVisual
                                 imageKey={p.image_key}
                                 customImageUrl={p.custom_image_url}
                                 nameBn={displayName}
-                                className="w-28 h-28 rounded-2xl"
+                                className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl"
                               />
-                              <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
+                              <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold">
                                 {p.logo_badge || 'FRUVELLA'}
                               </span>
                             </div>
 
-                            <div className="flex-1 min-w-0 space-y-1.5 text-xs sm:text-sm">
-                              <div className="flex items-start justify-between gap-2">
-                                <h2 className="font-bold text-slate-900 text-sm sm:text-base leading-snug truncate">
+                            <div className="flex-1 min-w-0 space-y-0.5 text-[11px] sm:text-xs leading-tight">
+                              <div className="flex items-center justify-between gap-2 pb-0.5">
+                                <h2 className="font-bold text-slate-900 text-[13px] sm:text-sm leading-tight truncate">
                                   {displayName}
                                 </h2>
-                                <span className="px-2.5 py-1 rounded-full bg-[#C8102E] text-white text-[11px] font-bold font-mono-num shrink-0">
+                                <span className="px-2 py-0.5 rounded-full bg-[#C8102E] text-white text-[10px] sm:text-[11px] font-bold font-mono-num shrink-0">
                                   {isBn ? 'দাম:' : 'Price:'} {formatBdt(p.price)}
                                 </span>
                               </div>
@@ -2417,7 +2419,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                               setOrderModalProduct(p);
                               setOrderQty(1);
                             }}
-                            className="w-full py-3 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors min-h-[44px]"
+                            className="w-full py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-xs sm:text-sm transition-colors"
                           >
                             {isBn ? 'এখনই কিনুন' : 'Buy Now'}
                           </button>

@@ -2076,6 +2076,14 @@ export async function handleFirebaseApiRequest(
           ? Math.max(storedSecondMs, canonicalFirstMs)
           : canonicalFirstMs + liveSecondHours * 3600 * 1000;
         const displaySecondIso = new Date(canonicalSecondMs - clockOffsetMs).toISOString();
+        const totalDays = Math.max(1, Math.floor(Number(od.total_days || 1) || 1));
+        const rawStartMs = Number.isFinite(createdTsMs) ? createdTsMs : orderedAtMs;
+        const canonicalTermEndMs = Number.isFinite(rawStartMs)
+          ? rawStartMs + (totalDays * liveFirstHours + liveSecondHours) * 3600 * 1000
+          : NaN;
+        const displayTermEndIso = Number.isFinite(canonicalTermEndMs)
+          ? new Date(canonicalTermEndMs - clockOffsetMs).toISOString()
+          : undefined;
         return {
           id: i + 1,
           user_id: user.id,
@@ -2085,6 +2093,7 @@ export async function handleFirebaseApiRequest(
           ...(od as any),
           first_24h_ends_at: displayFirstIso,
           second_24h_ends_at: displaySecondIso,
+          ...(displayTermEndIso ? { term_ends_at: displayTermEndIso } : {}),
           order_number: String(od.order_number || ''),
         };
       });
@@ -3321,6 +3330,13 @@ export async function handleFirebaseApiRequest(
           ? new Date(oData.first_24h_ends_at).getTime()
           : orderedAtMs + firstHours * 3600 * 1000;
         const createdTsMs = typeof oData.createdAt?.toDate === 'function' ? oData.createdAt.toDate().getTime() : NaN;
+        const termStartMs = Number.isFinite(createdTsMs) ? createdTsMs : orderedAtMs;
+        const termEndMs = Number.isFinite(termStartMs)
+          ? termStartMs + (totalDays * firstHours + secondHours) * 3600 * 1000
+          : NaN;
+        if (Number.isFinite(termEndMs) && effectiveNowMs >= termEndMs) {
+          throw new Error('এই পণ্যের মেয়াদ শেষ হয়ে গেছে। মেয়াদোত্তীর্ণ পণ্য থেকে আর আয় আসবে না।');
+        }
         const serverScheduleMs = Number.isFinite(createdTsMs)
           ? createdTsMs + (curDays + 1) * firstHours * 3600 * 1000
           : NaN;
