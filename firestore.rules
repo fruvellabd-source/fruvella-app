@@ -1135,8 +1135,8 @@ service cloud.firestore {
         d.member_code.size() >= 3 &&
         d.member_code.size() <= 32 &&
         d.member_code.matches('^[A-Z0-9_\\-]+$') &&
-        (!('auth_email' in d) || d.auth_email == null || (d.auth_email is string && d.auth_email.size() <= 160)) &&
-        (!('name_hash' in d) || d.name_hash == null || (d.name_hash is string && d.name_hash.size() == 64));
+        ((d.get('auth_email', null) == null) || (d.get('auth_email', '') is string && d.get('auth_email', '').size() <= 160)) &&
+        ((d.get('name_hash', null) == null) || (d.get('name_hash', '') is string && d.get('name_hash', '').size() == 64));
     }
 
     function canCreatePhoneIndex(d, phoneId, uid) {
