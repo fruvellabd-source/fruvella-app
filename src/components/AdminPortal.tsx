@@ -5043,20 +5043,23 @@ export function AdminPortal({
                   </div>
                 )}
                 {topups.length === 0 ? (
-                  <p className="text-sm text-slate-500">কোনো টপ-আপ অনুরোধ নেই।</p>
+                  <p className="text-xs text-slate-500">কোনো টপ-আপ অনুরোধ নেই।</p>
                 ) : (
-                  <div className="divide-y divide-slate-100 text-sm">
+                  <div className="divide-y divide-slate-100 text-[11px] leading-snug">
                     {topups.map((t) => {
                       const useFirestoreTopup = isFirebaseDirectMode() || Boolean(t._firestoreOnly);
                       const verifyTargetId = t.request_number || t.id;
                       const approveActionKey = `topup-approve-${verifyTargetId}`;
                       const isApproving = busyActionKey === approveActionKey;
+                      const rawChannel = String(t.channel || t.method || 'bkash').toLowerCase();
+                      const channelBn = rawChannel === 'nagad' ? 'নগদ' : 'বিকাশ';
+                      const topupNumber = t.wallet_number || t.target_number || 'সক্রিয় নম্বর';
                       return (
                         <div
                           key={t.request_number || t.id}
-                          className="py-3 flex flex-wrap items-center justify-between gap-3"
+                          className="py-2.5 flex flex-wrap items-start justify-between gap-2.5"
                         >
-                          <div className="flex items-start gap-3 min-w-0">
+                          <div className="flex items-start gap-2.5 min-w-0">
                             {t.screenshot_url ? (
                               <button
                                 type="button"
@@ -5079,12 +5082,37 @@ export function AdminPortal({
                                 <span>ছবি নেই</span>
                               </div>
                             )}
-                            <div className="min-w-0">
-                              <p className="font-bold">
-                                {t.member_name || 'সদস্য'} ({t.member_code || 'FRV-200001'}) · {formatBdt(t.amount)}
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-[13px] font-bold text-slate-900 leading-tight">
+                                {t.member_name || 'সদস্য'}{' '}
+                                <span className="text-[11px] font-semibold font-mono-num text-slate-500">
+                                  ({t.member_code || 'FRV-200001'})
+                                </span>
                               </p>
-                              <p className="text-xs text-slate-500 font-mono-num">
-                                {(t.channel || t.method || 'bkash').toUpperCase()} ({t.wallet_number || t.target_number || 'সক্রিয় নম্বর'}) · TrxID: {t.trx_id} · {formatDateTimeBn(t.created_at)}
+                              <p className="text-[11px] text-slate-600 font-mono-num">
+                                <span className="text-slate-500">অর্ডার নম্বর:</span> {t.request_number || t.id}
+                              </p>
+                              <p className="text-[11px] text-slate-700 font-mono-num">
+                                <span className="text-slate-500">{channelBn} নম্বর:</span> {topupNumber}
+                              </p>
+                              <p className="text-[11px] text-slate-700 font-mono-num">
+                                <span className="text-slate-500">TrxID:</span> {t.trx_id || '—'}
+                              </p>
+                              <p className="text-[11px] font-bold text-slate-900 font-mono-num">
+                                <span className="font-normal text-slate-500">টাকার পরিমাণ:</span> {formatBdt(t.amount)}
+                              </p>
+                              <p className="text-[11px] text-slate-500 font-mono-num">
+                                <span>তারিখ ও সময়:</span> {formatDateTimeBn(t.created_at)}
+                              </p>
+                              <p className="text-[11px] font-semibold">
+                                <span className="text-slate-500 font-normal">অবস্থা:</span>{' '}
+                                {t.status === 'pending' ? (
+                                  <span className="text-amber-700 font-bold">অপেক্ষমাণ</span>
+                                ) : t.status === 'approved' ? (
+                                  <span className="text-emerald-700 font-bold">Success</span>
+                                ) : (
+                                  <span className="text-red-700 font-bold">বাতিল</span>
+                                )}
                               </p>
                               {t.screenshot_url && (
                                 <button
@@ -5093,18 +5121,18 @@ export function AdminPortal({
                                     setAdminFeedback(null);
                                     setPreviewTopupModal(t);
                                   }}
-                                  className="mt-1 inline-flex items-center gap-1 text-xs font-bold text-[#0F764A] hover:underline"
+                                  className="pt-0.5 inline-flex items-center gap-1 text-[11px] font-bold text-[#0F764A] hover:underline"
                                 >
                                   <Eye className="w-3.5 h-3.5" /> স্ক্রিনশট দেখুন
                                 </button>
                               )}
                               {t.status === 'rejected' && t.admin_note && (
-                                <p className="text-xs text-red-700 font-semibold mt-0.5">কারণ: {t.admin_note}</p>
+                                <p className="text-[11px] text-red-700 font-semibold">কারণ: {t.admin_note}</p>
                               )}
                             </div>
                           </div>
                           {t.status === 'pending' ? (
-                            <div className="flex gap-2">
+                            <div className="flex gap-2 shrink-0">
                               <button
                                 type="button"
                                 disabled={busy}
@@ -5158,12 +5186,12 @@ export function AdminPortal({
                               </button>
                             </div>
                           ) : t.status === 'approved' ? (
-                            <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold inline-flex items-center gap-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> Success
+                            <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0">
+                              <CheckCircle2 className="w-3 h-3" /> Success
                             </span>
                           ) : (
-                            <span className="px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-extrabold inline-flex items-center gap-1">
-                              <XCircle className="w-3.5 h-3.5" /> বাতিল
+                            <span className="px-2.5 py-1 rounded-full bg-red-100 text-red-800 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0">
+                              <XCircle className="w-3 h-3" /> বাতিল
                             </span>
                           )}
                         </div>
@@ -5194,30 +5222,68 @@ export function AdminPortal({
                   </div>
                 )}
                 {withdrawals.length === 0 ? (
-                  <p className="text-sm text-slate-500">কোনো প্রত্যাহার অনুরোধ নেই।</p>
+                  <p className="text-xs text-slate-500">কোনো প্রত্যাহার অনুরোধ নেই।</p>
                 ) : (
-                  <div className="divide-y divide-slate-100 text-sm">
+                  <div className="divide-y divide-slate-100 text-[11px] leading-snug">
                     {withdrawals.map((w) => {
                       const useFirestoreWd = isFirebaseDirectMode() || Boolean((w as any)._firestoreOnly);
                       const wdTargetId = w.request_number || w.id;
                       const wdApproveKey = `wd-approve-${wdTargetId}`;
                       const isApprovingWd = busyActionKey === wdApproveKey;
+                      const rawMethod = String(w.method || '').toLowerCase();
+                      const methodBn =
+                        rawMethod === 'nagad'
+                          ? 'নগদ (Nagad)'
+                          : rawMethod === 'bkash'
+                          ? 'বিকাশ (bKash)'
+                          : String(w.method || '—').toUpperCase();
+                      const methodShortBn = rawMethod === 'nagad' ? 'নগদ' : 'বিকাশ';
                       return (
-                        <div key={w.request_number || w.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <p className="font-bold">
-                              {w.member_name} ({w.member_code}) · অনুরোধ {formatBdt(w.amount)} (প্রাপ্য:{' '}
-                              {formatBdt(w.net_amount)})
+                        <div
+                          key={w.request_number || w.id}
+                          className="py-2.5 flex flex-wrap items-start justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-[13px] font-bold text-slate-900 leading-tight">
+                              {w.member_name || 'সদস্য'}{' '}
+                              <span className="text-[11px] font-semibold font-mono-num text-slate-500">
+                                ({w.member_code || '—'})
+                              </span>
                             </p>
-                            <p className="text-xs text-slate-500 font-mono-num">
-                              {w.method.toUpperCase()} · {w.account_number} ({w.account_holder})
+                            <p className="text-[11px] text-slate-600 font-mono-num">
+                              <span className="text-slate-500">অর্ডার নম্বর:</span> {w.request_number || w.id}
+                            </p>
+                            <p className="text-[11px] text-slate-700">
+                              <span className="text-slate-500">মাধ্যম:</span>{' '}
+                              <span className="font-semibold">{methodBn}</span>
+                            </p>
+                            <p className="text-[11px] text-slate-700 font-mono-num">
+                              <span className="text-slate-500">{methodShortBn} নম্বর:</span> {w.account_number || '—'}
+                              {w.account_holder ? ` (${w.account_holder})` : ''}
+                            </p>
+                            <p className="text-[11px] font-bold text-slate-900 font-mono-num">
+                              <span className="font-normal text-slate-500">টাকার পরিমাণ:</span> চেয়েছে{' '}
+                              {formatBdt(w.amount)} · পাবে {formatBdt(w.net_amount)}
+                            </p>
+                            <p className="text-[11px] text-slate-500 font-mono-num">
+                              <span>তারিখ ও সময়:</span> {w.created_at ? formatDateTimeBn(w.created_at) : '—'}
+                            </p>
+                            <p className="text-[11px] font-semibold">
+                              <span className="text-slate-500 font-normal">অবস্থা:</span>{' '}
+                              {w.status === 'pending' ? (
+                                <span className="text-amber-700 font-bold">অপেক্ষমাণ</span>
+                              ) : w.status === 'approved' ? (
+                                <span className="text-emerald-700 font-bold">অনুমোদিত</span>
+                              ) : (
+                                <span className="text-red-700 font-bold">বাতিল</span>
+                              )}
                             </p>
                             {w.admin_note && (
-                              <p className="text-xs text-red-700 font-semibold">কারণ: {w.admin_note}</p>
+                              <p className="text-[11px] text-red-700 font-semibold">কারণ: {w.admin_note}</p>
                             )}
                           </div>
                           {w.status === 'pending' ? (
-                            <div className="flex gap-2">
+                            <div className="flex gap-2 shrink-0">
                               <button
                                 type="button"
                                 disabled={busy}
@@ -5268,12 +5334,12 @@ export function AdminPortal({
                               </button>
                             </div>
                           ) : w.status === 'approved' ? (
-                            <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold inline-flex items-center gap-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> অনুমোদিত
+                            <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0">
+                              <CheckCircle2 className="w-3 h-3" /> অনুমোদিত
                             </span>
                           ) : (
-                            <span className="px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-extrabold inline-flex items-center gap-1">
-                              <XCircle className="w-3.5 h-3.5" /> বাতিল
+                            <span className="px-2.5 py-1 rounded-full bg-red-100 text-red-800 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0">
+                              <XCircle className="w-3 h-3" /> বাতিল
                             </span>
                           )}
                         </div>
