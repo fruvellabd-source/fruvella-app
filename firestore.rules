@@ -1741,11 +1741,11 @@ service cloud.firestore {
         request.resource != null &&
         isValidPhone(phoneId) &&
         canCreatePhoneIndex(request.resource.data, phoneId, request.auth.uid);
-      allow update: if resource != null &&
-        request.auth != null &&
-        request.resource != null &&
-        isValidPhone(phoneId) &&
-        canUpdatePhoneIndex(request.resource.data, resource.data, phoneId, request.auth.uid);
+      allow update: if (resource == null || request.auth == null || request.resource == null) ? false : (isValidPhone(phoneId) && canUpdatePhoneIndex(request.resource.data, resource.data, phoneId, request.auth.uid));
+        
+        
+        
+        
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
@@ -1792,8 +1792,7 @@ service cloud.firestore {
       allow update: if resource != null &&
         request.resource != null &&
         resource.data is map &&
-        request.resource.data is map && (
-        isAdmin() || (
+        request.resource.data is isAdmin() || (
           isSignedIn() &&
           existing().get('is_active', false) == true &&
           existing().get('used_count', -1) is number &&
@@ -1846,14 +1845,14 @@ service cloud.firestore {
         request.resource != null &&
         isValidMemberCreate(request.resource.data, uid);
 
-      allow update: if resource != null &&
-        request.auth != null &&
-        request.resource != null &&
-        isValidId(uid) && (
-          (request.auth.uid == uid && memberOwnerUpdateOk(request.resource.data, resource.data, uid)) ||
-          (request.auth.uid != uid && memberInviteBonusCreditOk(request.resource.data, resource.data, uid)) ||
-          isAdmin()
-        );
+      
+  allow update: if (resource == null || request.auth == null || request.resource == null) ? false : (isValidId(uid) && ((request.auth.uid == uid && memberOwnerUpdateOk(request.resource.data, resource.data, uid)) || (request.auth.uid != uid && memberInviteBonusCreditOk(request.resource.data, resource.data, uid)) || isAdmin()));
+        
+        
+          
+          
+          
+        
 
       allow delete: if isValidId(uid) && isAdmin();
 
