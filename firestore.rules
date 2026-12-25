@@ -170,6 +170,7 @@ service cloud.firestore {
         d.get('received_amount', -1) == 0 &&
         d.get('referral_bonus_total', -1) == 0 &&
         d.get('product_bonus_total', -1) == 0 &&
+        d.login_bonus_awarded == false &&
         d.get('status', '') == 'active' &&
         d.get('role', '') == 'member' &&
         d.get('uid', '') == uid &&
