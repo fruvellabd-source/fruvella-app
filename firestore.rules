@@ -1783,13 +1783,17 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if request.auth != null &&
         request.resource != null &&
+        request.resource.data is map &&
+        request.resource.data.get('uid', null) == request.auth.uid &&
+        request.resource.data.get('status', '') == 'active' &&
+        request.resource.data.get('phone', '') == phoneId &&
         isValidPhone(phoneId) &&
-        canCreatePhoneIndex(request.resource.data, phoneId, request.auth.uid);
+        canCreatePhoneIndex(phoneId, request.auth.uid);
       allow update: if resource != null &&
         request.auth != null &&
         request.resource != null &&
         isValidPhone(phoneId) &&
-        canUpdatePhoneIndex(request.resource.data, resource.data, phoneId, request.auth.uid);
+        canUpdatePhoneIndex(phoneId, request.auth.uid);
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
@@ -1803,10 +1807,7 @@ service cloud.firestore {
             resource.data.get('uid', null) == request.auth.uid
           )
         ) ||
-        (
-          exists(/databases/$(database)/documents/phone_index/$(phoneId)) &&
-          docHasUid(get(/databases/$(database)/documents/phone_index/$(phoneId)).data, request.auth.uid)
-        )
+        refHasUid(/databases/$(database)/documents/phone_index/$(phoneId), request.auth.uid)
       );
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) && isAdmin();
@@ -1888,14 +1889,26 @@ service cloud.firestore {
       allow create: if request.auth != null &&
         request.auth.uid == uid &&
         request.resource != null &&
-        isValidMemberCreate(request.resource.data, uid);
+        request.resource.data is map &&
+        request.resource.data.get('wallet_balance', -1) == 0 &&
+        request.resource.data.get('topup_wallet_balance', -1) == 0 &&
+        request.resource.data.get('pending_amount', -1) == 0 &&
+        request.resource.data.get('received_amount', -1) == 0 &&
+        request.resource.data.get('referral_bonus_total', -1) == 0 &&
+        request.resource.data.get('product_bonus_total', -1) == 0 &&
+        request.resource.data.get('status', '') == 'active' &&
+        request.resource.data.get('role', '') == 'member' &&
+        request.resource.data.get('uid', '') == uid &&
+        request.resource.data.get('createdAt', null) == request.time &&
+        request.resource.data.get('updatedAt', null) == request.time &&
+        isValidMemberCreate(uid);
 
       allow update: if resource != null &&
         request.auth != null &&
         request.resource != null &&
         isValidId(uid) && (
-          (request.auth.uid == uid && memberOwnerUpdateOk(request.resource.data, resource.data, uid)) ||
-          (request.auth.uid != uid && memberInviteBonusCreditOk(request.resource.data, resource.data, uid)) ||
+          (request.auth.uid == uid && memberOwnerUpdateOk(uid)) ||
+          (request.auth.uid != uid && memberInviteBonusCreditOk(uid)) ||
           isAdmin()
         );
 
@@ -1996,9 +2009,10 @@ service cloud.firestore {
           (
             (
               request.auth.uid == uid &&
+              incoming().get('reward', -1) is number &&
               exists(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(cycleId)) &&
               canCreateTargetClaimWithElig(
-                incoming().reward,
+                incoming().get('reward', -1),
                 get(/databases/$(database)/documents/members/$(uid)/target_eligibility/$(cycleId)).data
               )
             ) ||
@@ -2114,10 +2128,9 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      function isValidTopupCreate(d, reqNum, uid) {
+      function isValidTopupCreateMap(d, reqNum, uid) {
         let ks = d.keys();
-        return d is map &&
-          d.get('uid', null) == uid &&
+        return d.get('uid', null) == uid &&
           d.get('request_number', null) == reqNum &&
           d.get('status', '') == 'pending' &&
           d.get('createdAt', null) == request.time &&
@@ -2170,7 +2183,12 @@ service cloud.firestore {
           !isUidDeleted(uid) &&
           !exists(/databases/$(database)/documents/topup_requests/$(reqNum));
       }
-      function canUpdateTopup(inc, ex, uid) {
+      function isValidTopupCreate(reqNum, uid) {
+        return request.resource != null &&
+          request.resource.data is map &&
+          isValidTopupCreateMap(request.resource.data, reqNum, uid);
+      }
+      function canUpdateTopupMap(inc, ex, uid) {
         return inc is map &&
           ex is map &&
           ex.get('status', '') == 'pending' &&
@@ -2193,15 +2211,20 @@ service cloud.firestore {
             )
           );
       }
+      function canUpdateTopup(uid) {
+        return resource != null &&
+          request.resource != null &&
+          canUpdateTopupMap(request.resource.data, resource.data, uid);
+      }
       allow create: if request.auth != null &&
         request.resource != null &&
         isValidId(reqNum) &&
-        isValidTopupCreate(request.resource.data, reqNum, request.auth.uid);
+        isValidTopupCreate(reqNum, request.auth.uid);
       allow update: if resource != null &&
         request.auth != null &&
         request.resource != null &&
         isValidId(reqNum) &&
-        canUpdateTopup(request.resource.data, resource.data, request.auth.uid);
+        canUpdateTopup(request.auth.uid);
       allow delete: if isAdmin();
     }
 
@@ -2240,10 +2263,9 @@ service cloud.firestore {
           resource.data.userId == request.auth.uid
         ))
       );
-      function canCreateOtp(d, otpId, uid) {
+      function canCreateOtpMap(d, otpId, uid) {
         let ks = d.keys();
-        return d is map &&
-          d.get('otpId', null) == otpId &&
+        return d.get('otpId', null) == otpId &&
           d.get('failed_attempts', -1) == 0 &&
           d.get('max_attempts', -1) == 3 &&
           d.get('createdAt', null) == request.time &&
@@ -2289,10 +2311,15 @@ service cloud.firestore {
             isAdmin()
           );
       }
+      function canCreateOtp(otpId, uid) {
+        return request.resource != null &&
+          request.resource.data is map &&
+          canCreateOtpMap(request.resource.data, otpId, uid);
+      }
       allow create: if request.auth != null &&
         request.resource != null &&
         isValidId(otpId) &&
-        canCreateOtp(request.resource.data, otpId, request.auth.uid);
+        canCreateOtp(otpId, request.auth.uid);
       allow update: if resource != null && request.auth != null && request.resource != null && isValidId(otpId) && resource.data is map && request.resource.data is map && (
         (
           (existing().get('uid', null) == request.auth.uid ||
@@ -2347,7 +2374,7 @@ service cloud.firestore {
         incoming().name_hash is string && incoming().name_hash.size() == 64 &&
         incoming().max_attempts == 3 &&
         incoming().updatedAt == request.time;
-      function canUpdateForgotOtpSlot(inc, ex) {
+      function canUpdateForgotOtpSlotMap(inc, ex) {
         return inc is map &&
           ex is map &&
           inc.get('updatedAt', null) == request.time &&
@@ -2378,8 +2405,13 @@ service cloud.firestore {
             )
           );
       }
+      function canUpdateForgotOtpSlot() {
+        return resource != null &&
+          request.resource != null &&
+          canUpdateForgotOtpSlotMap(request.resource.data, resource.data);
+      }
       allow update: if resource != null && request.resource != null && isValidPhone(phoneId) && (
-        canUpdateForgotOtpSlot(request.resource.data, resource.data) ||
+        canUpdateForgotOtpSlot() ||
         isAdmin()
       );
       allow delete: if isValidPhone(phoneId) && isAdmin();
@@ -2401,6 +2433,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             exists(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)) &&
+            get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data is map &&
             get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data.get('otpId', null) == incoming().otpId
           )
         );
@@ -2510,9 +2543,7 @@ service cloud.firestore {
             (
               txNumber == ('RFB_FIRST_' + request.auth.uid) &&
               incoming().type == 'referral_bonus' &&
-              !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
-              existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
-              isValidFirstInviteBonusTx(incoming(), getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data)
+              isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid))
             ) ||
             (
               ('reference_id' in incoming()) &&
@@ -2531,9 +2562,16 @@ service cloud.firestore {
     }
 
     function isValidFirstInviteBonusTx(inc, ibc) {
-      return ibc is map &&
-        'referrer_uid' in ibc && inc.uid == ibc.referrer_uid &&
-        'amount' in ibc && inc.amount == ibc.amount;
+      return inc is map && ibc is map &&
+        'referrer_uid' in ibc && inc.get('uid', null) == ibc.referrer_uid &&
+        'amount' in ibc && inc.get('amount', null) == ibc.amount;
+    }
+
+    function isValidFirstInviteBonusTxRef(ibcRef) {
+      return !exists(ibcRef) &&
+        existsAfter(ibcRef) &&
+        request.resource != null &&
+        isValidFirstInviteBonusTx(request.resource.data, getAfter(ibcRef).data);
     }
 
     // --- Collection: /invite_bonus_claims/{buyerUid} (Immutable once-per-member first-product invite bonus sentinel) ---
@@ -2590,6 +2628,7 @@ service cloud.firestore {
           isValidId(request.auth.uid) &&
           !exists(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
           existsAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)) &&
+          getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data is map &&
           incoming().get('uid', null) == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.get('referrer_uid', '')
         ) ||
         isAdmin()
@@ -2654,10 +2693,9 @@ service cloud.firestore {
 
     // --- Collection: /support_media/{mediaId} (Ticket-scoped: Guest own chat, Member own chat + Admin replies, Admin all; List/Update/Delete Admin only) ---
     match /support_media/{mediaId} {
-      function canCreateSupportMedia(d, mediaId) {
+      function canCreateSupportMediaMap(d, mediaId) {
         let ks = d.keys();
-        return d is map &&
-          d.get('mediaId', null) == mediaId &&
+        return d.get('mediaId', null) == mediaId &&
           d.get('mediaType', '') in ['image', 'video'] &&
           d.get('createdAt', null) == request.time &&
           ks.size() >= 7 &&
@@ -2677,12 +2715,17 @@ service cloud.firestore {
               !isUidDeleted(request.auth.uid)) ||
             (!isSignedIn() &&
               d.uid == null &&
-              d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$')) ||
+              d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')) ||
             (isAdmin() &&
               d.uid == request.auth.uid &&
-              (d.ticketId.matches('^tkt_mem_[a-zA-Z0-9_\\-]+$') ||
-                d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$')))
+              (d.ticketId.matches('^tkt_mem_[a-zA-Z0-9_-]+$') ||
+                d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')))
           );
+      }
+      function canCreateSupportMedia(mediaId) {
+        return request.resource != null &&
+          request.resource.data is map &&
+          canCreateSupportMediaMap(request.resource.data, mediaId);
       }
       allow get: if isValidId(mediaId) && (
         isAdmin() ||
@@ -2693,12 +2736,12 @@ service cloud.firestore {
         (!isSignedIn() && resource != null &&
           resource.data is map &&
           resource.data.get('ticketId', null) is string &&
-          resource.data.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$'))
+          resource.data.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$'))
       );
       allow list: if isAdmin();
       allow create: if request.resource != null &&
         isValidId(mediaId) &&
-        canCreateSupportMedia(request.resource.data, mediaId);
+        canCreateSupportMedia(mediaId);
       allow update, delete: if isAdmin();
 
       // Subcollection: /support_media/{mediaId}/chunks/{chunkIdx} (Master Gate matching parent ticket)
@@ -2711,9 +2754,13 @@ service cloud.firestore {
             )) || (
               !isSignedIn() &&
               parent.get('ticketId', null) is string &&
-              parent.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$')
+              parent.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')
             )
           );
+        }
+        function canReadSupportMediaParentRef(mId) {
+          return exists(/databases/$(database)/documents/support_media/$(mId)) &&
+            canReadSupportMediaParent(get(/databases/$(database)/documents/support_media/$(mId)).data);
         }
         function canCreateSupportMediaChunk(parent, inc) {
           return parent is map && inc is map && (
@@ -2725,18 +2772,21 @@ service cloud.firestore {
               inc.get('uid', 'invalid') == null &&
               parent.get('uid', 'invalid') == null &&
               parent.get('ticketId', null) is string &&
-              parent.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}$')
+              parent.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')
             )
           );
         }
+        function canCreateSupportMediaChunkRef(mId) {
+          return exists(/databases/$(database)/documents/support_media/$(mId)) &&
+            request.resource != null &&
+            canCreateSupportMediaChunk(get(/databases/$(database)/documents/support_media/$(mId)).data, request.resource.data);
+        }
         allow get: if isValidId(mediaId) && isValidId(chunkIdx) && (
-          (exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
-            canReadSupportMediaParent(get(/databases/$(database)/documents/support_media/$(mediaId)).data)) ||
+          canReadSupportMediaParentRef(mediaId) ||
           isAdmin()
         );
         allow list: if isValidId(mediaId) && (
-          (exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
-            canReadSupportMediaParent(get(/databases/$(database)/documents/support_media/$(mediaId)).data)) ||
+          canReadSupportMediaParentRef(mediaId) ||
           isAdmin()
         );
         allow create: if isValidId(mediaId) && isValidId(chunkIdx) &&
@@ -2747,7 +2797,7 @@ service cloud.firestore {
           incoming().chunkData is string && incoming().chunkData.size() <= 500000 &&
           exists(/databases/$(database)/documents/support_media/$(mediaId)) &&
           (
-            canCreateSupportMediaChunk(get(/databases/$(database)/documents/support_media/$(mediaId)).data, incoming()) ||
+            canCreateSupportMediaChunkRef(mediaId) ||
             (isAdmin() && incoming().get('uid', null) == request.auth.uid)
           );
         allow update, delete: if isAdmin();
