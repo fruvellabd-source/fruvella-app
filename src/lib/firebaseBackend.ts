@@ -3849,7 +3849,9 @@ export async function handleFirebaseApiRequest(
     tktId: string,
     includeHidden = false
   ): Promise<SupportMessage[]> => {
-    const mSnap = await getDocs(query(collection(db, 'support_tickets', tktId, 'messages'), limit(300)));
+    const mSnap = await getDocs(query(collection(db, 'support_tickets', tktId, 'messages'), orderBy('createdAt', 'desc'), limit(30))).catch(() =>
+      getDocs(query(collection(db, 'support_tickets', tktId, 'messages'), limit(30)))
+    );
     const rows = mSnap.docs.map((d, idx) => {
       const raw = d.data() as Record<string, any>;
       const iso =
