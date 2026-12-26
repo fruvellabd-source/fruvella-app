@@ -594,13 +594,7 @@ service cloud.firestore {
     }
 
     function memberWeeklyClaimActionOk(inc, ex, uid, changed) {
-      return memberBaseActiveOk(ex, uid) &&
-        isLegacyActiveStatus(ex) &&
-        changed.hasOnly(['wallet_balance', 'last_weekly_claim_id', 'updatedAt']) &&
-        ('last_weekly_claim_id' in inc) &&
-        isValidId(inc.last_weekly_claim_id) &&
-        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
-        memberWeeklyClaimWithRef(inc, ex, uid, inc.last_weekly_claim_id);
+      return false;
     }
 
     function memberTargetClaimDeltaOk(inc, ex, claimAfter, elig) {
@@ -2608,10 +2602,7 @@ service cloud.firestore {
         (isSignedIn() && (resource == null || docHasUid(resource.data, request.auth.uid)))
       );
       allow list: if isSignedIn() && ((resource != null && resource.data.uid == request.auth.uid) || isAdmin());
-      allow create: if isValidId(claimId) && isSignedIn() && (
-        (!isUidDeleted(request.auth.uid) && isValidWeeklySalaryClaimDoc(incoming(), claimId, request.auth.uid)) ||
-        isAdmin()
-      );
+      allow create: if false;
       allow update: if isAdmin();
       allow delete: if isAdmin();
     }

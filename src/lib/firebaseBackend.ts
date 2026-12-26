@@ -371,7 +371,7 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   withdraw_enabled: 'true',
   orders_enabled: 'true',
   registration_enabled: 'true',
-  weekly_salary_enabled: 'true',
+  weekly_salary_enabled: 'false',
   live_support_enabled: 'true',
   ai_enabled: 'true',
   ai_referral_code_share_enabled: 'true',
@@ -3688,104 +3688,12 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
 
-    const [liveSettings, teamData] = await Promise.all([
-      loadMergedAppSettings(),
-      fetchMemberTeamTiersFromFirestore(cur.uid),
-    ]);
+    throw Object.assign(
+      new Error('সাপ্তাহিক বোনাস কার্যক্রম স্থায়ীভাবে বন্ধ করা হয়েছে।'),
+      { status: 400 }
+    );
 
-    if (liveSettings.weekly_salary_enabled === 'false') {
-      throw Object.assign(
-        new Error('সাপ্তাহিক বোনাস কার্যক্রম বর্তমানে অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।'),
-        { status: 400 }
-      );
-    }
 
-    // Check Bangladesh time (Asia/Dhaka) Wednesday rule
-    const bdWeekday = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Dhaka',
-      weekday: 'short',
-    }).format(new Date());
-    if (bdWeekday !== 'Wed') {
-      throw Object.assign(
-        new Error('নতুন নিয়ম অনুযায়ী সাপ্তাহিক বোনাস শুধুমাত্র প্রতি বুধবার সংগ্রহ করা যায়।'),
-        { status: 400 }
-      );
-    }
-
-    const { tierCount } = body;
-    const numTier = Number(tierCount);
-    const validTiers: Record<number, number> = {
-      5: 400,
-      10: 900,
-      20: 1900,
-      45: 5500,
-      100: 15000,
-    };
-
-    const reward = validTiers[numTier];
-    if (!reward) {
-      throw Object.assign(new Error('অবৈধ সাপ্তাহিক বোনাস টায়ার।'), { status: 400 });
-    }
-
-    const userWeeklyInvites = Number(teamData?.weeklyInviteCount || 0);
-    if (userWeeklyInvites < numTier) {
-      throw Object.assign(
-        new Error(
-          `সাপ্তাহিক ${numTier} জন আমন্ত্রণের শর্ত এখনো পূরণ হয়নি (আপনার চলতি সপ্তাহের আমন্ত্রণ: ${userWeeklyInvites} জন)।`
-        ),
-        { status: 400 }
-      );
-    }
-
-    const weekKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
-    const claimId = `wsc_${cur.uid}_${weekKey}_${numTier}`;
-    const nowIso = new Date().toISOString();
-
-    await runTransaction(db, async (tx) => {
-      const claimRef = doc(db, 'weekly_salary_claims', claimId);
-      const claimSnap = await tx.get(claimRef);
-      if (claimSnap.exists()) {
-        throw new Error('এই সাপ্তাহিক বোনাস ইতিমধ্যে গ্রহণ করা হয়েছে।');
-      }
-
-      const memRef = doc(db, 'members', cur.uid);
-      const mSnap = await tx.get(memRef);
-      if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
-      const curBal = Number(mSnap.data().wallet_balance || 0);
-      const nextBal = Math.round((curBal + reward) * 100) / 100;
-
-      tx.set(claimRef, {
-        uid: cur.uid,
-        tierCount: numTier,
-        reward,
-        weekKey,
-        created_at: nowIso,
-        createdAt: serverTimestamp(),
-      });
-      tx.update(memRef, {
-        wallet_balance: nextBal,
-        last_weekly_claim_id: claimId,
-        updated_at: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-
-      const txNum = `TX_WS_${cur.uid}_${weekKey}_${numTier}`;
-      tx.set(doc(db, 'transactions', txNum), {
-        tx_number: txNum,
-        uid: cur.uid,
-        type: 'weekly_salary_bonus',
-        amount: reward,
-        balance_after: nextBal,
-        status: 'completed',
-        reference_id: claimId,
-        description_bn: `সাপ্তাহিক রেফারেল বেতন বোনাস (${numTier} জন আমন্ত্রণ)`,
-        created_at: nowIso,
-        createdAt: serverTimestamp(),
-      });
-    });
-
-    invalidateFirebaseReadCaches({ uid: cur.uid });
-    return { ok: true, message: `সাপ্তাহিক বোনাস ৳${reward} সফলভাবে আপনার মূল ব্যালেন্সে যুক্ত হয়েছে!` };
   }
 
   // 20. Support Media Upload
