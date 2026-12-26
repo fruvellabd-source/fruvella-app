@@ -63,6 +63,12 @@ service cloud.firestore {
       return refHasUid(/databases/$(database)/documents/admin_registry/primary_v2, uid);
     }
 
+    function isAdminNoIdCheck(authUid) {
+      return isVerifiedOwnerAdminEmail() ||
+        exists(/databases/$(database)/documents/admins/$(authUid)) ||
+        isPrimaryAdminUid(authUid);
+    }
+
     function isAdmin() {
       return isSignedIn() && (
         isVerifiedOwnerAdminEmail() ||
@@ -79,8 +85,12 @@ service cloud.firestore {
       return 'del_phone_' + phone;
     }
 
+    function isUidDeletedChecked(uid) {
+      return exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid)));
+    }
+
     function isUidDeleted(uid) {
-      return isValidId(uid) && exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid)));
+      return isValidId(uid) && isUidDeletedChecked(uid);
     }
 
     function isDeletedPhoneMatch(phone, uid) {
@@ -218,31 +228,45 @@ service cloud.firestore {
       let uploadBonus = ('upload_bonus' in prod && prod.upload_bonus is number && prod.upload_bonus >= 0) ? prod.upload_bonus : 0;
       return ord.days_claimed == 0 &&
         ord.product_price == price &&
-        qty is number && qty >= 1 && qty <= maxPerUser &&
-        tot is number && tot >= (price * qty) - 0.02 && tot <= (price * qty) + 0.02 &&
-        days is number && days >= 1 && days <= cycleDays &&
-        daily is number && daily <= ((dailyRet > 0 ? dailyRet : price) * qty) + 0.02 &&
-        (!('product_bonus_amount' in ord) || (ord.product_bonus_amount is number && ord.product_bonus_amount <= (uploadBonus * qty) + 0.02));
+        qty >= 1 && qty <= maxPerUser &&
+        tot >= (price * qty) - 0.02 && tot <= (price * qty) + 0.02 &&
+        days >= 1 && days <= cycleDays &&
+        daily <= ((dailyRet > 0 ? dailyRet : price) * qty) + 0.02 &&
+        (!('product_bonus_amount' in ord) || ord.product_bonus_amount <= (uploadBonus * qty) + 0.02);
+    }
+
+    function orderMatchesCatalogProductTrustedOrd(ord, prod, maxPerUser) {
+      return prod is map &&
+        ('price' in prod && prod.price is number && prod.price >= 0) &&
+        orderMatchesCatalogProductNumbers(ord, prod, prod.price, maxPerUser);
     }
 
     function orderMatchesCatalogProductWithMax(ord, prod, maxPerUser) {
       return ord is map && prod is map &&
         ('price' in prod && prod.price is number && prod.price >= 0) &&
         ord.keys().hasAll(['days_claimed', 'product_price', 'quantity', 'total_amount', 'total_days', 'daily_payout_amount']) &&
+        ord.quantity is number && ord.total_amount is number && ord.total_days is number && ord.daily_payout_amount is number &&
+        (!('product_bonus_amount' in ord) || ord.product_bonus_amount is number) &&
         orderMatchesCatalogProductNumbers(ord, prod, prod.price, maxPerUser);
     }
 
     function orderMatchesCatalogProduct(ord, prod) {
-      return ord is map && prod is map &&
-        orderMatchesCatalogProductWithMax(ord, prod, productMaxPerUser(prod));
+      return orderMatchesCatalogProductWithMax(ord, prod, productMaxPerUser(prod));
+    }
+
+    function orderMatchesCatalogProdData(ord, prod) {
+      return orderMatchesCatalogProductTrustedOrd(ord, prod, productMaxPerUser(prod));
+    }
+
+    function isValidCatalogOrderForSlug(ord, slug) {
+      let prodRef = /databases/$(database)/documents/products/$(slug);
+      return exists(prodRef) && orderMatchesCatalogProdData(ord, get(prodRef).data);
     }
 
     function isValidCatalogOrderForMember(ord) {
-      return ord is map &&
-        'product_slug' in ord &&
+      return 'product_slug' in ord &&
         isValidId(ord.product_slug) &&
-        exists(/databases/$(database)/documents/products/$(ord.product_slug)) &&
-        orderMatchesCatalogProduct(ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data);
+        isValidCatalogOrderForSlug(ord, ord.product_slug);
     }
 
     function isNonNegNum(v) {
@@ -400,7 +424,7 @@ service cloud.firestore {
     function memberOrderCounterCheck(ord, orderNumber, prod, cRef, afterData) {
       let maxQty = productMaxPerUser(prod);
       let prevCount = exists(cRef) ? safeExistingCounterCount(get(cRef).data) : 0;
-      return orderMatchesCatalogProductWithMax(ord, prod, maxQty) &&
+      return orderMatchesCatalogProductTrustedOrd(ord, prod, maxQty) &&
         afterData is map &&
         'last_order_num' in afterData &&
         afterData.last_order_num == orderNumber &&
@@ -1273,12 +1297,7 @@ service cloud.firestore {
     }
 
     function isValidOrderSnapshotKeys(ks) {
-      return ks.hasAll([
-          'uid', 'order_number', 'product_id', 'product_name_bn', 'product_price',
-          'quantity', 'total_amount', 'daily_payout_amount', 'total_days', 'days_claimed',
-          'status', 'ordered_at', 'createdAt', 'updatedAt'
-        ]) &&
-        ks.hasOnly([
+      return ks.hasOnly([
           'uid', 'order_number', 'product_id', 'product_slug', 'product_name_bn', 'product_name_en',
           'product_price', 'quantity', 'total_amount', 'daily_payout_amount', 'total_days', 'days_claimed',
           'product_bonus_amount', 'bonus_eligible', 'method', 'payment_method', 'channel', 'trx_id',
@@ -1309,25 +1328,19 @@ service cloud.firestore {
         (!('payout_verified_at' in data) || data.payout_verified_at == null || data.payout_verified_at is string);
     }
 
-    function isValidMemberOrderSnapshot(data, uid, orderNumber) {
-      return data.uid == uid &&
-        data.order_number == orderNumber &&
-        orderNumber.size() >= 3 && orderNumber.size() <= 64 &&
+    function isValidMemberOrderSnapshot(data, orderNumber) {
+      return orderNumber.size() >= 3 && orderNumber.size() <= 64 &&
         isValidOrderSnapshotKeys(data.keys()) &&
         data.product_id is number &&
         (!('product_slug' in data) || (data.product_slug is string && data.product_slug.size() <= 128)) &&
         data.product_name_bn is string && data.product_name_bn.size() >= 1 && data.product_name_bn.size() <= 160 &&
         (!('product_name_en' in data) || (data.product_name_en is string && data.product_name_en.size() <= 160)) &&
         data.product_price is number && data.product_price >= 0 &&
-        data.quantity is number && data.quantity >= 1 && data.quantity <= 1000 &&
+        data.quantity is number && data.quantity >= 1 &&
         data.total_amount is number && data.total_amount >= 0 &&
         data.daily_payout_amount is number && data.daily_payout_amount >= 0 &&
-        data.total_days is number && data.total_days >= 1 && data.total_days <= 3650 &&
-        data.days_claimed is number && data.days_claimed >= 0 && data.days_claimed <= 3650 &&
-        data.status in [
-          'pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout',
-          'paused', 'completed', 'missed_window', 'cancelled', 'refunded'
-        ] &&
+        data.total_days is number && data.total_days >= 1 &&
+        data.days_claimed is number && data.days_claimed >= 0 &&
         data.ordered_at is string && data.ordered_at.size() >= 4 && data.ordered_at.size() <= 64 &&
         isValidOrderOptMeta(data) &&
         isValidOrderOptDatesAndPhones(data);
@@ -1338,33 +1351,41 @@ service cloud.firestore {
         inc.get('updatedAt', null) == request.time &&
         inc.get('uid', '') == uid &&
         inc.get('order_number', '') == orderNumber &&
-        isValidMemberOrderSnapshot(inc, uid, orderNumber) &&
-        !isUidDeleted(uid) &&
+        !isUidDeletedChecked(uid) &&
         exists(/databases/$(database)/documents/members/$(uid)) &&
+        isValidMemberOrderSnapshot(inc, orderNumber) &&
         (
-          (
-            request.auth.uid == uid &&
-            inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-            isValidMemberOrderAndCounter(uid, inc, orderNumber)
-          ) ||
-          isAdmin()
+          request.auth.uid == uid
+            ? (
+                inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+                isValidMemberOrderAndCounter(uid, inc, orderNumber)
+              )
+            : (
+                isAdminNoIdCheck(request.auth.uid) &&
+                inc.get('status', '') in [
+                  'pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout',
+                  'paused', 'completed', 'missed_window', 'cancelled', 'refunded'
+                ]
+              )
         );
     }
 
     function canCreateRootOrder(orderNumber, inc, authUid) {
-      return (
-        inc.get('uid', '') == authUid &&
-        inc.get('createdAt', null) == request.time &&
-        inc.get('updatedAt', null) == request.time &&
-        inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-        !isUidDeleted(authUid) &&
-        (
-          exists(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber)) ||
-          existsAfter(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber))
-        ) &&
-        isValidCatalogOrderForMember(inc) &&
-        isValidMemberOrderSnapshot(inc, authUid, orderNumber)
-      ) || isAdmin();
+      return inc.get('uid', '') == authUid
+        ? (
+            inc.get('order_number', '') == orderNumber &&
+            inc.get('createdAt', null) == request.time &&
+            inc.get('updatedAt', null) == request.time &&
+            inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+            !isUidDeleted(authUid) &&
+            (
+              exists(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber)) ||
+              existsAfter(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber))
+            ) &&
+            isValidMemberOrderSnapshot(inc, orderNumber) &&
+            isValidCatalogOrderForMember(inc)
+          )
+        : isAdmin();
     }
 
     function canCreateTransactionByType(txNumber, inc, authUid, txType) {
