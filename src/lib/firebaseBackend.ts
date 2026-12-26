@@ -2938,8 +2938,10 @@ export async function handleFirebaseApiRequest(
       purpose: 'payment_account_change',
     });
 
-    const nowIso = new Date().toISOString();
+    const liveSettings = await loadMergedAppSettings();
+    const requireAdminApproval = liveSettings.otp_require_admin_approval === 'true';
 
+    const nowIso = new Date().toISOString();
     const docId = `pa_${cur.uid}_${cleanNum}`;
     const existingSnap = await getDocs(
       query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
@@ -2950,7 +2952,7 @@ export async function handleFirebaseApiRequest(
       const dData = d.data() as Record<string, any>;
       if (dData.method === cleanMethod) {
         batch.delete(d.ref);
-      } else if (dData.is_primary) {
+      } else if (dData.is_primary && !requireAdminApproval) {
         batch.update(d.ref, {
           is_primary: false,
           updated_at: nowIso,
@@ -2966,23 +2968,45 @@ export async function handleFirebaseApiRequest(
       method: cleanMethod,
       account_number: cleanNum,
       account_holder: cleanHolder,
-      approval_status: 'approved',
+      approval_status: requireAdminApproval ? 'pending_admin' : 'approved',
       verified_via_otp_id: verifiedOtp.otpId,
-      is_primary: true,
+      is_primary: !requireAdminApproval,
       auto_code: autoCode,
       created_at: nowIso,
       updated_at: nowIso,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (requireAdminApproval) {
+      const pcrRef = doc(db, 'payment_change_requests', `pcr_${cur.uid}_${cleanNum}`);
+      batch.set(pcrRef, {
+        id: `pcr_${cur.uid}_${cleanNum}`,
+        uid: cur.uid,
+        member_name: memSnap.data()?.name || '',
+        member_code: memSnap.data()?.member_code || '',
+        phone: memPhone,
+        method: cleanMethod,
+        account_number: cleanNum,
+        account_holder: cleanHolder,
+        status: 'pending_admin',
+        created_at: nowIso,
+        updated_at: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     await batch.commit();
     invalidateFirebaseReadCaches({ uid: cur.uid });
 
     return {
       ok: true,
-      pendingAdmin: false,
+      pendingAdmin: requireAdminApproval,
       autoCode,
-      message: `বিকাশ/নগদ অ্যাকাউন্ট OTP যাচাইসহ সাথে সাথে সক্রিয় হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
+      message: requireAdminApproval
+        ? `বিকাশ/নগদ নম্বর পরিবর্তনের আবেদন জমা হয়েছে। অ্যাডমিনের অনুমোদনের পর অ্যাকাউন্ট সক্রিয় হবে। অ্যাকাউন্ট কোড: ${autoCode}`
+        : `বিকাশ/নগদ অ্যাকাউন্ট OTP যাচাইসহ সাথে সাথে সক্রিয় হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
     };
   }
 
@@ -3664,6 +3688,18 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
 
+    const [liveSettings, teamData] = await Promise.all([
+      loadMergedAppSettings(),
+      fetchMemberTeamTiersFromFirestore(cur.uid),
+    ]);
+
+    if (liveSettings.weekly_salary_enabled === 'false') {
+      throw Object.assign(
+        new Error('সাপ্তাহিক বোনাস কার্যক্রম বর্তমানে অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রয়েছে।'),
+        { status: 400 }
+      );
+    }
+
     // Check Bangladesh time (Asia/Dhaka) Wednesday rule
     const bdWeekday = new Intl.DateTimeFormat('en-US', {
       timeZone: 'Asia/Dhaka',
@@ -3691,8 +3727,19 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অবৈধ সাপ্তাহিক বোনাস টায়ার।'), { status: 400 });
     }
 
+    const userWeeklyInvites = Number(teamData?.weeklyInviteCount || 0);
+    if (userWeeklyInvites < numTier) {
+      throw Object.assign(
+        new Error(
+          `সাপ্তাহিক ${numTier} জন আমন্ত্রণের শর্ত এখনো পূরণ হয়নি (আপনার চলতি সপ্তাহের আমন্ত্রণ: ${userWeeklyInvites} জন)।`
+        ),
+        { status: 400 }
+      );
+    }
+
     const weekKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
     const claimId = `wsc_${cur.uid}_${weekKey}_${numTier}`;
+    const nowIso = new Date().toISOString();
 
     await runTransaction(db, async (tx) => {
       const claimRef = doc(db, 'weekly_salary_claims', claimId);
@@ -3712,15 +3759,32 @@ export async function handleFirebaseApiRequest(
         tierCount: numTier,
         reward,
         weekKey,
+        created_at: nowIso,
         createdAt: serverTimestamp(),
       });
       tx.update(memRef, {
         wallet_balance: nextBal,
         last_weekly_claim_id: claimId,
+        updated_at: nowIso,
         updatedAt: serverTimestamp(),
+      });
+
+      const txNum = `TX_WS_${cur.uid}_${weekKey}_${numTier}`;
+      tx.set(doc(db, 'transactions', txNum), {
+        tx_number: txNum,
+        uid: cur.uid,
+        type: 'weekly_salary_bonus',
+        amount: reward,
+        balance_after: nextBal,
+        status: 'completed',
+        reference_id: claimId,
+        description_bn: `সাপ্তাহিক রেফারেল বেতন বোনাস (${numTier} জন আমন্ত্রণ)`,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
       });
     });
 
+    invalidateFirebaseReadCaches({ uid: cur.uid });
     return { ok: true, message: `সাপ্তাহিক বোনাস ৳${reward} সফলভাবে আপনার মূল ব্যালেন্সে যুক্ত হয়েছে!` };
   }
 
@@ -4828,7 +4892,21 @@ export async function handleFirebaseApiRequest(
         members.map((m) => [m.firebase_uid || String(m.id), m])
       );
 
-      const [topSnap, wSnap, ordSnap, notifSnap, admCodeSnap, tktSnap, errSnap, otpSnap] = await Promise.all([
+      const [
+        topSnap,
+        wSnap,
+        ordSnap,
+        notifSnap,
+        admCodeSnap,
+        tktSnap,
+        errSnap,
+        otpSnap,
+        pcrSnap,
+        subAdminSnap,
+        legSnap,
+        bkgSnap,
+        agentSnap,
+      ] = await Promise.all([
         getDocs(query(collection(db, 'topup_requests'), limit(40))).catch(() => null),
         getDocs(query(collection(db, 'withdraw_requests'), limit(40))).catch(() => null),
         getDocs(query(collection(db, 'orders'), limit(40))).catch(() => null),
@@ -4837,6 +4915,11 @@ export async function handleFirebaseApiRequest(
         getDocs(query(collection(db, 'support_tickets'), limit(30))).catch(() => null),
         getDocs(query(collection(db, 'error_logs'), orderBy('createdAt', 'desc'), limit(25))).catch(() => null),
         getDocs(query(collection(db, 'otps'), orderBy('createdAt', 'desc'), limit(60))).catch(() => null),
+        getDocs(query(collection(db, 'payment_change_requests'), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'sub_admins'), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'legacy_migrations'), limit(50))).catch(() => null),
+        getDocs(query(collection(db, 'backups'), limit(30))).catch(() => null),
+        getDocs(query(collection(db, 'members'), where('role', '==', 'agent'), limit(50))).catch(() => null),
       ]);
 
       let otps: any[] = [];
@@ -4864,6 +4947,51 @@ export async function handleFirebaseApiRequest(
                 : String(od.created_at || new Date().toISOString()),
           };
         });
+      }
+
+      let paymentChangeRequests: any[] = [];
+      if (pcrSnap) {
+        paymentChangeRequests = pcrSnap.docs.map((d, i) => {
+          const pd = d.data() as Record<string, any>;
+          const mem = memberMap.get(pd.uid) || {};
+          return {
+            id: d.id,
+            member_name: pd.member_name || mem.name || 'সদস্য',
+            member_code: pd.member_code || mem.member_code || '',
+            ...pd,
+          };
+        });
+      }
+
+      let subAdmins: any[] = [];
+      if (subAdminSnap) {
+        subAdmins = subAdminSnap.docs.map((d, i) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+      }
+
+      let legacyMigrations: any[] = [];
+      if (legSnap) {
+        legacyMigrations = legSnap.docs.map((d, i) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+      }
+
+      let backups: any[] = [];
+      if (bkgSnap) {
+        backups = bkgSnap.docs.map((d, i) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+      }
+
+      let agents: UserProfile[] = [];
+      if (agentSnap) {
+        agents = agentSnap.docs.map((d, i) =>
+          firestoreMemberToUserProfile(d.id, d.data() as Record<string, any>, i + 1)
+        );
       }
 
       if (topSnap) {
@@ -4979,20 +5107,20 @@ export async function handleFirebaseApiRequest(
         nextMemberCursor,
         totalMembersCount: totalMembersCount || members.length,
         ...(firestoreError ? { firestoreError } : {}),
-        agents: [],
-        subAdmins: [],
+        agents,
+        subAdmins,
         products,
         orders,
         topups,
         withdrawals,
         otps,
-        paymentChangeRequests: [],
+        paymentChangeRequests,
         passwordResetRequests: [],
         notifications,
         auditLogs: [],
         statusHistory: [],
-        legacyMigrations: [],
-        backups: [],
+        legacyMigrations,
+        backups,
         adminReferralCodes,
         referralHistory: [],
         multiTierPayouts: [],
@@ -6222,6 +6350,73 @@ export async function handleFirebaseApiRequest(
     return { ok: true };
   }
 
+  // Admin Decide on Payment Account Change Request
+  if (cleanPath.startsWith('/api/admin/payment-changes/') && cleanPath.endsWith('/decide') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const pcId = decodeURIComponent(cleanPath.replace('/api/admin/payment-changes/', '').replace('/decide', '').trim());
+    if (!pcId) {
+      throw Object.assign(new Error('পেমেন্ট পরিবর্তন আইডি পাওয়া যায়নি।'), { status: 400 });
+    }
+    const { decision, adminNote } = body || {};
+    if (!['approved', 'rejected'].includes(decision)) {
+      throw Object.assign(new Error('সঠিক সিদ্ধান্ত দিন (approved বা rejected)।'), { status: 400 });
+    }
+    const pcrRef = doc(db, 'payment_change_requests', pcId);
+    const pcrSnap = await getDoc(pcrRef);
+    if (!pcrSnap.exists()) {
+      throw Object.assign(new Error('পেমেন্ট পরিবর্তনের আবেদন পাওয়া যায়নি।'), { status: 404 });
+    }
+    const pcrData = pcrSnap.data() as Record<string, any>;
+    const targetUid = pcrData.uid;
+    const cleanNum = pcrData.account_number;
+    const nowIso = new Date().toISOString();
+
+    if (decision === 'approved') {
+      const paDocId = `pa_${targetUid}_${cleanNum}`;
+      const paRef = doc(db, 'payment_accounts', paDocId);
+      const batch = writeBatch(db);
+      batch.update(pcrRef, {
+        status: 'approved',
+        admin_note: adminNote || 'অ্যাডমিন কর্তৃক অনুমোদিত',
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(
+        paRef,
+        {
+          docId: paDocId,
+          uid: targetUid,
+          method: pcrData.method || 'bkash',
+          account_number: cleanNum,
+          account_holder: pcrData.account_holder || '',
+          approval_status: 'approved',
+          is_primary: true,
+          auto_code: pcrData.auto_code || generateUniqueId('ACC'),
+          created_at: pcrData.created_at || nowIso,
+          updated_at: nowIso,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      await batch.commit();
+      invalidateFirebaseReadCaches({ overview: true, uid: targetUid });
+      return { ok: true, message: 'পেমেন্ট পরিবর্তনের আবেদন সফলভাবে অনুমোদিত হয়েছে।' };
+    } else {
+      await updateDoc(pcrRef, {
+        status: 'rejected',
+        admin_note: adminNote || 'অ্যাডমিন কর্তৃক বাতিল',
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+      invalidateFirebaseReadCaches({ overview: true, uid: targetUid });
+      return { ok: true, message: 'পেমেন্ট পরিবর্তনের আবেদন বাতিল করা হয়েছে।' };
+    }
+  }
+
   // Admin Member Credit / Adjust Balance
   if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/credit') && method === 'POST') {
     const cur = auth.currentUser;
@@ -6746,16 +6941,22 @@ export async function handleFirebaseApiRequest(
     const claimSnap = await getDoc(claimRef);
 
     if (cleanPath === '/api/bonus-codes/status') {
+      const isClaimed = claimSnap.exists();
+      const claimReward = isClaimed ? Number(claimSnap.data().reward_amount || 0) : 0;
       return {
         ok: true,
         activeCode,
         slotLabel,
+        slotHourLabel: slotLabel,
         nextSlotLabel,
+        nextDropLabel: nextSlotLabel,
         maxClaims: 50000,
         claimedCount: 0,
         remainingClaims: 50000,
-        claimedByMe: claimSnap.exists(),
-        claimedAmount: claimSnap.exists() ? Number(claimSnap.data().reward_amount || 0) : 0,
+        claimedByMe: isClaimed,
+        claimedAmount: claimReward,
+        alreadyClaimed: isClaimed,
+        claimedReward: claimReward,
         scheduleLabels: ['সকাল ১০:০০', 'বিকাল ৫:০০', 'রাত ৯:০০'],
       };
     }
@@ -6770,16 +6971,59 @@ export async function handleFirebaseApiRequest(
     const randArr = new Uint32Array(1);
     crypto.getRandomValues(randArr);
     const rewardAmount = Math.round(100 + (randArr[0] % 401)) / 100;
+    const nowIso = new Date().toISOString();
     await runTransaction(db, async (tx) => {
       const mRef = doc(db, 'members', cur.uid);
       const [mSnap, cSnap] = await Promise.all([tx.get(mRef), tx.get(claimRef)]);
       if (cSnap.exists()) throw Object.assign(new Error('এই কোড থেকে ইতিমধ্যে বোনাস নেওয়া হয়েছে।'), { status: 400 });
       if (!mSnap.exists()) throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
       const newBal = Math.round((Number(mSnap.data().wallet_balance || 0) + rewardAmount) * 100) / 100;
-      tx.set(claimRef, { uid: cur.uid, week_key: slotKey, tier_count: slotHour, reward_amount: rewardAmount, code: activeCode, createdAt: serverTimestamp() });
-      tx.update(mRef, { wallet_balance: newBal, last_weekly_claim_id: claimRef.id, updatedAt: serverTimestamp() });
+      tx.set(claimRef, {
+        uid: cur.uid,
+        week_key: slotKey,
+        tier_count: slotHour,
+        reward_amount: rewardAmount,
+        code: activeCode,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+      tx.update(mRef, {
+        wallet_balance: newBal,
+        last_weekly_claim_id: claimRef.id,
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+
+      const txNum = `TX_BONUS_${cur.uid}_${slotKey}`;
+      tx.set(doc(db, 'transactions', txNum), {
+        tx_number: txNum,
+        uid: cur.uid,
+        type: 'bonus_code_reward',
+        amount: rewardAmount,
+        balance_after: newBal,
+        status: 'completed',
+        reference_id: activeCode,
+        description_bn: `দৈনিক প্রোমো বোনাস কোড (${slotLabel} - ${activeCode})`,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
     });
-    return { ok: true, amount: rewardAmount, message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
+
+    invalidateFirebaseReadCaches({ uid: cur.uid });
+    return {
+      ok: true,
+      amount: rewardAmount,
+      rewardAmount,
+      code: activeCode,
+      claimedByMe: true,
+      alreadyClaimed: true,
+      claimedReward: rewardAmount,
+      claimedAmount: rewardAmount,
+      slotLabel,
+      slotHourLabel: slotLabel,
+      nextDropLabel: nextSlotLabel,
+      message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+    };
   }
 
   // Notifications Read-All (Mark member's own notifications is_read: 1 under personal uid rule)

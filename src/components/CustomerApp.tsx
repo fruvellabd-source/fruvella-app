@@ -3007,11 +3007,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                           {localizeMessage(actionFeedback.text, isBn)}
                         </div>
                       )}
-                      {timedBonusStatus.alreadyClaimed ? (
+                      {Boolean(timedBonusStatus.alreadyClaimed || (timedBonusStatus as any).claimedByMe) ? (
                         <div className="px-3 py-2 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold text-center">
                           {isBn
-                            ? `এই সময়ের বোনাস (৳${Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: ${timedBonusStatus.nextDropLabel}`
-                            : `Claimed (৳${Number(timedBonusStatus.claimedReward || 0).toFixed(2)}) for this window. Next drop: ${timedBonusStatus.nextDropLabel}`}
+                            ? `এই সময়ের বোনাস (৳${Number(timedBonusStatus.claimedReward ?? (timedBonusStatus as any).claimedAmount ?? 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: ${timedBonusStatus.nextDropLabel || (timedBonusStatus as any).nextSlotLabel || 'সকাল ১০:০০'}`
+                            : `Claimed (৳${Number(timedBonusStatus.claimedReward ?? (timedBonusStatus as any).claimedAmount ?? 0).toFixed(2)}) for this window. Next drop: ${timedBonusStatus.nextDropLabel || (timedBonusStatus as any).nextSlotLabel || '10:00 AM'}`}
                         </div>
                       ) : (
                         <form onSubmit={handleClaimTimedBonus} noValidate className="flex gap-2">
