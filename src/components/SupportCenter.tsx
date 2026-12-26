@@ -26,6 +26,8 @@ import {
   setGuestSupportId,
 } from '../api.ts';
 import { SupportMessage, SupportTicket } from '../types.ts';
+import { doc, onSnapshot } from 'firebase/firestore';
+import { auth, db } from '../firebase.ts';
 import {
   ChatMediaItem,
   compressImageToDataUrl,
@@ -158,6 +160,7 @@ export function SupportCenter({
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [adminTyping, setAdminTyping] = useState(false);
   const [error, setError] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -165,6 +168,8 @@ export function SupportCenter({
   const lastUploadedImageRef = useRef<{ mediaUrl: string; dataUrl: string } | null>(null);
   const streamingRef = useRef(false);
   const flushingOutboxRef = useRef(false);
+  const adminTypingExpiryRef = useRef<number | null>(null);
+  const lastTicketUpdatedAtRef = useRef<string>('');
 
   // Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP — Admin-only 3 min, never AI)
   const [resetStep, setResetStep] = useState<number>(2);
@@ -315,8 +320,77 @@ export function SupportCenter({
   }, [isGuest]);
 
   useEffect(() => {
+    if (viewMode !== 'chat') {
+      setAdminTyping(false);
+      return;
+    }
+    const curUid = auth.currentUser?.uid || null;
+    const guestId = isGuest ? getGuestSupportId() : null;
+    const liveTicketDocId = isGuest
+      ? guestId
+        ? `tkt_guest_${guestId}`
+        : null
+      : curUid
+      ? `tkt_mem_${curUid}`
+      : null;
+    if (!liveTicketDocId) return;
+
+    const unsubscribe = onSnapshot(
+      doc(db, 'support_tickets', liveTicketDocId),
+      (snap) => {
+        if (!snap.exists()) {
+          setAdminTyping(false);
+          return;
+        }
+        const td = snap.data() as Record<string, any>;
+        if (adminTypingExpiryRef.current) {
+          window.clearTimeout(adminTypingExpiryRef.current);
+          adminTypingExpiryRef.current = null;
+        }
+        const typingFlag = Boolean(td.admin_typing);
+        const typingAtMs = td.admin_typing_at ? Date.parse(String(td.admin_typing_at)) : 0;
+        const ageMs = typingAtMs ? Date.now() - typingAtMs : Infinity;
+        const isFresh = typingFlag && Number.isFinite(ageMs) && ageMs >= -5000 && ageMs < 8000;
+        setAdminTyping(isFresh);
+        if (isFresh) {
+          const remainMs = Math.max(500, 8000 - Math.max(0, ageMs));
+          adminTypingExpiryRef.current = window.setTimeout(() => {
+            setAdminTyping(false);
+            adminTypingExpiryRef.current = null;
+          }, remainMs);
+        }
+
+        const nextUpdatedAt = String(td.updated_at || '');
+        if (
+          nextUpdatedAt &&
+          lastTicketUpdatedAtRef.current &&
+          nextUpdatedAt !== lastTicketUpdatedAtRef.current &&
+          !streamingRef.current &&
+          !flushingOutboxRef.current
+        ) {
+          loadTicket();
+        }
+        if (nextUpdatedAt) {
+          lastTicketUpdatedAtRef.current = nextUpdatedAt;
+        }
+      },
+      () => {
+        // Ignore transient listener errors; polling fallback continues cleanly
+      }
+    );
+
+    return () => {
+      if (adminTypingExpiryRef.current) {
+        window.clearTimeout(adminTypingExpiryRef.current);
+        adminTypingExpiryRef.current = null;
+      }
+      unsubscribe();
+    };
+  }, [isGuest, viewMode, ticket?.ticket_number]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, messages[messages.length - 1]?.content, viewMode]);
+  }, [messages.length, messages[messages.length - 1]?.content, viewMode, sending, adminTyping]);
 
   async function handleSelectMediaFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -1254,10 +1328,30 @@ export function SupportCenter({
                 </div>
               );
             })}
-            {sending && !messages.some((m) => m.id === -999999) && (
-              <div className="flex items-center gap-2 text-xs text-emerald-800 px-2">
-                <Clock className="w-3.5 h-3.5 animate-spin" />
-                <span>লিখছে...</span>
+            {adminTyping && (
+              <div className="flex items-start px-1" aria-live="polite">
+                <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl rounded-bl-sm bg-orange-50 border border-orange-200 text-xs font-semibold text-orange-800 shadow-xs">
+                  <Headphones className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                  <span>{isBn ? 'অ্যাডমিন লিখছেন...' : 'Admin is typing...'}</span>
+                  <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                    <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-bounce [animation-delay:-0.2s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-bounce [animation-delay:-0.1s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-bounce" />
+                  </span>
+                </div>
+              </div>
+            )}
+            {!adminTyping && !isAgentAccepted && sending && !messages.some((m) => m.id === -999999) && (
+              <div className="flex items-start px-1" aria-live="polite">
+                <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl rounded-bl-sm bg-white border border-emerald-200 text-xs font-semibold text-emerald-800 shadow-xs">
+                  <Bot className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                  <span>{isBn ? 'AI লিখছেন...' : 'AI is typing...'}</span>
+                  <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-bounce [animation-delay:-0.2s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-bounce [animation-delay:-0.1s]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-bounce" />
+                  </span>
+                </div>
               </div>
             )}
             <div ref={bottomRef} />

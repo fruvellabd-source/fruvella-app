@@ -51,6 +51,7 @@ import {
 import {
   AGENT_HANDOFF_DONE_BN,
   analyzeSupportImageWithGemini,
+  generateContextualSupportChatWithGemini,
   generateSupportReply,
   generateSupportReplyStream,
   IMAGE_ACK_1_BN,
@@ -4091,6 +4092,84 @@ app.post('/api/support/ai-vision', async (req, res) => {
   }
 });
 
+app.post('/api/support/ai-chat', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const sessionOk = bearer ? Boolean(verifySessionToken(bearer)) : false;
+    const bodyFbToken = typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
+    const fbToken = bodyFbToken || (!sessionOk && bearer && bearer.includes('.') && !bearer.startsWith('fb_direct_') ? bearer : '');
+    const fbDecoded = fbToken ? await verifyFirebaseIdToken(fbToken) : null;
+    const guestHeader = String(req.headers['x-guest-support-id'] || '').trim();
+    const isGuestAllowed =
+      Boolean(req.body?.isGuest) &&
+      (req.headers['x-requested-with'] === 'FRUVELLA' || /^[a-zA-Z0-9_-]{8,64}$/.test(guestHeader));
+
+    if (!sessionOk && !fbDecoded && !isGuestAllowed) {
+      return res.status(401).json({ error: 'চ্যাট সহায়তার জন্য অনুগ্রহ করে লগইন করুন।' });
+    }
+
+    const userMessage = String(req.body?.userMessage || '').trim();
+    if (!userMessage) {
+      return res.status(400).json({ error: 'অনুগ্রহ করে আপনার বার্তাটি লিখুন।' });
+    }
+
+    const rawHistory = Array.isArray(req.body?.conversationHistory) ? req.body.conversationHistory : [];
+    const cleanHistory = rawHistory.slice(-10).map((m: any) => ({
+      sender_type: String(m?.sender_type || 'member'),
+      sender_name: String(m?.sender_name || 'সদস্য'),
+      content: String(m?.content || '').slice(0, 400),
+    }));
+
+    const aiRes = await generateContextualSupportChatWithGemini({
+      isGuest: Boolean(req.body?.isGuest),
+      verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
+      verifiedMemberPhone: typeof req.body?.memberPhone === 'string' ? req.body.memberPhone : null,
+      memberName: String(req.body?.memberName || 'সদস্য'),
+      memberCode: String(req.body?.memberCode || 'MEMBER'),
+      walletBalance: Number(req.body?.walletBalance || 0),
+      pendingAmount: Number(req.body?.pendingAmount || 0),
+      receivedAmount: Number(req.body?.receivedAmount || 0),
+      activeOrdersCount: Number(req.body?.activeOrdersCount || 0),
+      claimableOrdersCount: Number(req.body?.claimableOrdersCount || 0),
+      ownRechargesCount: Number(req.body?.ownRechargesCount || 0),
+      ownRechargesTotal: Number(req.body?.ownRechargesTotal || 0),
+      productsSummary: String(req.body?.productsSummary || 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ'),
+      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
+      productBonusAmount: getSetting('product_bonus_amount', '80'),
+      loginBonusAmount: getSetting('login_bonus_amount', '200'),
+      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
+      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      unansweredRepeatCount: 0,
+      conversationHistory: cleanHistory,
+      userMessage,
+    });
+
+    if (aiRes.topicKey === 'ai_unavailable' || aiRes.topicKey === 'ai_empty') {
+      return res.status(502).json({
+        ok: false,
+        error: aiRes.replyBn,
+        needsAgent: true,
+        suggestedAction: aiRes.suggestedAction || 'confirm_agent_handoff',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      replyBn: aiRes.replyBn,
+      topicKey: aiRes.topicKey,
+      canAnswer: aiRes.canAnswer,
+      needsAgent: aiRes.needsAgent,
+      suggestedAction: aiRes.suggestedAction || null,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'এই মুহূর্তে AI উত্তর তৈরি করতে পারছে না। অনুগ্রহ করে আবার চেষ্টা করুন।',
+    });
+  }
+});
+
 app.post('/api/support/media', (req, res) => {
   if (!hasValidSupportUploadCaller(req)) {
     return res.status(401).json({ error: 'মিডিয়া আপলোডের অনুমতি পাওয়া যায়নি।' });
@@ -6496,6 +6575,15 @@ app.post(
       preview: (safeContent || media.mediaName || 'media').slice(0, 60),
     });
 
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/support-desk/tickets/:id/typing',
+  requireAuth,
+  requireAgentOrAdmin,
+  (_req: AuthenticatedRequest, res) => {
     res.json({ ok: true });
   }
 );

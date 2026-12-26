@@ -52,6 +52,17 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
   const [agentReferralCodes, setAgentReferralCodes] = useState<
     Array<{ id: number; code: string; label: string; used_count: number; max_uses: number | null; expires_at: string | null }>
   >([]);
+  const agentTypingTimerRef = React.useRef<number | null>(null);
+  const agentTypingLastSentRef = React.useRef<number>(0);
+
+  function sendAgentTyping(ticketId: number | null, typing: boolean) {
+    if (!ticketId) return;
+    apiFetch(
+      `/api/support-desk/tickets/${ticketId}/typing`,
+      { method: 'POST', body: JSON.stringify({ typing }) },
+      getAgentToken() || undefined
+    ).catch(() => {});
+  }
 
   useEffect(() => {
     apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
@@ -235,6 +246,11 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
         },
         getAgentToken() || undefined
       );
+      if (agentTypingTimerRef.current) {
+        window.clearTimeout(agentTypingTimerRef.current);
+        agentTypingTimerRef.current = null;
+      }
+      agentTypingLastSentRef.current = 0;
       setReplyText('');
       setReplyMedia(null);
       await loadTickets();
@@ -634,7 +650,29 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                     <input
                       type="text"
                       value={replyText}
-                      onChange={(e) => setReplyText(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setReplyText(val);
+                        if (agentTypingTimerRef.current) {
+                          window.clearTimeout(agentTypingTimerRef.current);
+                          agentTypingTimerRef.current = null;
+                        }
+                        if (val.trim() && selectedId) {
+                          const nowMs = Date.now();
+                          if (nowMs - agentTypingLastSentRef.current >= 3500) {
+                            agentTypingLastSentRef.current = nowMs;
+                            sendAgentTyping(selectedId, true);
+                          }
+                          agentTypingTimerRef.current = window.setTimeout(() => {
+                            agentTypingLastSentRef.current = 0;
+                            agentTypingTimerRef.current = null;
+                            sendAgentTyping(selectedId, false);
+                          }, 3500);
+                        } else if (agentTypingLastSentRef.current > 0 && selectedId) {
+                          agentTypingLastSentRef.current = 0;
+                          sendAgentTyping(selectedId, false);
+                        }
+                      }}
                       placeholder="সদস্যকে সরাসরি উত্তর লিখুন..."
                       className="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 text-sm"
                     />

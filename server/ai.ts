@@ -10,6 +10,20 @@ const ai = new GoogleGenAI({
 });
 
 function extractInteractionText(interaction: any): string {
+  if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  if (steps.length > 0) {
+    const stepText = steps
+      .filter((s: any) => s?.type === 'model_output')
+      .flatMap((s: any) => (Array.isArray(s?.content) ? s.content : []))
+      .filter((c: any) => c?.type === 'text' && typeof c?.text === 'string')
+      .map((c: any) => c.text)
+      .join('')
+      .trim();
+    if (stepText) return stepText;
+  }
   const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
   return outputs
     .filter((o: any) => o?.type === 'text' && typeof o?.text === 'string')
@@ -907,6 +921,113 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
     canAnswer: !needsAgent,
     needsAgent,
     topicKey: needsAgent ? 'agent_needed' : 'general',
+    suggestedAction: needsAgent ? 'confirm_agent_handoff' : null,
+  };
+}
+
+export async function generateContextualSupportChatWithGemini(
+  ctx: SupportAiContext
+): Promise<SupportAiResult> {
+  const rawMsg = String(ctx.userMessage || '').trim();
+  if (!rawMsg) {
+    return {
+      replyBn: withSupportFooter('আপনার প্রশ্ন বা সমস্যাটি একটু লিখে বলুন, আমি সাহায্য করার চেষ্টা করছি।'),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'empty_prompt',
+    };
+  }
+  if (isAdminSecretRequest(rawMsg)) {
+    return {
+      replyBn: withSupportFooter(ADMIN_SECRET_WARNING_BN),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'admin_confidential',
+    };
+  }
+  if (isOtherMemberRequest(rawMsg)) {
+    return {
+      replyBn: withSupportFooter(OTHER_MEMBER_REFUSAL_BN),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'other_member_denied',
+    };
+  }
+  if (REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: withSupportFooter(REFERRAL_AGENT_REPLY_BN),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'referral_agent_only',
+    };
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return {
+      replyBn: withSupportFooter(`এই মুহূর্তে AI সেবা সাময়িকভাবে প্রস্তুত নয়। ${AGENT_HANDOFF_QUESTION_BN}`),
+      canAnswer: false,
+      needsAgent: true,
+      topicKey: 'ai_unavailable',
+      suggestedAction: 'confirm_agent_handoff',
+    };
+  }
+
+  const basePrompt = buildSupportPrompt(ctx);
+  const recentHistory = ctx.conversationHistory
+    .slice(-10)
+    .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${String(m.content || '').slice(0, 400)}`)
+    .join('\n');
+  const systemInstruction = `${basePrompt.systemInstruction}
+গুরুত্বপূর্ণ নির্দেশনা (কথোপকথনের মান):
+- গ্রাহক ঠিক যেটা লিখেছেন, সেটা মনোযোগ দিয়ে পড়ে বুঝে প্রাকৃতিক, আন্তরিক ও প্রাসঙ্গিক বাংলায় উত্তর দাও।
+- আগের কোনো AI উত্তর হুবহু কপি বা একই মুখস্থ টেমপ্লেট বারবার লিখবে না।
+- গ্রাহক শুধু "হাই/হ্যালো/সালাম/ধন্যবাদ/কেমন আছেন" বললে তার সাথে মানানসই সংক্ষিপ্ত ও ভদ্র উত্তর দাও।
+- গ্রাহক নির্দিষ্ট প্রশ্ন করলে (রিচার্জ, উইথড্র, লাভ, পণ্য, টার্গেট, অ্যাপ চালু/বয়স, সমস্যা ইত্যাদি) ঠিক সেই প্রশ্নের আলোকে পরিষ্কার ও নতুন ভাষায় উত্তর দাও।
+- ফুটারে টেলিগ্রাম বা অ্যাপ ডাউনলোড লিংক নিজে বারবার লিখার দরকার নেই (সিস্টেম দরকার হলে যুক্ত করবে)।`;
+  const prompt = `${recentHistory ? `পূর্ববর্তী কথোপকথন:\n${recentHistory}\n\n` : ''}গ্রাহকের নতুন বার্তা: ${rawMsg}`;
+
+  const runText = async (model: 'gemini-helium' | 'gemini-4-hydrogen', thinkingLevel: 'minimal' | 'low') => {
+    const interaction = await ai.interactions.create(
+      {
+        model,
+        system_instruction: systemInstruction,
+        input: prompt,
+        generation_config: { thinking_level: thinkingLevel },
+        store: false,
+      },
+      { timeout: 10000 }
+    );
+    return extractInteractionText(interaction);
+  };
+
+  let rawText = '';
+  try {
+    rawText = (await runText('gemini-helium', 'minimal')).trim();
+  } catch {
+    rawText = (await runText('gemini-4-hydrogen', 'low')).trim();
+  }
+
+  if (!rawText) {
+    return {
+      replyBn: withSupportFooter(`দুঃখিত, এই মুহূর্তে উত্তর তৈরি করা যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`),
+      canAnswer: false,
+      needsAgent: true,
+      topicKey: 'ai_empty',
+      suggestedAction: 'confirm_agent_handoff',
+    };
+  }
+
+  const needsAgent = rawText.trim().startsWith('[AGENT]');
+  rawText = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+  const finalText =
+    needsAgent && !rawText.includes(AGENT_HANDOFF_QUESTION_BN)
+      ? `${rawText}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      : rawText;
+
+  return {
+    replyBn: withSupportFooter(finalText),
+    canAnswer: !needsAgent,
+    needsAgent,
+    topicKey: needsAgent ? 'agent_needed' : 'ai_contextual',
     suggestedAction: needsAgent ? 'confirm_agent_handoff' : null,
   };
 }

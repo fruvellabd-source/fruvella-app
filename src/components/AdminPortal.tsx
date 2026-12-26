@@ -179,6 +179,43 @@ export function AdminPortal({
     mediaName: string;
   } | null>(null);
   const [adminUploadingMedia, setAdminUploadingMedia] = useState(false);
+  const adminTypingTimerRef = useRef<number | null>(null);
+  const adminTypingLastSentRef = useRef<number>(0);
+  const adminTypingTicketRef = useRef<number | string | null>(null);
+
+  const sendAdminTyping = useCallback((ticketId: number | string | null, typing: boolean) => {
+    if (!ticketId) return;
+    const token = getAdminToken();
+    apiFetch(
+      `/api/support-desk/tickets/${ticketId}/typing`,
+      { method: 'POST', body: JSON.stringify({ typing }) },
+      token || undefined
+    ).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const prevId = adminTypingTicketRef.current;
+    if (prevId && prevId !== selectedTicketId && adminTypingLastSentRef.current > 0) {
+      if (adminTypingTimerRef.current) {
+        window.clearTimeout(adminTypingTimerRef.current);
+        adminTypingTimerRef.current = null;
+      }
+      adminTypingLastSentRef.current = 0;
+      sendAdminTyping(prevId, false);
+    }
+    adminTypingTicketRef.current = selectedTicketId;
+    return () => {
+      if (adminTypingTimerRef.current) {
+        window.clearTimeout(adminTypingTimerRef.current);
+        adminTypingTimerRef.current = null;
+      }
+      if (adminTypingTicketRef.current && adminTypingLastSentRef.current > 0) {
+        const tid = adminTypingTicketRef.current;
+        adminTypingLastSentRef.current = 0;
+        sendAdminTyping(tid, false);
+      }
+    };
+  }, [selectedTicketId, sendAdminTyping]);
 
   // Member Search, Filter, Infinite Scroll (50 per batch), One-time Reset OTP & Sub-Admin RBAC state
   const MEMBERS_PAGE_SIZE = 50;
@@ -6148,6 +6185,11 @@ export function AdminPortal({
                         onSubmit={(e) => {
                           e.preventDefault();
                           if (!adminChatReply.trim() && !adminChatMedia) return;
+                          if (adminTypingTimerRef.current) {
+                            window.clearTimeout(adminTypingTimerRef.current);
+                            adminTypingTimerRef.current = null;
+                          }
+                          adminTypingLastSentRef.current = 0;
                           adminAction(`/api/support-desk/tickets/${selectedTicket.id}/reply`, 'POST', {
                             content: adminChatReply.trim(),
                             ...(adminChatMedia ? adminChatMedia : {}),
@@ -6172,7 +6214,29 @@ export function AdminPortal({
                         </label>
                         <input
                           value={adminChatReply}
-                          onChange={(e) => setAdminChatReply(e.target.value)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAdminChatReply(val);
+                            if (adminTypingTimerRef.current) {
+                              window.clearTimeout(adminTypingTimerRef.current);
+                              adminTypingTimerRef.current = null;
+                            }
+                            if (val.trim()) {
+                              const nowMs = Date.now();
+                              if (nowMs - adminTypingLastSentRef.current >= 3500) {
+                                adminTypingLastSentRef.current = nowMs;
+                                sendAdminTyping(selectedTicket.id, true);
+                              }
+                              adminTypingTimerRef.current = window.setTimeout(() => {
+                                adminTypingLastSentRef.current = 0;
+                                adminTypingTimerRef.current = null;
+                                sendAdminTyping(selectedTicket.id, false);
+                              }, 3500);
+                            } else if (adminTypingLastSentRef.current > 0) {
+                              adminTypingLastSentRef.current = 0;
+                              sendAdminTyping(selectedTicket.id, false);
+                            }
+                          }}
                           placeholder="অ্যাডমিন / এজেন্ট হিসেবে উত্তর দিন..."
                           className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-sm"
                         />

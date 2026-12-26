@@ -1311,21 +1311,13 @@ export function TopupFlowView({
       setCashierValidationError('');
       setZoomGuideOpen(false);
       setJustCopied(false);
-      const hasReadyNumber = Boolean(activeDepositNumbers[topupChannel]);
-      if (hasReadyNumber) {
-        setCashierPageLoading(false);
-      } else {
-        setCashierPageLoading(true);
-        cashierLoadTimerRef.current = window.setTimeout(() => {
-          setCashierPageLoading(false);
-          cashierLoadTimerRef.current = null;
-        }, 1200);
-      }
+      setCashierPageLoading(true);
       setRevealingNumber(true);
-      revealTimerRef.current = window.setTimeout(() => {
+      cashierLoadTimerRef.current = window.setTimeout(() => {
+        setCashierPageLoading(false);
         setRevealingNumber(false);
-        revealTimerRef.current = null;
-      }, 1200);
+        cashierLoadTimerRef.current = null;
+      }, 2500);
     } else {
       if (cashierLoadTimerRef.current) {
         window.clearTimeout(cashierLoadTimerRef.current);

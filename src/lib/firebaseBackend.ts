@@ -50,7 +50,7 @@ import {
   uploadMediaDataUrlToFirestore,
   uploadMediaToFirestore,
 } from './firebaseMedia';
-import { callServerSupportVision } from '../api.ts';
+import { callServerSupportAiChat, callServerSupportVision } from '../api.ts';
 import {
   advanceRechargeFlow,
   type RechargeFlowState,
@@ -4320,6 +4320,62 @@ export async function handleFirebaseApiRequest(
         aiReplyText = withSupportFooter(aiRes.replyBn);
         aiTopicKey = aiRes.topicKey;
         aiSuggestedAction = aiRes.suggestedAction || null;
+
+        const deterministicTopicKeys = new Set([
+          'admin_confidential',
+          'other_member_denied',
+          'guest_restricted',
+          'member_phone_existence_check',
+          'forgot_password',
+          'otp_verify_mismatch',
+          'otp_verify_needed',
+          'otp_purpose_needed',
+          'otp_blocked_rate_limit',
+          'otp_issued',
+          're_explained_simple',
+          'referral_agent_only',
+          'agent_handoff',
+          'confirm_handoff_repeat',
+          'member_proof_mismatch',
+          'member_proof_required',
+          'member_data_verified',
+        ]);
+        if (!deterministicTopicKeys.has(String(aiRes.topicKey || ''))) {
+          try {
+            const firebaseIdToken = cur ? await cur.getIdToken().catch(() => null) : null;
+            const liveAi = await callServerSupportAiChat({
+              userMessage: content || '',
+              isGuest,
+              firebaseIdToken,
+              memberPhone: isGuest ? null : memberProfile?.phone || null,
+              memberName: isGuest ? 'লগইন-পূর্ব গ্রাহক' : memberProfile?.name || senderName,
+              memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
+              walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
+              pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
+              receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
+              activeOrdersCount,
+              claimableOrdersCount,
+              ownRechargesCount,
+              ownRechargesTotal,
+              productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+              conversationHistory: priorMsgs.slice(-10).map((m) => ({
+                sender_type: m.sender_type,
+                sender_name: m.sender_name,
+                content: m.content,
+              })),
+            });
+            aiReplyText = withSupportFooter(liveAi.replyBn);
+            aiTopicKey = liveAi.topicKey || 'ai_contextual';
+            aiSuggestedAction =
+              liveAi.suggestedAction === 'forgot_password' ||
+              liveAi.suggestedAction === 'escalate_agent' ||
+              liveAi.suggestedAction === 'confirm_agent_handoff'
+                ? liveAi.suggestedAction
+                : null;
+          } catch {
+            // Keep deterministic local fallback if server AI endpoint is unreachable (e.g. offline/static hosting)
+          }
+        }
       }
     }
 
@@ -5002,6 +5058,14 @@ export async function handleFirebaseApiRequest(
       await updateDoc(tRef, { status: 'resolution_proposed', updated_at: new Date().toISOString(), updatedAt: serverTimestamp() });
       return { ok: true };
     }
+    if (subAction === 'typing') {
+      const isTyping = Boolean(body?.typing);
+      await updateDoc(tRef, {
+        admin_typing: isTyping,
+        admin_typing_at: isTyping ? new Date().toISOString() : null,
+      }).catch(() => {});
+      return { ok: true };
+    }
     if (subAction === 'reply') {
       const msgTs = Date.now();
       const msgId = `msg_${msgTs}_ag`;
@@ -5026,6 +5090,8 @@ export async function handleFirebaseApiRequest(
         status: 'agent_active',
         ai_paused: 1,
         agent_replied: 1,
+        admin_typing: false,
+        admin_typing_at: null,
         unread_for_agent: 0,
         unread_for_member: increment(1),
         updated_at: nowIso,

@@ -322,7 +322,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   if (cleanPath === '/api/weekly-salary/claim') return true;
   if (cleanPath === '/api/target/status' || cleanPath === '/api/target/claim') return true;
   if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') return true;
-  if (cleanPath === '/api/support/ai-vision') return false;
+  if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
   if (cleanPath === '/api/support' || cleanPath.startsWith('/api/support/')) return true;
   if (
     (cleanPath === '/api/support-desk' || cleanPath.startsWith('/api/support-desk/')) &&
@@ -589,6 +589,65 @@ export async function callServerSupportVision(payload: {
       typeof data?.error === 'string' && data.error.trim()
         ? data.error.trim()
         : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা এজেন্টের সাথে কথা বলুন।';
+    const err = new Error(errMsg) as Error & { status?: number };
+    err.status = res.status || 502;
+    throw err;
+  }
+  return data;
+}
+
+export async function callServerSupportAiChat(payload: {
+  userMessage: string;
+  isGuest: boolean;
+  firebaseIdToken?: string | null;
+  memberPhone?: string | null;
+  memberName?: string;
+  memberCode?: string;
+  walletBalance?: number;
+  pendingAmount?: number;
+  receivedAmount?: number;
+  activeOrdersCount?: number;
+  claimableOrdersCount?: number;
+  ownRechargesCount?: number;
+  ownRechargesTotal?: number;
+  productsSummary?: string;
+  conversationHistory?: Array<{ sender_type: string; sender_name: string; content: string }>;
+}): Promise<{
+  ok: boolean;
+  replyBn: string;
+  topicKey: string;
+  canAnswer: boolean;
+  needsAgent: boolean;
+  suggestedAction?: string | null;
+}> {
+  const headers = buildApiHeaders(
+    { method: 'POST' },
+    payload.isGuest ? null : undefined
+  );
+  const res = await fetchWithBaseResolution(
+    '/api/support/ai-chat',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    false,
+    1
+  );
+  const rawText = await res.text().catch(() => '');
+  let data: any = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
+  if (!res.ok || !data?.replyBn) {
+    const errMsg =
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : SERVER_BUSY_BN;
     const err = new Error(errMsg) as Error & { status?: number };
     err.status = res.status || 502;
     throw err;

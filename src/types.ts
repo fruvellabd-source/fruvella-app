@@ -248,6 +248,8 @@ export interface SupportTicket {
   agent_requested_at?: string | null;
   wait_notice_sent?: number;
   queue_position?: number | null;
+  admin_typing?: boolean;
+  admin_typing_at?: string | null;
   total_waiting?: number;
   created_at: string;
   updated_at: string;
