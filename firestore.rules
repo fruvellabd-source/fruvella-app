@@ -1390,21 +1390,18 @@ service cloud.firestore {
 
     function canCreateTransactionByType(txNumber, inc, authUid, txType) {
       return txType == 'daily_payout'
-        ? isValidDailyPayoutTx(txNumber, inc, authUid)
+        ? (inc.get('uid', '') == authUid && isValidDailyPayoutTx(txNumber, inc, authUid))
         : txType == 'withdraw'
-          ? isValidWithdrawTx(txNumber, inc, authUid)
+          ? (inc.get('uid', '') == authUid && isValidWithdrawTx(txNumber, inc, authUid))
           : txType == 'login_bonus'
-            ? isValidLoginBonusTx(txNumber, inc, authUid)
+            ? (inc.get('uid', '') == authUid && isValidLoginBonusTx(txNumber, inc, authUid))
             : txType == 'referral_bonus'
               ? (txNumber == ('RFB_FIRST_' + authUid) && isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(authUid)))
               : false;
     }
 
     function canCreateTransaction(txNumber, inc, authUid) {
-      return (
-        inc.get('uid', '') == authUid &&
-        canCreateTransactionByType(txNumber, inc, authUid, inc.get('type', ''))
-      ) || isAdmin();
+      return canCreateTransactionByType(txNumber, inc, authUid, inc.get('type', '')) || isAdmin();
     }
 
     function isValidAdminDoc(data, uid) {

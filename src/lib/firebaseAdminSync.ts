@@ -1190,11 +1190,14 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
 
   try {
     const batch = writeBatch(db);
+    const deletedAtIso = new Date().toISOString();
     if (uid) {
       batch.delete(doc(db, 'members', uid));
       batch.set(doc(db, 'deleted_members', `del_uid_${uid}`), {
         uid,
-        deletedAt: serverTimestamp(),
+        deleted_at: deletedAtIso,
+        deleted_by: user.uid,
+        createdAt: serverTimestamp(),
       });
     }
     if (cleanPhone) {
@@ -1202,7 +1205,9 @@ export async function deleteMemberFromFirestoreByAdmin(params: {
       batch.delete(doc(db, 'legacy_accounts', cleanPhone));
       batch.set(doc(db, 'deleted_members', `del_phone_${cleanPhone}`), {
         phone: cleanPhone,
-        deletedAt: serverTimestamp(),
+        deleted_at: deletedAtIso,
+        deleted_by: user.uid,
+        createdAt: serverTimestamp(),
       });
     }
     if (refCode) {

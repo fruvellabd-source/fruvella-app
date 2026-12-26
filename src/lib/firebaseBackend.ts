@@ -1144,7 +1144,7 @@ export async function handleFirebaseApiRequest(
     try {
       const [pSnap, legSnap, delPhoneSnap] = await Promise.all([
         auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
-        getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
+        auth.currentUser ? getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null) : Promise.resolve(null),
         getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
       ]);
       const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
@@ -1559,13 +1559,13 @@ export async function handleFirebaseApiRequest(
               referral_code: legRefCode,
               referred_by_admin: String(leg.referred_by_code || 'ADM-620935').startsWith('ADM-') ? 1 : 0,
               referred_by_code: leg.referred_by_code || 'ADM-620935',
-              wallet_balance: Number(leg.wallet_balance || 200),
+              wallet_balance: 0,
               topup_wallet_balance: 0,
               pending_amount: 0,
               received_amount: 0,
               referral_bonus_total: 0,
               product_bonus_total: 0,
-              login_bonus_awarded: 1,
+              login_bonus_awarded: 0,
               is_migrated: 1,
               migration_verified: 1,
               created_at: new Date().toISOString(),
@@ -1614,6 +1614,40 @@ export async function handleFirebaseApiRequest(
               });
             }
             await legBatch.commit();
+
+            // Safe one-time login bonus after member creation (matches hardened rules requiring 0 balances on create)
+            try {
+              const liveSettings = await loadMergedAppSettings(true);
+              const lbEnabledRaw = String(liveSettings.login_bonus_enabled ?? 'true').trim().toLowerCase();
+              const lbEnabled = !['false', '0', 'off', 'no'].includes(lbEnabledRaw);
+              const configuredBonusAmt = Math.max(0, Number(liveSettings.login_bonus_amount || 0));
+              if (lbEnabled && configuredBonusAmt > 0) {
+                const lbnNum = `LBN_${uid}`;
+                const bonusBatch = writeBatch(db);
+                bonusBatch.update(doc(db, 'members', uid), {
+                  wallet_balance: configuredBonusAmt,
+                  login_bonus_awarded: 1,
+                  updatedAt: serverTimestamp(),
+                });
+                bonusBatch.set(doc(db, 'transactions', lbnNum), {
+                  tx_number: lbnNum,
+                  uid,
+                  type: 'login_bonus',
+                  amount: configuredBonusAmt,
+                  balance_after: configuredBonusAmt,
+                  status: 'completed',
+                  reference_id: userProfile.member_code,
+                  description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+                  created_at: new Date().toISOString(),
+                  createdAt: serverTimestamp(),
+                });
+                await bonusBatch.commit();
+                userProfile.wallet_balance = configuredBonusAmt;
+                userProfile.login_bonus_awarded = 1;
+              }
+            } catch (bonusErr) {
+              console.warn('[FRUVELLA Legacy Migration Login Bonus Skipped]', bonusErr);
+            }
 
             return { ok: true, user: userProfile, token };
           }
@@ -1818,7 +1852,7 @@ export async function handleFirebaseApiRequest(
     const [pSnap, slotSnap, legSnap] = await Promise.all([
       auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
       getDoc(doc(db, 'forgot_otp_slots', cleanPhone)).catch(() => null),
-      getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null),
+      auth.currentUser ? getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null) : Promise.resolve(null),
     ]);
 
     if (slotSnap?.exists()) {
@@ -3315,36 +3349,8 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
     }
 
-    // Best-effort non-blocking ledger entries outside transaction (never blocks order completion)
-    const txPurchaseNum = `TXP_${orderNum}`;
-    void setDoc(doc(db, 'transactions', txPurchaseNum), {
-      tx_number: txPurchaseNum,
-      uid: cur.uid,
-      type: 'order_purchase',
-      amount: -finalTotalAmount,
-      balance_after: postTxWalletBalance,
-      status: 'completed',
-      reference_id: orderNum,
-      description_bn: `${finalProdNameBn} (${qty}টি) পণ্য সংগ্রহ`,
-      created_at: orderedAtIso,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
-
-    if (finalUploadBonusAmt > 0) {
-      const txBonusNum = `PBN_${orderNum}`;
-      void setDoc(doc(db, 'transactions', txBonusNum), {
-        tx_number: txBonusNum,
-        uid: cur.uid,
-        type: 'product_bonus',
-        amount: finalUploadBonusAmt,
-        balance_after: postTxAfterBonusWallet,
-        status: 'completed',
-        reference_id: orderNum,
-        description_bn: `${finalProdNameBn} আপগ্রেড/আপলোড বোনাস যুক্ত (#${orderNum})`,
-        created_at: orderedAtIso,
-        createdAt: serverTimestamp(),
-      }).catch(() => {});
-    }
+    // Order purchase & upgrade bonus are recorded atomically in members/{uid}, orders, and product_purchase_counts above.
+    // Client-side TXP_/PBN_ transaction creates are intentionally blocked by hardened firestore.rules.
 
     // Permanent Invite Bonus rule (ALWAYS active):
     // When a referred member purchases their 1st product, their referrer receives invite bonus STRICTLY ONCE.
@@ -6577,7 +6583,6 @@ export async function handleFirebaseApiRequest(
       const mData = mSnap.data();
       const curBal = Number(mData.wallet_balance || 0);
       const newBal = Math.round((curBal + targetBonus) * 100) / 100;
-      const txNum = `TRG-${Date.now()}`;
 
       tx.set(claimRef, {
         cycleIndex,
@@ -6588,18 +6593,6 @@ export async function handleFirebaseApiRequest(
         wallet_balance: newBal,
         last_target_claim_id: String(cycleIndex - 1),
         updatedAt: serverTimestamp(),
-      });
-      tx.set(doc(db, 'transactions', txNum), {
-        uid: cur.uid,
-        tx_number: txNum,
-        type: 'product_bonus',
-        amount: targetBonus,
-        balance_after: newBal,
-        status: 'completed',
-        reference_id: `CYCLE_${cycleIndex}`,
-        description_bn: `টার্গেট বোনাস (সাইকেল ${cycleIndex})`,
-        created_at: new Date().toISOString(),
-        createdAt: serverTimestamp(),
       });
     });
 
@@ -6680,7 +6673,6 @@ export async function handleFirebaseApiRequest(
     const randArr = new Uint32Array(1);
     crypto.getRandomValues(randArr);
     const rewardAmount = Math.round(100 + (randArr[0] % 401)) / 100;
-    const txNum = `BNC-${Date.now()}`;
     await runTransaction(db, async (tx) => {
       const mRef = doc(db, 'members', cur.uid);
       const [mSnap, cSnap] = await Promise.all([tx.get(mRef), tx.get(claimRef)]);
@@ -6689,18 +6681,6 @@ export async function handleFirebaseApiRequest(
       const newBal = Math.round((Number(mSnap.data().wallet_balance || 0) + rewardAmount) * 100) / 100;
       tx.set(claimRef, { uid: cur.uid, week_key: slotKey, tier_count: slotHour, reward_amount: rewardAmount, code: activeCode, createdAt: serverTimestamp() });
       tx.update(mRef, { wallet_balance: newBal, last_weekly_claim_id: claimRef.id, updatedAt: serverTimestamp() });
-      tx.set(doc(db, 'transactions', txNum), {
-        uid: cur.uid,
-        tx_number: txNum,
-        type: 'product_bonus',
-        amount: rewardAmount,
-        balance_after: newBal,
-        status: 'completed',
-        reference_id: activeCode,
-        description_bn: `দৈনিক বোনাস কোড (${activeCode})`,
-        created_at: new Date().toISOString(),
-        createdAt: serverTimestamp(),
-      });
     });
     return { ok: true, amount: rewardAmount, message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
   }
