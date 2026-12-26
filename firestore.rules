@@ -208,30 +208,33 @@ service cloud.firestore {
       return (v is number && v >= 0) ? int(v) : 0;
     }
 
-    function orderMatchesCatalogProductChecked(ord, prod) {
-      let maxPerUser = productMaxPerUser(prod);
+    function orderMatchesCatalogProductNumbers(ord, prod, price, maxPerUser) {
+      let qty = ord.quantity;
+      let tot = ord.total_amount;
+      let days = ord.total_days;
+      let daily = ord.daily_payout_amount;
       let cycleDays = ('cycle_days' in prod && prod.cycle_days is number && prod.cycle_days >= 1) ? prod.cycle_days : 1;
       let dailyRet = ('daily_return' in prod && prod.daily_return is number && prod.daily_return >= 0) ? prod.daily_return : 0;
       let uploadBonus = ('upload_bonus' in prod && prod.upload_bonus is number && prod.upload_bonus >= 0) ? prod.upload_bonus : 0;
-      return ('price' in prod && prod.price is number && prod.price >= 0) &&
-        ord.get('days_claimed', -1) == 0 &&
-        ord.get('product_price', -1) == prod.price &&
-        ord.get('quantity', 0) is number &&
-        ord.get('quantity', 0) >= 1 &&
-        ord.get('quantity', 0) <= maxPerUser &&
-        ord.get('total_amount', -1) is number &&
-        ord.get('total_amount', -1) >= (prod.price * ord.quantity) - 0.02 &&
-        ord.get('total_amount', -1) <= (prod.price * ord.quantity) + 0.02 &&
-        ord.get('total_days', 0) is number &&
-        ord.get('total_days', 0) >= 1 &&
-        ord.get('total_days', 0) <= cycleDays &&
-        ord.get('daily_payout_amount', -1) is number &&
-        ord.get('daily_payout_amount', -1) <= ((dailyRet > 0 ? dailyRet : prod.price) * ord.quantity) + 0.02 &&
-        (!('product_bonus_amount' in ord) || (ord.product_bonus_amount is number && ord.product_bonus_amount <= (uploadBonus * ord.quantity) + 0.02));
+      return ord.days_claimed == 0 &&
+        ord.product_price == price &&
+        qty is number && qty >= 1 && qty <= maxPerUser &&
+        tot is number && tot >= (price * qty) - 0.02 && tot <= (price * qty) + 0.02 &&
+        days is number && days >= 1 && days <= cycleDays &&
+        daily is number && daily <= ((dailyRet > 0 ? dailyRet : price) * qty) + 0.02 &&
+        (!('product_bonus_amount' in ord) || (ord.product_bonus_amount is number && ord.product_bonus_amount <= (uploadBonus * qty) + 0.02));
+    }
+
+    function orderMatchesCatalogProductWithMax(ord, prod, maxPerUser) {
+      return ord is map && prod is map &&
+        ('price' in prod && prod.price is number && prod.price >= 0) &&
+        ord.keys().hasAll(['days_claimed', 'product_price', 'quantity', 'total_amount', 'total_days', 'daily_payout_amount']) &&
+        orderMatchesCatalogProductNumbers(ord, prod, prod.price, maxPerUser);
     }
 
     function orderMatchesCatalogProduct(ord, prod) {
-      return ord is map && prod is map && orderMatchesCatalogProductChecked(ord, prod);
+      return ord is map && prod is map &&
+        orderMatchesCatalogProductWithMax(ord, prod, productMaxPerUser(prod));
     }
 
     function isValidCatalogOrderForMember(ord) {
@@ -397,7 +400,7 @@ service cloud.firestore {
     function memberOrderCounterCheck(ord, orderNumber, prod, cRef, afterData) {
       let maxQty = productMaxPerUser(prod);
       let prevCount = exists(cRef) ? safeExistingCounterCount(get(cRef).data) : 0;
-      return orderMatchesCatalogProduct(ord, prod) &&
+      return orderMatchesCatalogProductWithMax(ord, prod, maxQty) &&
         afterData is map &&
         'last_order_num' in afterData &&
         afterData.last_order_num == orderNumber &&
@@ -831,14 +834,13 @@ service cloud.firestore {
     }
 
     function isValidTeamMemberEdge(uplineUid, childUid, data) {
-      return isValidId(uplineUid) &&
-        isValidId(childUid) &&
-        uplineUid != childUid &&
-        data.keys().hasAll(['uid', 'upline_uid', 'tier', 'name', 'member_code', 'phone', 'referred_by_code', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'upline_uid', 'tier', 'name', 'member_code', 'phone', 'referred_by_code', 'created_at', 'createdAt', 'updatedAt']) &&
-        data.uid == childUid &&
-        data.upline_uid == uplineUid &&
-        data.tier in ['B', 'C', 'D'] &&
+      let ks = data.keys();
+      return uplineUid != childUid &&
+        data.get('uid', '') == childUid &&
+        data.get('upline_uid', '') == uplineUid &&
+        data.get('tier', '') in ['B', 'C', 'D'] &&
+        ks.hasAll(['uid', 'upline_uid', 'tier', 'name', 'member_code', 'phone', 'referred_by_code', 'createdAt']) &&
+        ks.hasOnly(['uid', 'upline_uid', 'tier', 'name', 'member_code', 'phone', 'referred_by_code', 'created_at', 'createdAt', 'updatedAt']) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.member_code is string && data.member_code.size() >= 3 && data.member_code.size() <= 32 &&
         data.member_code.matches('^[a-zA-Z0-9_\\-]+$') &&
@@ -881,9 +883,13 @@ service cloud.firestore {
     }
 
     function isValidTeamMemberChainFromB(uplineUid, tier, bIdx) {
-      return (tier == 'B' && docHasUid(bIdx, uplineUid)) ||
-        (tier == 'C' && isValidTeamTierC(uplineUid, bIdx)) ||
-        (tier == 'D' && isValidTeamTierD(uplineUid, bIdx));
+      return tier == 'B'
+        ? docHasUid(bIdx, uplineUid)
+        : tier == 'C'
+          ? isValidTeamTierC(uplineUid, bIdx)
+          : tier == 'D'
+            ? isValidTeamTierD(uplineUid, bIdx)
+            : false;
     }
 
     function isValidTeamMemberChainFromChildMap(uplineUid, edgeData, childMem) {
@@ -910,6 +916,41 @@ service cloud.firestore {
     function isValidTeamMemberChain(uplineUid, childUid, edgeData) {
       let childRef = /databases/$(database)/documents/members/$(childUid);
       return exists(childRef) && isValidTeamMemberChainFromChild(uplineUid, edgeData, get(childRef).data);
+    }
+
+    function canCreateTeamMember(uid, childUid, inc) {
+      return inc.get('createdAt', null) == request.time &&
+        isValidTeamMemberEdge(uid, childUid, inc) &&
+        (
+          (
+            childUid == request.auth.uid &&
+            !isUidDeleted(childUid) &&
+            exists(/databases/$(database)/documents/members/$(uid)) &&
+            isValidTeamMemberChain(uid, childUid, inc)
+          ) ||
+          isAdmin()
+        );
+    }
+
+    function canUpdateTeamMember(uid, childUid, inc, ex) {
+      return ex is map &&
+        isValidTeamMemberEdge(uid, childUid, inc) &&
+        (
+          (
+            childUid == request.auth.uid &&
+            inc.get('updatedAt', null) == request.time &&
+            inc.get('uid', null) == ex.get('uid', null) &&
+            inc.get('upline_uid', null) == ex.get('upline_uid', null) &&
+            inc.get('tier', null) == ex.get('tier', null) &&
+            inc.get('referred_by_code', null) == ex.get('referred_by_code', null) &&
+            inc.get('createdAt', null) == ex.get('createdAt', null) &&
+            inc.diff(ex).affectedKeys().hasOnly(['name', 'member_code', 'phone', 'updatedAt']) &&
+            !isUidDeleted(childUid) &&
+            exists(/databases/$(database)/documents/members/$(uid)) &&
+            isValidTeamMemberChain(uid, childUid, inc)
+          ) ||
+          isAdmin()
+        );
     }
 
     function targetBonusRewardOkFromCfg(reward, cfg) {
@@ -955,20 +996,26 @@ service cloud.firestore {
         incAfter <= postBal + 0.01;
     }
 
+    function isValidTxCommon(txNumber, inc) {
+      let ks = inc.keys();
+      return inc.get('tx_number', '') == txNumber &&
+        inc.get('createdAt', null) == request.time &&
+        isNonNegNum(inc.get('balance_after', -1)) &&
+        ks.hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
+        ks.hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
+        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64));
+    }
+
     function isValidLoginBonusTx(txNumber, inc, uid) {
       let memRef = /databases/$(database)/documents/members/$(uid);
       let cfgRef = /databases/$(database)/documents/public_config/app_settings;
       return txNumber == ('LBN_' + uid) &&
-        'tx_number' in inc && inc.tx_number == txNumber &&
-        'status' in inc && inc.status == 'completed' &&
-        'createdAt' in inc && inc.createdAt == request.time &&
-        'amount' in inc && isNonNegNum(inc.amount) &&
-        'balance_after' in inc && isNonNegNum(inc.balance_after) &&
-        'reference_id' in inc && inc.reference_id is string && inc.reference_id.size() >= 1 && inc.reference_id.size() <= 64 &&
-        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
-        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
-        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
-        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        inc.get('status', '') == 'completed' &&
+        isNonNegNum(inc.get('amount', -1)) &&
+        inc.get('reference_id', null) is string &&
+        inc.reference_id.size() >= 1 && inc.reference_id.size() <= 64 &&
+        isValidTxCommon(txNumber, inc) &&
         !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
         exists(memRef) &&
         existsAfter(memRef) &&
@@ -1000,16 +1047,10 @@ service cloud.firestore {
     }
 
     function isValidDailyPayoutTx(txNumber, inc, uid) {
-      return 'tx_number' in inc && inc.tx_number == txNumber &&
-        'status' in inc && inc.status == 'completed' &&
-        'createdAt' in inc && inc.createdAt == request.time &&
-        'amount' in inc && isNonNegNum(inc.amount) &&
-        'balance_after' in inc && isNonNegNum(inc.balance_after) &&
-        'reference_id' in inc && isValidId(inc.reference_id) &&
-        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
-        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
-        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
-        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+      return inc.get('status', '') == 'completed' &&
+        isNonNegNum(inc.get('amount', -1)) &&
+        isValidId(inc.get('reference_id', '')) &&
+        isValidTxCommon(txNumber, inc) &&
         isValidDailyPayoutTxWithRef(txNumber, inc, uid, inc.reference_id);
     }
 
@@ -1111,16 +1152,11 @@ service cloud.firestore {
     }
 
     function isValidWithdrawTx(txNumber, inc, uid) {
-      return 'tx_number' in inc && inc.tx_number == txNumber &&
-        'status' in inc && inc.status == 'pending' &&
-        'amount' in inc && inc.amount is number && inc.amount < 0 &&
-        'balance_after' in inc && isNonNegNum(inc.balance_after) &&
-        'createdAt' in inc && inc.createdAt == request.time &&
-        'reference_id' in inc && isValidId(inc.reference_id) &&
-        inc.keys().hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
-        inc.keys().hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
-        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
-        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+      return inc.get('status', '') == 'pending' &&
+        inc.get('amount', 0) is number && inc.amount < 0 &&
+        isValidId(inc.get('reference_id', '')) &&
+        txNumber == ('TXW_' + inc.reference_id) &&
+        isValidTxCommon(txNumber, inc) &&
         isValidWithdrawTxWithRefs(txNumber, inc, uid, inc.reference_id);
     }
 
@@ -1236,68 +1272,51 @@ service cloud.firestore {
         canUpdatePhoneIndexMap(request.resource.data, resource.data, phoneId, uid);
     }
 
+    function isValidOrderSnapshotKeys(ks) {
+      return ks.hasAll([
+          'uid', 'order_number', 'product_id', 'product_name_bn', 'product_price',
+          'quantity', 'total_amount', 'daily_payout_amount', 'total_days', 'days_claimed',
+          'status', 'ordered_at', 'createdAt', 'updatedAt'
+        ]) &&
+        ks.hasOnly([
+          'uid', 'order_number', 'product_id', 'product_slug', 'product_name_bn', 'product_name_en',
+          'product_price', 'quantity', 'total_amount', 'daily_payout_amount', 'total_days', 'days_claimed',
+          'product_bonus_amount', 'bonus_eligible', 'method', 'payment_method', 'channel', 'trx_id',
+          'sender_number', 'target_number', 'wallet_number', 'receiver_number', 'payment_status',
+          'status', 'ordered_at', 'first_24h_ends_at', 'second_24h_ends_at', 'claimed_at',
+          'payout_verified_at', 'createdAt', 'updatedAt'
+        ]);
+    }
+
+    function isValidOrderOptMeta(data) {
+      return (!('product_bonus_amount' in data) || (data.product_bonus_amount is number && data.product_bonus_amount >= 0)) &&
+        (!('bonus_eligible' in data) || data.bonus_eligible is number) &&
+        (!('method' in data) || data.method == null || data.method is string) &&
+        (!('payment_method' in data) || data.payment_method == null || data.payment_method is string) &&
+        (!('channel' in data) || data.channel == null || data.channel is string) &&
+        (!('trx_id' in data) || data.trx_id == null || (data.trx_id is string && data.trx_id.size() <= 80)) &&
+        (!('payment_status' in data) || data.payment_status == null || data.payment_status is string);
+    }
+
+    function isValidOrderOptDatesAndPhones(data) {
+      return (!('sender_number' in data) || data.sender_number == null || data.sender_number is string) &&
+        (!('target_number' in data) || data.target_number == null || data.target_number is string) &&
+        (!('wallet_number' in data) || data.wallet_number == null || data.wallet_number is string) &&
+        (!('receiver_number' in data) || data.receiver_number == null || data.receiver_number is string) &&
+        (!('first_24h_ends_at' in data) || data.first_24h_ends_at is string) &&
+        (!('second_24h_ends_at' in data) || data.second_24h_ends_at is string) &&
+        (!('claimed_at' in data) || data.claimed_at == null || data.claimed_at is string) &&
+        (!('payout_verified_at' in data) || data.payout_verified_at == null || data.payout_verified_at is string);
+    }
+
     function isValidMemberOrderSnapshot(data, uid, orderNumber) {
-      return data.keys().hasAll([
-          'uid',
-          'order_number',
-          'product_id',
-          'product_name_bn',
-          'product_price',
-          'quantity',
-          'total_amount',
-          'daily_payout_amount',
-          'total_days',
-          'days_claimed',
-          'status',
-          'ordered_at',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'uid',
-          'order_number',
-          'product_id',
-          'product_slug',
-          'product_name_bn',
-          'product_name_en',
-          'product_price',
-          'quantity',
-          'total_amount',
-          'daily_payout_amount',
-          'total_days',
-          'days_claimed',
-          'product_bonus_amount',
-          'bonus_eligible',
-          'method',
-          'payment_method',
-          'channel',
-          'trx_id',
-          'sender_number',
-          'target_number',
-          'wallet_number',
-          'receiver_number',
-          'payment_status',
-          'status',
-          'ordered_at',
-          'first_24h_ends_at',
-          'second_24h_ends_at',
-          'claimed_at',
-          'payout_verified_at',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        isValidId(data.uid) &&
-        data.uid == uid &&
-        data.order_number is string &&
-        data.order_number.size() >= 3 &&
-        data.order_number.size() <= 64 &&
-        data.order_number.matches('^[a-zA-Z0-9_\\-]+$') &&
+      return data.uid == uid &&
         data.order_number == orderNumber &&
+        orderNumber.size() >= 3 && orderNumber.size() <= 64 &&
+        isValidOrderSnapshotKeys(data.keys()) &&
         data.product_id is number &&
         (!('product_slug' in data) || (data.product_slug is string && data.product_slug.size() <= 128)) &&
-        data.product_name_bn is string &&
-        data.product_name_bn.size() >= 1 &&
-        data.product_name_bn.size() <= 160 &&
+        data.product_name_bn is string && data.product_name_bn.size() >= 1 && data.product_name_bn.size() <= 160 &&
         (!('product_name_en' in data) || (data.product_name_en is string && data.product_name_en.size() <= 160)) &&
         data.product_price is number && data.product_price >= 0 &&
         data.quantity is number && data.quantity >= 1 && data.quantity <= 1000 &&
@@ -1305,37 +1324,66 @@ service cloud.firestore {
         data.daily_payout_amount is number && data.daily_payout_amount >= 0 &&
         data.total_days is number && data.total_days >= 1 && data.total_days <= 3650 &&
         data.days_claimed is number && data.days_claimed >= 0 && data.days_claimed <= 3650 &&
-        (!('product_bonus_amount' in data) || (data.product_bonus_amount is number && data.product_bonus_amount >= 0)) &&
-        (!('bonus_eligible' in data) || data.bonus_eligible is number) &&
-        (!('method' in data) || data.method == null || (data.method is string && data.method.size() <= 40)) &&
-        (!('payment_method' in data) || data.payment_method == null || (data.payment_method is string && data.payment_method.size() <= 40)) &&
-        (!('channel' in data) || data.channel == null || (data.channel is string && data.channel.size() <= 40)) &&
-        (!('trx_id' in data) || data.trx_id == null || (data.trx_id is string && data.trx_id.size() <= 80)) &&
-        (!('sender_number' in data) || data.sender_number == null || (data.sender_number is string && data.sender_number.size() <= 24)) &&
-        (!('target_number' in data) || data.target_number == null || (data.target_number is string && data.target_number.size() <= 24)) &&
-        (!('wallet_number' in data) || data.wallet_number == null || (data.wallet_number is string && data.wallet_number.size() <= 24)) &&
-        (!('receiver_number' in data) || data.receiver_number == null || (data.receiver_number is string && data.receiver_number.size() <= 24)) &&
-        (!('payment_status' in data) || data.payment_status == null || (data.payment_status is string && data.payment_status.size() <= 40)) &&
         data.status in [
-          'pending',
-          'waiting_24h',
-          'claim_window_open',
-          'claim_pending_payout',
-          'paused',
-          'completed',
-          'missed_window',
-          'cancelled',
-          'refunded'
+          'pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout',
+          'paused', 'completed', 'missed_window', 'cancelled', 'refunded'
         ] &&
-        data.ordered_at is string &&
-        data.ordered_at.size() >= 4 &&
-        data.ordered_at.size() <= 64 &&
-        (!('first_24h_ends_at' in data) || (data.first_24h_ends_at is string && data.first_24h_ends_at.size() <= 64)) &&
-        (!('second_24h_ends_at' in data) || (data.second_24h_ends_at is string && data.second_24h_ends_at.size() <= 64)) &&
-        (!('claimed_at' in data) || data.claimed_at == null || (data.claimed_at is string && data.claimed_at.size() <= 64)) &&
-        (!('payout_verified_at' in data) || data.payout_verified_at == null || (data.payout_verified_at is string && data.payout_verified_at.size() <= 64)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        data.ordered_at is string && data.ordered_at.size() >= 4 && data.ordered_at.size() <= 64 &&
+        isValidOrderOptMeta(data) &&
+        isValidOrderOptDatesAndPhones(data);
+    }
+
+    function canCreateMemberOrder(uid, orderNumber, inc) {
+      return inc.get('createdAt', null) == request.time &&
+        inc.get('updatedAt', null) == request.time &&
+        inc.get('uid', '') == uid &&
+        inc.get('order_number', '') == orderNumber &&
+        isValidMemberOrderSnapshot(inc, uid, orderNumber) &&
+        !isUidDeleted(uid) &&
+        exists(/databases/$(database)/documents/members/$(uid)) &&
+        (
+          (
+            request.auth.uid == uid &&
+            inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+            isValidMemberOrderAndCounter(uid, inc, orderNumber)
+          ) ||
+          isAdmin()
+        );
+    }
+
+    function canCreateRootOrder(orderNumber, inc, authUid) {
+      return (
+        inc.get('uid', '') == authUid &&
+        inc.get('createdAt', null) == request.time &&
+        inc.get('updatedAt', null) == request.time &&
+        inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+        !isUidDeleted(authUid) &&
+        (
+          exists(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber)) ||
+          existsAfter(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber))
+        ) &&
+        isValidCatalogOrderForMember(inc) &&
+        isValidMemberOrderSnapshot(inc, authUid, orderNumber)
+      ) || isAdmin();
+    }
+
+    function canCreateTransactionByType(txNumber, inc, authUid, txType) {
+      return txType == 'daily_payout'
+        ? isValidDailyPayoutTx(txNumber, inc, authUid)
+        : txType == 'withdraw'
+          ? isValidWithdrawTx(txNumber, inc, authUid)
+          : txType == 'login_bonus'
+            ? isValidLoginBonusTx(txNumber, inc, authUid)
+            : txType == 'referral_bonus'
+              ? (txNumber == ('RFB_FIRST_' + authUid) && isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(authUid)))
+              : false;
+    }
+
+    function canCreateTransaction(txNumber, inc, authUid) {
+      return (
+        inc.get('uid', '') == authUid &&
+        canCreateTransactionByType(txNumber, inc, authUid, inc.get('type', ''))
+      ) || isAdmin();
     }
 
     function isValidAdminDoc(data, uid) {
@@ -1921,22 +1969,12 @@ service cloud.firestore {
         allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
           exists(/databases/$(database)/documents/members/$(uid));
 
-        allow create: if isValidId(uid) && isValidId(orderNumber) &&
-          hasIncomingMap() &&
-          isSignedIn() &&
-          incoming().get('createdAt', null) == request.time &&
-          incoming().get('updatedAt', null) == request.time &&
-          isValidMemberOrderSnapshot(incoming(), uid, orderNumber) &&
-          (
-            (
-              request.auth.uid == uid &&
-              !isUidDeleted(uid) &&
-              incoming().status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-              exists(/databases/$(database)/documents/members/$(uid)) &&
-              isValidMemberOrderAndCounter(uid, incoming(), orderNumber)
-            ) ||
-            (isAdmin() && !isUidDeleted(uid) && exists(/databases/$(database)/documents/members/$(uid)))
-          );
+        allow create: if request.auth != null &&
+          request.resource != null &&
+          request.resource.data is map &&
+          isValidId(uid) &&
+          isValidId(orderNumber) &&
+          canCreateMemberOrder(uid, orderNumber, request.resource.data);
 
         allow update: if resource != null && request.auth != null && request.resource != null && isValidId(uid) && isValidId(orderNumber) && (
           (
@@ -2054,36 +2092,19 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/members/$(uid));
         allow list: if isValidId(uid) && (isOwner(uid) || isAdmin()) &&
           exists(/databases/$(database)/documents/members/$(uid));
-        allow create: if isValidId(uid) && isValidId(childUid) && isSignedIn() && (
-          (
-            childUid == request.auth.uid &&
-            uid != childUid &&
-            incoming().get('createdAt', null) == request.time &&
-            isValidTeamMemberEdge(uid, childUid, incoming()) &&
-            !isUidDeleted(childUid) &&
-            exists(/databases/$(database)/documents/members/$(uid)) &&
-            isValidTeamMemberChain(uid, childUid, incoming())
-          ) ||
-          (isAdmin() && incoming().get('createdAt', null) == request.time && isValidTeamMemberEdge(uid, childUid, incoming()))
-        );
-        allow update: if resource != null && request.auth != null && request.resource != null && isValidId(uid) && isValidId(childUid) && (
-          (
-            childUid == request.auth.uid &&
-            uid != childUid &&
-            incoming().get('updatedAt', null) == request.time &&
-            incoming().get('uid', null) == existing().get('uid', null) &&
-            incoming().get('upline_uid', null) == existing().get('upline_uid', null) &&
-            incoming().get('tier', null) == existing().get('tier', null) &&
-            incoming().get('referred_by_code', null) == existing().get('referred_by_code', null) &&
-            incoming().get('createdAt', null) == existing().get('createdAt', null) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'member_code', 'phone', 'updatedAt']) &&
-            isValidTeamMemberEdge(uid, childUid, incoming()) &&
-            !isUidDeleted(childUid) &&
-            exists(/databases/$(database)/documents/members/$(uid)) &&
-            isValidTeamMemberChain(uid, childUid, incoming())
-          ) ||
-          (isAdmin() && isValidTeamMemberEdge(uid, childUid, incoming()))
-        );
+        allow create: if request.auth != null &&
+          request.resource != null &&
+          request.resource.data is map &&
+          isValidId(uid) &&
+          isValidId(childUid) &&
+          canCreateTeamMember(uid, childUid, request.resource.data);
+        allow update: if resource != null &&
+          request.auth != null &&
+          request.resource != null &&
+          request.resource.data is map &&
+          isValidId(uid) &&
+          isValidId(childUid) &&
+          canUpdateTeamMember(uid, childUid, request.resource.data, resource.data);
         allow delete: if isValidId(uid) && isValidId(childUid) && isAdmin();
       }
     }
@@ -2494,22 +2515,11 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow create: if isValidId(orderNumber) && isSignedIn() && (
-        (
-          docHasUid(incoming(), request.auth.uid) &&
-          incoming().get('createdAt', null) == request.time &&
-          incoming().get('updatedAt', null) == request.time &&
-          incoming().get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-          !isUidDeleted(request.auth.uid) &&
-          isValidMemberOrderSnapshot(incoming(), request.auth.uid, orderNumber) &&
-          isValidCatalogOrderForMember(incoming()) &&
-          (
-            exists(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(orderNumber)) ||
-            existsAfter(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(orderNumber))
-          )
-        ) ||
-        isAdmin()
-      );
+      allow create: if request.auth != null &&
+        request.resource != null &&
+        request.resource.data is map &&
+        isValidId(orderNumber) &&
+        canCreateRootOrder(orderNumber, request.resource.data, request.auth.uid);
       allow update: if resource != null && request.auth != null && request.resource != null && isValidId(orderNumber) && resource.data is map && request.resource.data is map && (
         (
           docHasUid(resource.data, request.auth.uid) &&
@@ -2531,32 +2541,11 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow create: if isValidId(txNumber) && isSignedIn() && (
-        (
-          docHasUid(incoming(), request.auth.uid) &&
-          'type' in incoming() &&
-          (
-            (
-              incoming().type == 'login_bonus' &&
-              isValidLoginBonusTx(txNumber, incoming(), request.auth.uid)
-            ) ||
-            (
-              txNumber == ('RFB_FIRST_' + request.auth.uid) &&
-              incoming().type == 'referral_bonus' &&
-              isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid))
-            ) ||
-            (
-              ('reference_id' in incoming()) &&
-              isValidId(incoming().reference_id) &&
-              (
-                (incoming().type == 'daily_payout' && isValidDailyPayoutTx(txNumber, incoming(), request.auth.uid)) ||
-                (incoming().type == 'withdraw' && isValidWithdrawTx(txNumber, incoming(), request.auth.uid))
-              )
-            )
-          )
-        ) ||
-        isAdmin()
-      );
+      allow create: if request.auth != null &&
+        request.resource != null &&
+        request.resource.data is map &&
+        isValidId(txNumber) &&
+        canCreateTransaction(txNumber, request.resource.data, request.auth.uid);
       allow update: if isAdmin();
       allow delete: if isAdmin();
     }

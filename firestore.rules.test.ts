@@ -21,19 +21,23 @@ import {
 
 let currentTestName = 'startup';
 
+function assertFinalDeny(err: unknown, context: string): void {
+  const msg = String(err || '');
+  const clauses = msg.split(',').map((c) => c.trim()).filter(Boolean);
+  const lastClause = (clauses[clauses.length - 1] || '').toLowerCase();
+  const isCleanFinalDeny =
+    /^false for '(read|write|get|list|create|update|delete)' @ l\d+$/.test(lastClause) ||
+    /^property [a-z0-9_]+ is undefined on object\. for 'list' @ l\d+$/.test(lastClause);
+  assert.equal(
+    isCleanFinalDeny,
+    true,
+    `[${context}] Denied path did not end in a clean Pass-2 deny (last="${lastClause}"): ${msg}`
+  );
+}
+
 async function assertFails<T>(pr: Promise<T>): Promise<any> {
   const err = await rawAssertFails(pr);
-  const lower = String(err || '').toLowerCase();
-  assert.equal(
-    lower.includes('maximum of 1000 expressions'),
-    false,
-    `[${currentTestName}] Denied path hit Firestore 1000-expression limit: ${String(err)}`
-  );
-  assert.equal(
-    lower.includes('evaluation error'),
-    false,
-    `[${currentTestName}] Denied path hit Firestore Rules evaluation error: ${String(err)}`
-  );
+  assertFinalDeny(err, currentTestName);
   return err;
 }
 
@@ -2523,18 +2527,7 @@ async function run() {
         try {
           await promise;
         } catch (err) {
-          const msg = String(err || '');
-          const lower = msg.toLowerCase();
-          assert.equal(
-            lower.includes('maximum of 1000 expressions'),
-            false,
-            `${label} hit Firestore 1000-expression limit: ${msg}`
-          );
-          assert.equal(
-            lower.includes('evaluation error'),
-            false,
-            `${label} hit Firestore Rules evaluation error: ${msg}`
-          );
+          assertFinalDeny(err, `${currentTestName} / ${label}`);
           return;
         }
         throw new Error(`${label} unexpectedly succeeded`);
@@ -2775,8 +2768,26 @@ async function run() {
         createdAt: serverTimestamp(),
       });
       await assertSucceeds(lbnBatch.commit());
+      const lbnReplay = writeBatch(uDb);
+      lbnReplay.update(doc(uDb, 'members', uid), {
+        wallet_balance: 1300,
+        login_bonus_awarded: 1,
+        updatedAt: serverTimestamp(),
+      });
+      lbnReplay.set(doc(uDb, 'transactions', `LBN_${uid}`), {
+        tx_number: `LBN_${uid}`,
+        uid,
+        type: 'login_bonus',
+        amount: 150,
+        balance_after: 1300,
+        status: 'completed',
+        reference_id: 'FRV-EXPR1',
+        description_bn: 'প্রথম লগইন প্রোমোশনাল বোনাস',
+        created_at: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
       await assertDeniedWithoutExprLimit(
-        lbnBatch.commit(),
+        lbnReplay.commit(),
         'LBN login bonus replay'
       );
       await assertDeniedWithoutExprLimit(
@@ -2929,7 +2940,17 @@ async function run() {
         createdAt: serverTimestamp(),
       });
       await assertSucceeds(wBatch.commit());
-      await assertDeniedWithoutExprLimit(wBatch.commit(), 'duplicate withdraw replay');
+      const wReplay = writeBatch(uDb);
+      wReplay.update(doc(uDb, 'members', uid), { wallet_balance: 1065, last_withdraw_req_num: wReq, updatedAt: serverTimestamp() });
+      wReplay.set(doc(uDb, 'withdraw_requests', wReq), {
+        request_number: wReq, uid, amount: 500, fee_amount: 45, net_amount: 455, method: 'bkash', account_number: '01730000001',
+        status: 'pending', createdAt: serverTimestamp(),
+      });
+      wReplay.set(doc(uDb, 'transactions', `TXW_${wReq}`), {
+        tx_number: `TXW_${wReq}`, uid, type: 'withdraw', amount: -500, balance_after: 1065, status: 'pending', reference_id: wReq,
+        createdAt: serverTimestamp(),
+      });
+      await assertDeniedWithoutExprLimit(wReplay.commit(), 'duplicate withdraw replay');
 
       // 8. Referral team_members join + profile update
       await assertSucceeds(setDoc(doc(uDb, 'members', refUid, 'team_members', uid), {
