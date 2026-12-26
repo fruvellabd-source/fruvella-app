@@ -631,16 +631,24 @@ export async function callServerSupportAiChat(payload: {
     { method: 'POST' },
     payload.isGuest ? null : undefined
   );
-  const res = await fetchWithBaseResolution(
-    '/api/support/ai-chat',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    },
-    false,
-    1
-  );
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 1950);
+  let res: Response;
+  try {
+    res = await fetchWithBaseResolution(
+      '/api/support/ai-chat',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      },
+      false,
+      0
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
   const rawText = await res.text().catch(() => '');
   let data: any = {};
   if (rawText) {

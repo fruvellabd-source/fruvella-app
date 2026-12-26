@@ -1093,9 +1093,9 @@ function buildServerProductsSummary(): string {
     return rows
       .map(
         (p) =>
-          `${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
+          `• ${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
       )
-      .join('; ');
+      .join('\n');
   } catch {
     return 'সক্রিয় পণ্য তালিকা লোড হচ্ছে';
   }

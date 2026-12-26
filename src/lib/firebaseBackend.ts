@@ -743,9 +743,9 @@ function formatProductsSummaryForAi(products: Product[]): string {
   return list
     .map(
       (p) =>
-        `${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
+        `• ${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
     )
-    .join('; ');
+    .join('\n');
 }
 
 function normalizeNameClient(name: unknown): string {
@@ -4267,7 +4267,10 @@ export async function handleFirebaseApiRequest(
           }
         }
       } else {
-        const sortedProdsForAi = await loadSortedProducts().catch(() => STATIC_PRODUCTS);
+        const [sortedProdsForAi, liveSettingsForAi] = await Promise.all([
+          loadSortedProducts().catch(() => STATIC_PRODUCTS),
+          loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
+        ]);
         const liveProductsSummary = formatProductsSummaryForAi(sortedProdsForAi);
         const aiRes = await generateClientSupportReply({
           isGuest,
@@ -4283,8 +4286,11 @@ export async function handleFirebaseApiRequest(
           ownRechargesCount,
           ownRechargesTotal,
           productsSummary: liveProductsSummary,
-          referralBonusAmount: '120',
-          productBonusAmount: '80',
+          referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount || '120'),
+          productBonusAmount: String(liveSettingsForAi.product_bonus_amount || '80'),
+          loginBonusAmount: String(liveSettingsForAi.login_bonus_amount || '200'),
+          withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent || '9'),
+          withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা'),
           unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
           conversationHistory: priorMsgs.slice(-10).map((m) => ({
             sender_type: m.sender_type,
@@ -4353,6 +4359,17 @@ export async function handleFirebaseApiRequest(
           'member_proof_mismatch',
           'member_proof_required',
           'member_data_verified',
+          'greeting_salam',
+          'greeting_hello',
+          'greeting_how_are_you',
+          'app_launch_longevity_download',
+          'products_info',
+          'products_how_to_buy',
+          'daily_profit_info',
+          'withdraw_info',
+          'cycle_info',
+          'target_bonus_info',
+          'recharge_info',
         ]);
         if (!deterministicTopicKeys.has(String(aiRes.topicKey || ''))) {
           try {

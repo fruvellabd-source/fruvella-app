@@ -161,10 +161,10 @@ const TARGET_BONUS_QUESTION_PATTERN =
   /(টার্গেট|target|বোনাস|bonus|কমিশন|commission)/i;
 
 const RECHARGE_GUIDE_PATTERN =
-  /(রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|ডিপোজিট|deposit)/i;
+  /(রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|ডিপোজিট|deposit|অ্যাড\s*মানি|add\s*money|টাকা\s*(?:পাঠাব|লোড|অ্যাড))/i;
 
 const APP_TOPIC_PATTERN =
-  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ফল|fruit|রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|উত্তোলন|উইথড্র|withdraw|টার্গেট|target|বোনাস|bonus|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|লাভ|লভ্যাংশ|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই)/i;
+  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ফল|fruit|রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|উত্তোলন|উইথড্র|withdraw|টার্গেট|target|বোনাস|bonus|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|লাভ|লভ্যাংশ|profit|daily|দৈনিক|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
@@ -616,28 +616,53 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
   }
 
   // Common FRUVELLA App Q&As (<1ms, zero LLM latency)
-  if (PRODUCTS_QUESTION_PATTERN.test(rawMsg)) {
-    const productListText =
-      ctx.productsSummary && ctx.productsSummary.trim()
-        ? `\n${ctx.productsSummary}`
-        : '';
+  if (
+    HOW_TO_BUY_PATTERN.test(rawMsg) &&
+    !/(দাম|price|মূল্য|তালিকা|দৈনিক\s*লাভ|profit|কত)/i.test(rawMsg)
+  ) {
     return {
       replyBn:
-        `FRUVELLA-র সক্রিয় পণ্যসমূহ (দাম ও দৈনিক লাভ):${productListText}\nপ্রতিটি অর্ডার/পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্সে যুক্ত হবে।`,
+        'পণ্য কেনার ধাপ:\n১. হোম পেজে গিয়ে পছন্দের ফলটি বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার নিশ্চিত করুন।\n৩. প্রতি ২৪ ঘণ্টা পর পর "আমার পণ্য" পেজে গিয়ে লভ্যাংশ সংগ্রহ করুন।',
       canAnswer: true,
       needsAgent: false,
-      topicKey: 'products_info',
+      topicKey: 'products_how_to_buy',
     };
   }
 
-  if (WITHDRAW_QUESTION_PATTERN.test(rawMsg)) {
+  if (PRODUCTS_QUESTION_PATTERN.test(rawMsg) || DAILY_PROFIT_PATTERN.test(rawMsg)) {
+    const bulletList = formatBulletProductsText(ctx.productsSummary);
+    const productListText = bulletList ? `\n${bulletList}` : '';
+    const isProfitOnly = DAILY_PROFIT_PATTERN.test(rawMsg) && !PRODUCTS_QUESTION_PATTERN.test(rawMsg);
+    return {
+      replyBn:
+        `FRUVELLA-র সক্রিয় ফলের দাম ও দৈনিক লাভের তালিকা:${productListText}\n\nপ্রতিটি অর্ডার সংগ্রহের ২৪ ঘণ্টা পর পর দৈনিক লাভ সরাসরি আপনার ব্যালেন্সে যোগ হবে।`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: isProfitOnly ? 'daily_profit_info' : 'products_info',
+    };
+  }
+
+  if (
+    WITHDRAW_QUESTION_PATTERN.test(rawMsg) &&
+    (!RECHARGE_GUIDE_PATTERN.test(rawMsg) || /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|ফি|fee)/i.test(rawMsg))
+  ) {
     const fee = ctx.withdrawFeePercent || '9';
     const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
     return {
-      replyBn: `উত্তোলনের সর্বনিম্ন পরিমাণ ৳২০০ এবং ফি ${fee}%। অনুমোদন সম্পন্ন হলে ${time}-এর মধ্যে আপনার বিকাশ বা নগদ নম্বরে টাকা পাঠানো হবে।`,
+      replyBn: `উত্তোলনের নিয়ম:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. সর্বনিম্ন ৳২০০ উত্তোলন করা যায় (চার্জ/ফি ${fee}%)।\n৩. অনুমোদনের ${time}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
+    };
+  }
+
+  if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
+    return {
+      replyBn:
+        'রিচার্জ করার নিয়ম:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন ও দেখানো নম্বরে টাকা পাঠান।\n৩. TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'recharge_info',
     };
   }
 
@@ -657,16 +682,6 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
       canAnswer: true,
       needsAgent: false,
       topicKey: 'target_bonus_info',
-    };
-  }
-
-  if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
-    return {
-      replyBn:
-        'শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন। রিচার্জের পর TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে। সমস্যা হলে আপনার নিজের নাম্বার ও TrxID দিন।',
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'recharge_info',
     };
   }
 
@@ -723,9 +738,22 @@ ${memberLine}`;
   return { systemInstruction, prompt };
 }
 
-const PRODUCTS_QUESTION_PATTERN = /(ফল|fruit|পণ্য|দাম|price|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
-const WITHDRAW_QUESTION_PATTERN = /(উইথড্র|উত্তোলন|টাকা তুল|প্রত্যাহার|withdraw|fee|ফি|কখন পাব|কতক্ষণ)/i;
+const PRODUCTS_QUESTION_PATTERN = /(ফল|fruit|পণ্য|দাম|price|মূল্য|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
+const DAILY_PROFIT_PATTERN = /(দৈনিক\s*লাভ|প্রতিদিন(?:ের)?\s*(?:লাভ|ইনকাম|আয়|আয়)|daily\s*(?:profit|return|income)|profit\s*(?:list|rate)|কত\s*(?:টাকা\s*)?লাভ|লাভ\s*কত|লভ্যাংশ\s*কত)/i;
+const HOW_TO_BUY_PATTERN = /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|how\s*to\s*(?:buy|order))/i;
+const WITHDRAW_QUESTION_PATTERN = /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|fee|ফি|কখন\s*পাব|কতক্ষণ)/i;
 const ORDER_CYCLE_PATTERN = /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
+
+function formatBulletProductsText(productsSummary?: string): string {
+  const clean = String(productsSummary || '').trim();
+  if (!clean) return '';
+  const parts = clean.includes(';') ? clean.split(/\s*;\s*/) : clean.split(/\n+/);
+  return parts
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (line.startsWith('•') ? line : `• ${line}`))
+    .join('\n');
+}
 
 async function resolveRuleBasedSupportReply(ctx: SupportAiContext): Promise<SupportAiResult> {
   const fast = await resolveFastPathSupportReply(ctx);
@@ -879,47 +907,24 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
 
   let rawText = '';
-  const deadlineAt = Date.now() + 8500;
+  const FAST_DEADLINE_MS = 1700;
   try {
-    const b1 = Math.max(1500, Math.min(4800, deadlineAt - Date.now()));
-    const interaction = await runWithHardDeadline(b1, (signal) =>
+    const interaction = await runWithHardDeadline(FAST_DEADLINE_MS, (signal) =>
       ai.interactions.create(
         {
-          model: 'gemini-helium',
+          model: 'gemini-3.5-flash-lite',
           system_instruction: systemInstruction,
           input: prompt,
           generation_config: { thinking_level: 'minimal' },
           store: false,
         },
-        { timeout: b1, maxRetries: 0, signal } as any
+        { timeout: FAST_DEADLINE_MS, maxRetries: 0, signal } as any
       )
     );
     rawText = extractInteractionText(interaction);
   } catch {
-    const rem = deadlineAt - Date.now();
-    if (rem >= 2000) {
-      try {
-        const interaction = await runWithHardDeadline(rem, (signal) =>
-          ai.interactions.create(
-            {
-              model: 'gemini-4-hydrogen',
-              system_instruction: systemInstruction,
-              input: prompt,
-              generation_config: { thinking_level: 'low' },
-              store: false,
-            },
-            { timeout: rem, maxRetries: 0, signal } as any
-          )
-        );
-        rawText = extractInteractionText(interaction);
-      } catch {
-        const fb = await resolveRuleBasedSupportReply(ctx);
-        return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
-      }
-    } else {
-      const fb = await resolveRuleBasedSupportReply(ctx);
-      return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
-    }
+    const fb = await resolveRuleBasedSupportReply(ctx);
+    return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
   }
 
   if (!rawText) {
@@ -955,29 +960,9 @@ export async function generateContextualSupportChatWithGemini(
       topicKey: 'empty_prompt',
     };
   }
-  if (isAdminSecretRequest(rawMsg)) {
-    return {
-      replyBn: withSupportFooter(ADMIN_SECRET_WARNING_BN),
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'admin_confidential',
-    };
-  }
-  if (isOtherMemberRequest(rawMsg)) {
-    return {
-      replyBn: withSupportFooter(OTHER_MEMBER_REFUSAL_BN),
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'other_member_denied',
-    };
-  }
-  if (REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
-    return {
-      replyBn: withSupportFooter(REFERRAL_AGENT_REPLY_BN),
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'referral_agent_only',
-    };
+  const fast = await resolveFastPathSupportReply(ctx);
+  if (fast) {
+    return { ...fast, replyBn: withSupportFooter(fast.replyBn) };
   }
   if (!process.env.GEMINI_API_KEY) {
     return {
@@ -991,56 +976,31 @@ export async function generateContextualSupportChatWithGemini(
 
   const basePrompt = buildSupportPrompt(ctx);
   const recentHistory = ctx.conversationHistory
-    .slice(-10)
-    .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${String(m.content || '').slice(0, 400)}`)
+    .slice(-6)
+    .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${String(m.content || '').slice(0, 260)}`)
     .join('\n');
   const systemInstruction = `${basePrompt.systemInstruction}
-গুরুত্বপূর্ণ নির্দেশনা (কথোপকথনের মান):
-- গ্রাহক ঠিক যেটা লিখেছেন, সেটা মনোযোগ দিয়ে পড়ে বুঝে প্রাকৃতিক, আন্তরিক ও প্রাসঙ্গিক বাংলায় উত্তর দাও।
-- আগের কোনো AI উত্তর হুবহু কপি বা একই মুখস্থ টেমপ্লেট বারবার লিখবে না।
-- গ্রাহক শুধু "হাই/হ্যালো/সালাম/ধন্যবাদ/কেমন আছেন" বললে তার সাথে মানানসই সংক্ষিপ্ত ও ভদ্র উত্তর দাও।
-- গ্রাহক নির্দিষ্ট প্রশ্ন করলে (রিচার্জ, উইথড্র, লাভ, পণ্য, টার্গেট, অ্যাপ চালু/বয়স, সমস্যা ইত্যাদি) ঠিক সেই প্রশ্নের আলোকে পরিষ্কার ও নতুন ভাষায় উত্তর দাও।
-- ফুটারে টেলিগ্রাম বা অ্যাপ ডাউনলোড লিংক নিজে বারবার লিখার দরকার নেই (সিস্টেম দরকার হলে যুক্ত করবে)।`;
-  const prompt = `${recentHistory ? `পূর্ববর্তী কথোপকথন:\n${recentHistory}\n\n` : ''}গ্রাহকের নতুন বার্তা: ${rawMsg}`;
-
-  const runText = async (
-    model: 'gemini-helium' | 'gemini-4-hydrogen',
-    thinkingLevel: 'minimal' | 'low',
-    budgetMs: number
-  ) => {
-    const interaction = await runWithHardDeadline(budgetMs, (signal) =>
-      ai.interactions.create(
-        {
-          model,
-          system_instruction: systemInstruction,
-          input: prompt,
-          generation_config: { thinking_level: thinkingLevel },
-          store: false,
-        },
-        { timeout: budgetMs, maxRetries: 0, signal } as any
-      )
-    );
-    return extractInteractionText(interaction);
-  };
+সংক্ষিপ্ত নির্দেশনা: সহজ, প্রাকৃতিক বাংলায় ১-৩ বাক্যে সরাসরি উত্তর দাও। ফুটারে লিংক নিজে লিখবে না।`;
+  const prompt = `${recentHistory ? `পূর্ববর্তী কথা:\n${recentHistory}\n\n` : ''}গ্রাহকের বার্তা: ${rawMsg}`;
 
   let rawText = '';
-  const deadlineAt = Date.now() + 8500;
+  const HARD_DEADLINE_MS = 1700;
   try {
-    const firstBudget = Math.max(1500, Math.min(4800, deadlineAt - Date.now()));
-    rawText = (await runText('gemini-helium', 'minimal', firstBudget)).trim();
+    const interaction = await runWithHardDeadline(HARD_DEADLINE_MS, (signal) =>
+      ai.interactions.create(
+        {
+          model: 'gemini-3.5-flash-lite',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        },
+        { timeout: HARD_DEADLINE_MS, maxRetries: 0, signal } as any
+      )
+    );
+    rawText = extractInteractionText(interaction).trim();
   } catch {
     rawText = '';
-  }
-
-  if (!rawText) {
-    const remainingMs = deadlineAt - Date.now();
-    if (remainingMs >= 2000) {
-      try {
-        rawText = (await runText('gemini-4-hydrogen', 'low', remainingMs)).trim();
-      } catch {
-        rawText = '';
-      }
-    }
   }
 
   if (!rawText) {
@@ -1050,7 +1010,7 @@ export async function generateContextualSupportChatWithGemini(
     }
     return {
       replyBn: withSupportFooter(
-        `দুঃখিত, এই মুহূর্তে এআই সার্ভারটি কিছুটা ব্যস্ত থাকায় বিস্তারিত উত্তর তৈরি করতে দেরি হচ্ছে। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা সরাসরি লাইভ এজেন্টের সাথে কথা বলুন।\n\n${AGENT_HANDOFF_QUESTION_BN}`
+        `দুঃখিত, এই মুহূর্তে এআই সার্ভারটি কিছুটা ব্যস্ত থাকায় তাৎক্ষণিক বিস্তারিত উত্তর পাওয়া যায়নি। অ্যাপের রিচার্জ, উইথড্র বা ফলের দাম সম্পর্কে জানতে সরাসরি প্রশ্ন করুন অথবা আমাদের প্রতিনিধির সাহায্য নিন।\n\n${AGENT_HANDOFF_QUESTION_BN}`
       ),
       canAnswer: true,
       needsAgent: true,

@@ -114,10 +114,10 @@ const TARGET_BONUS_QUESTION_PATTERN =
   /(টার্গেট|target|বোনাস|bonus|কমিশন|commission)/i;
 
 const RECHARGE_GUIDE_PATTERN =
-  /(রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|ডিপোজিট|deposit)/i;
+  /(রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|ডিপোজিট|deposit|অ্যাড\s*মানি|add\s*money|টাকা\s*(?:পাঠাব|লোড|অ্যাড))/i;
 
 const APP_TOPIC_PATTERN =
-  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ফল|fruit|রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|উত্তোলন|উইথড্র|withdraw|টার্গেট|target|বোনাস|bonus|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|লাভ|লভ্যাংশ|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই)/i;
+  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ফল|fruit|রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|উত্তোলন|উইথড্র|withdraw|টার্গেট|target|বোনাস|bonus|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|লাভ|লভ্যাংশ|profit|daily|দৈনিক|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
@@ -138,13 +138,30 @@ const REFERRAL_REQUEST_PATTERN =
   /(রেফার|রেফারেল|আমন্ত্রণ\s*কোড|ইনভাইট|invite\s*code|refer(?:ral)?\s*code|অ্যাকাউন্ট\s*খুল|নিবন্ধন|সাইন\s*আপ|register|sign\s*up)/i;
 
 const PRODUCTS_QUESTION_PATTERN =
-  /(ফল|fruit|পণ্য|দাম|price|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
+  /(ফল|fruit|পণ্য|দাম|price|মূল্য|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
+
+const DAILY_PROFIT_PATTERN =
+  /(দৈনিক\s*লাভ|প্রতিদিন(?:ের)?\s*(?:লাভ|ইনকাম|আয়|আয়)|daily\s*(?:profit|return|income)|profit\s*(?:list|rate)|কত\s*(?:টাকা\s*)?লাভ|লাভ\s*কত|লভ্যাংশ\s*কত)/i;
+
+const HOW_TO_BUY_PATTERN =
+  /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|how\s*to\s*(?:buy|order))/i;
 
 const WITHDRAW_QUESTION_PATTERN =
-  /(উইথড্র|উত্তোলন|টাকা তুল|প্রত্যাহার|withdraw|fee|ফি|কখন পাব|কতক্ষণ)/i;
+  /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|fee|ফি|কখন\s*পাব|কতক্ষণ)/i;
 
 const ORDER_CYCLE_PATTERN =
   /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
+
+function formatBulletProductsText(productsSummary?: string): string {
+  const clean = String(productsSummary || '').trim();
+  if (!clean) return '';
+  const parts = clean.includes(';') ? clean.split(/\s*;\s*/) : clean.split(/\n+/);
+  return parts
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (line.startsWith('•') ? line : `• ${line}`))
+    .join('\n');
+}
 
 export function sanitizeSecretContent(
   text: string,
@@ -590,32 +607,61 @@ async function generateClientSupportReplyCore(
     };
   }
 
-  // Common FRUVELLA App Q&As (step-by-step in simple Bengali)
-  if (PRODUCTS_QUESTION_PATTERN.test(rawMsg)) {
+  // Common FRUVELLA App Q&As (<1ms with real live data)
+  if (
+    HOW_TO_BUY_PATTERN.test(rawMsg) &&
+    !/(দাম|price|মূল্য|তালিকা|দৈনিক\s*লাভ|profit|কত)/i.test(rawMsg)
+  ) {
     return {
       replyBn:
-        'পণ্য কেনার ধাপ:\n১. হোম পেজে গিয়ে পছন্দের ফলটি বেছে নিন (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার নিশ্চিত করুন।\n৩. প্রতি ২৪ ঘণ্টা পর পর "আমার পণ্য" পেজে গিয়ে লভ্যাংশ সংগ্রহ করুন।',
+        'পণ্য কেনার ধাপ:\n১. হোম পেজে গিয়ে পছন্দের ফলটি বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার নিশ্চিত করুন।\n৩. প্রতি ২৪ ঘণ্টা পর পর "আমার পণ্য" পেজে গিয়ে লভ্যাংশ সংগ্রহ করুন।',
       canAnswer: true,
       needsAgent: false,
-      topicKey: 'products_info',
+      topicKey: 'products_how_to_buy',
     };
   }
 
-  if (WITHDRAW_QUESTION_PATTERN.test(rawMsg)) {
+  if (PRODUCTS_QUESTION_PATTERN.test(rawMsg) || DAILY_PROFIT_PATTERN.test(rawMsg)) {
+    const bulletList = formatBulletProductsText(ctx.productsSummary);
+    const bodyList = bulletList ? `\n${bulletList}` : '';
+    const isProfitOnly = DAILY_PROFIT_PATTERN.test(rawMsg) && !PRODUCTS_QUESTION_PATTERN.test(rawMsg);
+    return {
+      replyBn:
+        `FRUVELLA-র সক্রিয় ফলের দাম ও দৈনিক লাভের তালিকা:${bodyList}\n\nপ্রতিটি অর্ডার সংগ্রহের ২৪ ঘণ্টা পর পর দৈনিক লাভ সরাসরি আপনার ব্যালেন্সে যোগ হবে।`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: isProfitOnly ? 'daily_profit_info' : 'products_info',
+    };
+  }
+
+  if (
+    WITHDRAW_QUESTION_PATTERN.test(rawMsg) &&
+    (!RECHARGE_GUIDE_PATTERN.test(rawMsg) || /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|ফি|fee)/i.test(rawMsg))
+  ) {
     const fee = ctx.withdrawFeePercent || '9';
     const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
     return {
-      replyBn: `উত্তোলনের ধাপ:\n১. "উত্তোলন" পেজে যান।\n২. বিকাশ বা নগদ নির্বাচন করে আপনার নম্বর লিখুন।\n৩. সর্বনিম্ন ৳২০০ লিখে জমা দিন (ফি ${fee}%)।\n৪. অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।`,
+      replyBn: `উত্তোলনের নিয়ম:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. সর্বনিম্ন ৳২০০ উত্তোলন করা যায় (চার্জ/ফি ${fee}%)।\n৩. অনুমোদনের ${time}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
     };
   }
 
+  if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
+    return {
+      replyBn:
+        'রিচার্জ করার নিয়ম:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন ও দেখানো নম্বরে টাকা পাঠান।\n৩. TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'recharge_info',
+    };
+  }
+
   if (ORDER_CYCLE_PATTERN.test(rawMsg)) {
     return {
       replyBn:
-        'লাভ সংগ্রহের ধাপ:\n১. পণ্য কেনার ঠিক ২৪ ঘণ্টা অপেক্ষা করুন।\n২. "আমার পণ্য" পেজে যান।\n৩. লভ্যাংশ সংগ্রহের বাটনে চাপ দিলে টাকা সরাসরি আপনার ব্যালেন্সে যোগ হবে।',
+        'লাভ সংগ্রহের নিয়ম:\n১. পণ্য কেনার ঠিক ২৪ ঘণ্টা অপেক্ষা করুন।\n২. "আমার পণ্য" পেজে যান।\n৩. লভ্যাংশ সংগ্রহের বাটনে চাপ দিলে টাকা সরাসরি আপনার ব্যালেন্সে যোগ হবে।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'cycle_info',
@@ -624,20 +670,10 @@ async function generateClientSupportReplyCore(
 
   if (TARGET_BONUS_QUESTION_PATTERN.test(rawMsg)) {
     return {
-      replyBn: `টার্গেট বোনাসের ধাপ:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. নির্ধারিত রিচার্জ টার্গেট পূরণ হলে বোনাস আনলক হবে (রেফার বোনাস ৳${ctx.referralBonusAmount}, পণ্য বোনাস ৳${ctx.productBonusAmount})।`,
+      replyBn: `টার্গেট বোনাসের নিয়ম:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. নির্ধারিত রিচার্জ টার্গেট পূরণ হলে বোনাস আনলক হবে (রেফার বোনাস ৳${ctx.referralBonusAmount}, পণ্য বোনাস ৳${ctx.productBonusAmount})।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'target_bonus_info',
-    };
-  }
-
-  if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
-    return {
-      replyBn:
-        'রিচার্জ করার ধাপ:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন।\n৩. দেখানো নম্বরে টাকা পাঠিয়ে TrxID লিখে "নিশ্চিত" বাটনে চাপ দিন।\n৪. অ্যাডমিন যাচাই করে অনুমোদন দিলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।',
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'recharge_info',
     };
   }
 
