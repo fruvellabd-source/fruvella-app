@@ -323,6 +323,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   if (cleanPath === '/api/target/status' || cleanPath === '/api/target/claim') return true;
   if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') return true;
   if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
+  if (cleanPath === '/api/notifications/read-all') return true;
   if (cleanPath === '/api/support' || cleanPath.startsWith('/api/support/')) return true;
   if (
     (cleanPath === '/api/support-desk' || cleanPath.startsWith('/api/support-desk/')) &&
@@ -335,7 +336,13 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
       cleanPath === '/api/admin/error-logs/clear' ||
       cleanPath === '/api/admin/products' ||
       cleanPath.startsWith('/api/admin/products/') ||
+      cleanPath === '/api/admin/product-counts/backfill' ||
       cleanPath === '/api/admin/target/backfill' ||
+      cleanPath === '/api/admin/target/sync-eligibility' ||
+      cleanPath === '/api/admin/settings' ||
+      cleanPath === '/api/admin/config-versions' ||
+      cleanPath.startsWith('/api/admin/config-versions/') ||
+      cleanPath === '/api/admin/payment-channels' ||
       cleanPath.startsWith('/api/admin/topups/') ||
       cleanPath.startsWith('/api/admin/withdrawals/') ||
       cleanPath.startsWith('/api/admin/otps/') ||

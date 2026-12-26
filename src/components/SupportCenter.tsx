@@ -199,7 +199,17 @@ export function SupportCenter({
         messages: SupportMessage[];
       }>(endpoint, {}, isGuest ? null : undefined);
       if (streamingRef.current || flushingOutboxRef.current) return;
-      if (data.ticket) setTicket(data.ticket);
+      if (data.ticket) {
+        setTicket(data.ticket);
+        if (isGuest || !auth.currentUser) {
+          const td = data.ticket as Record<string, any>;
+          const typingFlag = Boolean(td.admin_typing);
+          const typingAtMs = td.admin_typing_at ? Date.parse(String(td.admin_typing_at)) : 0;
+          const ageMs = typingAtMs ? Date.now() - typingAtMs : Infinity;
+          const isFresh = typingFlag && Number.isFinite(ageMs) && ageMs >= -5000 && ageMs < 8000;
+          setAdminTyping(isFresh);
+        }
+      }
       if (Array.isArray(data.messages) && data.messages.length > 0) {
         const merged = mergeWithQueued(data.messages);
         writeLocalMessages(cacheStorageKey, data.messages);

@@ -57,9 +57,16 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
 
   function sendAgentTyping(ticketId: number | null, typing: boolean) {
     if (!ticketId) return;
+    const targetTicket = tickets.find((t) => t.id === ticketId);
     apiFetch(
       `/api/support-desk/tickets/${ticketId}/typing`,
-      { method: 'POST', body: JSON.stringify({ typing }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          typing,
+          ...(targetTicket?.ticket_number ? { ticketDocId: targetTicket.ticket_number } : {}),
+        }),
+      },
       getAgentToken() || undefined
     ).catch(() => {});
   }
@@ -235,6 +242,7 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
     setError('');
     setBusy(true);
     try {
+      const targetTicket = tickets.find((t) => t.id === selectedId);
       await apiFetch(
         `/api/support-desk/tickets/${selectedId}/reply`,
         {
@@ -242,6 +250,7 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
           body: JSON.stringify({
             content: replyText.trim(),
             ...(replyMedia ? replyMedia : {}),
+            ...(targetTicket?.ticket_number ? { ticketDocId: targetTicket.ticket_number } : {}),
           }),
         },
         getAgentToken() || undefined

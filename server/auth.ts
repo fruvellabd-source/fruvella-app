@@ -8,6 +8,7 @@ import { getFirestore as getAdminFirestore, FieldValue } from 'firebase-admin/fi
 import { db, getSetting } from './db.ts';
 
 let firebaseProjectId = '';
+let firebaseDatabaseId = '';
 try {
   const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
   if (fs.existsSync(cfgPath)) {
@@ -18,10 +19,14 @@ try {
       parsed.firestoreDatabaseId !== 'remixed-firestore-database-id'
     ) {
       firebaseProjectId = String(parsed.projectId);
+      if (parsed.firestoreDatabaseId && parsed.firestoreDatabaseId !== '(default)') {
+        firebaseDatabaseId = String(parsed.firestoreDatabaseId);
+      }
     }
   }
 } catch {
   firebaseProjectId = '';
+  firebaseDatabaseId = '';
 }
 
 function getFirebaseAdminAuth() {
@@ -515,7 +520,37 @@ export function verifyAdminRecoveryCode(secretCode: string): boolean {
 function getFirebaseAdminFirestore() {
   if (!firebaseProjectId) return null;
   const app = getApps().length ? getApp() : initializeApp({ projectId: firebaseProjectId });
-  return getAdminFirestore(app);
+  return firebaseDatabaseId ? getAdminFirestore(app, firebaseDatabaseId) : getAdminFirestore(app);
+}
+
+export async function syncSupportTypingToFirestoreAdmin(opts: {
+  ticketDocIds: string[];
+  typing: boolean;
+}): Promise<boolean> {
+  const adminDb = getFirebaseAdminFirestore();
+  if (!adminDb || !Array.isArray(opts.ticketDocIds) || opts.ticketDocIds.length === 0) return false;
+  const nowIso = new Date().toISOString();
+  const payload = {
+    admin_typing: Boolean(opts.typing),
+    admin_typing_at: opts.typing ? nowIso : null,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  let updatedAny = false;
+  for (const rawId of opts.ticketDocIds) {
+    const docId = String(rawId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{3,128}$/.test(docId)) continue;
+    try {
+      const ref = adminDb.doc(`support_tickets/${docId}`);
+      const snap = await ref.get();
+      if (snap.exists) {
+        await ref.update(payload);
+        updatedAny = true;
+      }
+    } catch {
+      // Non-blocking fallback when Admin SDK IAM is unavailable on Starter tier
+    }
+  }
+  return updatedAny;
 }
 
 export async function syncOrderToFirestoreAdmin(userId: number, orderNum: string): Promise<void> {

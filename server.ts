@@ -46,6 +46,7 @@ import {
   syncFirebaseMemberPasswordAdmin,
   createFirebaseMemberCustomToken,
   syncOrderToFirestoreAdmin,
+  syncSupportTypingToFirestoreAdmin,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
@@ -1070,6 +1071,34 @@ function rehydrateMemberFromFirestore(opts: {
 
   const newId = trx();
   return db.prepare(`SELECT * FROM users WHERE id = ?`).get(newId);
+}
+
+function buildServerProductsSummary(): string {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT name_bn, price, daily_return, cycle_days, total_return
+         FROM products
+         WHERE is_active = 1
+         ORDER BY price ASC, sort_order ASC, id ASC`
+      )
+      .all() as Array<{
+      name_bn: string;
+      price: number;
+      daily_return: number;
+      cycle_days: number;
+      total_return: number;
+    }>;
+    if (!rows.length) return 'সক্রিয় পণ্য তালিকা লোড হচ্ছে';
+    return rows
+      .map(
+        (p) =>
+          `${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
+      )
+      .join('; ');
+  } catch {
+    return 'সক্রিয় পণ্য তালিকা লোড হচ্ছে';
+  }
 }
 
 app.get('/api/auth/check-phone/:phone', (req, res) => {
@@ -4056,7 +4085,7 @@ app.post('/api/support/ai-vision', async (req, res) => {
       claimableOrdersCount: Number(req.body?.claimableOrdersCount || 0),
       ownRechargesCount: Number(req.body?.ownRechargesCount || 0),
       ownRechargesTotal: Number(req.body?.ownRechargesTotal || 0),
-      productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+      productsSummary: String(req.body?.productsSummary || buildServerProductsSummary()),
       referralBonusAmount: getSetting('referral_bonus_amount', '120'),
       productBonusAmount: getSetting('product_bonus_amount', '80'),
       withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
@@ -4134,7 +4163,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
       claimableOrdersCount: Number(req.body?.claimableOrdersCount || 0),
       ownRechargesCount: Number(req.body?.ownRechargesCount || 0),
       ownRechargesTotal: Number(req.body?.ownRechargesTotal || 0),
-      productsSummary: String(req.body?.productsSummary || 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ'),
+      productsSummary: String(req.body?.productsSummary || buildServerProductsSummary()),
       referralBonusAmount: getSetting('referral_bonus_amount', '120'),
       productBonusAmount: getSetting('product_bonus_amount', '80'),
       loginBonusAmount: getSetting('login_bonus_amount', '200'),
@@ -4146,7 +4175,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
       userMessage,
     });
 
-    if (aiRes.topicKey === 'ai_unavailable' || aiRes.topicKey === 'ai_empty') {
+    if (aiRes.topicKey === 'ai_unavailable') {
       return res.status(502).json({
         ok: false,
         error: aiRes.replyBn,
@@ -4163,9 +4192,16 @@ app.post('/api/support/ai-chat', async (req, res) => {
       needsAgent: aiRes.needsAgent,
       suggestedAction: aiRes.suggestedAction || null,
     });
-  } catch (err: any) {
-    return res.status(502).json({
-      error: err?.message || 'এই মুহূর্তে AI উত্তর তৈরি করতে পারছে না। অনুগ্রহ করে আবার চেষ্টা করুন।',
+  } catch {
+    return res.json({
+      ok: true,
+      replyBn: withSupportFooter(
+        'দুঃখিত, এই মুহূর্তে এআই সার্ভারটি কিছুটা ব্যস্ত থাকায় বিস্তারিত উত্তর তৈরি করতে দেরি হচ্ছে। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা সরাসরি লাইভ এজেন্টের সাথে কথা বলুন।\n\nএখনই আমাদের কাস্টমার কেয়ার প্রতিনিধির (এজেন্ট) সাথে কথা বলবেন?'
+      ),
+      topicKey: 'ai_timeout_fallback',
+      canAnswer: true,
+      needsAgent: true,
+      suggestedAction: 'confirm_agent_handoff',
     });
   }
 });
@@ -4573,9 +4609,16 @@ app.get('/api/support/ticket', requireAuth, (req: AuthenticatedRequest, res) => 
   const messages = db
     .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
     .all(ticket.id);
+  const typingMeta = getExpressTicketTypingState(ticket.id);
 
   res.json({
-    ticket: { ...ticket, queue_position: queueMeta.queuePosition, total_waiting: queueMeta.totalWaiting },
+    ticket: {
+      ...ticket,
+      queue_position: queueMeta.queuePosition,
+      total_waiting: queueMeta.totalWaiting,
+      admin_typing: typingMeta.admin_typing,
+      admin_typing_at: typingMeta.admin_typing_at,
+    },
     messages,
     showAgentRequestButton:
       ticket.status === 'ai_active' &&
@@ -4753,7 +4796,7 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
           claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
           ownRechargesCount: Number(ownTopupStats?.cnt || 0),
           ownRechargesTotal: Math.round(Number(ownTopupStats?.total || 0) * 100) / 100,
-          productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+          productsSummary: buildServerProductsSummary(),
           referralBonusAmount: getSetting('referral_bonus_amount', '120'),
           productBonusAmount: getSetting('product_bonus_amount', '80'),
           withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
@@ -5040,7 +5083,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
           claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
           ownRechargesCount: Number(ownTopupStats?.cnt || 0),
           ownRechargesTotal: Math.round(Number(ownTopupStats?.total || 0) * 100) / 100,
-          productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+          productsSummary: buildServerProductsSummary(),
           referralBonusAmount: getSetting('referral_bonus_amount', '120'),
           productBonusAmount: getSetting('product_bonus_amount', '80'),
           withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
@@ -5287,10 +5330,17 @@ app.get('/api/support/guest/ticket', (req, res) => {
   const messages = db
     .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
     .all(ticket.id);
+  const typingMeta = getExpressTicketTypingState(ticket.id);
 
   res.json({
     guestSessionId: sid,
-    ticket: { ...ticket, queue_position: queueMeta.queuePosition, total_waiting: queueMeta.totalWaiting },
+    ticket: {
+      ...ticket,
+      queue_position: queueMeta.queuePosition,
+      total_waiting: queueMeta.totalWaiting,
+      admin_typing: typingMeta.admin_typing,
+      admin_typing_at: typingMeta.admin_typing_at,
+    },
     messages,
     showAgentRequestButton:
       ticket.status === 'ai_active' &&
@@ -5444,7 +5494,7 @@ app.post('/api/support/guest/message', async (req, res) => {
       receivedAmount: 0,
       activeOrdersCount: 0,
       claimableOrdersCount: 0,
-      productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+      productsSummary: buildServerProductsSummary(),
       referralBonusAmount: getSetting('referral_bonus_amount', '120'),
       productBonusAmount: getSetting('product_bonus_amount', '80'),
       loginBonusAmount: getSetting('login_bonus_amount', '200'),
@@ -5677,7 +5727,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
         receivedAmount: 0,
         activeOrdersCount: 0,
         claimableOrdersCount: 0,
-        productsSummary: products.map((p) => `${p.name_bn} (৳${p.price})`).join(', '),
+        productsSummary: buildServerProductsSummary(),
         referralBonusAmount: getSetting('referral_bonus_amount', '120'),
         productBonusAmount: getSetting('product_bonus_amount', '80'),
         loginBonusAmount: getSetting('login_bonus_amount', '200'),
@@ -6414,6 +6464,41 @@ app.post('/api/agent/logout', (_req, res) => {
 // LIVE SUPPORT DESK (ADMIN & AGENT WITH ATOMIC SINGLE-AGENT ACCEPT LOCK)
 // ============================================================================
 
+const expressTicketTypingMap = new Map<number, { typing: boolean; at: string | null }>();
+
+function getExpressTicketTypingState(ticketId: number): { admin_typing: boolean; admin_typing_at: string | null } {
+  const entry = expressTicketTypingMap.get(ticketId);
+  if (!entry || !entry.typing || !entry.at) {
+    return { admin_typing: false, admin_typing_at: null };
+  }
+  const ageMs = Date.now() - Date.parse(entry.at);
+  if (!Number.isFinite(ageMs) || ageMs > 8000 || ageMs < -5000) {
+    expressTicketTypingMap.delete(ticketId);
+    return { admin_typing: false, admin_typing_at: null };
+  }
+  return { admin_typing: true, admin_typing_at: entry.at };
+}
+
+function resolveSupportTicketDocIds(ticket: any, extraDocId?: unknown): string[] {
+  const ids = new Set<string>();
+  const rawExtra = typeof extraDocId === 'string' ? extraDocId.trim() : '';
+  if (rawExtra && (rawExtra.startsWith('tkt_mem_') || rawExtra.startsWith('tkt_guest_'))) {
+    ids.add(rawExtra);
+  }
+  const rawNum = typeof ticket?.ticket_number === 'string' ? ticket.ticket_number.trim() : '';
+  if (rawNum && (rawNum.startsWith('tkt_mem_') || rawNum.startsWith('tkt_guest_'))) {
+    ids.add(rawNum);
+  }
+  if (ticket?.user_id) {
+    const u = db.prepare(`SELECT firebase_uid FROM users WHERE id = ?`).get(ticket.user_id) as { firebase_uid?: string } | undefined;
+    if (u?.firebase_uid) ids.add(`tkt_mem_${String(u.firebase_uid).trim()}`);
+  }
+  if (ticket?.guest_session_id) {
+    ids.add(`tkt_guest_${String(ticket.guest_session_id).trim()}`);
+  }
+  return Array.from(ids);
+}
+
 app.get('/api/support-desk/tickets', requireAuth, requireAgentOrAdmin, (req: AuthenticatedRequest, res) => {
   evaluateSupportWaitNotices();
   const isAgent = req.authUser!.role === 'agent';
@@ -6571,6 +6656,12 @@ app.post(
       now
     );
 
+    expressTicketTypingMap.delete(ticketId);
+    const replyTicketDocIds = resolveSupportTicketDocIds(ticket, req.body?.ticketDocId);
+    if (replyTicketDocIds.length > 0) {
+      void syncSupportTypingToFirestoreAdmin({ ticketDocIds: replyTicketDocIds, typing: false });
+    }
+
     logAdminAudit(req.authUser!.id, req.authUser!.name, 'AGENT_REPLY', 'support_ticket', ticket.ticket_number, {
       preview: (safeContent || media.mediaName || 'media').slice(0, 60),
     });
@@ -6583,7 +6674,29 @@ app.post(
   '/api/support-desk/tickets/:id/typing',
   requireAuth,
   requireAgentOrAdmin,
-  (_req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
+    const rawId = String(req.params.id || '').trim();
+    const numericId = Number(rawId);
+    const typing = Boolean(req.body?.typing);
+    const ticket = Number.isFinite(numericId) && numericId > 0
+      ? (db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(numericId) as any)
+      : (db.prepare(`SELECT * FROM support_tickets WHERE ticket_number = ?`).get(rawId) as any);
+
+    if (ticket?.id) {
+      if (typing) {
+        expressTicketTypingMap.set(Number(ticket.id), { typing: true, at: new Date().toISOString() });
+      } else {
+        expressTicketTypingMap.delete(Number(ticket.id));
+      }
+    }
+
+    const ticketDocIds = resolveSupportTicketDocIds(ticket, req.body?.ticketDocId ?? rawId);
+    if (ticketDocIds.length > 0) {
+      await Promise.race([
+        syncSupportTypingToFirestoreAdmin({ ticketDocIds, typing }),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]).catch(() => {});
+    }
     res.json({ ok: true });
   }
 );

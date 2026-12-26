@@ -736,6 +736,18 @@ async function loadSortedProducts(forceRefresh = false): Promise<Product[]> {
   return sorted;
 }
 
+function formatProductsSummaryForAi(products: Product[]): string {
+  const active = products.filter((p) => normalizeProductActiveFlag(p) === 1);
+  const list = active.length > 0 ? active : products;
+  if (list.length === 0) return 'পণ্য তালিকা এই মুহূর্তে পাওয়া যাচ্ছে না';
+  return list
+    .map(
+      (p) =>
+        `${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
+    )
+    .join('; ');
+}
+
 function normalizeNameClient(name: unknown): string {
   return String(name || '')
     .trim()
@@ -4255,6 +4267,8 @@ export async function handleFirebaseApiRequest(
           }
         }
       } else {
+        const sortedProdsForAi = await loadSortedProducts().catch(() => STATIC_PRODUCTS);
+        const liveProductsSummary = formatProductsSummaryForAi(sortedProdsForAi);
         const aiRes = await generateClientSupportReply({
           isGuest,
           verifiedMemberId: isGuest ? null : cur ? 1 : null,
@@ -4268,7 +4282,7 @@ export async function handleFirebaseApiRequest(
           claimableOrdersCount,
           ownRechargesCount,
           ownRechargesTotal,
-          productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+          productsSummary: liveProductsSummary,
           referralBonusAmount: '120',
           productBonusAmount: '80',
           unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
@@ -4357,7 +4371,7 @@ export async function handleFirebaseApiRequest(
               claimableOrdersCount,
               ownRechargesCount,
               ownRechargesTotal,
-              productsSummary: 'ইউবারি কিং মেলন, রুবি রোমান আঙুর, ডেনসুকে তরমুজ',
+              productsSummary: liveProductsSummary,
               conversationHistory: priorMsgs.slice(-10).map((m) => ({
                 sender_type: m.sender_type,
                 sender_name: m.sender_name,
@@ -6749,6 +6763,38 @@ export async function handleFirebaseApiRequest(
       tx.update(mRef, { wallet_balance: newBal, last_weekly_claim_id: claimRef.id, updatedAt: serverTimestamp() });
     });
     return { ok: true, amount: rewardAmount, message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।` };
+  }
+
+  // Notifications Read-All (Mark member's own notifications is_read: 1 under personal uid rule)
+  if (cleanPath === '/api/notifications/read-all' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    let updated = 0;
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'notifications'), where('uid', '==', cur.uid), limit(100))
+      );
+      const unreadDocs = snap.docs.filter((d) => {
+        const val = d.data()?.is_read;
+        return val !== 1 && val !== true;
+      });
+      for (let i = 0; i < unreadDocs.length; i += 400) {
+        const chunk = unreadDocs.slice(i, i + 400);
+        const batch = writeBatch(db);
+        for (const d of chunk) {
+          batch.update(d.ref, { is_read: 1 });
+        }
+        await batch.commit();
+        updated += chunk.length;
+      }
+      invalidateFirebaseReadCaches({ uid: cur.uid });
+      return { ok: true, updated };
+    } catch (err: any) {
+      throw Object.assign(
+        new Error(err?.message || 'বিজ্ঞপ্তি পঠিত হিসেবে চিহ্নিত করা যায়নি।'),
+        { status: err?.code === 'permission-denied' ? 403 : 500 }
+      );
+    }
   }
 
   // Never silently succeed for unsupported Admin mutations in client-only mode

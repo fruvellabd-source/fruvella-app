@@ -617,9 +617,13 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
 
   // Common FRUVELLA App Q&As (<1ms, zero LLM latency)
   if (PRODUCTS_QUESTION_PATTERN.test(rawMsg)) {
+    const productListText =
+      ctx.productsSummary && ctx.productsSummary.trim()
+        ? `\n${ctx.productsSummary}`
+        : '';
     return {
       replyBn:
-        'FRUVELLA-তে ১০টি প্রিমিয়াম বিদেশি ফল রয়েছে (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০)। প্রতিটি অর্ডার/পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্সে যুক্ত হবে।',
+        `FRUVELLA-র সক্রিয় পণ্যসমূহ (দাম ও দৈনিক লাভ):${productListText}\nপ্রতিটি অর্ডার/পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ সরাসরি আপনার ব্যালেন্সে যুক্ত হবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'products_info',
@@ -708,7 +712,7 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
 - টেলিগ্রাম: ${TELEGRAM_URL}
 - অ্যাপ ডাউনলোড লিংক: ${APP_DOWNLOAD_URL}
 - পেমেন্ট মাধ্যম: শুধুমাত্র বিকাশ ও নগদ।
-- পণ্যসমূহ (মূল্য ৳১,০৮০ থেকে ৳১,৩৪,০০০): ${ctx.productsSummary}।
+- সক্রিয় পণ্যসমূহ (আসল দাম ও দৈনিক লভ্যাংশ): ${ctx.productsSummary}।
 - প্রতিটি অর্ডার/পণ্য সংগ্রহের ২৪ ঘণ্টা পর পর লভ্যাংশ পাওয়া যায়।
 - উইথড্র: সর্বনিম্ন ৳২০০, ফি ${ctx.withdrawFeePercent || '9'}%, সময় ${ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা'}।
 - লগইন বোনাস: ৳${ctx.loginBonusAmount || '200'}।
@@ -789,24 +793,26 @@ export async function analyzeSupportImageWithGemini(
   }`;
 
   const runVision = async (model: 'gemini-helium' | 'gemini-4-hydrogen') => {
-    const interaction = await ai.interactions.create(
-      {
-        model,
-        system_instruction: systemInstruction,
-        input: [
-          { type: 'text', text: userPromptText },
-          {
-            type: 'image',
-            mime_type: ctx.image.mimeType,
-            data: ctx.image.base64Data,
+    const interaction = await runWithHardDeadline(8500, (signal) =>
+      ai.interactions.create(
+        {
+          model,
+          system_instruction: systemInstruction,
+          input: [
+            { type: 'text', text: userPromptText },
+            {
+              type: 'image',
+              mime_type: ctx.image.mimeType,
+              data: ctx.image.base64Data,
+            },
+          ],
+          generation_config: {
+            thinking_level: 'minimal',
           },
-        ],
-        generation_config: {
-          thinking_level: 'minimal',
+          store: false,
         },
-        store: false,
-      },
-      { timeout: 10000 }
+        { timeout: 8500, maxRetries: 0, signal } as any
+      )
     );
     return extractInteractionText(interaction);
   };
@@ -873,32 +879,44 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
 
   let rawText = '';
+  const deadlineAt = Date.now() + 8500;
   try {
-    const interaction = await ai.interactions.create(
-      {
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: prompt,
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
-      },
-      { timeout: 6000 }
+    const b1 = Math.max(1500, Math.min(4800, deadlineAt - Date.now()));
+    const interaction = await runWithHardDeadline(b1, (signal) =>
+      ai.interactions.create(
+        {
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        },
+        { timeout: b1, maxRetries: 0, signal } as any
+      )
     );
     rawText = extractInteractionText(interaction);
   } catch {
-    try {
-      const interaction = await ai.interactions.create(
-        {
-          model: 'gemini-4-hydrogen',
-          system_instruction: systemInstruction,
-          input: prompt,
-          generation_config: { thinking_level: 'low' },
-          store: false,
-        },
-        { timeout: 6000 }
-      );
-      rawText = extractInteractionText(interaction);
-    } catch {
+    const rem = deadlineAt - Date.now();
+    if (rem >= 2000) {
+      try {
+        const interaction = await runWithHardDeadline(rem, (signal) =>
+          ai.interactions.create(
+            {
+              model: 'gemini-4-hydrogen',
+              system_instruction: systemInstruction,
+              input: prompt,
+              generation_config: { thinking_level: 'low' },
+              store: false,
+            },
+            { timeout: rem, maxRetries: 0, signal } as any
+          )
+        );
+        rawText = extractInteractionText(interaction);
+      } catch {
+        const fb = await resolveRuleBasedSupportReply(ctx);
+        return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
+      }
+    } else {
       const fb = await resolveRuleBasedSupportReply(ctx);
       return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
     }
@@ -985,33 +1003,58 @@ export async function generateContextualSupportChatWithGemini(
 - ফুটারে টেলিগ্রাম বা অ্যাপ ডাউনলোড লিংক নিজে বারবার লিখার দরকার নেই (সিস্টেম দরকার হলে যুক্ত করবে)।`;
   const prompt = `${recentHistory ? `পূর্ববর্তী কথোপকথন:\n${recentHistory}\n\n` : ''}গ্রাহকের নতুন বার্তা: ${rawMsg}`;
 
-  const runText = async (model: 'gemini-helium' | 'gemini-4-hydrogen', thinkingLevel: 'minimal' | 'low') => {
-    const interaction = await ai.interactions.create(
-      {
-        model,
-        system_instruction: systemInstruction,
-        input: prompt,
-        generation_config: { thinking_level: thinkingLevel },
-        store: false,
-      },
-      { timeout: 10000 }
+  const runText = async (
+    model: 'gemini-helium' | 'gemini-4-hydrogen',
+    thinkingLevel: 'minimal' | 'low',
+    budgetMs: number
+  ) => {
+    const interaction = await runWithHardDeadline(budgetMs, (signal) =>
+      ai.interactions.create(
+        {
+          model,
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: thinkingLevel },
+          store: false,
+        },
+        { timeout: budgetMs, maxRetries: 0, signal } as any
+      )
     );
     return extractInteractionText(interaction);
   };
 
   let rawText = '';
+  const deadlineAt = Date.now() + 8500;
   try {
-    rawText = (await runText('gemini-helium', 'minimal')).trim();
+    const firstBudget = Math.max(1500, Math.min(4800, deadlineAt - Date.now()));
+    rawText = (await runText('gemini-helium', 'minimal', firstBudget)).trim();
   } catch {
-    rawText = (await runText('gemini-4-hydrogen', 'low')).trim();
+    rawText = '';
   }
 
   if (!rawText) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs >= 2000) {
+      try {
+        rawText = (await runText('gemini-4-hydrogen', 'low', remainingMs)).trim();
+      } catch {
+        rawText = '';
+      }
+    }
+  }
+
+  if (!rawText) {
+    const ruleFb = await resolveRuleBasedSupportReply(ctx);
+    if (ruleFb.topicKey && ruleFb.topicKey !== 'general') {
+      return { ...ruleFb, replyBn: withSupportFooter(ruleFb.replyBn) };
+    }
     return {
-      replyBn: withSupportFooter(`দুঃখিত, এই মুহূর্তে উত্তর তৈরি করা যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`),
-      canAnswer: false,
+      replyBn: withSupportFooter(
+        `দুঃখিত, এই মুহূর্তে এআই সার্ভারটি কিছুটা ব্যস্ত থাকায় বিস্তারিত উত্তর তৈরি করতে দেরি হচ্ছে। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা সরাসরি লাইভ এজেন্টের সাথে কথা বলুন।\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      ),
+      canAnswer: true,
       needsAgent: true,
-      topicKey: 'ai_empty',
+      topicKey: 'ai_timeout_fallback',
       suggestedAction: 'confirm_agent_handoff',
     };
   }
@@ -1030,6 +1073,25 @@ export async function generateContextualSupportChatWithGemini(
     topicKey: needsAgent ? 'agent_needed' : 'ai_contextual',
     suggestedAction: needsAgent ? 'confirm_agent_handoff' : null,
   };
+}
+
+async function runWithHardDeadline<T>(
+  timeoutMs: number,
+  fn: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('AI_REQUEST_TIMEOUT'));
+    }, Math.max(500, timeoutMs));
+  });
+  try {
+    return await Promise.race([fn(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export interface RechargeScreenshotCheckInput {
@@ -1132,17 +1194,23 @@ export async function generateSupportReplyStream(
 
   const { systemInstruction, prompt } = buildSupportPrompt(ctx);
 
-  const runStream = async (model: 'gemini-helium' | 'gemini-4-hydrogen', thinkingLevel: 'minimal' | 'low') => {
-    const stream = await ai.interactions.create(
-      {
-        model,
-        system_instruction: systemInstruction,
-        input: prompt,
-        generation_config: { thinking_level: thinkingLevel },
-        stream: true,
-        store: false,
-      },
-      { timeout: 6000 }
+  const runStream = async (
+    model: 'gemini-helium' | 'gemini-4-hydrogen',
+    thinkingLevel: 'minimal' | 'low',
+    budgetMs: number
+  ) => {
+    const stream = await runWithHardDeadline(budgetMs, (signal) =>
+      ai.interactions.create(
+        {
+          model,
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: thinkingLevel },
+          stream: true,
+          store: false,
+        },
+        { timeout: budgetMs, maxRetries: 0, signal } as any
+      )
     );
     let full = '';
     for await (const event of stream as AsyncIterable<any>) {
@@ -1163,12 +1231,22 @@ export async function generateSupportReplyStream(
   };
 
   let rawText = '';
+  const streamDeadlineAt = Date.now() + 8500;
   try {
-    rawText = (await runStream('gemini-helium', 'minimal')).trim();
+    const b1 = Math.max(1500, Math.min(4800, streamDeadlineAt - Date.now()));
+    rawText = (await runStream('gemini-helium', 'minimal', b1)).trim();
   } catch {
-    try {
-      rawText = (await runStream('gemini-4-hydrogen', 'low')).trim();
-    } catch {
+    const rem = streamDeadlineAt - Date.now();
+    if (rem >= 2000) {
+      try {
+        rawText = (await runStream('gemini-4-hydrogen', 'low', rem)).trim();
+      } catch {
+        const fallbackRes = await resolveRuleBasedSupportReply(ctx);
+        const finalFb = { ...fallbackRes, replyBn: withSupportFooter(fallbackRes.replyBn) };
+        onChunk(finalFb.replyBn);
+        return finalFb;
+      }
+    } else {
       const fallbackRes = await resolveRuleBasedSupportReply(ctx);
       const finalFb = { ...fallbackRes, replyBn: withSupportFooter(fallbackRes.replyBn) };
       onChunk(finalFb.replyBn);

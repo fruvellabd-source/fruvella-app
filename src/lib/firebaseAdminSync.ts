@@ -1237,23 +1237,68 @@ export async function wipeAllMembersFromFirestoreByAdmin(): Promise<{
     const snap = await getDocs(query(collection(db, 'members'), limit(2000)));
     let deletedCount = 0;
     let skippedAdminsCount = 0;
-    const batch = writeBatch(db);
+    const deletedAtIso = new Date().toISOString();
+    const MAX_BATCH_OPS = 450;
+    let batch = writeBatch(db);
+    let batchOps = 0;
+
     for (const d of snap.docs) {
       const data = d.data();
       if (data.role === 'admin') {
         skippedAdminsCount++;
         continue;
       }
-      batch.delete(d.ref);
-      if (data.phone) {
-        batch.delete(doc(db, 'phone_index', String(data.phone)));
+
+      const uid = String(d.id || '').trim();
+      const rawPhone = data.phone
+        ? normalizeBdPhoneClient(String(data.phone)) || String(data.phone).trim()
+        : '';
+      const cleanRefCode = data.referral_code ? String(data.referral_code).trim() : '';
+
+      const ops: Array<() => void> = [];
+      ops.push(() => batch.delete(d.ref));
+      if (/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+        ops.push(() =>
+          batch.set(doc(db, 'deleted_members', `del_uid_${uid}`), {
+            uid,
+            deleted_at: deletedAtIso,
+            deleted_by: user.uid,
+            createdAt: serverTimestamp(),
+          })
+        );
       }
-      if (data.referral_code) {
-        batch.delete(doc(db, 'member_referral_index', String(data.referral_code)));
+      if (rawPhone) {
+        ops.push(() => batch.delete(doc(db, 'phone_index', rawPhone)));
+        ops.push(() => batch.delete(doc(db, 'legacy_accounts', rawPhone)));
+        if (/^01[0-9]{9}$/.test(rawPhone)) {
+          ops.push(() =>
+            batch.set(doc(db, 'deleted_members', `del_phone_${rawPhone}`), {
+              phone: rawPhone,
+              deleted_at: deletedAtIso,
+              deleted_by: user.uid,
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
+      }
+      if (cleanRefCode) {
+        ops.push(() => batch.delete(doc(db, 'member_referral_index', cleanRefCode)));
+      }
+
+      if (batchOps + ops.length > MAX_BATCH_OPS && batchOps > 0) {
+        await batch.commit();
+        batch = writeBatch(db);
+        batchOps = 0;
+      }
+
+      for (const applyOp of ops) {
+        applyOp();
+        batchOps++;
       }
       deletedCount++;
     }
-    if (deletedCount > 0) {
+
+    if (batchOps > 0) {
       await batch.commit();
     }
     invalidateAdminMembersCache();
