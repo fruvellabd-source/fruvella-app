@@ -7436,30 +7436,56 @@ export function AdminPortal({
                     ['min_topup', 'সর্বনিম্ন টপ-আপ (৳)'],
                     ['app_announcement', 'হোম পেজ ঘোষণা'],
                   ].map(([key, label]) => (
-                    <div key={key}>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1">{label}</label>
-                      <input
-                        value={settingsForm[key] ?? overview?.settings?.[key] ?? ''}
-                        onChange={(e) => setSettingsForm({ ...settingsForm, [key]: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-                      />
+                    <div key={key} className="space-y-1">
+                      <label className="block text-xs font-semibold text-slate-600">{label}</label>
+                      <div className="flex gap-2">
+                        <input
+                          value={settingsForm[key] ?? overview?.settings?.[key] ?? ''}
+                          onChange={(e) => setSettingsForm({ ...settingsForm, [key]: e.target.value })}
+                          className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            const val = settingsForm[key] ?? overview?.settings?.[key] ?? '';
+                            adminAction('/api/admin/settings', 'POST', { [key]: val }, 'সফলভাবে সেট হয়েছে');
+                          }}
+                          className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold shrink-0 shadow-sm"
+                        >
+                          সেট করুন
+                        </button>
+                      </div>
                     </div>
                   ))}
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-600">
                     প্রথম লগইন বোনাস চালু (Login Bonus)
                   </label>
-                  <select
-                    value={settingsForm.login_bonus_enabled || 'true'}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, login_bonus_enabled: e.target.value })
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-                  >
-                    <option value="true">চালু (নতুন সদস্য প্রথমবার ৳২০০ পাবে)</option>
-                    <option value="false">বন্ধ</option>
-                  </select>
+                  <div className="flex gap-2">
+                    <select
+                      value={settingsForm.login_bonus_enabled || 'true'}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, login_bonus_enabled: e.target.value })
+                      }
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+                    >
+                      <option value="true">চালু (নতুন সদস্য প্রথমবার ৳২০০ পাবে)</option>
+                      <option value="false">বন্ধ</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        const val = settingsForm.login_bonus_enabled || 'true';
+                        adminAction('/api/admin/settings', 'POST', { login_bonus_enabled: val }, 'সফলভাবে সেট হয়েছে');
+                      }}
+                      className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold shrink-0 shadow-sm"
+                    >
+                      সেট করুন
+                    </button>
+                  </div>
                 </div>
 
                 <FruvellaApkManager
