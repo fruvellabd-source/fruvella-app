@@ -8166,6 +8166,38 @@ export function AdminPortal({
                   })}
                 </div>
 
+                {/* App Download Link & Telegram Group Link Settings */}
+                <div className="p-4 rounded-2xl bg-white border border-amber-200 space-y-3">
+                  <h3 className="font-bold text-sm text-slate-900">
+                    গ্রাহক সেবা ও সাপোর্ট লিংক নিয়ন্ত্রণ (অ্যাপ ডাউনলোড ও টেলিগ্রাম)
+                  </h3>
+                  <p className="text-[11px] text-slate-600">
+                    এখানে যে লিংকগুলো দেবেন, গ্রাহক সেবার চ্যাট মেসেজ এবং 'অ্যাপ ডাউনলোড' ও 'টেলিগ্রাম' দুইটা বাটনেই সেই নতুন লিংক কাজ করবে।
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">অ্যাপ ডাউনলোড লিংক *</label>
+                      <input
+                        type="url"
+                        value={settingsForm.app_download_link || ''}
+                        onChange={(e) => setSettingsForm({ ...settingsForm, app_download_link: e.target.value })}
+                        placeholder="https://... (যেমন: APK বা tinyurl লিংক)"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">টেলিগ্রাম গ্রুপ লিংক *</label>
+                      <input
+                        type="url"
+                        value={settingsForm.telegram_group_link || ''}
+                        onChange={(e) => setSettingsForm({ ...settingsForm, telegram_group_link: e.target.value })}
+                        placeholder="https://t.me/... (টেলিগ্রাম গ্রুপ বা চ্যানেল)"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono-num"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">AI সাপোর্ট চালু</label>
