@@ -94,6 +94,11 @@ import { SupportCenter } from './SupportCenter.tsx';
 import { OfflineBanner } from './OfflineBanner.tsx';
 import { localizeMessage, useLang } from '../lib/i18n.tsx';
 import {
+  DEFAULT_PRODUCT_GROUP_NAME,
+  getOrderedProductGroupNames,
+  resolveProductGroupName,
+} from '../lib/productGroups.ts';
+import {
   AppDownloadView,
   ChangePasswordView,
   formatShortTransactionTitle,
@@ -213,6 +218,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [orderQty, setOrderQty] = useState(1);
   const [apkDisabledModalOpen, setApkDisabledModalOpen] = useState(false);
   const [apkDisableLogoFailed, setApkDisableLogoFailed] = useState(false);
+  const [selectedProductGroup, setSelectedProductGroup] = useState<string>(DEFAULT_PRODUCT_GROUP_NAME);
 
   // Top-up form + auto-rotating single merchant number (bKash & Nagad Only)
   const [topupAmount, setTopupAmount] = useState('950');
@@ -1568,6 +1574,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     .filter((o) => !['cancelled', 'refunded'].includes(String(o.status || '')))
     .reduce((acc, o) => acc + Math.max(1, Number(o.quantity || 1)), 0);
 
+  const productGroups = getOrderedProductGroupNames(products);
+  const effectiveProductGroup = productGroups.includes(selectedProductGroup)
+    ? selectedProductGroup
+    : DEFAULT_PRODUCT_GROUP_NAME;
+  const visibleGroupProducts = products.filter(
+    (p) => resolveProductGroupName(p.category) === effectiveProductGroup
+  );
+
   const navItems: Array<{ id: CustomerTab; label: string; icon: React.ReactNode }> = [
     {
       id: 'home',
@@ -2223,17 +2237,35 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             {/* 2. PRODUCTS TAB */}
             {tab === 'products' && (
               <div className="space-y-4 px-4 py-4">
-                {products.length === 0 && (
+                {/* Product Group Name Options ("পণ্যের নাম" + any admin-created names) */}
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  {productGroups.map((groupName) => (
+                    <button
+                      key={groupName}
+                      type="button"
+                      onClick={() => setSelectedProductGroup(groupName)}
+                      className={`px-4 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
+                        effectiveProductGroup === groupName
+                          ? 'bg-[#0A0A0C] text-white shadow-sm'
+                          : 'bg-white border border-slate-200 text-slate-800 hover:border-slate-300'
+                      }`}
+                    >
+                      {groupName}
+                    </button>
+                  ))}
+                </div>
+
+                {visibleGroupProducts.length === 0 && (
                   <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center">
                     <p className="text-sm font-bold text-slate-700">
-                      {isBn ? 'কোনো পণ্য পাওয়া যায়নি।' : 'No products found.'}
+                      {isBn ? 'এই নামের ভিতরে এখনো কোনো পণ্য নেই।' : 'No products in this group yet.'}
                     </p>
                   </div>
                 )}
 
                 {/* Product Cards */}
                 <div className="grid grid-cols-1 gap-2.5">
-                  {products.map((p) => {
+                  {visibleGroupProducts.map((p) => {
                     const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
                     const maxPerUser = Math.max(1, Number(p.max_per_user || 1));
                     const totalReturn = Number(

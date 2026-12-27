@@ -1771,27 +1771,27 @@ export function TopupFlowView({
               <ChevronLeft className="w-5 h-5" />
             </button>
             <div className="min-w-0">
-              <p className="text-[20px] font-bold tracking-tight leading-tight font-mono-num">
+              <p className="text-[18px] font-bold tracking-tight leading-tight font-mono-num">
                 BDT {topupAmount}
               </p>
-              <p className="text-[12.5px] font-medium text-white/95 leading-snug">
+              <p className="text-[11.5px] font-medium text-white/95 leading-snug">
                 {typeInfo.doNotLine}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="bg-white text-[#006937] font-black text-[11px] px-1.5 py-0.5 rounded-[4px] leading-none">
+            <span className="bg-white text-[#006937] font-black text-[10.5px] px-1.5 py-0.5 rounded-[4px] leading-none">
               PAY
             </span>
-            <span className="text-white font-semibold text-[12px] tracking-[0.22em] leading-none">
+            <span className="text-white font-semibold text-[11px] tracking-[0.22em] leading-none">
               SERVICE
             </span>
           </div>
         </div>
 
-        <div className="max-w-lg mx-auto px-4 pt-2.5 pb-4 space-y-2">
+        <div className="max-w-lg mx-auto px-4 pt-3 pb-6 space-y-2.5">
           {/* Red Warning Line */}
-          <p className="text-[13px] font-bold text-[#C61D23] leading-snug">
+          <p className="text-[12px] font-bold text-[#C61D23] leading-snug">
             আপনি যদি টাকার পরিমাণ পরিবর্তন করেন (BDT {topupAmount}), আপনি ক্রেডিট পেতে সক্ষম হবেন না।
           </p>
 
@@ -1802,17 +1802,17 @@ export function TopupFlowView({
             }`}
           >
             <WalletChannelBadgeIcon channel={topupChannel} />
-            <span className="text-[17px] font-semibold tracking-wide">
+            <span className="text-[15px] font-semibold tracking-wide">
               {isBkash ? 'BKASH Deposit' : 'NAGAD Deposit'}
             </span>
           </div>
 
           {/* Wallet No * + Dynamic Type Instruction */}
           <div className="space-y-1.5">
-            <p className="text-[14px] font-medium text-slate-900">
+            <p className="text-[12.5px] font-medium text-slate-900">
               Wallet No <span className="text-[#9333EA] font-bold">*</span>
             </p>
-            <p className="text-[14px] text-slate-900 leading-snug">
+            <p className="text-[12.5px] text-slate-900 leading-snug">
               এই {channelBn} {typeInfo.typeLabel} অ্যাকাউন্টে অর্থ প্রদান করতে{' '}
               <span className="text-[#E11D48] font-bold">{typeInfo.actionLabel}</span> ব্যবহার করুন
             </p>
@@ -1827,9 +1827,9 @@ export function TopupFlowView({
                 </span>
               </div>
             ) : currentMerchant ? (
-              <div className="rounded-xl bg-[#F4F5F7] px-4 py-2.5 flex items-center justify-between gap-2">
+              <div className="rounded-xl bg-[#F4F5F7] px-4 py-3 flex items-center justify-between gap-2">
                 <span className="w-5 shrink-0" aria-hidden="true" />
-                <span className="font-mono-num font-semibold text-[16px] tracking-wide text-slate-900 text-center">
+                <span className="font-mono-num font-semibold text-[14.5px] tracking-wide text-slate-900 text-center">
                   {currentMerchant}
                 </span>
                 <button
@@ -1878,7 +1878,7 @@ export function TopupFlowView({
             <button
               type="button"
               onClick={() => setZoomGuideOpen(true)}
-              className="w-full text-left relative rounded-2xl bg-white border border-slate-100 shadow-[0_2px_12px_rgba(0,0,0,0.06)] p-2.5 hover:border-slate-200 active:scale-[0.995] transition-all"
+              className="w-full text-left relative rounded-2xl bg-white border border-slate-100 shadow-[0_2px_12px_rgba(0,0,0,0.06)] p-3 hover:border-slate-200 active:scale-[0.995] transition-all"
             >
               <WalletGuideGridCard accountType={currentAccountType} />
               <span
@@ -1891,16 +1891,16 @@ export function TopupFlowView({
             <button
               type="button"
               onClick={() => setZoomGuideOpen(true)}
-              className="block ml-auto mt-1 text-[11.5px] text-slate-500 hover:text-slate-700 font-medium"
+              className="block ml-auto mt-1 text-[11px] text-slate-500 hover:text-slate-700 font-medium"
             >
               ছবিতে ট্যাপ করে বড় করুন
             </button>
           </div>
 
           {/* TrxID Input & Outlined "নিশ্চিত" Confirm Button */}
-          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-2 pt-0.5">
+          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-3 pt-1">
             <div>
-              <label className="block text-[13px] font-bold text-slate-900 mb-1">
+              <label className="block text-[12px] font-bold text-slate-900 mb-1">
                 {typeInfo.possessiveLabel} TrxID নাম্বারটি লিখুন
                 <span className="text-[#DC2626] font-bold">(প্রয়োজন)</span>
               </label>
@@ -1913,13 +1913,13 @@ export function TopupFlowView({
                   if (cashierValidationError) setCashierValidationError('');
                 }}
                 placeholder="DIWLD5KLQ9"
-                className="w-full px-3.5 py-2 rounded-xl border border-[#B91C1C] font-mono-num text-[14px] text-slate-900 placeholder:text-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-[#B91C1C]/25 disabled:bg-slate-100"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#B91C1C] font-mono-num text-[13px] text-slate-900 placeholder:text-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-[#B91C1C]/25 disabled:bg-slate-100"
               />
             </div>
 
             {/* Mandatory Payment Screenshot Upload */}
             <div>
-              <label className="block text-[13px] font-bold text-slate-900 mb-1">
+              <label className="block text-[12px] font-bold text-slate-900 mb-1">
                 পেমেন্টের স্ক্রিনশট আপলোড করুন{' '}
                 <span className="text-[#DC2626] font-bold">(বাধ্যতামূলক)</span>
               </label>
@@ -1963,7 +1963,7 @@ export function TopupFlowView({
                   type="button"
                   disabled={!topupEnabled || !currentMerchant || revealingNumber || cashierScreenshotProcessing}
                   onClick={() => cashierScreenshotInputRef.current?.click()}
-                  className="w-full px-3.5 py-2 rounded-xl border border-dashed border-[#B91C1C] bg-red-50/30 hover:bg-red-50/60 disabled:opacity-50 text-slate-800 text-[13px] font-semibold flex items-center justify-center gap-2 transition-colors"
+                  className="w-full px-3.5 py-3 rounded-xl border border-dashed border-[#B91C1C] bg-red-50/30 hover:bg-red-50/60 disabled:opacity-50 text-slate-800 text-[12px] font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
                   {cashierScreenshotProcessing ? (
                     <>
@@ -2015,7 +2015,7 @@ export function TopupFlowView({
               <button
                 type="submit"
                 disabled={busy || revealingNumber || !topupEnabled || !currentMerchant}
-                className="min-w-[168px] py-2.5 px-8 rounded-lg border border-slate-700 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 text-slate-900 font-semibold text-[15px] inline-flex items-center justify-center gap-2 transition-colors"
+                className="min-w-[168px] py-2.5 px-8 rounded-lg border border-slate-700 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 text-slate-900 font-semibold text-[13.5px] inline-flex items-center justify-center gap-2 transition-colors"
               >
                 {busy ? (
                   <>

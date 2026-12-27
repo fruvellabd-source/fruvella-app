@@ -39,6 +39,11 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import {
+  DEFAULT_PRODUCT_GROUP_NAME,
+  getOrderedProductGroupNames,
+  resolveProductGroupName,
+} from '../lib/productGroups.ts';
+import {
   apiFetch,
   formatBdt,
   formatDateTimeBn,
@@ -292,7 +297,7 @@ export function AdminPortal({
     name_bn: '',
     name_en: '',
     origin_country: '',
-    category: 'বিদেশি ফল',
+    category: DEFAULT_PRODUCT_GROUP_NAME,
     description_bn: '',
     weight_label: '১ কেজি',
     price: '',
@@ -312,6 +317,44 @@ export function AdminPortal({
     custom_image_url: '',
   });
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [customProductGroups, setCustomProductGroups] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('fruvella_admin_custom_product_groups');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 80)
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [newGroupNameInput, setNewGroupNameInput] = useState('');
+  const [editGroupNameInput, setEditGroupNameInput] = useState('');
+  const addCustomProductGroupName = (rawName: string): string | null => {
+    const clean = String(rawName || '').trim();
+    if (!clean) {
+      notify('নতুন পণ্যের নাম লিখুন।', 'err');
+      return null;
+    }
+    if (clean.length > 80) {
+      notify('পণ্যের নাম সর্বোচ্চ ৮০ অক্ষরের হতে পারবে।', 'err');
+      return null;
+    }
+    const resolved = resolveProductGroupName(clean);
+    setCustomProductGroups((prev) => {
+      if (resolved === DEFAULT_PRODUCT_GROUP_NAME || prev.includes(resolved)) return prev;
+      const next = [...prev, resolved];
+      try {
+        window.localStorage.setItem('fruvella_admin_custom_product_groups', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+    notify(`"${resolved}" পণ্যের নাম প্রস্তুত হয়েছে। এই নামের ভিতরে পণ্য যোগ করে সংরক্ষণ করুন।`, 'ok');
+    return resolved;
+  };
 
   // Create Agent state
   const [newAgent, setNewAgent] = useState({
@@ -4140,10 +4183,11 @@ export function AdminPortal({
                     notify(errMsg, 'err');
                     return;
                   }
+                  const selectedGroup = resolveProductGroupName(newProd.category);
                   const created = await adminAction(
                     '/api/admin/products',
                     'POST',
-                    newProd,
+                    { ...newProd, category: selectedGroup },
                     'নতুন পণ্য যুক্ত হয়েছে এবং লোগোর উপরে সকল তথ্য স্বয়ংক্রিয়ভাবে প্রদর্শিত হচ্ছে।',
                     { actionKey: 'create-product', feedbackScope: 'product-create' }
                   );
@@ -4152,7 +4196,7 @@ export function AdminPortal({
                     name_bn: '',
                     name_en: '',
                     origin_country: '',
-                    category: 'বিদেশি ফল',
+                    category: selectedGroup,
                     description_bn: '',
                     weight_label: '১ কেজি',
                     price: '',
@@ -4178,6 +4222,72 @@ export function AdminPortal({
                   <Plus className="w-4 h-4 text-emerald-700" />
                   নতুন ফল / পণ্য যোগ করুন (লোগোর উপরে অটো-লেখা ও বোনাসসহ)
                 </h2>
+                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="font-bold text-slate-800">পণ্যের নামের অপশন (গ্রুপ নির্বাচন বা নতুন নাম যোগ করুন) *</label>
+                    <span className="text-[11px] text-slate-500">
+                      মোট নাম: {getOrderedProductGroupNames(products, customProductGroups).length}টি
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <select
+                        value={resolveProductGroupName(newProd.category)}
+                        onChange={(e) => setNewProd({ ...newProd, category: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-900"
+                      >
+                        {getOrderedProductGroupNames(products, customProductGroups).map((groupName) => (
+                          <option key={groupName} value={groupName}>
+                            {groupName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        maxLength={80}
+                        placeholder="নতুন পণ্যের নাম লিখুন (যেমন: স্পেশাল অফার)"
+                        value={newGroupNameInput}
+                        onChange={(e) => setNewGroupNameInput(e.target.value)}
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const added = addCustomProductGroupName(newGroupNameInput);
+                          if (added) {
+                            setNewProd((prev) => ({ ...prev, category: added }));
+                            setNewGroupNameInput('');
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-[#0A0A0C] hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shrink-0"
+                      >
+                        + নাম যোগ করুন
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {getOrderedProductGroupNames(products, customProductGroups).map((groupName) => {
+                      const active = resolveProductGroupName(newProd.category) === groupName;
+                      const count = products.filter((p) => resolveProductGroupName(p.category) === groupName).length;
+                      return (
+                        <button
+                          key={groupName}
+                          type="button"
+                          onClick={() => setNewProd({ ...newProd, category: groupName })}
+                          className={`px-3 py-1 rounded-full text-[11px] font-bold transition-colors ${
+                            active
+                              ? 'bg-[#C8102E] text-white'
+                              : 'bg-white border border-slate-200 text-slate-700 hover:border-slate-300'
+                          }`}
+                        >
+                          {groupName} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                   <div>
                     <label className="block font-semibold text-slate-600 mb-1">বাংলা নাম *</label>
@@ -4466,6 +4576,9 @@ export function AdminPortal({
                               <div>
                                 <p className="font-bold">{p.name_bn}</p>
                                 <p className="text-xs text-slate-500">{p.logo_badge || p.name_en}</p>
+                                <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-bold">
+                                  {resolveProductGroupName(p.category)}
+                                </span>
                               </div>
                             </div>
                           </td>
@@ -4567,6 +4680,47 @@ export function AdminPortal({
                 <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
                   <div className="bg-white rounded-3xl p-6 w-full max-w-2xl max-h-[90vh] overflow-y-auto space-y-3">
                     <h3 className="font-bold text-base">পণ্য সম্পাদনা: {editingProduct.name_bn}</h3>
+                    <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                      <label className="block font-bold text-slate-700">পণ্যের নামের অপশন (গ্রুপ)</label>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <select
+                          value={resolveProductGroupName(editingProduct.category)}
+                          onChange={(e) =>
+                            setEditingProduct({ ...editingProduct, category: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm font-semibold"
+                        >
+                          {getOrderedProductGroupNames(products, customProductGroups).map((groupName) => (
+                            <option key={groupName} value={groupName}>
+                              {groupName}
+                            </option>
+                          ))}
+                        </select>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            maxLength={80}
+                            placeholder="নতুন পণ্যের নাম লিখুন"
+                            value={editGroupNameInput}
+                            onChange={(e) => setEditGroupNameInput(e.target.value)}
+                            className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const added = addCustomProductGroupName(editGroupNameInput);
+                              if (added) {
+                                setEditingProduct({ ...editingProduct, category: added });
+                                setEditGroupNameInput('');
+                              }
+                            }}
+                            className="px-3 py-2 rounded-xl bg-[#0A0A0C] text-white text-xs font-bold whitespace-nowrap shrink-0"
+                          >
+                            + যোগ করুন
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                       <div>
                         <label className="block font-semibold text-slate-600 mb-1">বাংলা নাম</label>
@@ -4804,6 +4958,7 @@ export function AdminPortal({
                             'PATCH',
                             {
                               ...editingProduct,
+                              category: resolveProductGroupName(editingProduct.category),
                               tier_b_bonus: editingProduct.tier_b_bonus ?? null,
                               tier_c_bonus: editingProduct.tier_c_bonus ?? null,
                               tier_d_bonus: editingProduct.tier_d_bonus ?? null,
