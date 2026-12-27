@@ -35,6 +35,7 @@ import {
   verifyScryptPassword,
 } from './scryptVerifier.ts';
 import {
+  AGENT_BUSY_AUTO_REPLY_BN,
   AGENT_HANDOFF_DONE_BN,
   AGENT_HANDOFF_QUESTION_BN,
   generateClientSupportReply,
@@ -4390,6 +4391,7 @@ export async function handleFirebaseApiRequest(
           'otp_blocked_rate_limit',
           'otp_issued',
           're_explained_simple',
+          'decline_handoff',
           'referral_agent_only',
           'agent_handoff',
           'confirm_handoff_repeat',
@@ -4436,14 +4438,23 @@ export async function handleFirebaseApiRequest(
                 content: m.content,
               })),
             });
-            aiReplyText = withSupportFooter(liveAi.replyBn);
+            const shouldPreserveHandoffPrompt =
+              aiRes.suggestedAction === 'confirm_agent_handoff' &&
+              aiRes.replyBn.includes(AGENT_HANDOFF_QUESTION_BN);
+            const liveTextClean = liveAi.replyBn.trim();
+            aiReplyText = withSupportFooter(
+              shouldPreserveHandoffPrompt && !liveTextClean.includes(AGENT_HANDOFF_QUESTION_BN)
+                ? `${liveTextClean}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+                : liveTextClean
+            );
             aiTopicKey = liveAi.topicKey || 'ai_contextual';
-            aiSuggestedAction =
-              liveAi.suggestedAction === 'forgot_password' ||
-              liveAi.suggestedAction === 'escalate_agent' ||
-              liveAi.suggestedAction === 'confirm_agent_handoff'
-                ? liveAi.suggestedAction
-                : null;
+            aiSuggestedAction = shouldPreserveHandoffPrompt
+              ? 'confirm_agent_handoff'
+              : liveAi.suggestedAction === 'forgot_password' ||
+                liveAi.suggestedAction === 'escalate_agent' ||
+                liveAi.suggestedAction === 'confirm_agent_handoff'
+              ? liveAi.suggestedAction
+              : null;
           } catch {
             // Keep deterministic local fallback if server AI endpoint is unreachable (e.g. offline/static hosting)
           }
@@ -4520,6 +4531,8 @@ export async function handleFirebaseApiRequest(
         ...(customSummary ? { problem_summary: customSummary } : {}),
         status: 'agent_requested',
         ai_paused: 0,
+        agent_requested_at: nowIso,
+        wait_notice_sent: 0,
         unread_for_agent: increment(1),
         updated_at: nowIso,
         updatedAt: serverTimestamp(),
@@ -4548,6 +4561,61 @@ export async function handleFirebaseApiRequest(
     return {
       ok: true,
       ticket: tSnap.data(),
+      messages,
+      ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+    };
+  }
+
+  // Auto-reply if no agent connects within 10 seconds after clicking "হ্যাঁ"
+  if ((cleanPath === '/api/support/agent-busy' || cleanPath === '/api/support/guest/agent-busy') && method === 'POST') {
+    const isGuest = cleanPath.includes('/guest');
+    const cur = auth.currentUser;
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
+    const ticketRef = doc(db, 'support_tickets', ticketId);
+    const tSnap = await getDoc(ticketRef);
+    if (!tSnap.exists()) return { ok: true, skipped: true };
+    const tData = tSnap.data() || {};
+    if (
+      tData.status !== 'agent_requested' ||
+      Number(tData.ai_paused || 0) === 1 ||
+      Number(tData.wait_notice_sent || 0) === 1
+    ) {
+      return { ok: true, skipped: true };
+    }
+    const nowIso = new Date().toISOString();
+    const busyTs = Date.now();
+    const busyId = `msg_${busyTs}_ai_busy`;
+    await setDoc(
+      ticketRef,
+      {
+        wait_notice_sent: 1,
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', busyId), {
+      id: busyTs,
+      doc_id: busyId,
+      ticket_id: 1,
+      sender_type: 'ai',
+      sender_name: 'FRUVELLA AI সহায়ক',
+      content: withSupportFooter(AGENT_BUSY_AUTO_REPLY_BN),
+      is_unanswered_by_ai: 0,
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: nowIso,
+      createdAt: serverTimestamp(),
+    });
+    const updatedSnap = await getDoc(ticketRef);
+    const messages = await loadSortedSupportMessages(ticketId, false);
+    return {
+      ok: true,
+      ticket: updatedSnap.data(),
       messages,
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };

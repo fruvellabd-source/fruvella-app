@@ -1758,7 +1758,7 @@ export function TopupFlowView({
     const typeInfo = typeInfoMap[currentAccountType];
 
     return (
-      <div className="min-h-[82vh] bg-white pt-10">
+      <div className="min-h-[82vh] bg-white pt-6">
         {/* Top Dark Green Header matching screenshot */}
         <div className="bg-[#006937] text-white px-3.5 py-2.5 flex items-center justify-between gap-2">
           <div className="flex items-start gap-1.5 min-w-0">
@@ -1789,15 +1789,15 @@ export function TopupFlowView({
           </div>
         </div>
 
-        <div className="max-w-lg mx-auto px-4 pt-3.5 pb-6 space-y-3.5">
+        <div className="max-w-lg mx-auto px-4 pt-2.5 pb-4 space-y-2">
           {/* Red Warning Line */}
-          <p className="text-[14.5px] font-bold text-[#C61D23] leading-snug">
+          <p className="text-[13px] font-bold text-[#C61D23] leading-snug">
             আপনি যদি টাকার পরিমাণ পরিবর্তন করেন (BDT {topupAmount}), আপনি ক্রেডিট পেতে সক্ষম হবেন না।
           </p>
 
           {/* bKash / Nagad Deposit Banner */}
           <div
-            className={`rounded-xl px-4 py-3 text-white flex items-center gap-3.5 shadow-sm ${
+            className={`rounded-xl px-3.5 py-2 text-white flex items-center gap-3 shadow-sm ${
               isBkash ? 'bg-[#BC008B]' : 'bg-[#F15A22]'
             }`}
           >
@@ -1827,9 +1827,9 @@ export function TopupFlowView({
                 </span>
               </div>
             ) : currentMerchant ? (
-              <div className="rounded-xl bg-[#F4F5F7] px-5 py-3.5 flex items-center justify-between gap-2">
+              <div className="rounded-xl bg-[#F4F5F7] px-4 py-2.5 flex items-center justify-between gap-2">
                 <span className="w-5 shrink-0" aria-hidden="true" />
-                <span className="font-mono-num font-semibold text-[17px] tracking-wide text-slate-900 text-center">
+                <span className="font-mono-num font-semibold text-[16px] tracking-wide text-slate-900 text-center">
                   {currentMerchant}
                 </span>
                 <button
@@ -1898,9 +1898,9 @@ export function TopupFlowView({
           </div>
 
           {/* TrxID Input & Outlined "নিশ্চিত" Confirm Button */}
-          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-3.5 pt-0.5">
+          <form onSubmit={handleCashierConfirmSubmit} noValidate className="space-y-2 pt-0.5">
             <div>
-              <label className="block text-[14px] font-bold text-slate-900 mb-2">
+              <label className="block text-[13px] font-bold text-slate-900 mb-1">
                 {typeInfo.possessiveLabel} TrxID নাম্বারটি লিখুন
                 <span className="text-[#DC2626] font-bold">(প্রয়োজন)</span>
               </label>
@@ -1913,13 +1913,13 @@ export function TopupFlowView({
                   if (cashierValidationError) setCashierValidationError('');
                 }}
                 placeholder="DIWLD5KLQ9"
-                className="w-full px-4 py-3 rounded-xl border border-[#B91C1C] font-mono-num text-[15px] text-slate-900 placeholder:text-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-[#B91C1C]/25 disabled:bg-slate-100"
+                className="w-full px-3.5 py-2 rounded-xl border border-[#B91C1C] font-mono-num text-[14px] text-slate-900 placeholder:text-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-[#B91C1C]/25 disabled:bg-slate-100"
               />
             </div>
 
             {/* Mandatory Payment Screenshot Upload */}
             <div>
-              <label className="block text-[14px] font-bold text-slate-900 mb-2">
+              <label className="block text-[13px] font-bold text-slate-900 mb-1">
                 পেমেন্টের স্ক্রিনশট আপলোড করুন{' '}
                 <span className="text-[#DC2626] font-bold">(বাধ্যতামূলক)</span>
               </label>
@@ -1932,30 +1932,30 @@ export function TopupFlowView({
                 className="hidden"
               />
               {cashierScreenshotDataUrl ? (
-                <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 p-2.5 space-y-2">
-                  <img
-                    src={cashierScreenshotDataUrl}
-                    alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
-                    className="w-full max-h-48 object-contain rounded-lg bg-white border border-slate-200"
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-emerald-700">স্ক্রিনশট যুক্ত হয়েছে</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => cashierScreenshotInputRef.current?.click()}
-                        className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                      >
-                        বদলান
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCashierScreenshotDataUrl('')}
-                        className="px-2.5 py-1 rounded-lg border border-red-200 bg-white text-xs font-semibold text-[#C8102E] hover:bg-red-50"
-                      >
-                        সরান
-                      </button>
-                    </div>
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 px-2.5 py-1.5 flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <img
+                      src={cashierScreenshotDataUrl}
+                      alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
+                      className="w-11 h-11 object-cover rounded-lg bg-white border border-slate-200 shrink-0"
+                    />
+                    <span className="text-xs font-semibold text-emerald-700 truncate">স্ক্রিনশট যুক্ত হয়েছে</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => cashierScreenshotInputRef.current?.click()}
+                      className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      বদলান
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCashierScreenshotDataUrl('')}
+                      className="px-2 py-1 rounded-lg border border-red-200 bg-white text-[11px] font-semibold text-[#C8102E] hover:bg-red-50"
+                    >
+                      সরান
+                    </button>
                   </div>
                 </div>
               ) : (
@@ -1963,7 +1963,7 @@ export function TopupFlowView({
                   type="button"
                   disabled={!topupEnabled || !currentMerchant || revealingNumber || cashierScreenshotProcessing}
                   onClick={() => cashierScreenshotInputRef.current?.click()}
-                  className="w-full px-4 py-3 rounded-xl border border-dashed border-[#B91C1C] bg-red-50/30 hover:bg-red-50/60 disabled:opacity-50 text-slate-800 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                  className="w-full px-3.5 py-2 rounded-xl border border-dashed border-[#B91C1C] bg-red-50/30 hover:bg-red-50/60 disabled:opacity-50 text-slate-800 text-[13px] font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
                   {cashierScreenshotProcessing ? (
                     <>
@@ -1979,7 +1979,7 @@ export function TopupFlowView({
                 </button>
               )}
               {cashierScreenshotError && (
-                <p className="mt-1.5 text-xs font-bold text-[#C8102E]">{cashierScreenshotError}</p>
+                <p className="mt-1 text-xs font-bold text-[#C8102E]">{cashierScreenshotError}</p>
               )}
             </div>
 

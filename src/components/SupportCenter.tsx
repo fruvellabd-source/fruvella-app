@@ -37,8 +37,10 @@ import {
 import { localizeMessage, translateTicketStatus, useLang } from '../lib/i18n.tsx';
 import {
   AGENT_HANDOFF_QUESTION_BN,
+  APP_DOWNLOAD_URL,
   IMAGE_ACK_1_BN,
   IMAGE_ACK_2_BN,
+  TELEGRAM_URL,
   withSupportFooter,
 } from '../lib/clientSupportAi.ts';
 
@@ -838,6 +840,67 @@ export function SupportCenter({
     await sendChatMessage(text, mediaToSend);
   }
 
+  const agentBusyTimerRef = useRef<number | null>(null);
+  const agentBusyFiredForRef = useRef<string>('');
+
+  useEffect(() => {
+    const clearBusyTimer = () => {
+      if (agentBusyTimerRef.current) {
+        window.clearTimeout(agentBusyTimerRef.current);
+        agentBusyTimerRef.current = null;
+      }
+    };
+
+    const reqAt = String(ticket?.agent_requested_at || '').trim();
+    const isWaitingForAgent =
+      ticket?.status === 'agent_requested' &&
+      ticket?.ai_paused !== 1 &&
+      Number(ticket?.wait_notice_sent || 0) !== 1;
+
+    if (!isWaitingForAgent || !reqAt) {
+      clearBusyTimer();
+      return clearBusyTimer;
+    }
+
+    const reqMs = Date.parse(reqAt);
+    const hasAgentMsgAfterReq =
+      Number.isFinite(reqMs) &&
+      messages.some((m) => m.sender_type === 'agent' && Date.parse(String(m.created_at || '')) >= reqMs);
+    if (hasAgentMsgAfterReq || agentBusyFiredForRef.current === reqAt) {
+      clearBusyTimer();
+      return clearBusyTimer;
+    }
+
+    const elapsedMs = Number.isFinite(reqMs) ? Math.max(0, Date.now() - reqMs) : 0;
+    const delayMs = Math.max(0, 10000 - elapsedMs);
+    clearBusyTimer();
+    agentBusyTimerRef.current = window.setTimeout(async () => {
+      agentBusyTimerRef.current = null;
+      if (agentBusyFiredForRef.current === reqAt) return;
+      agentBusyFiredForRef.current = reqAt;
+      try {
+        const busyEndpoint = isGuest ? '/api/support/guest/agent-busy' : '/api/support/agent-busy';
+        const busyRes = await apiFetch<{
+          ok?: boolean;
+          skipped?: boolean;
+          ticket?: SupportTicket;
+          messages?: SupportMessage[];
+        }>(busyEndpoint, { method: 'POST' }, isGuest ? null : undefined);
+        if (!busyRes?.skipped) {
+          if (busyRes?.ticket) setTicket(busyRes.ticket);
+          if (Array.isArray(busyRes?.messages) && busyRes.messages.length > 0) {
+            writeLocalMessages(cacheStorageKey, busyRes.messages);
+            setMessages(mergeWithQueued(busyRes.messages));
+          }
+        }
+      } catch {
+        // retry silently on next refresh
+      }
+    }, delayMs);
+
+    return clearBusyTimer;
+  }, [ticket?.status, ticket?.ai_paused, ticket?.wait_notice_sent, ticket?.agent_requested_at, messages, isGuest]);
+
   async function handleRequestAgent(customNote?: string) {
     setError('');
     setSending(true);
@@ -1205,7 +1268,8 @@ export function SupportCenter({
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
-                  ? m.content.includes(AGENT_HANDOFF_QUESTION_BN)
+                  ? m.content.includes(AGENT_HANDOFF_QUESTION_BN) ||
+                    m.content.includes('এজেন্টের কাছে পাঠিয়ে দেব')
                     ? 'confirm_agent_handoff'
                     : m.content.includes('পাসওয়ার্ড রিসেট')
                     ? 'forgot_password'
@@ -1453,6 +1517,24 @@ export function SupportCenter({
                 {isBn ? 'পাঠান' : 'Send'}
               </button>
             </form>
+            <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <a
+                href={APP_DOWNLOAD_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-bold text-emerald-700 hover:underline"
+              >
+                অ্যাপ ডাউনলোড করুন
+              </a>
+              <a
+                href={TELEGRAM_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-bold text-sky-700 hover:underline"
+              >
+                টেলিগ্রাম গ্রুপে জয়েন করুন
+              </a>
+            </div>
           </div>
           {lightboxImageUrl && (
             <div

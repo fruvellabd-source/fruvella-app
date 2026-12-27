@@ -54,9 +54,11 @@ export const IMAGE_ACK_1_BN =
 export const IMAGE_ACK_2_BN =
   'আপনার সমস্যাটা কী, বিস্তারিত লিখে বলুন। তাহলে যাচাই করতে আমাদের সুবিধা হবে।';
 export const AGENT_HANDOFF_QUESTION_BN =
-  'আপনার এই সমস্যাটা কি আমাদের একজন কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব?';
+  "আপনার সমস্যাটা কি এজেন্টের কাছে পাঠিয়ে দেব? রাজি থাকলে 'হ্যাঁ' চাপ দিন, রাজি না থাকলে 'না' চাপ দিন।";
 export const AGENT_HANDOFF_DONE_BN =
-  'ঠিক আছে, আপনার সমস্যাটা আমাদের প্রতিনিধির কাছে পাঠিয়ে দিয়েছি, একটু অপেক্ষা করুন।';
+  'আপনার সমস্যাটি আমাদের এজেন্টের কাছে পাঠানো হয়েছে। কিছুক্ষণের মধ্যে একজন প্রতিনিধি আপনার সাথে কথা বলবেন। দয়া করে অপেক্ষা করুন।';
+export const AGENT_BUSY_AUTO_REPLY_BN =
+  'দুঃখিত, আমাদের এজেন্ট এখন অন্য একজন সদস্যের সাথে ব্যস্ত আছেন। দয়া করে একটু অপেক্ষা করুন, শীঘ্রই আপনার সাথে কথা বলা হবে।';
 
 export function withSupportFooter(text: string): string {
   const base = String(text || '').trim();
@@ -64,8 +66,8 @@ export function withSupportFooter(text: string): string {
   const hasDownload = base.includes(APP_DOWNLOAD_URL);
   if (hasTelegram && hasDownload) return base;
   const lines: string[] = [];
-  if (!hasTelegram) lines.push(`টেলিগ্রাম: ${TELEGRAM_URL}`);
-  if (!hasDownload) lines.push(`অ্যাপ ডাউনলোড: ${APP_DOWNLOAD_URL}`);
+  if (!hasDownload) lines.push(`অ্যাপ ডাউনলোড করুন: ${APP_DOWNLOAD_URL}`);
+  if (!hasTelegram) lines.push(`টেলিগ্রাম গ্রুপে জয়েন করুন: ${TELEGRAM_URL}`);
   return `${base}\n\n${lines.join('\n')}`;
 }
 
@@ -276,10 +278,56 @@ function buildSimpleReExplanation(ctx: ClientSupportAiContext): string {
   return 'ঠিক আছে, আমি সহজ করে আবার বুঝিয়ে বলছি। আপনার সমস্যাটা কোন জায়গায় হচ্ছে (রিচার্জ, উত্তোলন, অর্ডার, নাকি লগইন) — এক লাইনে লিখে বলুন, আমি ধাপে ধাপে কোন বাটনে চাপ দেবেন তা বলে দেব।';
 }
 
+const HANDOFF_PROMPT_SKIP_TOPICS = new Set([
+  'admin_confidential',
+  'other_member_denied',
+  'guest_restricted',
+  'agent_handoff',
+  'decline_handoff',
+  'forgot_password',
+  'otp_verify_mismatch',
+  'otp_verify_needed',
+  'otp_purpose_needed',
+  'otp_blocked_rate_limit',
+  'otp_issued',
+  'member_proof_mismatch',
+  'member_proof_required',
+]);
+
+function shouldOfferAgentHandoffAfterChat(
+  ctx: ClientSupportAiContext,
+  result: ClientSupportAiResult
+): boolean {
+  if (result.suggestedAction || result.needsAgent) return false;
+  if (HANDOFF_PROMPT_SKIP_TOPICS.has(result.topicKey)) return false;
+  if (result.replyBn.includes(AGENT_HANDOFF_QUESTION_BN)) return false;
+
+  // Count member messages since the last time AI asked the handoff question
+  let memberTurnsSincePrompt = 0;
+  for (let i = ctx.conversationHistory.length - 1; i >= 0; i--) {
+    const m = ctx.conversationHistory[i];
+    if (m.sender_type === 'ai' && (m.content || '').includes(AGENT_HANDOFF_QUESTION_BN)) {
+      break;
+    }
+    if (m.sender_type === 'member') {
+      memberTurnsSincePrompt += 1;
+    }
+  }
+  // Ask after the member has sent 3 messages (2 previous + current message)
+  return memberTurnsSincePrompt >= 2 && memberTurnsSincePrompt % 3 === 2;
+}
+
 export async function generateClientSupportReply(
   ctx: ClientSupportAiContext
 ): Promise<ClientSupportAiResult> {
   const result = await generateClientSupportReplyCore(ctx);
+  if (shouldOfferAgentHandoffAfterChat(ctx, result)) {
+    return {
+      ...result,
+      replyBn: withSupportFooter(`${result.replyBn}\n\n${AGENT_HANDOFF_QUESTION_BN}`),
+      suggestedAction: 'confirm_agent_handoff',
+    };
+  }
   return {
     ...result,
     replyBn: withSupportFooter(result.replyBn),
@@ -468,13 +516,18 @@ async function generateClientSupportReplyCore(
     }
   }
 
-  // Rule 10: If user pressed "না" after the representative handoff question, re-explain simply
-  if (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) && DECLINE_HANDOFF_PATTERN.test(rawMsg)) {
+  // Rule 10: If user pressed "না" after the agent handoff question, do NOT send to agent — keep helping normally!
+  if (
+    (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) ||
+      lastAiMsg.includes('এজেন্টের কাছে পাঠিয়ে দেব') ||
+      lastAiMsg.includes('কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব')) &&
+    DECLINE_HANDOFF_PATTERN.test(rawMsg)
+  ) {
     return {
-      replyBn: buildSimpleReExplanation(ctx),
+      replyBn: 'ঠিক আছে, এজেন্টের কাছে পাঠানো হয়নি। আমিই আপনাকে সাহায্য করছি — বলুন, আর কী জানতে বা করতে চান?',
       canAnswer: true,
       needsAgent: false,
-      topicKey: 're_explained_simple',
+      topicKey: 'decline_handoff',
     };
   }
 
