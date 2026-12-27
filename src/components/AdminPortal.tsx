@@ -329,6 +329,31 @@ export function AdminPortal({
       return [];
     }
   });
+  const mergeProductGroupNamesFromSettings = useCallback((rawSetting?: string | null) => {
+    if (!rawSetting) return;
+    try {
+      const parsed = JSON.parse(String(rawSetting));
+      if (!Array.isArray(parsed)) return;
+      const incoming = parsed
+        .map((x) => resolveProductGroupName(String(x || '').trim()))
+        .filter((x) => x && x !== DEFAULT_PRODUCT_GROUP_NAME && x.length <= 80);
+      if (incoming.length === 0) return;
+      setCustomProductGroups((prev) => {
+        const merged = [...prev];
+        for (const g of incoming) {
+          if (!merged.includes(g)) merged.push(g);
+        }
+        try {
+          window.localStorage.setItem('fruvella_admin_custom_product_groups', JSON.stringify(merged));
+        } catch {
+          // ignore storage errors
+        }
+        return merged;
+      });
+    } catch {
+      // ignore invalid JSON
+    }
+  }, []);
   const [newGroupNameInput, setNewGroupNameInput] = useState('');
   const [editGroupNameInput, setEditGroupNameInput] = useState('');
   const addCustomProductGroupName = (rawName: string): string | null => {
@@ -342,16 +367,31 @@ export function AdminPortal({
       return null;
     }
     const resolved = resolveProductGroupName(clean);
-    setCustomProductGroups((prev) => {
-      if (resolved === DEFAULT_PRODUCT_GROUP_NAME || prev.includes(resolved)) return prev;
-      const next = [...prev, resolved];
+    if (resolved !== DEFAULT_PRODUCT_GROUP_NAME && !customProductGroups.includes(resolved)) {
+      const next = [...customProductGroups, resolved];
       try {
         window.localStorage.setItem('fruvella_admin_custom_product_groups', JSON.stringify(next));
       } catch {
         // ignore storage errors
       }
-      return next;
-    });
+      setCustomProductGroups(next);
+      const token = getAdminToken();
+      const serialized = JSON.stringify(next);
+      void apiFetch<{ settings?: Record<string, string> }>(
+        '/api/admin/settings',
+        {
+          method: 'POST',
+          body: JSON.stringify({ product_group_names: serialized }),
+        },
+        token || undefined
+      )
+        .then((res) => {
+          if (res?.settings) {
+            void syncAppSettingsToFirestore(res.settings).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
     notify(`"${resolved}" পণ্যের নাম প্রস্তুত হয়েছে। এই নামের ভিতরে পণ্য যোগ করে সংরক্ষণ করুন।`, 'ok');
     return resolved;
   };
@@ -753,6 +793,7 @@ export function AdminPortal({
       }
 
       setOverview(ov);
+      mergeProductGroupNamesFromSettings(ov?.settings?.product_group_names);
       if (!firestoreReconciledRef.current) {
         void reconcileFirestoreOnce(ov, token);
       }
@@ -773,7 +814,7 @@ export function AdminPortal({
     } catch {
       return null;
     }
-  }, [reconcileFirestoreOnce]);
+  }, [reconcileFirestoreOnce, mergeProductGroupNamesFromSettings]);
 
   const handleLoadMoreMembers = useCallback(async () => {
     const cursor = overview?.nextMemberCursor;
@@ -944,6 +985,7 @@ export function AdminPortal({
     window.addEventListener('focus', onFocus);
 
     const unsubSettings = subscribeAppSettingsFromFirestore((fsSettings) => {
+      mergeProductGroupNamesFromSettings(fsSettings?.product_group_names);
       setOverview((prev: any) => {
         if (!prev) return prev;
         const prevVer = Number(prev.settings?.config_version || 0);
@@ -1367,6 +1409,17 @@ export function AdminPortal({
         }
       }
 
+      if (url.includes('/otps/') && url.endsWith('/revoke') && res?.phone) {
+        await apiFetch(
+          '/api/admin/forgot-otp/revoke',
+          {
+            method: 'POST',
+            body: JSON.stringify({ phone: res.phone }),
+          },
+          token || undefined
+        ).catch(() => {});
+      }
+
       if (url.startsWith('/api/admin/products')) {
         if (Array.isArray(res?.products) && res.products.length > 0) {
           const pr = await syncAllProductsToFirestore(res.products, true);
@@ -1585,6 +1638,24 @@ export function AdminPortal({
         },
         token || undefined
       );
+      if ((res?.purpose || otpPurpose) === 'admin_password_reset' && res?.otpCode && res?.memberPhone) {
+        await apiFetch(
+          '/api/admin/forgot-otp/sync',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              uid: res.uid || undefined,
+              phone: res.memberPhone,
+              memberName: res.memberName,
+              memberCode: res.memberCode,
+              otpCode: res.otpCode,
+              expiresAt: res.expiresAt,
+              purpose: res.purpose || otpPurpose,
+            }),
+          },
+          token || undefined
+        ).catch(() => {});
+      }
       setGeneratedOtpOnce({
         otpId: res.otpId,
         otpCode: res.otpCode,
@@ -8256,7 +8327,6 @@ export function AdminPortal({
                         ['withdraw_enabled', 'টাকা প্রত্যাহার (Withdraw)'],
                         ['orders_enabled', 'নতুন পণ্য ক্রয় (Orders)'],
                         ['registration_enabled', 'নতুন সদস্য নিবন্ধন'],
-                        ['weekly_salary_enabled', 'সাপ্তাহিক বেতন বোনাস'],
                         ['referral_bonus_enabled', 'রেফারেল বোনাস'],
                         ['login_bonus_enabled', 'প্রথম লগইন বোনাস'],
                         ['ai_enabled', 'AI গ্রাহক সহায়তা'],

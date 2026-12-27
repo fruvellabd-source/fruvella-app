@@ -236,20 +236,30 @@ export function parseCookie(req: Request, name: string): string {
   return '';
 }
 
+function isRequestHttps(res: Response): boolean {
+  const r = res.req;
+  if (!r) return true;
+  const xfProto = String(r.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https') return true;
+  if (r.secure || String(r.protocol || '').toLowerCase() === 'https') return true;
+  const host = String(r.headers?.host || '').toLowerCase();
+  if (host.startsWith('localhost') || host.startsWith('127.0.0.1')) return false;
+  return xfProto !== 'http';
+}
+
 export function setSessionCookie(res: Response, cookieName: string, token: string, maxAgeSec = 60 * 60 * 24 * 30) {
   const cookieValue = encodeURIComponent(token);
-  // Emit HttpOnly; Secure; SameSite=None; Partitioned for iframe compatibility and persistent sessions
-  res.append(
-    'Set-Cookie',
-    `${cookieName}=${cookieValue}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
-  );
+  const attrs = isRequestHttps(res)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
+  res.append('Set-Cookie', `${cookieName}=${cookieValue}; Path=/; Max-Age=${maxAgeSec}; ${attrs}`);
 }
 
 export function clearSessionCookie(res: Response, cookieName: string) {
-  res.append(
-    'Set-Cookie',
-    `${cookieName}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
-  );
+  const attrs = isRequestHttps(res)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
+  res.append('Set-Cookie', `${cookieName}=; Path=/; Max-Age=0; ${attrs}`);
 }
 
 export function isTrustedOriginUrl(origin: string): boolean {
@@ -313,78 +323,176 @@ export interface AuthenticatedRequest extends Request {
   };
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+function parsePhoneFromMemberAuthEmail(email?: string): string | null {
+  if (!email) return null;
+  const m = String(email)
+    .trim()
+    .toLowerCase()
+    .match(/^member\.(01\d{9})(?:\.r\d+)?@auth\.fruvella\.app$/);
+  return m ? m[1] : null;
+}
 
-  let token = bearerToken;
-  let usedCookie = false;
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
-  if (!token) {
-    const isAdminRoute = req.path.startsWith('/api/admin');
-    const isSupportDesk = req.path.startsWith('/api/support-desk');
-    if (isAdminRoute) {
-      token = parseCookie(req, 'fruvella_admin_session');
-    } else if (isSupportDesk) {
-      token =
-        parseCookie(req, 'fruvella_admin_session') ||
-        parseCookie(req, 'fruvella_agent_session');
-    } else {
-      token = parseCookie(req, 'fruvella_session');
+    let token = bearerToken;
+    let usedCookie = false;
+
+    if (!token) {
+      const isAdminRoute = req.path.startsWith('/api/admin');
+      const isAgentRoute = req.path.startsWith('/api/agent');
+      const isSupportDesk = req.path.startsWith('/api/support-desk');
+      const isSupportMedia = req.path === '/api/support/media';
+      if (isAdminRoute) {
+        token = parseCookie(req, 'fruvella_admin_session');
+      } else if (isAgentRoute) {
+        token =
+          parseCookie(req, 'fruvella_agent_session') ||
+          parseCookie(req, 'fruvella_admin_session');
+      } else if (isSupportDesk) {
+        token =
+          parseCookie(req, 'fruvella_admin_session') ||
+          parseCookie(req, 'fruvella_agent_session');
+      } else if (isSupportMedia) {
+        token =
+          parseCookie(req, 'fruvella_session') ||
+          parseCookie(req, 'fruvella_agent_session') ||
+          parseCookie(req, 'fruvella_admin_session');
+      } else {
+        token = parseCookie(req, 'fruvella_session');
+      }
+      if (token) usedCookie = true;
     }
-    if (token) usedCookie = true;
-  }
 
-  if (usedCookie && !verifyCsrfForCookieMutation(req)) {
-    return res.status(403).json({ error: 'নিরাপত্তা যাচাই (CSRF) ব্যর্থ হয়েছে।' });
-  }
+    if (usedCookie && !verifyCsrfForCookieMutation(req)) {
+      return res.status(403).json({ error: 'নিরাপত্তা যাচাই (CSRF) ব্যর্থ হয়েছে।' });
+    }
 
-  if (!token) {
-    return res.status(401).json({ error: 'অনুগ্রহ করে প্রথমে লগইন করুন।' });
-  }
+    if (!token) {
+      return res.status(401).json({ error: 'অনুগ্রহ করে প্রথমে লগইন করুন।' });
+    }
 
-  const decoded = verifySessionToken(token);
-  if (!decoded) {
-    return res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।' });
-  }
+    const decoded = verifySessionToken(token);
+    if (!decoded) {
+      // Allow verified Firebase Member ID tokens for non-admin routes (e.g. /api/bonus-codes/*)
+      const isAdminRoute = req.path.startsWith('/api/admin');
+      const isSupportDesk = req.path.startsWith('/api/support-desk');
+      if (!isAdminRoute && !isSupportDesk && token.split('.').length === 3) {
+        const fbDecoded = await verifyFirebaseIdToken(token);
+        if (fbDecoded?.uid) {
+          let fbUser = db
+            .prepare(
+              `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE firebase_uid = ?`
+            )
+            .get(fbDecoded.uid) as AuthenticatedRequest['authUser'] | undefined;
 
-  if (decoded.userId === 0 && decoded.role === 'admin') {
-    const adminPhone = getSetting('admin_phone', 'ADMIN') || 'ADMIN';
-    const adminFbUid = getSetting('admin_firebase_uid', '') || null;
-    req.authUser = {
-      id: 0,
-      firebase_uid: adminFbUid,
-      member_code: 'ADMIN-ROOT',
-      name: 'FRUVELLA প্রধান অ্যাডমিন',
-      phone: adminPhone,
-      role: 'admin',
-      status: 'active',
-      must_change_password: 0,
-      admin_permissions: '*',
-    };
+          const parsedPhone = parsePhoneFromMemberAuthEmail(fbDecoded.email);
+          if (!fbUser && parsedPhone) {
+            const byPhone = db
+              .prepare(
+                `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE phone = ? AND role = 'member'`
+              )
+              .get(parsedPhone) as AuthenticatedRequest['authUser'] | undefined;
+            if (byPhone) {
+              if (!byPhone.firebase_uid) {
+                db.prepare(
+                  `UPDATE users SET firebase_uid = ?, firebase_auth_email = COALESCE(firebase_auth_email, ?) WHERE id = ?`
+                ).run(fbDecoded.uid, fbDecoded.email ? String(fbDecoded.email).trim().toLowerCase().slice(0, 160) : null, byPhone.id);
+              }
+              fbUser = { ...byPhone, firebase_uid: fbDecoded.uid };
+            }
+          }
+
+          if (!fbUser && parsedPhone) {
+            // Check deleted_members tombstone before provisioning an Express mirror row
+            const delTombstone = db
+              .prepare(`SELECT id FROM deleted_members WHERE original_phone = ? OR firebase_uid = ? LIMIT 1`)
+              .get(parsedPhone, fbDecoded.uid);
+            if (!delTombstone) {
+              const memberCode = `FRV-${crypto.randomInt(200000, 999999)}`;
+              const refCode = `FRV${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+              const nowIso = new Date().toISOString();
+              try {
+                db.prepare(
+                  `INSERT INTO users (
+                    firebase_uid, firebase_auth_email, member_code, name, phone, password_hash, role, status, referral_code, created_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, 'member', 'active', ?, ?)`
+                ).run(
+                  fbDecoded.uid,
+                  fbDecoded.email ? String(fbDecoded.email).trim().toLowerCase().slice(0, 160) : null,
+                  memberCode,
+                  `সদস্য ${parsedPhone.slice(-4)}`,
+                  parsedPhone,
+                  hashPassword(crypto.randomBytes(24).toString('hex')),
+                  refCode,
+                  nowIso
+                );
+                fbUser = db
+                  .prepare(
+                    `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE firebase_uid = ?`
+                  )
+                  .get(fbDecoded.uid) as AuthenticatedRequest['authUser'] | undefined;
+              } catch {
+                fbUser = db
+                  .prepare(
+                    `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE firebase_uid = ? OR phone = ? LIMIT 1`
+                  )
+                  .get(fbDecoded.uid, parsedPhone) as AuthenticatedRequest['authUser'] | undefined;
+              }
+            }
+          }
+
+          if (fbUser && String(fbUser.role) !== 'deleted' && fbUser.status !== 'deleted') {
+            req.authUser = fbUser;
+            return next();
+          }
+        }
+      }
+      return res.status(401).json({ error: 'সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।' });
+    }
+
+    if (decoded.userId === 0 && decoded.role === 'admin') {
+      const adminPhone = getSetting('admin_phone', 'ADMIN') || 'ADMIN';
+      const adminFbUid = getSetting('admin_firebase_uid', '') || null;
+      req.authUser = {
+        id: 0,
+        firebase_uid: adminFbUid,
+        member_code: 'ADMIN-ROOT',
+        name: 'FRUVELLA প্রধান অ্যাডমিন',
+        phone: adminPhone,
+        role: 'admin',
+        status: 'active',
+        must_change_password: 0,
+        admin_permissions: '*',
+      };
+      return next();
+    }
+
+    const user = db
+      .prepare(
+        `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE id = ?`
+      )
+      .get(decoded.userId) as AuthenticatedRequest['authUser'] | undefined;
+
+    if (!user || String(user.role) === 'deleted' || user.status === 'deleted') {
+      return res.status(401).json({ error: 'সদস্য অ্যাকাউন্ট খুঁজে পাওয়া যায়নি বা স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
+    }
+
+    if (decoded.role === 'admin' && user.role !== 'admin') {
+      return res.status(403).json({ error: 'এই অ্যাডমিন অ্যাক্সেসটি বাতিল করা হয়েছে।' });
+    }
+
+    if (user.role === 'admin' && user.status === 'suspended') {
+      return res.status(403).json({ error: 'এই অ্যাডমিন অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
+    }
+
+    req.authUser = user;
     return next();
+  } catch (err) {
+    return next(err);
   }
-
-  const user = db
-    .prepare(
-      `SELECT id, firebase_uid, member_code, name, phone, role, status, must_change_password, admin_permissions, created_at, referral_code FROM users WHERE id = ?`
-    )
-    .get(decoded.userId) as AuthenticatedRequest['authUser'] | undefined;
-
-  if (!user || String(user.role) === 'deleted' || user.status === 'deleted') {
-    return res.status(401).json({ error: 'সদস্য অ্যাকাউন্ট খুঁজে পাওয়া যায়নি বা স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
-  }
-
-  if (decoded.role === 'admin' && user.role !== 'admin') {
-    return res.status(403).json({ error: 'এই অ্যাডমিন অ্যাক্সেসটি বাতিল করা হয়েছে।' });
-  }
-
-  if (user.role === 'admin' && user.status === 'suspended') {
-    return res.status(403).json({ error: 'এই অ্যাডমিন অ্যাকাউন্টটি স্থগিত করা হয়েছে।' });
-  }
-
-  req.authUser = user;
-  return next();
 }
 
 export function requirePasswordChanged(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -517,10 +625,60 @@ export function verifyAdminRecoveryCode(secretCode: string): boolean {
   return false;
 }
 
-function getFirebaseAdminFirestore() {
+export function getFirebaseAdminFirestore() {
   if (!firebaseProjectId) return null;
   const app = getApps().length ? getApp() : initializeApp({ projectId: firebaseProjectId });
   return firebaseDatabaseId ? getAdminFirestore(app, firebaseDatabaseId) : getAdminFirestore(app);
+}
+
+export async function syncTimedBonusToFirestoreAdmin(opts: {
+  uid?: string | null;
+  code: string;
+  amount: number;
+  txNumber: string;
+  claimedAtIso: string;
+}): Promise<boolean> {
+  const adminDb = getFirebaseAdminFirestore();
+  const uid = String(opts.uid || '').trim();
+  if (!adminDb || !uid) return false;
+  try {
+    const memberRef = adminDb.doc(`members/${uid}`);
+    const txRef = adminDb.doc(`transactions/${opts.txNumber}`);
+    const notifRef = adminDb.doc(`notifications/notif_${opts.txNumber}`);
+    await adminDb.runTransaction(async (tx) => {
+      const [mSnap, tSnap] = await Promise.all([tx.get(memberRef), tx.get(txRef)]);
+      if (!mSnap.exists || tSnap.exists) return;
+      const curBal = Number(mSnap.data()?.wallet_balance || 0);
+      const nextBal = Math.round((curBal + Number(opts.amount || 0)) * 100) / 100;
+      tx.update(memberRef, {
+        wallet_balance: nextBal,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(txRef, {
+        tx_number: opts.txNumber,
+        uid,
+        type: 'product_bonus',
+        amount: Number(opts.amount),
+        balance_after: nextBal,
+        status: 'completed',
+        reference_id: opts.code,
+        description_bn: `দৈনিক বোনাস কোড (${opts.code})`,
+        created_at: opts.claimedAtIso,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(notifRef, {
+        uid,
+        title_bn: 'বোনাস কোড পুরস্কার যুক্ত হয়েছে',
+        body_bn: `অভিনন্দন! কোড ${opts.code} ব্যবহার করে ৳${Number(opts.amount).toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+        category: 'notice',
+        created_at: opts.claimedAtIso,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function syncSupportTypingToFirestoreAdmin(opts: {

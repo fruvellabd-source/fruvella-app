@@ -47,9 +47,11 @@ import {
   createFirebaseMemberCustomToken,
   syncOrderToFirestoreAdmin,
   syncSupportTypingToFirestoreAdmin,
+  syncTimedBonusToFirestoreAdmin,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
+  AGENT_BUSY_AUTO_REPLY_BN,
   AGENT_HANDOFF_DONE_BN,
   APP_TELEGRAM_PROMO_BN,
   analyzeSupportImageWithGemini,
@@ -214,6 +216,7 @@ function sanitizePublicSettings(settings: Record<string, string>): Record<string
   delete copy.admin_password_hash;
   delete copy.admin_recovery_code_hash;
   delete copy.persisted_session_secret;
+  copy.weekly_salary_enabled = 'false';
   return copy;
 }
 
@@ -222,6 +225,7 @@ function sanitizeAdminSettings(settings: Record<string, string>): Record<string,
   delete copy.admin_password_hash;
   delete copy.admin_recovery_code_hash;
   delete copy.persisted_session_secret;
+  copy.weekly_salary_enabled = 'false';
   return copy;
 }
 
@@ -1172,19 +1176,29 @@ app.post('/api/auth/register', async (req, res) => {
     }
   }
 
-  const cleanInvite = String(inviteCode || '').trim();
-  let resolvedRef: { valid: boolean; isAdminCode?: boolean; referrer?: any; code?: string; adminCodeRow?: any; reason?: string } = {
-    valid: true,
-    isAdminCode: false,
-  };
-
-  if (cleanInvite) {
-    resolvedRef = resolveValidReferralCode(cleanInvite.toUpperCase());
-    if (!resolvedRef.valid) {
-      return res.status(400).json({
-        error: resolvedRef.reason || 'অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।',
-      });
+  const rawInviteInput = String(inviteCode || '').trim();
+  let cleanInvite = rawInviteInput.toUpperCase();
+  if (rawInviteInput.includes('?') || /^https?:\/\//i.test(rawInviteInput)) {
+    try {
+      const parsedUrl = new URL(
+        /^https?:\/\//i.test(rawInviteInput)
+          ? rawInviteInput
+          : `https://example.invalid/${rawInviteInput.replace(/^\//, '')}`
+      );
+      const refParam = (parsedUrl.searchParams.get('ref') || parsedUrl.searchParams.get('invite') || '').trim();
+      if (refParam) cleanInvite = refParam.toUpperCase();
+    } catch {
+      // keep trimmed invite string
     }
+  }
+  if (!cleanInvite) {
+    return res.status(400).json({ error: 'নতুন অ্যাকাউন্ট খুলতে সঠিক রেফার কোড দিন।' });
+  }
+  const resolvedRef = resolveValidReferralCode(cleanInvite);
+  if (!resolvedRef.valid) {
+    return res.status(400).json({
+      error: resolvedRef.reason || 'অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।',
+    });
   }
 
   const referrer: any = resolvedRef.isAdminCode ? null : resolvedRef.referrer || null;
@@ -2156,94 +2170,10 @@ app.post('/api/auth/forgot-password/complete', async (req, res) => {
   });
 });
 
-const syncedFirestoreResetTokens = new Set<string>();
-app.post('/api/auth/forgot-password/sync-firebase', async (req, res) => {
-  const { phone: rawPhone, resetToken, newPassword } = req.body || {};
-  const phone = normalizeBdPhone(rawPhone);
-  const cleanToken = String(resetToken || '').trim();
-  if (!phone || !cleanToken || !newPassword || String(newPassword).length < 6) {
-    return res.status(400).json({ error: 'সঠিক তথ্য দিন।' });
-  }
-  if (!/^[A-Za-z0-9_-]{8,128}$/.test(cleanToken)) {
-    return res.status(400).json({ error: 'অবৈধ রিসেট টোকেন।' });
-  }
-  if (syncedFirestoreResetTokens.has(cleanToken)) {
-    return res.status(409).json({ error: 'এই রিসেট টোকেন ইতিমধ্যে ব্যবহৃত হয়েছে।' });
-  }
-
-  try {
-    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(cfgPath)) {
-      return res.status(503).json({ error: 'Firebase কনফিগ পাওয়া যায়নি।' });
-    }
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    if (!cfg?.projectId || !cfg?.firestoreDatabaseId) {
-      return res.status(503).json({ error: 'Firebase কনফিগ অসম্পূর্ণ।' });
-    }
-    const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      String(cfg.projectId)
-    )}/databases/${encodeURIComponent(String(cfg.firestoreDatabaseId))}/documents`;
-
-    const [tokResp, slotResp, idxResp] = await Promise.all([
-      fetch(`${baseDocUrl}/password_reset_tokens/${encodeURIComponent(cleanToken)}`, {
-        signal: AbortSignal.timeout(4000),
-      }),
-      fetch(`${baseDocUrl}/forgot_otp_slots/${encodeURIComponent(phone)}`, {
-        signal: AbortSignal.timeout(4000),
-      }),
-      fetch(`${baseDocUrl}/phone_index/${encodeURIComponent(phone)}`, {
-        signal: AbortSignal.timeout(4000),
-      }),
-    ]);
-    if (tokResp.status !== 200 || slotResp.status !== 200) {
-      return res.status(401).json({ error: 'যাচাইকৃত রিসেট টোকেন পাওয়া যায়নি।' });
-    }
-    const tokDoc: any = await tokResp.json();
-    const slotDoc: any = await slotResp.json();
-    const idxDoc: any = idxResp.status === 200 ? await idxResp.json() : null;
-
-    const tokPhone = tokDoc?.fields?.phone?.stringValue || '';
-    const tokOtpId = tokDoc?.fields?.otpId?.stringValue || '';
-    const tokUsedAt = tokDoc?.fields?.used_at?.stringValue || '';
-    const slotOtpId = slotDoc?.fields?.otpId?.stringValue || '';
-    const slotUid = slotDoc?.fields?.uid?.stringValue || idxDoc?.fields?.uid?.stringValue || '';
-    const slotUsedAt = slotDoc?.fields?.used_at?.stringValue || '';
-    const slotRevoked = slotDoc?.fields?.revoked_at?.stringValue || null;
-    const authEmail = idxDoc?.fields?.auth_email?.stringValue || null;
-
-    if (tokPhone !== phone || !tokOtpId || tokOtpId !== slotOtpId || slotRevoked || !slotUsedAt) {
-      return res.status(403).json({ error: 'রিসেট সেশন যাচাই মেলেনি।' });
-    }
-    const slotUsedMs = new Date(slotUsedAt).getTime();
-    if (!Number.isFinite(slotUsedMs) || Date.now() - slotUsedMs > 15 * 60 * 1000) {
-      return res.status(401).json({ error: 'রিসেট সেশনের মেয়াদ শেষ হয়েছে।' });
-    }
-    if (tokUsedAt) {
-      const tokUsedMs = new Date(tokUsedAt).getTime();
-      if (!Number.isFinite(tokUsedMs) || Date.now() - tokUsedMs > 120 * 1000) {
-        return res.status(401).json({ error: 'টোকেন ইতিমধ্যে মেয়াদোত্তীর্ণ।' });
-      }
-    }
-
-    syncedFirestoreResetTokens.add(cleanToken);
-    const localUser = db.prepare(`SELECT id, firebase_uid, firebase_auth_email FROM users WHERE phone = ?`).get(phone) as any;
-    if (localUser) {
-      db.prepare(`UPDATE users SET password_hash = ?, temp_password_hash = NULL, must_change_password = 0 WHERE id = ?`).run(
-        hashPassword(String(newPassword)),
-        localUser.id
-      );
-    }
-
-    const synced = await syncFirebaseMemberPasswordAdmin({
-      uid: slotUid || localUser?.firebase_uid || null,
-      phone,
-      email: authEmail || localUser?.firebase_auth_email || null,
-      newPassword: String(newPassword),
-    });
-    return res.json({ ok: true, synced });
-  } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'পাসওয়ার্ড সিঙ্ক করা যায়নি।' });
-  }
+app.post('/api/auth/forgot-password/sync-firebase', (_req, res) => {
+  return res.status(410).json({
+    error: 'সরাসরি /api/auth/forgot-password/complete ব্যবহার করুন।',
+  });
 });
 
 // ============================================================================
@@ -2408,14 +2338,6 @@ app.get('/api/me', requireAuth, async (req: AuthenticatedRequest, res) => {
   });
 });
 
-const WEEKLY_SALARY_TIERS: Record<number, number> = {
-  5: 400,
-  10: 900,
-  20: 1900,
-  45: 5500,
-  100: 15000,
-};
-
 app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
   const idemKey = extractIdempotencyKey(req);
   const replay = getIdempotentReplay('/api/weekly-salary/claim', req.authUser!.id, idemKey);
@@ -2423,117 +2345,7 @@ app.post('/api/weekly-salary/claim', requireAuth, requireActiveMember, (req: Aut
     return res.status(replay.statusCode).json(replay.payload);
   }
 
-  if (getSetting('weekly_salary_enabled', 'true') !== 'true') {
-    return res.status(403).json({ error: 'বর্তমানে সাপ্তাহিক আমন্ত্রণ বোনাস কার্যক্রম সাময়িকভাবে বন্ধ রয়েছে।' });
-  }
-
-  // Wednesday check in Bangladesh Time (Asia/Dhaka)
-  const bdWeekday = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Dhaka',
-    weekday: 'short',
-  }).format(new Date());
-  if (bdWeekday !== 'Wed') {
-    return res.status(400).json({ error: 'নতুন নিয়ম অনুযায়ী সাপ্তাহিক বোনাস শুধুমাত্র প্রতি বুধবার সংগ্রহ করা যায়।' });
-  }
-
-  const tierCount = Number(req.body?.tierCount);
-  const rewardAmount = WEEKLY_SALARY_TIERS[tierCount];
-  if (!rewardAmount) {
-    return res.status(400).json({ error: 'অবৈধ সাপ্তাহিক বোনাস ধাপ।' });
-  }
-
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Dhaka',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    weekday: 'short',
-    hour12: false,
-  }).formatToParts(new Date());
-
-  const map: Record<string, string> = {};
-  for (const p of parts) map[p.type] = p.value;
-
-  const y = parseInt(map.year, 10);
-  const m = parseInt(map.month, 10) - 1;
-  const d = parseInt(map.day, 10);
-  const weekday = map.weekday;
-
-  const dayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  const dow = dayMap[weekday] ?? 0;
-  const diffToMon = dow === 0 ? -6 : 1 - dow;
-
-  const monDate = new Date(Date.UTC(y, m, d + diffToMon, 0, 0, 0));
-  const weekStartUtcMs = monDate.getTime() - 6 * 3600 * 1000;
-  const weekStartIso = new Date(weekStartUtcMs).toISOString();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const weekKey = `${monDate.getUTCFullYear()}-${pad(monDate.getUTCMonth() + 1)}-${pad(monDate.getUTCDate())}`;
-
-  const existingClaimAny = db
-    .prepare(`SELECT id FROM weekly_salary_claims WHERE user_id = ? AND week_key = ?`)
-    .get(req.authUser!.id, weekKey);
-  if (existingClaimAny) {
-    return res.status(400).json({ error: 'আপনি এই সপ্তাহের বোনাস ইতিমধ্যে গ্রহণ করেছেন। প্রতি সপ্তাহে একবারই সাপ্তাহিক বোনাস নেওয়া যায়।' });
-  }
-
-  const weeklyInviteCount = (
-    db
-      .prepare(`SELECT COUNT(*) as cnt FROM users WHERE referred_by_user_id = ? AND created_at >= ?`)
-      .get(req.authUser!.id, weekStartIso) as { cnt: number }
-  ).cnt;
-
-  if (weeklyInviteCount < tierCount) {
-    return res.status(400).json({
-      error: `আপনি এই বোনাসের জন্য যোগ্য নন। এই ধাপটি আনলক করতে এই সপ্তাহে কমপক্ষে ${tierCount} জন নতুন সদস্য আমন্ত্রণ জানাতে হবে (আপনার এই সপ্তাহের আমন্ত্রণ: ${weeklyInviteCount} জন)।`,
-    });
-  }
-
-  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
-  const newBal = Math.round((Number(user.wallet_balance) + rewardAmount) * 100) / 100;
-  const now = new Date().toISOString();
-
-  const trx = db.transaction(() => {
-    db.prepare(
-      `INSERT INTO weekly_salary_claims (user_id, week_key, tier_count, reward_amount, claimed_at) VALUES (?, ?, ?, ?, ?)`
-    ).run(user.id, weekKey, tierCount, rewardAmount, now);
-
-    db.prepare(`UPDATE users SET wallet_balance = ? WHERE id = ?`).run(newBal, user.id);
-
-    db.prepare(
-      `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
-       VALUES (?, ?, 'referral_bonus', ?, ?, 'completed', ?, ?, ?)`
-    ).run(
-      generateUniqueCode('WSL'),
-      user.id,
-      rewardAmount,
-      newBal,
-      `${weekKey}-T${tierCount}`,
-      `সাপ্তাহিক বেতন বোনাস (${tierCount} জন আমন্ত্রণ পূর্ণ)`,
-      now
-    );
-
-    db.prepare(
-      `INSERT INTO notifications (user_id, title_bn, body_bn, category, created_at) VALUES (?, ?, ?, 'notice', ?)`
-    ).run(
-      user.id,
-      'সাপ্তাহিক বেতন বোনাস যুক্ত হয়েছে',
-      `অভিনন্দন! এই সপ্তাহে ${tierCount} জন সদস্য আমন্ত্রণের জন্য ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
-      now
-    );
-  });
-
-  trx();
-  const updatedWeeklyUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
-  const respPayload = {
-    ok: true,
-    rewardAmount,
-    weekKey,
-    tierCount,
-    user: sanitizeUser(updatedWeeklyUser),
-    message: `অভিনন্দন! সাপ্তাহিক বেতন ৳${rewardAmount} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
-  };
-  saveIdempotencyResponse('/api/weekly-salary/claim', req.authUser!.id, idemKey, 200, respPayload);
-  res.json(respPayload);
+  return res.status(403).json({ error: 'সাপ্তাহিক বোনাস কার্যক্রম স্থায়ীভাবে বন্ধ করা হয়েছে।' });
 });
 
 // ============================================================================
@@ -2870,19 +2682,24 @@ app.get('/api/bonus-codes/status', requireAuth, requirePasswordChanged, (req: Au
 
   res.json({
     ok: true,
-    activeCode: row.code,
+    hasActiveCode: true,
+    activeCode: null,
     slotLabel,
+    slotHourLabel: slotLabel,
     nextSlotLabel,
+    nextDropLabel: nextSlotLabel,
     maxClaims: Number(row.max_claims || 50000),
     claimedCount: Number(row.claimed_count || 0),
     remainingClaims: Math.max(0, Number(row.max_claims || 50000) - Number(row.claimed_count || 0)),
     claimedByMe: Boolean(claim),
+    alreadyClaimed: Boolean(claim),
     claimedAmount: claim ? Number(claim.amount) : 0,
+    claimedReward: claim ? Number(claim.amount) : 0,
     scheduleLabels: ['সকাল ১০:০০', 'বিকাল ৫:০০', 'রাত ৯:০০'],
   });
 });
 
-app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, async (req: AuthenticatedRequest, res) => {
   const idemKey = extractIdempotencyKey(req);
   const replay = getIdempotentReplay('/api/bonus-codes/claim', req.authUser!.id, idemKey);
   if (replay) {
@@ -2918,6 +2735,7 @@ app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, (req: Authe
   const rewardPaisa = crypto.randomInt(100, 501);
   const rewardAmount = Math.round(rewardPaisa) / 100;
   const now = new Date().toISOString();
+  const txNumber = generateUniqueCode('BNC');
 
   let claimedBalance = 0;
   let limitReached = false;
@@ -2951,7 +2769,7 @@ app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, (req: Authe
       `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
        VALUES (?, ?, 'product_bonus', ?, ?, 'completed', ?, ?, ?)`
     ).run(
-      generateUniqueCode('BNC'),
+      txNumber,
       req.authUser!.id,
       rewardAmount,
       claimedBalance,
@@ -2976,13 +2794,34 @@ app.post('/api/bonus-codes/claim', requireAuth, requireActiveMember, (req: Authe
     return res.status(400).json({ error: 'এই কোডের ৫০,০০০ সীমা ইতিমধ্যে পূর্ণ হয়েছে। পরবর্তী কোডের জন্য অপেক্ষা করুন।' });
   }
 
+  const syncedToFirestore = await syncTimedBonusToFirestoreAdmin({
+    uid: req.authUser?.firebase_uid,
+    code: targetRow.code,
+    amount: rewardAmount,
+    txNumber,
+    claimedAtIso: now,
+  }).catch(() => false);
+
   const updatedBonusUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id);
   const respPayload = {
     ok: true,
     code: targetRow.code,
     amount: rewardAmount,
+    txNumber,
+    syncedToFirestore,
     walletBalance: claimedBalance,
     user: sanitizeUser(updatedBonusUser),
+    tx: {
+      id: Date.now(),
+      tx_number: txNumber,
+      type: 'product_bonus',
+      amount: rewardAmount,
+      balance_after: claimedBalance,
+      status: 'completed',
+      reference_id: targetRow.code,
+      description_bn: `দৈনিক বোনাস কোড (${targetRow.code})`,
+      created_at: now,
+    },
     message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
   };
   saveIdempotencyResponse('/api/bonus-codes/claim', req.authUser!.id, idemKey, 200, respPayload);
@@ -3814,16 +3653,13 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
 
   const createdOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as any;
   if (createdOrder && createdOrder.order_number) {
-    try {
-      await syncOrderToFirestoreAdmin(user.id, createdOrder.order_number);
-    } catch (syncErr: any) {
+    await syncOrderToFirestoreAdmin(user.id, createdOrder.order_number).catch((syncErr: any) => {
       logSystemError('server', 'order_firestore_sync', {
         userId: req.authUser?.id,
-        message: syncErr?.message || 'Firestore order sync failed',
-        severity: 'critical',
+        message: syncErr?.message || 'Firestore order sync skipped',
+        severity: 'warn',
       });
-      return res.status(500).json({ error: 'ফায়ারস্টোরে অর্ডার ও ব্যালেন্স সংরক্ষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।' });
-    }
+    });
   }
 
   const updatedOrderUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id);
@@ -5284,6 +5120,28 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
   });
 });
 
+app.post('/api/support/agent-busy', requireAuth, (req: AuthenticatedRequest, res) => {
+  const ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(req.authUser!.id) as any;
+  if (!ticket || ticket.status !== 'agent_requested' || Number(ticket.ai_paused || 0) === 1 || Number(ticket.wait_notice_sent || 0) === 1) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE support_tickets SET wait_notice_sent = 1, updated_at = ? WHERE id = ?`).run(now, ticket.id);
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+  ).run(ticket.id, AGENT_BUSY_AUTO_REPLY_BN, now);
+  res.json({
+    ok: true,
+    ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
+    messages: db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id),
+  });
+});
+
 app.post('/api/support/idle-promo', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.authUser!.id;
   const ticket = db
@@ -5931,6 +5789,30 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
   });
 });
 
+app.post('/api/support/guest/agent-busy', (req, res) => {
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`)
+    .get(sid) as any;
+  if (!ticket || ticket.status !== 'agent_requested' || Number(ticket.ai_paused || 0) === 1 || Number(ticket.wait_notice_sent || 0) === 1) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE support_tickets SET wait_notice_sent = 1, updated_at = ? WHERE id = ?`).run(now, ticket.id);
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+  ).run(ticket.id, AGENT_BUSY_AUTO_REPLY_BN, now);
+  res.json({
+    ok: true,
+    guestSessionId: sid,
+    ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
+    messages: db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id),
+  });
+});
+
 app.post('/api/support/guest/idle-promo', (req, res) => {
   const sid = getOrCreateGuestSupportSessionId(req, res);
   const ticket = db
@@ -6165,6 +6047,7 @@ app.post('/api/admin/login', async (req, res) => {
             'ai_enabled',
             'ai_custom_instructions',
             'support_quick_topics',
+            'product_group_names',
             'ai_referral_code_share_enabled',
             'agent_referral_code_share_enabled',
             'app_announcement',
@@ -7238,6 +7121,95 @@ app.post(
   }
 );
 
+app.post(
+  '/api/admin/forgot-otp/sync',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('otp_reset'),
+  (req: AuthenticatedRequest, res) => {
+    const { uid, phone: rawPhone, memberName, memberCode, otpCode, expiresAt, purpose } = req.body || {};
+    const phone = normalizeBdPhone(rawPhone);
+    const cleanOtp = String(otpCode || '').trim();
+    if (!phone || !/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ error: 'সঠিক ফোন নম্বর এবং ৬ সংখ্যার OTP দিন।' });
+    }
+    if (purpose && purpose !== 'admin_password_reset') {
+      return res.json({ ok: true, skipped: true });
+    }
+    const cleanUid = typeof uid === 'string' && uid.trim() ? uid.trim().slice(0, 128) : null;
+    let member = db
+      .prepare(
+        `SELECT id, member_code, name, phone, firebase_uid FROM users
+         WHERE (phone = ? OR (? IS NOT NULL AND firebase_uid = ?)) AND role = 'member' LIMIT 1`
+      )
+      .get(phone, cleanUid, cleanUid) as any;
+
+    const nowIso = new Date().toISOString();
+    if (!member) {
+      const mCode = String(memberCode || `FRV-${crypto.randomInt(200000, 999999)}`).trim().slice(0, 32);
+      const mName = String(memberName || `সদস্য ${phone.slice(-4)}`).trim().slice(0, 120);
+      const refCode = generateReferralCode();
+      const info = db
+        .prepare(
+          `INSERT INTO users (
+            firebase_uid, firebase_auth_email, member_code, name, phone, password_hash, role, status, referral_code, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'member', 'active', ?, ?)`
+        )
+        .run(
+          cleanUid,
+          `member.${phone}@auth.fruvella.app`,
+          mCode,
+          mName,
+          phone,
+          hashPassword(crypto.randomBytes(24).toString('hex')),
+          refCode,
+          nowIso
+        );
+      member = db.prepare(`SELECT id, member_code, name, phone FROM users WHERE id = ?`).get(info.lastInsertRowid) as any;
+    } else if (cleanUid && !member.firebase_uid) {
+      db.prepare(`UPDATE users SET firebase_uid = ? WHERE id = ?`).run(cleanUid, member.id);
+    }
+
+    const expMs = expiresAt ? new Date(String(expiresAt)).getTime() : Date.now() + 3 * 60 * 1000;
+    const validExpIso = new Date(
+      Number.isFinite(expMs) && expMs > Date.now() ? expMs : Date.now() + 3 * 60 * 1000
+    ).toISOString();
+
+    db.prepare(
+      `UPDATE otps SET revoked_at = ? WHERE user_id = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL`
+    ).run(nowIso, member.id);
+
+    const ins = db
+      .prepare(
+        `INSERT INTO otps (
+          user_id, phone, code_hash, purpose, issued_by_admin_id, approval_status,
+          failed_attempts, max_attempts, expires_at, created_at
+        ) VALUES (?, ?, ?, 'admin_password_reset', ?, 'admin_issued', 0, 3, ?, ?)`
+      )
+      .run(member.id, phone, hashOtp(cleanOtp), req.authUser!.id, validExpIso, nowIso);
+
+    clearOtpRateLimit(phone);
+    return res.json({ ok: true, otpId: ins.lastInsertRowid });
+  }
+);
+
+app.post(
+  '/api/admin/forgot-otp/revoke',
+  requireAuth,
+  requireAdmin,
+  requireAdminPermission('otp_reset'),
+  (req: AuthenticatedRequest, res) => {
+    const phone = normalizeBdPhone(req.body?.phone);
+    if (!phone) return res.json({ ok: true, revoked: 0 });
+    const upd = db
+      .prepare(
+        `UPDATE otps SET revoked_at = ? WHERE phone = ? AND purpose = 'admin_password_reset' AND used_at IS NULL AND revoked_at IS NULL`
+      )
+      .run(new Date().toISOString(), phone);
+    return res.json({ ok: true, revoked: upd.changes });
+  }
+);
+
 // Sub-Admin creation & RBAC management (Root Admin only)
 app.post(
   '/api/admin/sub-admins',
@@ -7371,6 +7343,17 @@ app.patch('/api/admin/members/:id', requireAuth, requireAdmin, requireAdminPermi
   });
   const updatedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId);
   res.json({ ok: true, member: updatedUser ? sanitizeUser(updatedUser) : null });
+});
+
+app.get('/api/admin/deleted-members', requireAuth, requireAdmin, (_req, res) => {
+  try {
+    const rows = db
+      .prepare(`SELECT id, firebase_uid, phone, member_code, deleted_at FROM deleted_members ORDER BY id DESC LIMIT 500`)
+      .all();
+    res.json({ ok: true, deletedMembers: rows });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'ডিলিট করা সদস্যদের তালিকা লোড করা যায়নি।' });
+  }
 });
 
 app.get('/api/admin/members/:id/details', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -8788,6 +8771,7 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'ai_enabled',
     'ai_custom_instructions',
     'support_quick_topics',
+    'product_group_names',
     'ai_referral_code_share_enabled',
     'agent_referral_code_share_enabled',
     'app_announcement',
@@ -9023,6 +9007,29 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
       }
     }
     req.body.support_quick_topics = JSON.stringify(topics.slice(0, 12));
+  }
+
+  if (req.body.product_group_names !== undefined) {
+    let groups: string[] = [];
+    if (Array.isArray(req.body.product_group_names)) {
+      groups = req.body.product_group_names.map((x: any) => String(x || '').trim()).filter((x: string) => x && x.length <= 80);
+    } else {
+      const raw = String(req.body.product_group_names || '').trim();
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          groups = parsed.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 80);
+        }
+      } catch {
+        groups = [];
+      }
+    }
+    req.body.product_group_names = JSON.stringify(Array.from(new Set(groups)).slice(0, 50));
+  }
+
+  // Weekly bonus is permanently disabled
+  if (req.body.weekly_salary_enabled !== undefined) {
+    req.body.weekly_salary_enabled = 'false';
   }
 
   const updates: Record<string, string> = {};
@@ -9706,6 +9713,7 @@ async function startServer() {
           'ai_enabled',
           'ai_custom_instructions',
           'support_quick_topics',
+          'product_group_names',
           'ai_referral_code_share_enabled',
           'agent_referral_code_share_enabled',
           'app_announcement',

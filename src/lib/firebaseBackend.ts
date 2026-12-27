@@ -390,6 +390,7 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
     'নির্ধারিত দ্বিতীয় ২৪ ঘণ্টার মধ্যে অর্থ গ্রহণ না করলে উক্ত দিনের প্রাপ্যতা স্বয়ংক্রিয়ভাবে বাতিল হয় না; বরং পূর্বঘোষিত নীতিমালা অনুযায়ী পর্যালোচনা তালিকায় যুক্ত হয়।',
   ai_custom_instructions: 'সহজ বাংলায় ভদ্রভাবে উত্তর দিন এবং কখনোই সদস্যের ব্যালেন্স পরিবর্তন করবেন না।',
   support_quick_topics: JSON.stringify(['বিকাশ / নগদ পেমেন্ট নিয়ম', '২৪ ঘণ্টা লভ্যাংশ নিয়ম']),
+  product_group_names: '[]',
   config_version: '1',
   maintenance_mode: 'false',
   maintenance_message: 'সিস্টেম আপডেট ও রক্ষণাবেক্ষণ কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর পুনরায় চেষ্টা করুন।',
@@ -1044,13 +1045,20 @@ async function resolveExpressSyncBaseUrls(): Promise<string[]> {
     if (host !== 'fruvella.xyz' && !host.endsWith('.fruvella.xyz') && !host.endsWith('.web.app') && !host.endsWith('.firebaseapp.com')) {
       candidates.push(window.location.origin);
     }
+    const winBase = String((window as any).__FRUVELLA_API_BASE__ || '').trim().replace(/\/+$/, '');
+    if (winBase) candidates.push(winBase);
+    try {
+      const stored = String(window.localStorage.getItem('fruvella_api_base_url') || '').trim().replace(/\/+$/, '');
+      if (stored) candidates.push(stored);
+    } catch {
+      // ignore storage errors
+    }
   }
   const envBase = (import.meta as any)?.env?.VITE_API_BASE_URL;
   if (envBase && typeof envBase === 'string') {
     candidates.push(envBase.replace(/\/+$/, ''));
   }
-  candidates.push('https://fruvella-app.onrender.com');
-  return Array.from(new Set(candidates));
+  return Array.from(new Set(candidates.filter(Boolean)));
 }
 
 export async function handleFirebaseApiRequest(
@@ -1178,13 +1186,17 @@ export async function handleFirebaseApiRequest(
         if (!delPhoneSnap?.exists()) return { valid: true, exists: true, available: false };
       }
       if (!auth.currentUser) {
-        const resp = await fetch(
-          `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`
-        ).catch(() => null);
-        if (resp?.ok) {
-          const data = await resp.json().catch(() => null);
-          if (data?.exists) {
-            return { valid: true, exists: true, available: false };
+        const bases = await resolveExpressSyncBaseUrls();
+        for (const base of bases) {
+          const resp = await fetch(
+            `${base}/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`
+          ).catch(() => null);
+          if (resp?.ok) {
+            const data = await resp.json().catch(() => null);
+            if (data?.exists) {
+              return { valid: true, exists: true, available: false };
+            }
+            break;
           }
         }
       }
@@ -1335,14 +1347,18 @@ export async function handleFirebaseApiRequest(
     };
 
     try {
-      const postAuthPhoneSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+      const [postAuthPhoneSnap, postAuthDelSnap] = await Promise.all([
+        getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null),
+        getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
+      ]);
+      const effectiveDelSnap = postAuthDelSnap || delPhoneSnap;
       if (postAuthPhoneSnap?.exists()) {
         const idxUid = String(postAuthPhoneSnap.data()?.uid || '').trim();
         const idxStatus = String(postAuthPhoneSnap.data()?.status || '').trim().toLowerCase();
-        const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
+        const delUid = effectiveDelSnap?.exists() ? String(effectiveDelSnap.data()?.uid || '').trim() : '';
         const isStaleDeletedIndex =
           idxStatus === 'deleted' ||
-          (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
+          (Boolean(effectiveDelSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
         if (!isStaleDeletedIndex && idxUid && idxUid !== uid) {
           await cleanupNewAuth();
           throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে। অনুগ্রহ করে লগইন করুন।'), { status: 409 });
@@ -1918,186 +1934,33 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // 11. Forgot Password Flow (Pre-login: Phone + Account Name -> Admin-Only 3-Min OTP, 3 wrong -> 10m block)
-  if (cleanPath === '/api/auth/forgot-password/check-phone' && method === 'POST') {
-    const { phone, accountName } = body || {};
-    const cleanPhone = normalizeBdPhoneClient(phone);
-    const cleanName = String(accountName || '').trim();
-    if (!cleanPhone) throw Object.assign(new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।'), { status: 400 });
-    if (!cleanName || cleanName.length < 2) {
-      throw Object.assign(new Error('যাচাইয়ের জন্য আপনার অ্যাকাউন্টের পুরো নাম দিন।'), { status: 400 });
-    }
-
-    const [pSnap, slotSnap, legSnap] = await Promise.all([
-      auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
-      getDoc(doc(db, 'forgot_otp_slots', cleanPhone)).catch(() => null),
-      auth.currentUser ? getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null) : Promise.resolve(null),
-    ]);
-
-    if (slotSnap?.exists()) {
-      const sData = slotSnap.data() as Record<string, any>;
-      const blockedMs = sData.blocked_until ? new Date(String(sData.blocked_until)).getTime() : 0;
-      if (Number.isFinite(blockedMs) && blockedMs > Date.now()) {
-        const mins = Math.max(1, Math.ceil((blockedMs - Date.now()) / 60000));
-        throw Object.assign(
-          new Error(`পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${mins} মিনিট পর আবার চেষ্টা করুন।`),
-          { status: 429 }
-        );
+  // 11. Forgot Password Flow (Server-verified only — never read OTP hashes or mint reset tokens on the client)
+  if (
+    (cleanPath === '/api/auth/forgot-password/check-phone' ||
+      cleanPath === '/api/auth/forgot-password/verify-otp') &&
+    method === 'POST'
+  ) {
+    const bases = await resolveExpressSyncBaseUrls();
+    for (const base of bases) {
+      try {
+        const resp = await fetch(`${base}${cleanPath}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FRUVELLA' },
+          body: JSON.stringify(body || {}),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data) return data;
+        if (data?.error) {
+          throw Object.assign(new Error(data.error), { status: resp.status });
+        }
+      } catch (err: any) {
+        if (err?.status && err.status < 500) throw err;
       }
     }
-
-    const pData = pSnap?.exists() ? (pSnap.data() as Record<string, any>) : null;
-    const legData = legSnap?.exists() ? (legSnap.data() as Record<string, any>) : null;
-    const slotData = slotSnap?.exists() ? (slotSnap.data() as Record<string, any>) : null;
-    const memberCode = String(pData?.member_code || legData?.member_code || '');
-    if (!memberCode && !slotData) {
-      throw Object.assign(new Error('এই মোবাইল নম্বরে কোনো নিবন্ধিত সদস্য পাওয়া যায়নি।'), { status: 404 });
-    }
-
-    const enteredNameHash = await computePhoneNameHash(cleanPhone, cleanName);
-    const expectedNameHash = String(slotData?.name_hash || pData?.name_hash || '');
-    if (expectedNameHash) {
-      if (enteredNameHash !== expectedNameHash) {
-        throw Object.assign(
-          new Error('মোবাইল নম্বর এবং অ্যাকাউন্টের নাম মেলেনি। অনুগ্রহ করে সঠিক নাম লিখুন।'),
-          { status: 400 }
-        );
-      }
-    } else if (legData?.name && normalizeNameClient(legData.name) !== normalizeNameClient(cleanName)) {
-      throw Object.assign(
-        new Error('মোবাইল নম্বর এবং অ্যাকাউন্টের নাম মেলেনি। অনুগ্রহ করে সঠিক নাম লিখুন।'),
-        { status: 400 }
-      );
-    }
-
-    const hasActiveOtp = Boolean(
-      slotData &&
-        !slotData.used_at &&
-        !slotData.revoked_at &&
-        new Date(String(slotData.expires_at || 0)).getTime() > Date.now() &&
-        Number(slotData.failed_attempts || 0) < Number(slotData.max_attempts || 3)
+    throw Object.assign(
+      new Error('পাসওয়ার্ড রিসেট যাচাইয়ের জন্য মূল সার্ভার সংযোগ প্রয়োজন। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা গ্রাহক সেবায় যোগাযোগ করুন।'),
+      { status: 503 }
     );
-
-    return {
-      ok: true,
-      phone: cleanPhone,
-      memberCode,
-      memberHint: memberCode ? `${cleanName.slice(0, 2)}*** (${memberCode})` : `${cleanName.slice(0, 2)}***`,
-      hasActiveOtp,
-      message: hasActiveOtp
-        ? 'নাম্বার ও নাম যাচাই হয়েছে এবং অ্যাডমিনের দেওয়া ৩ মিনিটের একবারের OTP সক্রিয় আছে। নিচে OTP দিন।'
-        : 'নাম্বার ও নাম যাচাই হয়েছে। পাসওয়ার্ড ভুলে যাওয়ার OTP শুধুমাত্র অ্যাডমিন দিবেন (AI দিবে না), মেয়াদ ৩ মিনিট। অ্যাডমিনের কাছ থেকে OTP নিয়ে নিচে লিখুন।',
-    };
-  }
-
-  if (cleanPath === '/api/auth/forgot-password/verify-otp' && method === 'POST') {
-    const { phone, accountName, otpCode } = body || {};
-    const cleanPhone = normalizeBdPhoneClient(phone);
-    const cleanOtp = String(otpCode || '').trim();
-    if (!cleanPhone || !cleanOtp) {
-      throw Object.assign(new Error('মোবাইল নম্বর এবং অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার OTP কোড দিন।'), { status: 400 });
-    }
-    if (!/^\d{6}$/.test(cleanOtp)) {
-      throw Object.assign(new Error('অ্যাডমিন থেকে প্রাপ্ত ৬ সংখ্যার সঠিক OTP কোড লিখুন।'), { status: 400 });
-    }
-
-    const slotRef = doc(db, 'forgot_otp_slots', cleanPhone);
-    const slotSnap = await getDoc(slotRef);
-    if (!slotSnap.exists()) {
-      throw Object.assign(
-        new Error('আপনার জন্য অ্যাডমিনের তৈরি কোনো সক্রিয় ৩ মিনিটের OTP পাওয়া যায়নি। পাসওয়ার্ড ভুলে যাওয়ার OTP শুধু অ্যাডমিনই দেন।'),
-        { status: 400 }
-      );
-    }
-
-    const slot = slotSnap.data() as Record<string, any>;
-    const blockedMs = slot.blocked_until ? new Date(String(slot.blocked_until)).getTime() : 0;
-    if (Number.isFinite(blockedMs) && blockedMs > Date.now()) {
-      const mins = Math.max(1, Math.ceil((blockedMs - Date.now()) / 60000));
-      throw Object.assign(
-        new Error(`পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${mins} মিনিট পর আবার চেষ্টা করুন।`),
-        { status: 429 }
-      );
-    }
-
-    if (accountName && slot.name_hash) {
-      const enteredNameHash = await computePhoneNameHash(cleanPhone, String(accountName));
-      if (enteredNameHash !== slot.name_hash) {
-        throw Object.assign(new Error('মোবাইল নম্বর ও অ্যাকাউন্টের নাম মেলেনি।'), { status: 400 });
-      }
-    }
-
-    if (slot.revoked_at) {
-      throw Object.assign(new Error('এই OTP কোডটি বাতিল করা হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।'), { status: 400 });
-    }
-    if (slot.used_at) {
-      throw Object.assign(new Error('এই OTP কোডটি ইতিমধ্যে একবার ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।'), { status: 400 });
-    }
-    const expiresMs = slot.expires_at ? new Date(String(slot.expires_at)).getTime() : 0;
-    if (!expiresMs || expiresMs <= Date.now()) {
-      throw Object.assign(new Error('OTP-এর ৩ মিনিটের সময়সীমা শেষ হয়েছে। অ্যাডমিনের কাছ থেকে নতুন OTP নিন।'), { status: 400 });
-    }
-    const maxAttempts = Number(slot.max_attempts || 3);
-    if (Number(slot.failed_attempts || 0) >= maxAttempts) {
-      throw Object.assign(new Error('পরপর ৩ বার ভুল OTP দেওয়ায় এই OTP বাতিল হয়েছে। ১০ মিনিট পর আবার চেষ্টা করুন।'), { status: 429 });
-    }
-
-    const otpHash = await sha256Hex(cleanOtp);
-    if (otpHash !== slot.code_hash) {
-      const nextAttempts = Math.min(3, Number(slot.failed_attempts || 0) + 1);
-      const nowIso = new Date().toISOString();
-      const willBlock = nextAttempts >= maxAttempts;
-      const blockedUntil = willBlock ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
-      await updateDoc(slotRef, {
-        used_at: null,
-        failed_attempts: nextAttempts,
-        ...(willBlock ? { revoked_at: nowIso, blocked_until: blockedUntil } : {}),
-        updated_at: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-      if (willBlock) {
-        throw Object.assign(
-          new Error('পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে ১০ মিনিট পর আবার চেষ্টা করুন।'),
-          { status: 429 }
-        );
-      }
-      const remaining = Math.max(0, maxAttempts - nextAttempts);
-      throw Object.assign(
-        new Error(`ভুল OTP কোড দিয়েছেন। আর ${remaining} বার চেষ্টা করতে পারবেন (৩ বার ভুল হলে ১০ মিনিট ব্লক হবে)।`),
-        { status: 400 }
-      );
-    }
-
-    const nowIso = new Date().toISOString();
-    await runTransaction(db, async (tx) => {
-      const freshSlotSnap = await tx.get(slotRef);
-      if (!freshSlotSnap.exists()) throw Object.assign(new Error('OTP স্লট পাওয়া যায়নি।'), { status: 404 });
-      const fresh = freshSlotSnap.data() as Record<string, any>;
-      if (fresh.used_at || fresh.revoked_at) {
-        throw Object.assign(new Error('এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP প্রয়োজন।'), { status: 409 });
-      }
-      tx.update(slotRef, {
-        used_at: nowIso,
-        failed_attempts: 0,
-        blocked_until: null,
-        updated_at: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    // Mint single-use short-lived resetToken gated by the slot's otpId in firestore.rules
-    const resetToken = `rst_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-    await setDoc(doc(db, 'password_reset_tokens', resetToken), {
-      tokenId: resetToken,
-      uid: slot.uid || null,
-      phone: cleanPhone,
-      otpId: String(slot.otpId),
-      expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-      used_at: null,
-      createdAt: serverTimestamp(),
-    });
-
-    return { ok: true, resetToken, message: 'OTP যাচাই সফল হয়েছে ও কোডটি বাতিল হয়েছে! এখন আপনার নতুন পাসওয়ার্ড দিন।' };
   }
 
   if (cleanPath === '/api/auth/forgot-password/complete' && method === 'POST') {
@@ -2110,62 +1973,30 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('নতুন পাসওয়ার্ড এবং নিশ্চিত পাসওয়ার্ড মেলেনি।'), { status: 400 });
     }
 
-    const tokRef = doc(db, 'password_reset_tokens', String(resetToken));
-    const tokSnap = await getDoc(tokRef);
-    if (!tokSnap.exists()) {
-      throw Object.assign(new Error('পাসওয়ার্ড রিসেট সেশন পাওয়া যায়নি। আবার OTP যাচাই করুন।'), { status: 401 });
-    }
-    const tokData = tokSnap.data() as Record<string, any>;
-    if (tokData.used_at || tokData.phone !== cleanPhone) {
-      throw Object.assign(new Error('পাসওয়ার্ড রিসেট টোকেন অবৈধ বা ইতিমধ্যে ব্যবহৃত হয়েছে।'), { status: 400 });
-    }
-    if (tokData.expires_at && new Date(String(tokData.expires_at)).getTime() <= Date.now()) {
-      throw Object.assign(new Error('পাসওয়ার্ড রিসেট সেশনের মেয়াদ শেষ হয়েছে। নতুন অ্যাডমিন OTP নিন।'), { status: 401 });
-    }
-
-    const nowIso = new Date().toISOString();
-    await updateDoc(tokRef, { used_at: nowIso });
-
-    // Sync Firebase Auth password securely via backend Admin SDK endpoint
-    let synced = false;
+    // Complete password reset strictly on the server (never read/write password_reset_tokens from client)
     const bases = await resolveExpressSyncBaseUrls();
     for (const base of bases) {
       try {
-        const resp = await fetch(`${base}/api/auth/forgot-password/sync-firebase`, {
+        const resp = await fetch(`${base}/api/auth/forgot-password/complete`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone: cleanPhone, resetToken, newPassword: String(newPassword) }),
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FRUVELLA' },
+          body: JSON.stringify({ phone: cleanPhone, resetToken, newPassword, confirmPassword }),
         });
-        if (resp.ok) {
-          const data = await resp.json().catch(() => null);
-          if (data?.ok && data?.synced) {
-            synced = true;
-            break;
-          }
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data) return data;
+        if (data?.error) {
+          throw Object.assign(new Error(data.error), { status: resp.status });
         }
-      } catch {
-        // try next origin
+      } catch (err: any) {
+        if (err?.status && err.status < 500) throw err;
       }
     }
-
-    if (!synced && auth.currentUser) {
-      try {
-        await updatePassword(auth.currentUser, String(newPassword));
-        synced = true;
-      } catch {
-        // leave synced false
-      }
-    }
-
-    if (!synced) {
-      throw Object.assign(
-        new Error('পাসওয়ার্ড পরিবর্তন সার্ভারে সংরক্ষণ করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।'),
-        { status: 503 }
-      );
-    }
-
-    return { ok: true, message: 'পাসওয়ার্ড সফলভাবে রিসেট হয়েছে ও OTP বাতিল হয়েছে। এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।' };
+    throw Object.assign(
+      new Error('পাসওয়ার্ড পরিবর্তনের জন্য মূল সার্ভার সংযোগ প্রয়োজন। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন।'),
+      { status: 503 }
+    );
   }
+
 
   // 12. /api/me
   if (cleanPath === '/api/me') {
@@ -2391,7 +2222,10 @@ export async function handleFirebaseApiRequest(
             user_id: user.id,
             type: String(td.type || ''),
             amount: Number(td.amount || 0),
-            balance_after: Number(td.balance_after || 0),
+            balance_after:
+              td.balance_after === null || td.balance_after === undefined
+                ? null
+                : Number(td.balance_after),
             status: String(td.status || 'completed'),
             reference_id: td.reference_id || null,
             description_bn: String(td.description_bn || ''),
@@ -3502,7 +3336,7 @@ export async function handleFirebaseApiRequest(
               uid: refUid,
               type: 'referral_bonus',
               amount: finalInviteAmt,
-              balance_after: finalInviteAmt,
+              balance_after: null,
               status: 'completed',
               reference_id: orderNum,
               description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
@@ -3813,7 +3647,10 @@ export async function handleFirebaseApiRequest(
     } catch {
       // ignore
     }
-    const fresh = `gst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const randBytes = new Uint8Array(16);
+    crypto.getRandomValues(randBytes);
+    const randHex = Array.from(randBytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+    const fresh = `gst_${randHex}`;
     try {
       window.localStorage.setItem('fruvella_guest_support_id', fresh);
     } catch {
@@ -4351,12 +4188,17 @@ export async function handleFirebaseApiRequest(
                     return true;
                   }
                   try {
-                    const resp = await fetch(
-                      `https://fruvella-app.onrender.com/api/auth/check-phone/${encodeURIComponent(clean)}`
-                    );
-                    if (!resp.ok) return false;
-                    const data = await resp.json().catch(() => null);
-                    return Boolean(data?.exists);
+                    const bases = await resolveExpressSyncBaseUrls();
+                    for (const base of bases) {
+                      const resp = await fetch(
+                        `${base}/api/auth/check-phone/${encodeURIComponent(clean)}`
+                      ).catch(() => null);
+                      if (resp?.ok) {
+                        const data = await resp.json().catch(() => null);
+                        return Boolean(data?.exists);
+                      }
+                    }
+                    return false;
                   } catch {
                     return false;
                   }
@@ -6434,6 +6276,7 @@ export async function handleFirebaseApiRequest(
 
     return {
       ok: true,
+      uid: mSnap.id,
       otpId: issued.otpId,
       otpCode: issued.otpCode,
       purpose,
@@ -6479,7 +6322,7 @@ export async function handleFirebaseApiRequest(
       }
     }
     invalidateFirebaseReadCaches({ overview: true });
-    return { ok: true };
+    return { ok: true, phone: od.phone ? String(od.phone) : null };
   }
 
   // Admin Decide on Payment Account Change Request
@@ -6736,6 +6579,20 @@ export async function handleFirebaseApiRequest(
   }
 
   // Admin Member Account Complete Delete (Requires member phone confirmation)
+  // Admin Deleted Members List
+  if (cleanPath === '/api/admin/deleted-members' && method === 'GET') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const snap = await getDocs(query(collection(db, 'deleted_members'), limit(500)));
+    const deletedMembers = snap.docs.map((d) => ({
+      id: d.id,
+      ...d.data(),
+    }));
+    return { ok: true, deletedMembers };
+  }
+
   if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/delete') && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
@@ -7036,126 +6893,62 @@ export async function handleFirebaseApiRequest(
     return { ok: true };
   }
 
-  // Timed Bonus Code Drop (10:00, 17:00, 21:00 BD Time) fallback handler
+  // Timed Bonus Code Drop (10:00, 17:00, 21:00 BD Time) — Server-verified ONLY (never expose code formula or active code in client)
   if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
-    const now = new Date();
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Dhaka',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      hour12: false,
-    }).formatToParts(now);
-    const pMap: Record<string, string> = {};
-    for (const p of parts) if (p.type !== 'literal') pMap[p.type] = p.value;
-    const hour = Number(pMap.hour === '24' ? '0' : pMap.hour || 0);
-    let dropDate = `${pMap.year}-${pMap.month}-${pMap.day}`;
-    let slotHour = 21;
-    let nextSlotLabel = 'আজ সকাল ১০:০০';
-    if (hour >= 21) { slotHour = 21; nextSlotLabel = 'আগামীকাল সকাল ১০:০০'; }
-    else if (hour >= 17) { slotHour = 17; nextSlotLabel = 'রাত ৯:০০'; }
-    else if (hour >= 10) { slotHour = 10; nextSlotLabel = 'বিকাল ৫:০০'; }
-    else {
-      const yParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(now.getTime() - 86400000));
-      const yMap: Record<string, string> = {};
-      for (const p of yParts) if (p.type !== 'literal') yMap[p.type] = p.value;
-      dropDate = `${yMap.year}-${yMap.month}-${yMap.day}`;
+    const bases = await resolveExpressSyncBaseUrls();
+    const idToken = await cur.getIdToken().catch(() => '');
+    for (const base of bases) {
+      try {
+        const resp = await fetch(`${base}${cleanPath}`, {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FRUVELLA',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          ...(method === 'POST' ? { body: JSON.stringify(body || {}) } : {}),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data) {
+          return {
+            ...data,
+            activeCode: null,
+            hasActiveCode: Boolean(data.hasActiveCode ?? true),
+          };
+        }
+        if (data?.error) {
+          throw Object.assign(new Error(data.error), { status: resp.status });
+        }
+      } catch (err: any) {
+        if (err?.status && err.status < 500) throw err;
+      }
     }
-    const slotKey = `${dropDate}_${slotHour}`;
-    const slotLabel = slotHour === 10 ? 'সকাল ১০:০০' : slotHour === 17 ? 'বিকাল ৫:০০' : 'রাত ৯:০০';
-    const hashHex = await sha256Hex(`FRV_DROP_${slotKey}`);
-    const num5 = String((parseInt(hashHex.slice(0, 8), 16) % 90000) + 10000);
-    const activeCode = `FRUVELLA${num5}`;
-    const claimRef = doc(db, 'weekly_salary_claims', `TB_${cur.uid}_${slotKey}`);
-    const claimSnap = await getDoc(claimRef);
-
     if (cleanPath === '/api/bonus-codes/status') {
-      const isClaimed = claimSnap.exists();
-      const claimReward = isClaimed ? Number(claimSnap.data().reward_amount || 0) : 0;
       return {
         ok: true,
-        activeCode,
-        slotLabel,
-        slotHourLabel: slotLabel,
-        nextSlotLabel,
-        nextDropLabel: nextSlotLabel,
+        hasActiveCode: true,
+        activeCode: null,
+        slotLabel: 'দৈনিক স্লট',
+        slotHourLabel: 'দৈনিক স্লট',
+        nextSlotLabel: 'সকাল ১০:০০ / বিকাল ৫:০০ / রাত ৯:০০',
+        nextDropLabel: 'সকাল ১০:০০ / বিকাল ৫:০০ / রাত ৯:০০',
         maxClaims: 50000,
         claimedCount: 0,
         remainingClaims: 50000,
-        claimedByMe: isClaimed,
-        claimedAmount: claimReward,
-        alreadyClaimed: isClaimed,
-        claimedReward: claimReward,
+        claimedByMe: false,
+        alreadyClaimed: false,
+        claimedAmount: 0,
+        claimedReward: 0,
+        serverRequired: true,
         scheduleLabels: ['সকাল ১০:০০', 'বিকাল ৫:০০', 'রাত ৯:০০'],
       };
     }
-
-    const entered = String(body?.code || '').trim().toUpperCase();
-    if (entered !== activeCode) {
-      throw Object.assign(new Error('এই কোডটি বর্তমানে সক্রিয় নয় অথবা সময়সীমা শেষ হয়েছে।'), { status: 400 });
-    }
-    if (claimSnap.exists()) {
-      throw Object.assign(new Error('এই কোড থেকে আপনি ইতিমধ্যে বোনাস গ্রহণ করেছেন।'), { status: 400 });
-    }
-    const randArr = new Uint32Array(1);
-    crypto.getRandomValues(randArr);
-    const rewardAmount = Math.round(100 + (randArr[0] % 401)) / 100;
-    const nowIso = new Date().toISOString();
-    await runTransaction(db, async (tx) => {
-      const mRef = doc(db, 'members', cur.uid);
-      const [mSnap, cSnap] = await Promise.all([tx.get(mRef), tx.get(claimRef)]);
-      if (cSnap.exists()) throw Object.assign(new Error('এই কোড থেকে ইতিমধ্যে বোনাস নেওয়া হয়েছে।'), { status: 400 });
-      if (!mSnap.exists()) throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
-      const newBal = Math.round((Number(mSnap.data().wallet_balance || 0) + rewardAmount) * 100) / 100;
-      tx.set(claimRef, {
-        uid: cur.uid,
-        week_key: slotKey,
-        tier_count: slotHour,
-        reward_amount: rewardAmount,
-        code: activeCode,
-        created_at: nowIso,
-        createdAt: serverTimestamp(),
-      });
-      tx.update(mRef, {
-        wallet_balance: newBal,
-        last_weekly_claim_id: claimRef.id,
-        updated_at: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-
-      const txNum = `TX_BONUS_${cur.uid}_${slotKey}`;
-      tx.set(doc(db, 'transactions', txNum), {
-        tx_number: txNum,
-        uid: cur.uid,
-        type: 'bonus_code_reward',
-        amount: rewardAmount,
-        balance_after: newBal,
-        status: 'completed',
-        reference_id: activeCode,
-        description_bn: `দৈনিক প্রোমো বোনাস কোড (${slotLabel} - ${activeCode})`,
-        created_at: nowIso,
-        createdAt: serverTimestamp(),
-      });
-    });
-
-    invalidateFirebaseReadCaches({ uid: cur.uid });
-    return {
-      ok: true,
-      amount: rewardAmount,
-      rewardAmount,
-      code: activeCode,
-      claimedByMe: true,
-      alreadyClaimed: true,
-      claimedReward: rewardAmount,
-      claimedAmount: rewardAmount,
-      slotLabel,
-      slotHourLabel: slotLabel,
-      nextDropLabel: nextSlotLabel,
-      message: `অভিনন্দন! ৳${rewardAmount.toFixed(2)} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
-    };
+    throw Object.assign(
+      new Error('বোনাস কোড যাচাইয়ের জন্য মূল সার্ভার সংযোগ প্রয়োজন। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন।'),
+      { status: 503 }
+    );
   }
 
   // Notifications Read-All (Mark member's own notifications is_read: 1 under personal uid rule)

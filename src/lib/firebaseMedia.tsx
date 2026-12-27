@@ -18,10 +18,10 @@ const mediaHashCache = new Map<string, string>();
 
 function getOrCreateGuestSupportId(): string {
   const existing = getGuestSupportId();
-  if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+  if (existing && /^gst_[a-zA-Z0-9_-]{20,64}$/.test(existing)) {
     return existing;
   }
-  const bytes = new Uint8Array(12);
+  const bytes = new Uint8Array(16);
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
     crypto.getRandomValues(bytes);
   } else {
@@ -40,13 +40,13 @@ function resolveUploadIdentity(ticketIdOverride?: string): { uid: string | null;
     if (
       cleanOverride &&
       (/^tkt_mem_[a-zA-Z0-9_-]+$/.test(cleanOverride) ||
-        /^tkt_guest_[a-zA-Z0-9_-]{8,64}$/.test(cleanOverride))
+        /^tkt_guest_[a-zA-Z0-9_-]{20,64}$/.test(cleanOverride))
     ) {
       return { uid: currentUid, ticketId: cleanOverride };
     }
     return { uid: currentUid, ticketId: `tkt_mem_${currentUid}` };
   }
-  if (cleanOverride && /^tkt_guest_[a-zA-Z0-9_-]{8,64}$/.test(cleanOverride)) {
+  if (cleanOverride && /^tkt_guest_[a-zA-Z0-9_-]{20,64}$/.test(cleanOverride)) {
     return { uid: null, ticketId: cleanOverride };
   }
   return { uid: null, ticketId: `tkt_guest_${getOrCreateGuestSupportId()}` };

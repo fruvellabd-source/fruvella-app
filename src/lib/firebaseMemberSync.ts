@@ -1666,7 +1666,10 @@ export async function fetchMemberTransactionsFromFirestore(uid: string): Promise
           user_id: 1,
           type: String(td.type || ''),
           amount: Number(td.amount || 0),
-          balance_after: Number(td.balance_after || 0),
+          balance_after:
+            td.balance_after === null || td.balance_after === undefined
+              ? null
+              : Number(td.balance_after),
           status: String(td.status || 'completed'),
           reference_id: td.reference_id || null,
           description_bn: String(td.description_bn || ''),

@@ -390,98 +390,102 @@ export function AuthViews({
         }
 
         if (!activeUid || !auth.currentUser) {
-          throw new Error(
-            fbPostLoginErr || fbPreLoginErr
-              ? normalizeFirebaseAuthErrorMessage(fbPostLoginErr || fbPreLoginErr)
-              : 'আপনার Firebase অ্যাকাউন্ট সেশন যাচাই করা যায়নি। পাসওয়ার্ড ভুলে গেলে "পাসওয়ার্ড ভুলে গেছেন?" থেকে নতুন পাসওয়ার্ড সেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
-          );
-        }
-
-        if (auth.currentUser.email) {
-          cacheMemberAuthEmail(targetPhone, auth.currentUser.email);
-        }
-
-        // First read Firestore authoritatively — NEVER overwrite or recreate an existing/errored member doc with stale SQLite balances!
-        let fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
-        let syncRes: {
-          ok: boolean;
-          reason?: string;
-          errorCode?: string;
-          errorMessage?: string;
-        } = { ok: true, reason: 'ok' };
-
-        if (!fetchRes.snapshot && !fetchRes.errorCode && !fetchRes.exists) {
-          const isDelBeforeCreate = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
-          if (isDelBeforeCreate) {
-            throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
-          }
-          // Safe recovery for stuck accounts created under older flows: syncMemberSnapshotToFirestoreDetailed
-          // strictly sets all 6 balances to 0 on create and never overwrites existing docs.
-          syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
-            signOutIfDeleted: false,
-            forceVerifyDoc: true,
-            allowCreate: true,
-          });
-          if (syncRes.reason === 'deleted') {
-            throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
-          }
-          if (syncRes.ok) {
-            fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
-          }
-        }
-
-        if (!fetchRes.snapshot) {
-          const isDel = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
-          if (enrolledCreatedUser) {
-            await enrolledCreatedUser.delete().catch(() => {});
-          }
-          if (isDel) {
-            throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
-          }
-          if (enrolledCreatedUser) {
+          if (!res.token || !res.user || fbRes.deleted) {
             throw new Error(
-              'আপনার মোবাইল নম্বরটি ইতিমধ্যে মূল অ্যাকাউন্টের সাথে যুক্ত আছে, কিন্তু পাসওয়ার্ড মিলছে না। অনুগ্রহ করে "পাসওয়ার্ড ভুলে গেছেন?" থেকে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
+              fbPostLoginErr || fbPreLoginErr
+                ? normalizeFirebaseAuthErrorMessage(fbPostLoginErr || fbPreLoginErr)
+                : 'আপনার অ্যাকাউন্ট সেশন যাচাই করা যায়নি। পাসওয়ার্ড ভুলে গেলে "পাসওয়ার্ড ভুলে গেছেন?" থেকে নতুন পাসওয়ার্ড সেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
             );
           }
-          const diagCode = fetchRes.errorCode || syncRes.errorCode || syncRes.reason || '';
-          if (fetchRes.errorCode === 'permission-denied') {
-            throw new Error(
-              `সদস্য প্রোফাইল (members/${activeUid}) পড়ার অনুমতি পাওয়া যায়নি (${fetchRes.errorCode})। অনুগ্রহ করে আবার লগইন করুন অথবা সাপোর্টে যোগাযোগ করুন।`
-            );
+          // Express /api/auth/login succeeded (e.g. immediately after OTP password reset on Starter Tier without Admin SDK IAM).
+          // Fall through using Express bearer + HttpOnly session cookie without blocking member access.
+        } else {
+          if (auth.currentUser.email) {
+            cacheMemberAuthEmail(targetPhone, auth.currentUser.email);
           }
-          if (syncRes.reason === 'phone-index-conflict') {
-            throw new Error(
-              `এই মোবাইল নম্বরের প্রোফাইল অন্য একটি Firebase অ্যাকাউন্টের সাথে যুক্ত আছে (${diagCode})। অনুগ্রহ করে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।`
-            );
-          }
-          if (syncRes.errorCode === 'permission-denied') {
-            throw new Error(
-              `Firestore-এ সদস্য প্রোফাইল সংরক্ষণ/যাচাইয়ে অনুমতি মেলেনি (${syncRes.errorCode})। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।`
-            );
-          }
-          throw new Error(
-            diagCode
-              ? `সদস্য প্রোফাইল লোড করা যায়নি (${diagCode})। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।`
-              : 'সদস্য প্রোফাইল লোড করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।'
-          );
-        }
 
-        // Always adopt authoritative Firestore financial fields over potentially stale Express SQLite values
-        res.user = {
-          ...res.user,
-          firebase_uid: activeUid,
-          name: fetchRes.snapshot.name || res.user.name,
-          status: fetchRes.snapshot.status,
-          suspension_reason: fetchRes.snapshot.suspension_reason ?? res.user.suspension_reason,
-          wallet_balance: Math.max(0, Number(fetchRes.snapshot.wallet_balance || 0)),
-          topup_wallet_balance: Math.max(0, Number(fetchRes.snapshot.topup_wallet_balance || 0)),
-          pending_amount: Math.max(0, Number(fetchRes.snapshot.pending_amount || 0)),
-          received_amount: Math.max(0, Number(fetchRes.snapshot.received_amount || 0)),
-          referral_bonus_total: Math.max(0, Number(fetchRes.snapshot.referral_bonus_total || 0)),
-          product_bonus_total: Math.max(0, Number(fetchRes.snapshot.product_bonus_total || 0)),
-          login_bonus_awarded: fetchRes.snapshot.login_bonus_awarded ? 1 : 0,
-        };
-        void ensureMemberReferralTreeInFirestore(activeUid, fetchRes.snapshot).catch(() => {});
+          // First read Firestore authoritatively — NEVER overwrite or recreate an existing/errored member doc with stale SQLite balances!
+          let fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
+          let syncRes: {
+            ok: boolean;
+            reason?: string;
+            errorCode?: string;
+            errorMessage?: string;
+          } = { ok: true, reason: 'ok' };
+
+          if (!fetchRes.snapshot && !fetchRes.errorCode && !fetchRes.exists) {
+            const isDelBeforeCreate = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
+            if (isDelBeforeCreate) {
+              throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+            }
+            // Safe recovery for stuck accounts created under older flows: syncMemberSnapshotToFirestoreDetailed
+            // strictly sets all 6 balances to 0 on create and never overwrites existing docs.
+            syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
+              signOutIfDeleted: false,
+              forceVerifyDoc: true,
+              allowCreate: true,
+            });
+            if (syncRes.reason === 'deleted') {
+              throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+            }
+            if (syncRes.ok) {
+              fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
+            }
+          }
+
+          if (!fetchRes.snapshot) {
+            const isDel = await isDeletedMemberInFirestore(activeUid, targetPhone, res.user.created_at).catch(() => false);
+            if (enrolledCreatedUser) {
+              await enrolledCreatedUser.delete().catch(() => {});
+            }
+            if (isDel) {
+              throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+            }
+            if (enrolledCreatedUser) {
+              throw new Error(
+                'আপনার মোবাইল নম্বরটি ইতিমধ্যে মূল অ্যাকাউন্টের সাথে যুক্ত আছে, কিন্তু পাসওয়ার্ড মিলছে না। অনুগ্রহ করে "পাসওয়ার্ড ভুলে গেছেন?" থেকে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
+              );
+            }
+            const diagCode = fetchRes.errorCode || syncRes.errorCode || syncRes.reason || '';
+            if (fetchRes.errorCode === 'permission-denied') {
+              throw new Error(
+                `সদস্য প্রোফাইল (members/${activeUid}) পড়ার অনুমতি পাওয়া যায়নি (${fetchRes.errorCode})। অনুগ্রহ করে আবার লগইন করুন অথবা সাপোর্টে যোগাযোগ করুন।`
+              );
+            }
+            if (syncRes.reason === 'phone-index-conflict') {
+              throw new Error(
+                `এই মোবাইল নম্বরের প্রোফাইল অন্য একটি Firebase অ্যাকাউন্টের সাথে যুক্ত আছে (${diagCode})। অনুগ্রহ করে পাসওয়ার্ড রিসেট করুন অথবা সাপোর্টে যোগাযোগ করুন।`
+              );
+            }
+            if (syncRes.errorCode === 'permission-denied') {
+              throw new Error(
+                `Firestore-এ সদস্য প্রোফাইল সংরক্ষণ/যাচাইয়ে অনুমতি মেলেনি (${syncRes.errorCode})। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।`
+              );
+            }
+            throw new Error(
+              diagCode
+                ? `সদস্য প্রোফাইল লোড করা যায়নি (${diagCode})। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।`
+                : 'সদস্য প্রোফাইল লোড করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।'
+            );
+          }
+
+          // Always adopt authoritative Firestore financial fields over potentially stale Express SQLite values
+          res.user = {
+            ...res.user,
+            firebase_uid: activeUid,
+            name: fetchRes.snapshot.name || res.user.name,
+            status: fetchRes.snapshot.status,
+            suspension_reason: fetchRes.snapshot.suspension_reason ?? res.user.suspension_reason,
+            wallet_balance: Math.max(0, Number(fetchRes.snapshot.wallet_balance || 0)),
+            topup_wallet_balance: Math.max(0, Number(fetchRes.snapshot.topup_wallet_balance || 0)),
+            pending_amount: Math.max(0, Number(fetchRes.snapshot.pending_amount || 0)),
+            received_amount: Math.max(0, Number(fetchRes.snapshot.received_amount || 0)),
+            referral_bonus_total: Math.max(0, Number(fetchRes.snapshot.referral_bonus_total || 0)),
+            product_bonus_total: Math.max(0, Number(fetchRes.snapshot.product_bonus_total || 0)),
+            login_bonus_awarded: fetchRes.snapshot.login_bonus_awarded ? 1 : 0,
+          };
+          void ensureMemberReferralTreeInFirestore(activeUid, fetchRes.snapshot).catch(() => {});
+        }
       }
 
       if (rememberPassword) {
@@ -721,8 +725,8 @@ export function AuthViews({
                 </li>
                 <li>
                   {isBn
-                    ? 'রেফার কোড থাকলে নিবন্ধনের সময় ব্যবহার করুন; কোড ছাড়াও সরাসরি নতুন অ্যাকাউন্ট খোলা যাবে।'
-                    : 'Use a referral code during registration if you have one, or register directly without one.'}
+                    ? 'নতুন অ্যাকাউন্ট খোলার জন্য একটি বৈধ রেফার কোড বা রেফার লিংক আবশ্যক।'
+                    : 'A valid referral code or referral link is required to create a new account.'}
                 </li>
                 <li>
                   {isBn

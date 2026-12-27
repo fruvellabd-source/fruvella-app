@@ -839,7 +839,7 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     withdraw_enabled: parseBool(settings.withdraw_enabled, true),
     orders_enabled: parseBool(settings.orders_enabled, true),
     registration_enabled: parseBool(settings.registration_enabled, true),
-    weekly_salary_enabled: parseBool(settings.weekly_salary_enabled, true),
+    weekly_salary_enabled: false,
     live_support_enabled: parseBool(settings.live_support_enabled, true),
     ai_enabled: parseBool(settings.ai_enabled, true),
     ai_referral_code_share_enabled: parseBool(settings.ai_referral_code_share_enabled, true),
@@ -852,6 +852,7 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     missed_window_policy: String(settings.missed_window_policy || '').slice(0, 600),
     ai_custom_instructions: String(settings.ai_custom_instructions || '').slice(0, 600),
     support_quick_topics: quickTopics,
+    product_group_names: String(settings.product_group_names || '[]').slice(0, 4000),
     apk_version: String(settings.apk_version || '1.7').trim().slice(0, 32) || '1.7',
     apk_version_code:
       /^\d+$/.test(String(settings.apk_version_code || '').trim()) &&

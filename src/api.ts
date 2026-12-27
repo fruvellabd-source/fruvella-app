@@ -2,11 +2,9 @@ import { handleFirebaseApiRequest } from './lib/firebaseBackend.ts';
 import { auth } from './firebase.ts';
 import { isFirebaseAdminSessionEmail } from './lib/firebaseAdminSync.ts';
 
-// Persistent Bearer token store paired with persistent HttpOnly cookies so reloads/restarts never log out members
-const CUSTOMER_TOKEN_KEY = 'fruvella_customer_token';
+// Express Bearer tokens are kept strictly in JS memory (Firebase Auth manages persistent login securely)
 const CUSTOMER_PROFILE_CACHE_KEY = 'fruvella_cached_member_profile';
-const ADMIN_TOKEN_KEY = 'fruvella_admin_token';
-const AGENT_TOKEN_KEY = 'fruvella_agent_token';
+const LEGACY_TOKEN_KEYS = ['fruvella_customer_token', 'fruvella_admin_token', 'fruvella_agent_token'];
 const API_BASE_STORAGE_KEY = 'fruvella_api_base_url';
 
 function readStored(key: string): string | null {
@@ -105,9 +103,14 @@ function isHtmlOrNonJsonContentType(contentType: string | null): boolean {
   return ct.includes('text/html') || ct.includes('text/plain');
 }
 
-let memoryAuthToken: string | null = readStored(CUSTOMER_TOKEN_KEY);
-let memoryAdminToken: string | null = readStored(ADMIN_TOKEN_KEY);
-let memoryAgentToken: string | null = readStored(AGENT_TOKEN_KEY);
+let memoryAuthToken: string | null = null;
+let memoryAdminToken: string | null = null;
+let memoryAgentToken: string | null = null;
+
+// Clean up any legacy Express bearer tokens left in localStorage
+for (const legacyKey of LEGACY_TOKEN_KEYS) {
+  writeStored(legacyKey, null);
+}
 
 const GUEST_SUPPORT_KEY = 'fruvella_guest_support_id';
 
@@ -121,7 +124,6 @@ export function setGuestSupportId(id: string | null) {
 
 export function setCustomerToken(token: string | null) {
   memoryAuthToken = token;
-  writeStored(CUSTOMER_TOKEN_KEY, token);
 }
 
 export function getCustomerToken(): string | null {
@@ -159,7 +161,6 @@ export function clearCachedMemberProfile() {
 
 export function setAdminToken(token: string | null) {
   memoryAdminToken = token;
-  writeStored(ADMIN_TOKEN_KEY, token);
 }
 
 export function getAdminToken(): string | null {
@@ -168,7 +169,6 @@ export function getAdminToken(): string | null {
 
 export function setAgentToken(token: string | null) {
   memoryAgentToken = token;
-  writeStored(AGENT_TOKEN_KEY, token);
 }
 
 export function getAgentToken(): string | null {
@@ -303,28 +303,34 @@ function shouldUseFirebaseDirectNow(): boolean {
 export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
   if (!cleanPath.startsWith('/api/')) return false;
-  if (cleanPath === '/api/me') return true;
+  const hasMemberFbAuth = Boolean(auth.currentUser && !isFirebaseAdminSessionEmail(auth.currentUser.email));
+  const useMemberFirestore = hasMemberFbAuth || !memoryAuthToken;
   if (cleanPath === '/api/auth/register') return true;
   if (cleanPath.startsWith('/api/auth/referral-preview/')) return true;
-  if (cleanPath === '/api/auth/change-password') return true;
-  if (cleanPath === '/api/auth/otp/ai-issue') return true;
+  if (cleanPath === '/api/weekly-salary/claim') return true;
+  if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
+  if (cleanPath === '/api/support/guest' || cleanPath.startsWith('/api/support/guest/')) return true;
   if (
-    cleanPath === '/api/auth/forgot-password/check-phone' ||
-    cleanPath === '/api/auth/forgot-password/verify-otp' ||
-    cleanPath === '/api/auth/forgot-password/complete'
+    useMemberFirestore &&
+    (cleanPath === '/api/me' ||
+      cleanPath === '/api/auth/change-password' ||
+      cleanPath === '/api/auth/otp/ai-issue' ||
+      cleanPath === '/api/topups' ||
+      cleanPath.startsWith('/api/topups/') ||
+      cleanPath === '/api/withdrawals' ||
+      cleanPath.startsWith('/api/withdrawals/') ||
+      cleanPath === '/api/payment-accounts' ||
+      cleanPath.startsWith('/api/payment-accounts/') ||
+      cleanPath === '/api/orders' ||
+      cleanPath.startsWith('/api/orders/') ||
+      cleanPath === '/api/target/status' ||
+      cleanPath === '/api/target/claim' ||
+      cleanPath === '/api/notifications/read-all' ||
+      cleanPath === '/api/support' ||
+      cleanPath.startsWith('/api/support/'))
   ) {
     return true;
   }
-  if (cleanPath === '/api/topups' || cleanPath.startsWith('/api/topups/')) return true;
-  if (cleanPath === '/api/withdrawals' || cleanPath.startsWith('/api/withdrawals/')) return true;
-  if (cleanPath === '/api/payment-accounts' || cleanPath.startsWith('/api/payment-accounts/')) return true;
-  if (cleanPath === '/api/orders' || cleanPath.startsWith('/api/orders/')) return true;
-  if (cleanPath === '/api/weekly-salary/claim') return true;
-  if (cleanPath === '/api/target/status' || cleanPath === '/api/target/claim') return true;
-  if (cleanPath === '/api/bonus-codes/status' || cleanPath === '/api/bonus-codes/claim') return true;
-  if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
-  if (cleanPath === '/api/notifications/read-all') return true;
-  if (cleanPath === '/api/support' || cleanPath.startsWith('/api/support/')) return true;
   if (
     (cleanPath === '/api/support-desk' || cleanPath.startsWith('/api/support-desk/')) &&
     Boolean(auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email))

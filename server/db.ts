@@ -997,7 +997,7 @@ function seedInitialSettingsAndCatalog() {
     ['orders_enabled', 'true'],
     ['registration_enabled', 'true'],
     ['referral_bonus_enabled', 'true'],
-    ['weekly_salary_enabled', 'true'],
+    ['weekly_salary_enabled', 'false'],
     ['live_support_enabled', 'true'],
     ['maintenance_mode', 'false'],
     ['maintenance_message', 'সিস্টেম আপডেট ও রক্ষণাবেক্ষণ কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর পুনরায় চেষ্টা করুন।'],
@@ -1039,6 +1039,11 @@ function seedInitialSettingsAndCatalog() {
   );
   for (const [k, v] of defaults) {
     insertSetting.run(k, v, SEED_ISO);
+  }
+
+  // Permanently keep Weekly Salary Bonus disabled
+  if (getSetting('weekly_salary_enabled', 'false') !== 'false') {
+    setSetting('weekly_salary_enabled', 'false');
   }
 
   // Ensure withdraw_fee_percent upgrades from legacy 5% to 9% once

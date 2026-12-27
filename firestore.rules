@@ -1656,6 +1656,7 @@ service cloud.firestore {
           'otp_require_admin_approval', 'password_reset_require_admin',
           'support_agent_wait_seconds', 'first_window_hours', 'second_window_hours',
           'missed_window_policy', 'ai_custom_instructions', 'support_quick_topics',
+          'product_group_names',
           'apk_version', 'apk_version_code', 'apk_download_enabled',
           'apk_disable_reason', 'apk_disable_logo',
           'config_version', 'updatedByUid', 'updatedAt'
@@ -1679,6 +1680,7 @@ service cloud.firestore {
         appOptNumMin(d, 'product_bonus_amount', 0) &&
         appOptStr(d, 'custom_logo_url', 700000) &&
         appOptStr(d, 'app_announcement', 500) &&
+        appOptStr(d, 'product_group_names', 4000) &&
         (!('referral_bonus_basis' in d) || d.referral_bonus_basis in ['daily_return', 'total_return', 'product_price']) &&
         (!('support_quick_topics' in d) || (d.support_quick_topics is list && d.support_quick_topics.size() <= 20));
     }
@@ -2397,9 +2399,9 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // --- Collection: /forgot_otp_slots/{phoneId} (Admin-issued 3-min Forgot Password OTP slot; zero plaintext OTP/PII) ---
+    // --- Collection: /forgot_otp_slots/{phoneId} (Admin-managed Forgot Password OTP slot; server-verified only) ---
     match /forgot_otp_slots/{phoneId} {
-      allow get: if isValidPhone(phoneId);
+      allow get: if isValidPhone(phoneId) && isAdmin();
       allow list: if isAdmin();
       allow create: if isValidPhone(phoneId) &&
         isAdmin() &&
@@ -2411,78 +2413,16 @@ service cloud.firestore {
         incoming().name_hash is string && incoming().name_hash.size() == 64 &&
         incoming().max_attempts == 3 &&
         incoming().updatedAt == request.time;
-      function canUpdateForgotOtpSlotMap(inc, ex) {
-        return inc is map &&
-          ex is map &&
-          inc.get('updatedAt', null) == request.time &&
-          inc.get('purpose', '') == 'admin_password_reset' &&
-          inc.get('max_attempts', 0) == 3 &&
-          ex.get('used_at', null) == null &&
-          ex.get('revoked_at', null) == null &&
-          inc.get('otpId', null) == ex.get('otpId', null) &&
-          inc.get('uid', null) == ex.get('uid', null) &&
-          inc.get('phone', null) == ex.get('phone', null) &&
-          inc.get('name_hash', null) == ex.get('name_hash', null) &&
-          inc.get('code_hash', null) == ex.get('code_hash', null) &&
-          inc.get('expires_at', null) == ex.get('expires_at', null) &&
-          inc.keys().hasOnly(['otpId', 'uid', 'phone', 'name_hash', 'code_hash', 'purpose', 'expires_at', 'used_at', 'revoked_at', 'failed_attempts', 'max_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
-          inc.diff(ex).affectedKeys().hasOnly(['used_at', 'revoked_at', 'failed_attempts', 'blocked_until', 'updated_at', 'updatedAt']) &&
-          (
-            (
-              inc.get('used_at', null) == null &&
-              ex.get('failed_attempts', -1) is number &&
-              inc.get('failed_attempts', -1) == ex.get('failed_attempts', 0) + 1 &&
-              inc.get('failed_attempts', -1) <= 3
-            ) ||
-            (
-              inc.get('used_at', null) is string &&
-              inc.get('used_at', '').size() >= 10 &&
-              inc.get('failed_attempts', -1) == 0 &&
-              (!('blocked_until' in inc) || inc.get('blocked_until', null) == null)
-            )
-          );
-      }
-      function canUpdateForgotOtpSlot() {
-        return resource != null &&
-          request.resource != null &&
-          canUpdateForgotOtpSlotMap(request.resource.data, resource.data);
-      }
-      allow update: if resource != null && request.resource != null && isValidPhone(phoneId) && (
-        canUpdateForgotOtpSlot() ||
-        isAdmin()
-      );
+      allow update: if resource != null && request.resource != null && isValidPhone(phoneId) && isAdmin();
       allow delete: if isValidPhone(phoneId) && isAdmin();
     }
 
-    // --- Collection: /password_reset_tokens/{tokenId} ---
+    // --- Collection: /password_reset_tokens/{tokenId} (Server/Admin-only reset tokens) ---
     match /password_reset_tokens/{tokenId} {
-      allow get: if isValidId(tokenId);
+      allow get: if isValidId(tokenId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if isValidId(tokenId) &&
-        incoming().keys().hasAll(['tokenId', 'phone', 'otpId', 'used_at', 'createdAt']) &&
-        incoming().keys().hasOnly(['tokenId', 'uid', 'userId', 'phone', 'otpId', 'expires_at', 'used_at', 'createdAt']) &&
-        incoming().tokenId == tokenId &&
-        isValidPhone(incoming().phone) &&
-        incoming().otpId is string &&
-        incoming().otpId.size() >= 4 &&
-        incoming().used_at == null &&
-        incoming().createdAt == request.time && (
-          isAdmin() ||
-          (
-            exists(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)) &&
-            get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data is map &&
-            get(/databases/$(database)/documents/forgot_otp_slots/$(incoming().phone)).data.get('otpId', null) == incoming().otpId
-          )
-        );
-      allow update: if resource != null && request.resource != null && isValidId(tokenId) && resource.data is map && request.resource.data is map && (
-        isAdmin() ||
-        (
-          existing().get('used_at', null) == null &&
-          incoming().get('used_at', null) is string &&
-          incoming().get('used_at', '').size() >= 10 &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['used_at'])
-        )
-      );
+      allow create: if isValidId(tokenId) && isAdmin();
+      allow update: if resource != null && request.resource != null && isValidId(tokenId) && isAdmin();
       allow delete: if isAdmin();
     }
 
@@ -2581,6 +2521,44 @@ service cloud.firestore {
 
     // --- Collection: /invite_bonus_claims/{buyerUid} (Immutable once-per-member first-product invite bonus sentinel) ---
     match /invite_bonus_claims/{buyerUid} {
+      function validInviteBonusFromOrderAndProduct(inc, ord, prod) {
+        return ord is map &&
+          prod is map &&
+          ord.get('uid', '') == buyerUid &&
+          ord.get('product_id', null) == inc.product_id &&
+          ord.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+          prod.get('invite_bonus', 0) is number &&
+          prod.get('invite_bonus', 0) > 0 &&
+          inc.amount > 0 &&
+          inc.amount <= prod.get('invite_bonus', 0) + 0.01;
+      }
+      function validInviteBonusFromBuyer(inc, buyer) {
+        let refCode = buyer is map ? buyer.get('referred_by_code', '') : '';
+        return buyer is map &&
+          buyer.get('referred_by_admin', false) != true &&
+          buyer.get('referred_by_admin', 0) != 1 &&
+          isLegacyUnsetOrZeroFlag(buyer, 'referral_bonus_awarded') &&
+          refCode is string &&
+          isValidId(refCode) &&
+          exists(/databases/$(database)/documents/member_referral_index/$(refCode)) &&
+          get(/databases/$(database)/documents/member_referral_index/$(refCode)).data.get('uid', '') == inc.referrer_uid;
+      }
+      function isVerifiedFirstInviteBonus(inc) {
+        let ordPath = /databases/$(database)/documents/members/$(buyerUid)/orders/$(inc.order_number);
+        let buyerPath = /databases/$(database)/documents/members/$(buyerUid);
+        return exists(ordPath) &&
+          exists(buyerPath) &&
+          validInviteBonusFromBuyer(inc, get(buyerPath).data) &&
+          get(ordPath).data is map &&
+          get(ordPath).data.get('product_slug', '') is string &&
+          isValidId(get(ordPath).data.get('product_slug', '')) &&
+          exists(/databases/$(database)/documents/products/$(get(ordPath).data.get('product_slug', ''))) &&
+          validInviteBonusFromOrderAndProduct(
+            inc,
+            get(ordPath).data,
+            get(/databases/$(database)/documents/products/$(get(ordPath).data.get('product_slug', ''))).data
+          );
+      }
       allow get: if isValidId(buyerUid) && (isOwner(buyerUid) || isAdmin());
       allow list: if isAdmin();
       allow create: if isValidId(buyerUid) &&
@@ -2592,9 +2570,11 @@ service cloud.firestore {
         isValidId(incoming().referrer_uid) &&
         incoming().referrer_uid != request.auth.uid &&
         incoming().order_number is string && incoming().order_number.size() >= 3 && incoming().order_number.size() <= 64 &&
+        isValidId(incoming().order_number) &&
         incoming().product_id is number &&
         incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000 &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time &&
+        isVerifiedFirstInviteBonus(incoming());
       allow update: if false;
       allow delete: if isAdmin();
     }
@@ -2647,7 +2627,7 @@ service cloud.firestore {
       allow get: if isValidId(ticketId) && (
         isAdmin() ||
         (isSignedIn() && (resource == null ? ticketId == ('tkt_mem_' + request.auth.uid) : docHasUid(resource.data, request.auth.uid))) ||
-        ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') && (resource == null || resource.data.get('uid', 'invalid') == null))
       );
       allow list: if isAdmin() || (
         isSignedIn() && resource != null && resource.data.uid == request.auth.uid
@@ -2655,31 +2635,50 @@ service cloud.firestore {
       allow create: if isValidId(ticketId) && (
         isAdmin() ||
         (isSignedIn() && docHasUid(incoming(), request.auth.uid) && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && incoming().get('uid', 'invalid') == null && incoming().get('guest_session_id', null) is string)
+        (
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') &&
+          incoming().get('uid', 'invalid') == null &&
+          incoming().get('guest_session_id', null) is string &&
+          ticketId == ('tkt_guest_' + incoming().get('guest_session_id', ''))
+        )
       );
       allow update: if resource != null && request.resource != null && isValidId(ticketId) && resource.data is map && request.resource.data is map && (
-        (isSignedIn() && docHasUid(resource.data, request.auth.uid)) ||
-        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$') && resource.data.get('uid', 'invalid') == null) ||
+        (
+          isSignedIn() &&
+          docHasUid(resource.data, request.auth.uid) &&
+          request.resource.data.get('uid', null) == resource.data.get('uid', null)
+        ) ||
+        (
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') &&
+          resource.data.get('uid', 'invalid') == null &&
+          request.resource.data.get('uid', 'invalid') == null &&
+          request.resource.data.get('guest_session_id', null) == resource.data.get('guest_session_id', null)
+        ) ||
         isAdmin()
       );
       allow delete: if isValidId(ticketId) && isAdmin();
 
       // Subcollection: /support_tickets/{ticketId}/messages/{msgId}
       match /messages/{msgId} {
+        function isValidClientSupportMsg(d, allowedSenders) {
+          return d is map &&
+            d.get('sender_type', '') in allowedSenders &&
+            (!('content' in d) || (d.content is string && d.content.size() <= 4000));
+        }
         allow get: if isValidId(ticketId) && isValidId(msgId) && (
           isAdmin() ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$')
         );
         allow list: if isValidId(ticketId) && (
           isAdmin() ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$')
         );
         allow create: if isValidId(ticketId) && isValidId(msgId) && (
           isAdmin() ||
-          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]+$')
+          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid) && isValidClientSupportMsg(incoming(), ['member', 'ai', 'system'])) ||
+          (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') && isValidClientSupportMsg(incoming(), ['member', 'guest', 'ai', 'system']))
         );
         allow update: if resource != null &&
           request.resource != null &&
@@ -2858,7 +2857,7 @@ service cloud.firestore {
       allow get: if isValidId(docId) && (
         isAdmin() ||
         (isSignedIn() && docId == deletedUidDocId(request.auth.uid)) ||
-        docId.matches('^del_phone_01[0-9]{9}$')
+        (isSignedIn() && docId.matches('^del_phone_01[0-9]{9}$'))
       );
       allow list: if isAdmin();
       allow create, update: if isValidId(docId) &&
