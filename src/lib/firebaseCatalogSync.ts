@@ -1,6 +1,7 @@
 import { collection, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase.ts';
 import type { Product } from '../types.ts';
+import { resolveProductGroupName } from './productGroups.ts';
 
 export function normalizeProductActiveFlag(raw: unknown): 0 | 1 {
   if (raw && typeof raw === 'object') {
@@ -90,7 +91,7 @@ function docToProduct(data: Record<string, any>, idx: number, docId?: string): P
     name_bn: String(data.name_bn || ''),
     name_en: String(data.name_en || ''),
     origin_country: String(data.origin_country || ''),
-    category: String(data.category || 'বিদেশি ফল'),
+    category: resolveProductGroupName(data.category),
     description_bn: String(data.description_bn || ''),
     weight_label: String(data.weight_label || '১ প্যাক'),
     price: Number(data.price || 0),

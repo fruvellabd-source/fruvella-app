@@ -96,6 +96,7 @@ import { localizeMessage, useLang } from '../lib/i18n.tsx';
 import {
   DEFAULT_PRODUCT_GROUP_NAME,
   getOrderedProductGroupNames,
+  parseProductGroupNamesSetting,
   resolveProductGroupName,
 } from '../lib/productGroups.ts';
 import {
@@ -239,6 +240,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   const [busy, setBusy] = useState(false);
   const [aiOtpBusy, setAiOtpBusy] = useState(false);
+  const [claimingOrderIds, setClaimingOrderIds] = useState<string[]>([]);
+  const claimingOrderIdsRef = useRef<Set<string>>(new Set());
   const inFlightActionRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{
@@ -968,32 +971,76 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }
 
   async function handleClaimOrder(orderId: number | string) {
-    if (busy || inFlightActionRef.current) {
-      showToast('err', isBn ? 'অপেক্ষা করুন, আগের কাজটি সম্পন্ন হচ্ছে...' : 'Please wait, the previous request is processing...');
-      return;
-    }
+    const key = String(orderId);
+    if (claimingOrderIdsRef.current.has(key)) return;
+
+    claimingOrderIdsRef.current.add(key);
+    setClaimingOrderIds(Array.from(claimingOrderIdsRef.current));
     setActionFeedback(null);
-    inFlightActionRef.current = true;
-    setBusy(true);
+
     try {
-      const clientRequestId = `clm_${String(orderId)}_${new Date().toISOString().slice(0, 10)}`;
+      const clientRequestId = `clm_${key}_${new Date().toISOString().slice(0, 10)}`;
       const res = await withActionTimeout(
         apiFetch<{
+          ok?: boolean;
           message: string;
           order?: OrderRecord;
           payoutAmt?: number;
           claimedDay?: number;
-        }>(`/api/orders/${encodeURIComponent(String(orderId))}/claim`, {
+        }>(`/api/orders/${encodeURIComponent(key)}/claim`, {
           method: 'POST',
           body: JSON.stringify({ clientRequestId }),
         })
       );
+
+      const payout = Number(res.payoutAmt || 0);
+
+      if (res.order) {
+        const updatedOrd = res.order;
+        setOrders((prev) =>
+          prev.map((o) =>
+            o.id === updatedOrd.id ||
+            o.order_number === updatedOrd.order_number ||
+            String(o.id) === key ||
+            o.order_number === key
+              ? { ...o, ...updatedOrd }
+              : o
+          )
+        );
+      } else {
+        setOrders((prev) =>
+          prev.map((o) => {
+            if (String(o.id) === key || o.order_number === key) {
+              const nextDays = Number(o.days_claimed || 0) + 1;
+              const totalDays = Number(o.total_days || (o as any).cycle_days || 1);
+              return {
+                ...o,
+                days_claimed: nextDays,
+                status: nextDays >= totalDays ? 'completed' : 'claim_window_open',
+                last_claimed_at: new Date().toISOString(),
+                claimed_today: 1,
+              };
+            }
+            return o;
+          })
+        );
+      }
+
+      if (payout > 0) {
+        setUser((prev) => ({
+          ...prev,
+          wallet_balance: Math.round((Number(prev.wallet_balance || 0) + payout) * 100) / 100,
+          received_amount: Math.round((Number(prev.received_amount || 0) + payout) * 100) / 100,
+        }));
+        setTodayReceived((prev) => Math.round((prev + payout) * 100) / 100);
+      }
+
       const okMsg = isBn
         ? `সফল হয়েছে — ${res.message || 'দৈনিক আয় যুক্ত হয়েছে।'}`
         : `Success — ${localizeMessage(res.message || 'Daily income added to your wallet.', false)}`;
       setActionFeedback({ scope: 'claim', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
-      await loadMe(true).catch(() => {});
+      loadMe(true).catch(() => {});
     } catch (err: any) {
       console.error('[FRUVELLA Claim Order Error]', err);
       const rawCode = err?.code ? String(err.code) : '';
@@ -1009,8 +1056,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       setActionFeedback({ scope: 'claim', type: 'err', text: errMsg });
       showToast('err', errMsg);
     } finally {
-      inFlightActionRef.current = false;
-      setBusy(false);
+      claimingOrderIdsRef.current.delete(key);
+      setClaimingOrderIds(Array.from(claimingOrderIdsRef.current));
     }
   }
 
@@ -1553,12 +1600,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     .filter((o) => !['cancelled', 'refunded'].includes(String(o.status || '')))
     .reduce((acc, o) => acc + Math.max(1, Number(o.quantity || 1)), 0);
 
-  const productGroups = getOrderedProductGroupNames(products);
+  const customProductGroupsFromSettings = parseProductGroupNamesSetting(settings.product_group_names);
+  const productGroups = getOrderedProductGroupNames(products, customProductGroupsFromSettings);
   const effectiveProductGroup = productGroups.includes(selectedProductGroup)
     ? selectedProductGroup
-    : DEFAULT_PRODUCT_GROUP_NAME;
+    : productGroups[0] || DEFAULT_PRODUCT_GROUP_NAME;
   const visibleGroupProducts = products.filter(
-    (p) => resolveProductGroupName(p.category) === effectiveProductGroup
+    (p) => resolveProductGroupName(p) === effectiveProductGroup
   );
 
   const navItems: Array<{ id: CustomerTab; label: string; icon: React.ReactNode }> = [
@@ -1851,6 +1899,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             firstWindowHours={Number(settings.first_window_hours || '24') || 24}
             secondWindowHours={Number(settings.second_window_hours || '24') || 24}
             busy={busy}
+            claimingOrderIds={claimingOrderIds}
             feedback={
               actionFeedback && (actionFeedback.scope === 'order' || actionFeedback.scope === 'claim')
                 ? actionFeedback
@@ -2226,14 +2275,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             {/* 2. PRODUCTS TAB */}
             {tab === 'products' && (
               <div className="space-y-4 px-4 py-4">
-                {/* Product Group Name Options ("পণ্যের নাম" + any admin-created names) */}
-                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {/* Product Group Name Options (Real fruit names + any admin-created names) */}
+                <div className="flex flex-wrap items-center gap-2">
                   {productGroups.map((groupName) => (
                     <button
                       key={groupName}
                       type="button"
                       onClick={() => setSelectedProductGroup(groupName)}
-                      className={`px-4 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      className={`px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
                         effectiveProductGroup === groupName
                           ? 'bg-[#0A0A0C] text-white shadow-sm'
                           : 'bg-white border border-slate-200 text-slate-800 hover:border-slate-300'
@@ -2384,18 +2433,18 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
             {/* 5. PROFILE / MY ACCOUNT TAB ("আমার") */}
             {tab === 'profile' && (
-              <div className="px-4 py-5 space-y-4">
+              <div className="px-3.5 py-3 space-y-2.5">
                 {/* Profile Top Identity Row */}
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-16 h-16 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm shrink-0">
-                      <FruvellaAppleLogo size="md" light />
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-12 h-12 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm shrink-0">
+                      <FruvellaAppleLogo size="sm" light />
                     </div>
                     <div>
-                      <p className="font-bold text-lg text-slate-900 font-mono-num">
+                      <p className="font-bold text-base text-slate-900 font-mono-num leading-tight">
                         880{String(user?.phone || '').replace(/^0/, '')}
                       </p>
-                      <p className="text-xs sm:text-sm text-slate-600 font-mono-num">
+                      <p className="text-xs text-slate-600 font-mono-num mt-0.5">
                         ID: {user.member_code} · {user.name}
                       </p>
                     </div>
@@ -2403,19 +2452,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 </div>
 
                 {/* 3 Quick Action Bar: Top Up | Withdraw | Transactions */}
-                <div className="rounded-2xl bg-slate-200/75 py-4 px-2 grid grid-cols-3 gap-2">
+                <div className="rounded-2xl bg-slate-200/75 py-2.5 px-2 grid grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => {
                       loadActiveTopupNumbers(true);
                       setSubPage('topup');
                     }}
-                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/60 transition-colors"
+                    className="flex flex-col items-center gap-1.5 py-0.5 rounded-xl hover:bg-white/60 transition-colors cursor-pointer"
                   >
-                    <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
-                      <ArrowUpCircle className="w-6 h-6" />
+                    <div className="w-9 h-9 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                      <ArrowUpCircle className="w-5 h-5" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-800">
+                    <span className="text-[11px] font-semibold text-slate-800">
                       {isBn ? 'টপ আপ' : 'Top Up'}
                     </span>
                   </button>
@@ -2423,12 +2472,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('withdraw')}
-                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/60 transition-colors"
+                    className="flex flex-col items-center gap-1.5 py-0.5 rounded-xl hover:bg-white/60 transition-colors cursor-pointer"
                   >
-                    <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
-                      <ArrowDownCircle className="w-6 h-6" />
+                    <div className="w-9 h-9 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                      <ArrowDownCircle className="w-5 h-5" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-800">
+                    <span className="text-[11px] font-semibold text-slate-800">
                       {isBn ? 'প্রত্যাহার' : 'Withdraw'}
                     </span>
                   </button>
@@ -2436,61 +2485,61 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('transactions')}
-                    className="flex flex-col items-center gap-2 py-1 rounded-xl hover:bg-white/60 transition-colors"
+                    className="flex flex-col items-center gap-1.5 py-0.5 rounded-xl hover:bg-white/60 transition-colors cursor-pointer"
                   >
-                    <div className="w-11 h-11 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
-                      <FileText className="w-6 h-6" />
+                    <div className="w-9 h-9 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                      <FileText className="w-5 h-5" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-800">
+                    <span className="text-[11px] font-semibold text-slate-800">
                       {isBn ? 'তহবিলের বিবরণ' : 'Fund Ledger'}
                     </span>
                   </button>
                 </div>
 
                 {/* 2x3 Crimson Stat Grid (Wallet Cards Open Top-Up & Withdraw Directly) */}
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => {
                       loadActiveTopupNumbers(true);
                       setSubPage('topup');
                     }}
-                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-4 text-center space-y-1.5 shadow-sm cursor-pointer"
+                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm cursor-pointer"
                   >
-                    <p className="text-xs text-rose-100">{isBn ? 'টপ-আপ ওয়ালেট' : 'Top-up Wallet'}</p>
-                    <p className="text-xl font-bold font-mono-num">
+                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'টপ-আপ ওয়ালেট' : 'Top-up Wallet'}</p>
+                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
                       {formatBdt(user.topup_wallet_balance)}
                     </p>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSubPage('withdraw')}
-                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-4 text-center space-y-1.5 shadow-sm cursor-pointer"
+                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm cursor-pointer"
                   >
-                    <p className="text-xs text-rose-100">{isBn ? 'ব্যালেন্স ওয়ালেট' : 'Balance Wallet'}</p>
-                    <p className="text-xl font-bold font-mono-num">
+                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'ব্যালেন্স ওয়ালেট' : 'Balance Wallet'}</p>
+                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
                       {formatBdt(user.wallet_balance)}
                     </p>
                   </button>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">{isBn ? 'মোট রাজস্ব' : 'Total Revenue'}</p>
-                    <p className="text-xl font-bold font-mono-num">
+                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
+                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'মোট রাজস্ব' : 'Total Revenue'}</p>
+                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
                       {formatBdt(user.received_amount)}
                     </p>
                   </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">{isBn ? 'দলের আয়' : 'Team Income'}</p>
-                    <p className="text-xl font-bold font-mono-num">
+                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
+                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'দলের আয়' : 'Team Income'}</p>
+                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
                       {formatBdt(user.referral_bonus_total)}
                     </p>
                   </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">{isBn ? 'আজকের আয়' : "Today's Income"}</p>
-                    <p className="text-xl font-bold font-mono-num">{formatBdt(todayReceived)}</p>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
+                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'আজকের আয়' : "Today's Income"}</p>
+                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">{formatBdt(todayReceived)}</p>
                   </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-4 text-center space-y-1.5 shadow-sm">
-                    <p className="text-xs text-rose-100">{isBn ? 'গতকালের লাভ' : "Yesterday's Profit"}</p>
-                    <p className="text-xl font-bold font-mono-num">{formatBdt(yesterdayReceived)}</p>
+                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
+                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'গতকালের লাভ' : "Yesterday's Profit"}</p>
+                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">{formatBdt(yesterdayReceived)}</p>
                   </div>
                 </div>
 
@@ -2499,25 +2548,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('my_products')}
-                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
                   >
-                    <Package className="w-5 h-5 shrink-0" />
+                    <Package className="w-4 h-4 shrink-0" />
                     <span>{isBn ? 'আমার পণ্য' : 'My Products'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setBonusModalOpen(true)}
-                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
                   >
-                    <Gift className="w-5 h-5 shrink-0" />
+                    <Gift className="w-4 h-4 shrink-0" />
                     <span>{isBn ? 'বোনাস ও পুরস্কার' : 'Bonuses & Rewards'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSubPage('link_payment')}
-                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
                   >
-                    <Landmark className="w-5 h-5 shrink-0" />
+                    <Landmark className="w-4 h-4 shrink-0" />
                     <span>
                       {isBn ? 'পেমেন্ট অ্যাকাউন্ট (bKash / Nagad)' : 'Payment Account (bKash / Nagad)'}
                     </span>
@@ -2525,9 +2574,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('password')}
-                    className="w-full px-5 py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-medium text-left"
+                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
                   >
-                    <KeyRound className="w-5 h-5 shrink-0" />
+                    <KeyRound className="w-4 h-4 shrink-0" />
                     <span>{isBn ? 'পাসওয়ার্ড' : 'Password'}</span>
                   </button>
                 </div>
@@ -2537,7 +2586,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   onClick={() => {
                     onLogout();
                   }}
-                  className="w-full py-3 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-bold text-sm inline-flex items-center justify-center gap-2 hover:bg-rose-50"
+                  className="w-full py-2.5 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 hover:bg-rose-50 cursor-pointer shadow-sm transition-colors"
                 >
                   <LogOut className="w-4 h-4" />
                   {isBn ? 'লগআউট' : 'Log Out'}
@@ -2787,166 +2836,102 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         );
       })()}
 
-      {/* Bonus, Timed Bonus Code & Bonus History Modal */}
-      {bonusModalOpen && (() => {
-        const bonusHistory = transactions.filter((tx) =>
-          ['login_bonus', 'referral_bonus', 'product_bonus', 'weekly_salary', 'timed_bonus'].includes(tx.type)
-        );
-        return (
-          <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="w-full max-w-md bg-white rounded-3xl p-6 space-y-4 max-h-[85vh] flex flex-col">
-              <div className="flex items-center justify-between">
-                <h3 className="font-bold text-base text-slate-900">
-                  {isBn ? 'বোনাস ও পুরস্কার' : 'Bonuses & Rewards'}
-                </h3>
-                <button type="button" onClick={() => setBonusModalOpen(false)}>
-                  <X className="w-5 h-5 text-slate-500" />
-                </button>
-              </div>
-              <div className="space-y-3 text-sm overflow-y-auto pr-1">
-                {/* Daily Timed Bonus Code Card */}
-                <div className="p-4 rounded-2xl bg-gradient-to-br from-[#FFF7E6] to-[#FEF2F2] border border-amber-200 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
-                      {isBn ? 'দৈনিক বোনাস কোড' : 'Daily Bonus Code'}
-                    </span>
-                    <span className="text-[11px] font-bold text-[#C8102E]">
-                      {isBn ? 'সকাল ১০:০০ · বিকাল ৫:০০ · রাত ৯:০০' : '10:00 AM · 5:00 PM · 9:00 PM'}
-                    </span>
-                  </div>
-
-                  {timedBonusLoading && !timedBonusStatus ? (
-                    <p className="text-xs text-slate-500">{isBn ? 'লোড হচ্ছে...' : 'Loading...'}</p>
-                  ) : (timedBonusStatus?.hasActiveCode ?? true) ? (
-                    <div className="space-y-2.5">
-                      {timedBonusStatus?.slotHourLabel && (
-                        <p className="text-[11px] font-semibold text-slate-600">
-                          {isBn
-                            ? `চলমান স্লট: ${timedBonusStatus.slotHourLabel} · পরবর্তী কোড: ${timedBonusStatus.nextDropLabel || timedBonusStatus.nextSlotLabel || 'সকাল ১০:০০'}`
-                            : `Active slot: ${timedBonusStatus.slotHourLabel} · Next drop: ${timedBonusStatus.nextDropLabel || timedBonusStatus.nextSlotLabel || '10:00 AM'}`}
-                        </p>
-                      )}
-
-                      {actionFeedback?.scope === 'timed_bonus' && (
-                        <div
-                          role="alert"
-                          className={`px-3 py-2 rounded-xl border text-xs font-bold text-center ${
-                            actionFeedback.type === 'ok'
-                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                              : 'bg-red-50 border-red-300 text-[#C8102E]'
-                          }`}
-                        >
-                          {localizeMessage(actionFeedback.text, isBn)}
-                        </div>
-                      )}
-                      {Boolean(timedBonusStatus?.alreadyClaimed || timedBonusStatus?.claimedByMe) ? (
-                        <div className="px-3 py-2 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold text-center">
-                          {isBn
-                            ? `এই সময়ের বোনাস (৳${Number(timedBonusStatus?.claimedReward ?? timedBonusStatus?.claimedAmount ?? 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || timedBonusStatus?.nextSlotLabel || 'সকাল ১০:০০'}`
-                            : `Claimed (৳${Number(timedBonusStatus?.claimedReward ?? timedBonusStatus?.claimedAmount ?? 0).toFixed(2)}) for this window. Next drop: ${timedBonusStatus?.nextDropLabel || timedBonusStatus?.nextSlotLabel || '10:00 AM'}`}
-                        </div>
-                      ) : (
-                        <form onSubmit={handleClaimTimedBonus} noValidate className="flex gap-2">
-                          <input
-                            type="text"
-                            value={timedBonusCodeInput}
-                            onChange={(e) => setTimedBonusCodeInput(e.target.value.toUpperCase())}
-                            placeholder={isBn ? 'বোনাস কোড লিখুন' : 'Enter bonus code'}
-                            className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono-num uppercase focus:outline-none focus:border-[#C8102E]"
-                          />
-                          <button
-                            type="submit"
-                            disabled={busy}
-                            className="shrink-0 px-4 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white text-xs font-bold"
-                          >
-                            {busy ? (isBn ? 'অপেক্ষা করুন...' : 'Wait...') : isBn ? 'গ্রহণ' : 'Claim'}
-                          </button>
-                        </form>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="text-xs font-semibold text-slate-700">
-                      {isBn
-                        ? `পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}`
-                        : `Next code drop: ${timedBonusStatus?.nextDropLabel || '10:00 AM'}`}
-                    </p>
-                  )}
-                </div>
-
-                <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex justify-between items-center">
-                  <span className="text-slate-800 font-semibold">
-                    {isBn ? 'প্রোমোশনাল লগইন বোনাস' : 'Promotional Login Bonus'}
-                  </span>
-                  <strong className="font-mono-num text-emerald-700">
-                    {user.login_bonus_awarded === 1
-                      ? `${formatBdt(Number(settings.login_bonus_amount || 200))} (${isBn ? 'গৃহীত' : 'Claimed'})`
-                      : settings.login_bonus_enabled === 'false'
-                      ? isBn
-                        ? 'বন্ধ রয়েছে'
-                        : 'Disabled'
-                      : formatBdt(Number(settings.login_bonus_amount || 200))}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 flex justify-between">
-                  <span className="text-slate-700">
-                    {isBn ? 'মোট আমন্ত্রণ বোনাস' : 'Total Invite Bonus'}
-                  </span>
-                  <strong className="font-mono-num text-[#C8102E]">
-                    {formatBdt(user.referral_bonus_total)}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex justify-between">
-                  <span className="text-slate-700">
-                    {isBn ? 'মোট আপলোড / পণ্য বোনাস' : 'Total Upgrade / Product Bonus'}
-                  </span>
-                  <strong className="font-mono-num text-emerald-700">
-                    {formatBdt(user.product_bonus_total)}
-                  </strong>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex justify-between">
-                  <span className="text-slate-700">
-                    {isBn ? 'এই সপ্তাহের আমন্ত্রণ' : "This Week's Invites"}
-                  </span>
-                  <strong className="font-mono-num text-slate-900">
-                    {isBn ? `${weekCount} জন` : `${weekCount} members`}
-                  </strong>
-                </div>
-
-                <div className="pt-2">
-                  <h4 className="font-bold text-xs text-slate-700 mb-2">
-                    {isBn ? 'বোনাস ইতিহাস' : 'Bonus History'}
-                  </h4>
-                  {bonusHistory.length === 0 ? (
-                    <p className="text-xs text-slate-500 text-center py-3 bg-slate-50 rounded-xl">
-                      {isBn ? 'এখনো কোনো বোনাস লেনদেন নেই।' : 'No bonus transactions yet.'}
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 px-3">
-                      {bonusHistory.slice(0, 15).map((tx) => (
-                        <div key={tx.id} className="py-2 flex items-center justify-between gap-2 text-xs">
-                          <span className="text-slate-700 truncate whitespace-nowrap">
-                            {formatShortTransactionTitle(tx, isBn)}
-                          </span>
-                          <span className="font-mono-num font-bold text-emerald-700 shrink-0">
-                            +{formatBdt(tx.amount)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
+      {/* Bonus & Timed Bonus Code Modal */}
+      {bonusModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm sm:max-w-md bg-white rounded-3xl p-5 space-y-4 shadow-xl flex flex-col">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-base text-slate-900">
+                {isBn ? 'বোনাস ও পুরস্কার' : 'Bonuses & Rewards'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setBonusModalOpen(false)}
-                className="w-full py-3 rounded-full bg-[#C8102E] text-white font-bold text-sm shrink-0"
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-slate-100 text-slate-500 transition-colors"
               >
-                {isBn ? 'বন্ধ করুন' : 'Close'}
+                <X className="w-5 h-5" />
               </button>
             </div>
+
+            {/* Daily Timed Bonus Code Card */}
+            <div className="p-4 rounded-2xl bg-gradient-to-br from-[#FFF7E6] to-[#FEF2F2] border border-amber-200 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
+                  {isBn ? 'দৈনিক বোনাস কোড' : 'Daily Bonus Code'}
+                </span>
+                <span className="text-[11px] font-bold text-[#C8102E]">
+                  {isBn ? 'সকাল ১০:০০ · বিকাল ৫:০০ · রাত ৯:০০' : '10:00 AM · 5:00 PM · 9:00 PM'}
+                </span>
+              </div>
+
+              {timedBonusLoading && !timedBonusStatus ? (
+                <p className="text-xs text-slate-500">{isBn ? 'লোড হচ্ছে...' : 'Loading...'}</p>
+              ) : (timedBonusStatus?.hasActiveCode ?? true) ? (
+                <div className="space-y-2.5">
+                  {timedBonusStatus?.slotHourLabel && (
+                    <p className="text-[11px] font-semibold text-slate-600">
+                      {isBn
+                        ? `চলমান স্লট: ${timedBonusStatus.slotHourLabel} · পরবর্তী কোড: ${timedBonusStatus.nextDropLabel || timedBonusStatus.nextSlotLabel || 'সকাল ১০:০০'}`
+                        : `Active slot: ${timedBonusStatus.slotHourLabel} · Next drop: ${timedBonusStatus.nextDropLabel || timedBonusStatus.nextSlotLabel || '10:00 AM'}`}
+                    </p>
+                  )}
+
+                  {actionFeedback?.scope === 'timed_bonus' && (
+                    <div
+                      role="alert"
+                      className={`px-3 py-2 rounded-xl border text-xs font-bold text-center ${
+                        actionFeedback.type === 'ok'
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                          : 'bg-red-50 border-red-300 text-[#C8102E]'
+                      }`}
+                    >
+                      {localizeMessage(actionFeedback.text, isBn)}
+                    </div>
+                  )}
+                  {Boolean(timedBonusStatus?.alreadyClaimed || timedBonusStatus?.claimedByMe) ? (
+                    <div className="px-3 py-2 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold text-center">
+                      {isBn
+                        ? `এই সময়ের বোনাস (৳${Number(timedBonusStatus?.claimedReward ?? timedBonusStatus?.claimedAmount ?? 0).toFixed(2)}) গৃহীত হয়েছে। পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || timedBonusStatus?.nextSlotLabel || 'সকাল ১০:০০'}`
+                        : `Claimed (৳${Number(timedBonusStatus?.claimedReward ?? timedBonusStatus?.claimedAmount ?? 0).toFixed(2)}) for this window. Next drop: ${timedBonusStatus?.nextDropLabel || timedBonusStatus?.nextSlotLabel || '10:00 AM'}`}
+                    </div>
+                  ) : (
+                    <form onSubmit={handleClaimTimedBonus} noValidate className="flex gap-2">
+                      <input
+                        type="text"
+                        value={timedBonusCodeInput}
+                        onChange={(e) => setTimedBonusCodeInput(e.target.value.toUpperCase())}
+                        placeholder={isBn ? 'বোনাস কোড লিখুন' : 'Enter bonus code'}
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono-num uppercase focus:outline-none focus:border-[#C8102E]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="shrink-0 px-4 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white text-xs font-bold cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        {busy ? (isBn ? 'অপেক্ষা করুন...' : 'Wait...') : isBn ? 'গ্রহণ' : 'Claim'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs font-semibold text-slate-700">
+                  {isBn
+                    ? `পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}`
+                    : `Next code drop: ${timedBonusStatus?.nextDropLabel || '10:00 AM'}`}
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setBonusModalOpen(false)}
+              className="w-full py-2.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm shrink-0 transition-colors cursor-pointer"
+            >
+              {isBn ? 'বন্ধ করুন' : 'Close'}
+            </button>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* Notices Modal */}
       {noticesModalOpen && (

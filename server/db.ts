@@ -703,7 +703,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'হোক্কাইডো ইউবারি কিং মেলন',
     name_en: 'Hokkaido Yubari King Melon',
     origin_country: 'জাপান (হোক্কাইডো)',
-    category: 'জাপানি রয়্যাল ফল',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'জাপানের হোক্কাইডোর বিখ্যাত নিখুঁত জালিকাকার খোলসযুক্ত ইউবারি কিং মেলন। উজ্জ্বল কমলা রসালো শাঁস ও রাজকীয় সুঘ্রাণে অনন্য।',
     weight_label: '১ পিস (প্রায় ১.৮ কেজি)',
@@ -726,7 +726,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'ইশিকাওয়া রুবি রোমান আঙুর',
     name_en: 'Ishikawa Ruby Roman Grapes',
     origin_country: 'জাপান (ইশিকাওয়া)',
-    category: 'জাপানি রয়্যাল ফল',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'বিশ্বের অন্যতম বিরল ও বড় দানার গভীর লাল রুবি রোমান আঙুর। মধুর মতো প্রাকৃতিক মিষ্টতা ও রসালো স্বাদে অতুলনীয়।',
     weight_label: '১ গুচ্ছ (প্রায় ৮৫০ গ্রাম)',
@@ -749,7 +749,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'হোক্কাইডো ডেনসুকে ব্ল্যাক তরমুজ',
     name_en: 'Densuke Black Watermelon',
     origin_country: 'জাপান (তোহমা)',
-    category: 'জাপানি রয়্যাল ফল',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'বিরল চকচকে কালো খোলসের জাপানি ডেনসুকে তরমুজ। ভেতরে গাঢ় লাল খসখসে শাঁস ও সতেজ মিষ্টি রস।',
     weight_label: '১ পিস (প্রায় ৭ কেজি)',
@@ -772,7 +772,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'আওমোরি সেকাই ইচি রয়্যাল আপেল',
     name_en: 'Sekai Ichi Royal Apple',
     origin_country: 'জাপান (আওমোরি)',
-    category: 'জাপানি প্রিমিয়াম',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'পৃথিবীর সেরা হিসেবে খ্যাত বৃহৎ আকারের আওমোরি সেকাই ইচি আপেল। মচমচে ক্রিমি শাঁস ও পরিমিত মধুসদৃশ স্বাদ।',
     weight_label: '১ পিস (প্রায় ৯৫০ গ্রাম)',
@@ -795,7 +795,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'হেলিগান গোল্ডেন কুইন আনারস',
     name_en: 'Heligan Golden Queen Pineapple',
     origin_country: 'যুক্তরাজ্য ও মরিশাস',
-    category: 'ইউরোপ ও দ্বীপ ফল',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'বিশেষ গ্রিনহাউজে চাষকৃত সোনালি কুইন আনারস। কোমল আঁশবিহীন সোনালি শাঁস ও সুগন্ধি মিষ্টতার জন্য সমাদৃত।',
     weight_label: '১ পিস (প্রায় ১.৪ কেজি)',
@@ -818,7 +818,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'কুমামোতো সুমো ডেকোপন কমলা',
     name_en: 'Dekopon Sumo Citrus',
     origin_country: 'জাপান (কুমামোতো)',
-    category: 'জাপানি প্রিমিয়াম',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'বীজহীন বড় আকারের জাপানি সুমো ডেকোপন কমলা। সহজে খোসা ছাড়ানো যায় এবং প্রতিটি কোয়া অত্যন্ত রসালো ও মিষ্টি।',
     weight_label: '৪ পিস বক্স (প্রায় ১.২ কেজি)',
@@ -841,7 +841,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'তাইয়ো-নো-তামাগো মিয়াজাকি আম',
     name_en: 'Taiyo no Tamago Mango',
     origin_country: 'জাপান (মিয়াজাকি)',
-    category: 'জাপানি প্রিমিয়াম',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'সূর্যের ডিম খ্যাত লাল-সোনালি মিয়াজাকি আম। সম্পূর্ণ আঁশবিহীন, মখমলি নরম শাঁস ও চমৎকার প্রাকৃতিক সুবাস।',
     weight_label: '১ পিস (প্রায় ৫০০ গ্রাম)',
@@ -864,7 +864,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'সাগা হোয়াইট জুয়েল স্ট্রবেরি',
     name_en: 'White Jewel Strawberry',
     origin_country: 'জাপান (সাগা)',
-    category: 'জাপানি প্রিমিয়াম',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'বিরল সাদা-গোলাপি রঙের সাগা হোয়াইট জুয়েল স্ট্রবেরি। কম অ্যাসিড ও ক্রিমি ফ্লোরাল সুবাসযুক্ত রসালো স্বাদ।',
     weight_label: '১২ পিস ট্রে (৪০০ গ্রাম)',
@@ -887,7 +887,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'ওকায়ামা এমারেল্ড মাসকাট আঙুর',
     name_en: 'Okayama Emerald Muscat',
     origin_country: 'জাপান (ওকায়ামা)',
-    category: 'জাপানি প্রিমিয়াম',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'বীজহীন পান্না-সবুজ ওকায়ামা শাইন মাসকাট আঙুর। মচমচে খোসা ও মধুসদৃশ ফ্লোরাল ঘ্রাণে ভরপুর।',
     weight_label: '১ গুচ্ছ (প্রায় ৭৫০ গ্রাম)',
@@ -910,7 +910,7 @@ const TEN_EXOTIC_FRUITS = [
     name_bn: 'রেড ড্রাগন ও জেসপ্রি গোল্ডেন কিউই',
     name_en: 'Red Dragon & Gold Kiwi',
     origin_country: 'ভিয়েতনাম ও নিউজিল্যান্ড',
-    category: 'এক্সোটিক ট্রপিক্যাল',
+    category: 'সব প্রিমিয়াম ফল',
     description_bn:
       'অ্যান্টিঅক্সিডেন্ট সমৃদ্ধ ভিয়েতনামি লাল ড্রাগন ফল ও নিউজিল্যান্ড জেসপ্রি গোল্ডেন কিউইয়ের স্বাস্থ্যকর কম্বো প্যাক।',
     weight_label: '১ কেজি কম্বো প্যাক',
@@ -1161,6 +1161,40 @@ function seedInitialSettingsAndCatalog() {
 
   // Backfill total_return for any existing products that had 0
   db.prepare(`UPDATE products SET total_return = daily_return * cycle_days WHERE total_return = 0`).run();
+
+  // Replace legacy placeholder/region/split category strings with 'সব প্রিমিয়াম ফল'
+  const updateProdCat = db.prepare(`UPDATE products SET category = ? WHERE id = ?`);
+  const existingCatRows = db
+    .prepare(`SELECT id, slug, category FROM products`)
+    .all() as Array<{ id: number; slug: string; category: string }>;
+  const legacySet = new Set([
+    '',
+    'পণ্যের নাম',
+    'সব ফল',
+    'অন্যান্য ফল',
+    'বিদেশি ফল',
+    'ড্রাগন ও কিউই',
+    'স্ট্রবেরি',
+    'আঙুর',
+    'আম',
+    'কমলা',
+    'আনারস',
+    'আপেল',
+    'তরমুজ',
+    'মেলন',
+    'এক্সোটিক ট্রপিক্যাল',
+    'জাপানি প্রিমিয়াম',
+    'জাপানি প্রিমিয়াম',
+    'ইউরোপ ও দ্বীপ ফল',
+    'জাপানি রয়্যাল ফল',
+    'জাপানি রয়্যাল ফল',
+  ]);
+  for (const row of existingCatRows) {
+    const clean = String(row.category || '').trim();
+    if (legacySet.has(clean)) {
+      updateProdCat.run('সব প্রিমিয়াম ফল', row.id);
+    }
+  }
 
   const notifCount = (db.prepare(`SELECT COUNT(*) as c FROM notifications`).get() as { c: number }).c;
   if (notifCount === 0) {

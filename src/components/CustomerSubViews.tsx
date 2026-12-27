@@ -440,38 +440,38 @@ export function TeamAndInviteView({
   const totalTeamMembers = listB.length + listC.length + listD.length;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-2.5">
       {showBackHeader && (
         <SubPageHeader title={isBn ? 'বন্ধুদের আমন্ত্রণ জানান' : 'Invite Friends'} onBack={onBack} />
       )}
 
-      <div className="max-w-lg mx-auto px-4 pt-2 space-y-5">
-        <div className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-8 text-center space-y-5 shadow-sm">
+      <div className="max-w-lg mx-auto px-3 pt-1 pb-2 space-y-2.5">
+        <div className="rounded-2xl bg-white border border-slate-200 p-3.5 sm:p-4 text-center space-y-2 shadow-sm">
           {!showBackHeader && (
-            <h1 className="text-xl font-bold text-slate-900">
+            <h1 className="text-lg font-bold text-slate-900">
               {isBn ? 'বন্ধুদের আমন্ত্রণ জানান' : 'Invite Friends'}
             </h1>
           )}
 
-          {/* Crimson Framed QR Code matching screenshot */}
-          <div className="inline-block p-4 rounded-2xl bg-[#C8102E] shadow-sm">
-            <div className="bg-white p-2.5 rounded-xl">
-              <QRCodeSVG value={inviteLink} size={185} />
+          {/* Crimson Framed Compact QR Code */}
+          <div className="inline-block p-1.5 rounded-xl bg-[#C8102E] shadow-sm">
+            <div className="bg-white p-1.5 rounded-lg">
+              <QRCodeSVG value={inviteLink} size={96} />
             </div>
           </div>
 
-          <div className="space-y-2">
-            <p className="text-xs font-semibold text-slate-500">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-slate-600">
               {isBn ? 'আমন্ত্রণ কোড' : 'Invitation Code'}
             </p>
-            <div className="flex items-center justify-between bg-[#0A0A0C] text-white rounded-full pl-5 pr-1.5 py-1.5">
-              <span className="font-mono-num font-bold tracking-widest text-base">
+            <div className="flex items-center justify-between bg-[#0A0A0C] text-white rounded-full pl-4 pr-1 py-1">
+              <span className="font-mono-num font-bold tracking-widest text-sm sm:text-base">
                 {user.referral_code}
               </span>
               <button
                 type="button"
                 onClick={() => onCopy(user.referral_code)}
-                className="px-5 py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white text-xs font-bold min-h-[38px]"
+                className="px-4 py-1.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white text-xs font-bold min-h-[32px]"
               >
                 {copiedText === user.referral_code
                   ? isBn
@@ -484,42 +484,42 @@ export function TeamAndInviteView({
             </div>
           </div>
 
-          <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs font-mono-num text-slate-700 break-all">
+          <div className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono-num text-slate-700 break-all leading-snug">
             {inviteLink}
           </div>
 
           <button
             type="button"
             onClick={() => onCopy(inviteLink)}
-            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm min-h-[46px]"
+            className="w-full py-2.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm min-h-[40px]"
           >
             {isBn ? 'আমন্ত্রণ লিংক কপি করুন' : 'Copy Invite Link'}
           </button>
         </div>
 
         {/* Multi-Tier B / C / D Bonus Summary */}
-        <div className="grid grid-cols-3 gap-2.5">
-          <div className="rounded-2xl bg-white border border-rose-200 p-3 text-center shadow-sm">
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-xl bg-white border border-rose-200 p-2 text-center shadow-sm">
             <p className="text-[11px] font-bold text-slate-600">{isBn ? 'লেভেল B' : 'Level B'}</p>
-            <p className="text-lg font-extrabold font-mono-num text-[#C8102E]">
+            <p className="text-base font-extrabold font-mono-num text-[#C8102E]">
               {fixB !== null ? formatBdt(fixB) : `${pctB}%`}
             </p>
             <p className="text-[11px] text-slate-500 font-mono-num">
               {listB.length} {isBn ? 'জন' : 'members'}
             </p>
           </div>
-          <div className="rounded-2xl bg-white border border-amber-200 p-3 text-center shadow-sm">
+          <div className="rounded-xl bg-white border border-amber-200 p-2 text-center shadow-sm">
             <p className="text-[11px] font-bold text-slate-600">{isBn ? 'লেভেল C' : 'Level C'}</p>
-            <p className="text-lg font-extrabold font-mono-num text-orange-600">
+            <p className="text-base font-extrabold font-mono-num text-orange-600">
               {fixC !== null ? formatBdt(fixC) : `${pctC}%`}
             </p>
             <p className="text-[11px] text-slate-500 font-mono-num">
               {listC.length} {isBn ? 'জন' : 'members'}
             </p>
           </div>
-          <div className="rounded-2xl bg-white border border-emerald-200 p-3 text-center shadow-sm">
+          <div className="rounded-xl bg-white border border-emerald-200 p-2 text-center shadow-sm">
             <p className="text-[11px] font-bold text-slate-600">{isBn ? 'লেভেল D' : 'Level D'}</p>
-            <p className="text-lg font-extrabold font-mono-num text-emerald-700">
+            <p className="text-base font-extrabold font-mono-num text-emerald-700">
               {fixD !== null ? formatBdt(fixD) : `${pctD}%`}
             </p>
             <p className="text-[11px] text-slate-500 font-mono-num">
@@ -529,23 +529,23 @@ export function TeamAndInviteView({
         </div>
 
         {/* Team stats & invited members list */}
-        <div className="rounded-3xl bg-white border border-slate-200 p-5 space-y-4 shadow-sm">
-          <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-2xl bg-[#C8102E] text-white p-4">
+        <div className="rounded-2xl bg-white border border-slate-200 p-3.5 space-y-2.5 shadow-sm">
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-xl bg-[#C8102E] text-white p-2.5">
               <p className="text-xs text-rose-100">{isBn ? 'মোট দলীয় সদস্য' : 'Total Team Members'}</p>
-              <p className="text-xl font-bold font-mono-num mt-1">
+              <p className="text-lg font-bold font-mono-num mt-0.5">
                 {totalTeamMembers} {isBn ? 'জন' : 'members'}
               </p>
             </div>
-            <div className="rounded-2xl bg-[#0A0A0C] text-white p-4">
+            <div className="rounded-xl bg-[#0A0A0C] text-white p-2.5">
               <p className="text-xs text-slate-300">{isBn ? 'দলের আয় (আমন্ত্রণ বোনাস)' : 'Team Earnings'}</p>
-              <p className="text-xl font-bold font-mono-num mt-1">
+              <p className="text-lg font-bold font-mono-num mt-0.5">
                 {formatBdt(user.referral_bonus_total)}
               </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-3 gap-1.5">
             {(
               [
                 ['B', `${isBn ? 'লেভেল B' : 'Level B'} (${listB.length})`],
@@ -557,7 +557,7 @@ export function TeamAndInviteView({
                 key={tier}
                 type="button"
                 onClick={() => setTierTab(tier)}
-                className={`py-2 px-2 rounded-xl text-xs font-bold transition-colors ${
+                className={`py-1.5 px-2 rounded-xl text-xs font-bold transition-colors ${
                   tierTab === tier
                     ? 'bg-[#C8102E] text-white shadow-sm'
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -569,7 +569,7 @@ export function TeamAndInviteView({
           </div>
 
           <div>
-            <h2 className="font-bold text-sm text-slate-900 mb-2">
+            <h2 className="font-bold text-sm text-slate-900 mb-1.5">
               {isBn
                 ? `লেভেল ${tierTab} সদস্য তালিকা (${tierTab === 'B' ? pctB : tierTab === 'C' ? pctC : pctD}%)`
                 : `Level ${tierTab} Members (${tierTab === 'B' ? pctB : tierTab === 'C' ? pctC : pctD}%)`}
@@ -761,6 +761,7 @@ export function MyProductsView({
   firstWindowHours = 24,
   secondWindowHours = 24,
   busy,
+  claimingOrderIds,
   feedback,
   onClaimOrder,
   onGoToProducts,
@@ -773,7 +774,8 @@ export function MyProductsView({
   nowMs: number;
   firstWindowHours?: number;
   secondWindowHours?: number;
-  busy: boolean;
+  busy?: boolean;
+  claimingOrderIds?: Array<string | number>;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
   onClaimOrder: (orderId: number | string) => void;
   onGoToProducts: () => void;
@@ -985,14 +987,22 @@ export function MyProductsView({
                         ord.status === 'claim_window_open' ||
                         (ord.status === 'waiting_24h' && Number.isFinite(firstEndsMs) && nowMs >= firstEndsMs);
                       if (isReadyToClaim) {
+                        const isClaimingThis = Boolean(
+                          claimingOrderIds &&
+                            (claimingOrderIds.includes(ord.id) ||
+                              claimingOrderIds.includes(String(ord.id)) ||
+                              (ord.order_number &&
+                                (claimingOrderIds.includes(ord.order_number) ||
+                                  claimingOrderIds.includes(String(ord.order_number)))))
+                        );
                         return (
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={isClaimingThis}
                             onClick={() => onClaimOrder(ord.order_number || ord.id)}
-                            className="w-full py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-xs sm:text-sm transition-colors inline-flex items-center justify-center gap-1.5"
+                            className="w-full py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-bold text-xs sm:text-sm transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
                           >
-                            {busy ? (
+                            {isClaimingThis ? (
                               <>
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                                 <span>{isBn ? 'অপেক্ষা করুন...' : 'Please wait...'}</span>

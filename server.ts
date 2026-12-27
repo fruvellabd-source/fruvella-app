@@ -7930,7 +7930,7 @@ app.post('/api/admin/products', requireAuth, requireAdmin, requireAdminPermissio
       String(name_bn).trim(),
       String(name_en).trim(),
       String(origin_country).trim(),
-      String(category || 'বিদেশি ফল').trim(),
+      String(category || String(name_bn).trim() || 'ফল').trim(),
       String(description_bn || '').trim(),
       String(weight_label || '১ প্যাক').trim(),
       numericPrice,
@@ -9024,7 +9024,11 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
         groups = [];
       }
     }
-    req.body.product_group_names = JSON.stringify(Array.from(new Set(groups)).slice(0, 50));
+    let uniqueGroups = Array.from(new Set(groups));
+    while (JSON.stringify(uniqueGroups).length > 3950 && uniqueGroups.length > 0) {
+      uniqueGroups = uniqueGroups.slice(0, -1);
+    }
+    req.body.product_group_names = JSON.stringify(uniqueGroups);
   }
 
   // Weekly bonus is permanently disabled

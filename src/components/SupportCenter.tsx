@@ -1337,18 +1337,23 @@ export function SupportCenter({
               const isMember = m.sender_type === 'member';
               const isAgent = m.sender_type === 'agent';
               const badgeText = isMember ? 'Member' : isAgent ? 'Agent Support' : 'AI Support';
+              const msgContent = String(m.content || '');
+              const hasAppOrTgLink =
+                msgContent.includes(APP_TELEGRAM_PROMO_BN) ||
+                msgContent.includes(APP_DOWNLOAD_URL) ||
+                msgContent.includes(TELEGRAM_URL);
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
-                  ? m.content.includes(APP_TELEGRAM_PROMO_BN)
+                  ? hasAppOrTgLink
                     ? 'app_telegram_cta'
-                    : m.content.includes(AGENT_HANDOFF_QUESTION_BN) ||
-                      m.content.includes('এজেন্টের কাছে পাঠিয়ে দেব')
+                    : msgContent.includes(AGENT_HANDOFF_QUESTION_BN) ||
+                      msgContent.includes('এজেন্টের কাছে পাঠিয়ে দেব')
                     ? 'confirm_agent_handoff'
-                    : m.content.includes('পাসওয়ার্ড রিসেট')
+                    : msgContent.includes('পাসওয়ার্ড রিসেট')
                     ? 'forgot_password'
-                    : m.content.includes('এজেন্টের সাথে কথা বলুন') ||
-                      m.content.includes('এজেন্টের সঙ্গে কথা বলুন')
+                    : msgContent.includes('এজেন্টের সাথে কথা বলুন') ||
+                      msgContent.includes('এজেন্টের সঙ্গে কথা বলুন')
                     ? 'escalate_agent'
                     : null
                   : null);
@@ -1395,7 +1400,28 @@ export function SupportCenter({
                       mediaName={m.media_name || undefined}
                       onImageClick={(url) => setLightboxImageUrl(url)}
                     />
-                    {m.content && <p>{m.content}</p>}
+                    {m.content && (
+                      <p className="break-words">
+                        {m.content.split(/(https?:\/\/[^\s]+)/g).map((part, pIdx) =>
+                          /^https?:\/\/[^\s]+$/i.test(part) ? (
+                            <a
+                              key={pIdx}
+                              href={part}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              {...(part === APP_DOWNLOAD_URL ? { download: 'Fruvella-App.apk' } : {})}
+                              className={`underline font-semibold break-all ${
+                                isMember ? 'text-white hover:text-emerald-100' : 'text-emerald-700 hover:text-emerald-900'
+                              }`}
+                            >
+                              {part}
+                            </a>
+                          ) : (
+                            <React.Fragment key={pIdx}>{part}</React.Fragment>
+                          )
+                        )}
+                      </p>
+                    )}
 
                     {isMember && (m.delivery_status === 'queued' || m.delivery_status === 'failed') && (
                       <div className="pt-1.5 mt-1 border-t border-white/25 flex items-center justify-between gap-2 text-[10px] text-amber-100">
@@ -1441,6 +1467,7 @@ export function SupportCenter({
                           href={APP_DOWNLOAD_URL}
                           target="_blank"
                           rel="noopener noreferrer"
+                          download="Fruvella-App.apk"
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
                         >
                           <Download className="w-3.5 h-3.5" />

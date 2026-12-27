@@ -41,6 +41,8 @@ import {
 import {
   DEFAULT_PRODUCT_GROUP_NAME,
   getOrderedProductGroupNames,
+  isLegacyProductCategory,
+  parseProductGroupNamesSetting,
   resolveProductGroupName,
 } from '../lib/productGroups.ts';
 import {
@@ -330,29 +332,20 @@ export function AdminPortal({
     }
   });
   const mergeProductGroupNamesFromSettings = useCallback((rawSetting?: string | null) => {
-    if (!rawSetting) return;
-    try {
-      const parsed = JSON.parse(String(rawSetting));
-      if (!Array.isArray(parsed)) return;
-      const incoming = parsed
-        .map((x) => resolveProductGroupName(String(x || '').trim()))
-        .filter((x) => x && x !== DEFAULT_PRODUCT_GROUP_NAME && x.length <= 80);
-      if (incoming.length === 0) return;
-      setCustomProductGroups((prev) => {
-        const merged = [...prev];
-        for (const g of incoming) {
-          if (!merged.includes(g)) merged.push(g);
-        }
-        try {
-          window.localStorage.setItem('fruvella_admin_custom_product_groups', JSON.stringify(merged));
-        } catch {
-          // ignore storage errors
-        }
-        return merged;
-      });
-    } catch {
-      // ignore invalid JSON
-    }
+    const incoming = parseProductGroupNamesSetting(rawSetting);
+    if (incoming.length === 0) return;
+    setCustomProductGroups((prev) => {
+      const merged = [...prev];
+      for (const g of incoming) {
+        if (!merged.includes(g)) merged.push(g);
+      }
+      try {
+        window.localStorage.setItem('fruvella_admin_custom_product_groups', JSON.stringify(merged));
+      } catch {
+        // ignore storage errors
+      }
+      return merged;
+    });
   }, []);
   const [newGroupNameInput, setNewGroupNameInput] = useState('');
   const [editGroupNameInput, setEditGroupNameInput] = useState('');
@@ -366,9 +359,12 @@ export function AdminPortal({
       notify('পণ্যের নাম সর্বোচ্চ ৮০ অক্ষরের হতে পারবে।', 'err');
       return null;
     }
-    const resolved = resolveProductGroupName(clean);
-    if (resolved !== DEFAULT_PRODUCT_GROUP_NAME && !customProductGroups.includes(resolved)) {
-      const next = [...customProductGroups, resolved];
+    if (isLegacyProductCategory(clean)) {
+      notify('অনুগ্রহ করে একটি আসল ও অর্থবহ নাম লিখুন।', 'err');
+      return null;
+    }
+    if (!customProductGroups.includes(clean)) {
+      const next = [...customProductGroups, clean];
       try {
         window.localStorage.setItem('fruvella_admin_custom_product_groups', JSON.stringify(next));
       } catch {
@@ -392,8 +388,8 @@ export function AdminPortal({
         })
         .catch(() => {});
     }
-    notify(`"${resolved}" পণ্যের নাম প্রস্তুত হয়েছে। এই নামের ভিতরে পণ্য যোগ করে সংরক্ষণ করুন।`, 'ok');
-    return resolved;
+    notify(`"${clean}" পণ্যের নাম প্রস্তুত হয়েছে। এই নামের ভিতরে পণ্য যোগ করে সংরক্ষণ করুন।`, 'ok');
+    return clean;
   };
 
   // Create Agent state
@@ -4341,7 +4337,7 @@ export function AdminPortal({
                   <div className="flex flex-wrap gap-1.5">
                     {getOrderedProductGroupNames(products, customProductGroups).map((groupName) => {
                       const active = resolveProductGroupName(newProd.category) === groupName;
-                      const count = products.filter((p) => resolveProductGroupName(p.category) === groupName).length;
+                      const count = products.filter((p) => resolveProductGroupName(p) === groupName).length;
                       return (
                         <button
                           key={groupName}
@@ -4755,7 +4751,7 @@ export function AdminPortal({
                       <label className="block font-bold text-slate-700">পণ্যের নামের অপশন (গ্রুপ)</label>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <select
-                          value={resolveProductGroupName(editingProduct.category)}
+                          value={resolveProductGroupName(editingProduct)}
                           onChange={(e) =>
                             setEditingProduct({ ...editingProduct, category: e.target.value })
                           }
@@ -5029,7 +5025,7 @@ export function AdminPortal({
                             'PATCH',
                             {
                               ...editingProduct,
-                              category: resolveProductGroupName(editingProduct.category),
+                              category: resolveProductGroupName(editingProduct),
                               tier_b_bonus: editingProduct.tier_b_bonus ?? null,
                               tier_c_bonus: editingProduct.tier_c_bonus ?? null,
                               tier_d_bonus: editingProduct.tier_d_bonus ?? null,

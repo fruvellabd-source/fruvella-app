@@ -27,6 +27,7 @@ import { auth, authPersistenceReady, db, handleFirestoreError, OperationType, wi
 import type { ConfigSnapshot, MerchantEntry, Product, UserProfile } from '../types.ts';
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
 import { normalizeProductActiveFlag } from './firebaseCatalogSync.ts';
+import { resolveProductGroupName } from './productGroups.ts';
 
 export interface FirestoreSyncResult {
   ok: boolean;
@@ -622,7 +623,7 @@ function sanitizeProductDocPayload(product: Product, uid: string): Record<string
     name_bn: String(product.name_bn || '').trim().slice(0, 160) || 'FRUVELLA Fruit',
     name_en: String(product.name_en || '').trim().slice(0, 160) || slug,
     origin_country: String(product.origin_country || '').trim().slice(0, 120) || 'Japan',
-    category: String(product.category || '').trim().slice(0, 80) || 'বিদেশি ফল',
+    category: resolveProductGroupName(product.category) || 'সব প্রিমিয়াম ফল',
     weight_label: String(product.weight_label || '').trim().slice(0, 120) || '১ প্যাক',
     price,
     daily_return: Math.max(0, Math.min(10000000, Number(product.daily_return || 0))),
