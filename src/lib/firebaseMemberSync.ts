@@ -38,6 +38,20 @@ export function normalizeBdPhoneClient(raw: string): string | null {
   return null;
 }
 
+let _memberRegistrationInProgressCount = 0;
+
+export function beginMemberRegistration(): void {
+  _memberRegistrationInProgressCount += 1;
+}
+
+export function endMemberRegistration(): void {
+  _memberRegistrationInProgressCount = Math.max(0, _memberRegistrationInProgressCount - 1);
+}
+
+export function isMemberRegistrationInProgress(): boolean {
+  return _memberRegistrationInProgressCount > 0;
+}
+
 const MEMBER_AUTH_EMAILS_STORAGE_KEY = 'fruvella_member_auth_emails_v1';
 
 export function cacheMemberAuthEmail(phone: string, authEmail?: string | null): void {

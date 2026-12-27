@@ -14,8 +14,10 @@ import { signInWithCustomToken } from 'firebase/auth';
 import { auth } from '../firebase.ts';
 import { apiFetch, setCustomerToken } from '../api.ts';
 import {
+  beginMemberRegistration,
   cacheMemberAuthEmail,
   clearCachedMemberAuthEmail,
+  endMemberRegistration,
   enrollLegacyFirebaseMember,
   ensureMemberReferralTreeInFirestore,
   fetchMemberFromFirestore,
@@ -510,10 +512,25 @@ export function AuthViews({
     setError('');
     setSuccessMsg('');
     setLoading(true);
+    let registrationGuardActive = false;
     try {
       const cleanName = regName.trim();
       const cleanPhone = normalizeBdPhoneClient(regPhone);
-      const cleanInvite = regInvite.trim().toUpperCase();
+      const rawInviteInput = regInvite.trim();
+      let cleanInvite = rawInviteInput.toUpperCase();
+      if (rawInviteInput.includes('?') || /^https?:\/\//i.test(rawInviteInput)) {
+        try {
+          const parsedUrl = new URL(
+            /^https?:\/\//i.test(rawInviteInput)
+              ? rawInviteInput
+              : `https://example.invalid/${rawInviteInput.replace(/^\//, '')}`
+          );
+          const refParam = (parsedUrl.searchParams.get('ref') || parsedUrl.searchParams.get('invite') || '').trim();
+          if (refParam) cleanInvite = refParam.toUpperCase();
+        } catch {
+          // keep trimmed invite string
+        }
+      }
 
       if (cleanName.length < 2) {
         throw new Error('অনুগ্রহ করে আপনার সঠিক নাম লিখুন।');
@@ -541,6 +558,8 @@ export function AuthViews({
       // Authoritative Firestore registration: creates Auth user, validates phone_index & referrer,
       // writes members/{uid} (strictly 0 on create), claims Action 6 login bonus, verifies read-back,
       // and links Level B/C/D team_members edges immediately.
+      beginMemberRegistration();
+      registrationGuardActive = true;
       const res = await apiFetch<{ token: string; user: UserProfile }>(
         '/api/auth/register',
         {
@@ -563,7 +582,8 @@ export function AuthViews({
       }
       const verifyProfile = await fetchMemberFromFirestoreDetailed(activeFbUser.uid);
       if (!verifyProfile.snapshot) {
-        throw new Error('সদস্য প্রোফাইল Firestore-এ যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+        const codeTag = verifyProfile.errorCode ? ` [${verifyProfile.errorCode}]` : '';
+        throw new Error(`সদস্য প্রোফাইল Firestore-এ যাচাই করা যায়নি${codeTag}। অনুগ্রহ করে আবার চেষ্টা করুন।`);
       }
       if (activeFbUser.email) {
         cacheMemberAuthEmail(cleanPhone, activeFbUser.email);
@@ -603,6 +623,9 @@ export function AuthViews({
     } catch (err: any) {
       setError(normalizeFirebaseAuthErrorMessage(err, err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'));
     } finally {
+      if (registrationGuardActive) {
+        endMemberRegistration();
+      }
       setLoading(false);
     }
   }

@@ -19,6 +19,7 @@ import {
   fetchOrdersFromFirestore,
   type FirestoreMemberSnapshot,
   isDeletedMemberInFirestore,
+  isMemberRegistrationInProgress,
   signOutFirebaseMember,
 } from './lib/firebaseMemberSync.ts';
 import { UserProfile } from './types.ts';
@@ -204,12 +205,13 @@ function AppContent() {
     }
 
     async function restoreSession(fbUser: import('firebase/auth').User | null) {
-      if (restoringNow) return;
+      if (restoringNow || isMemberRegistrationInProgress()) return;
       restoringNow = true;
       try {
         const cachedProfile = getCachedMemberProfile<UserProfile>();
         if (fbUser) {
           const isDeleted = await isDeletedMemberInFirestore(fbUser.uid, cachedProfile?.phone || null, cachedProfile?.created_at).catch(() => false);
+          if (isMemberRegistrationInProgress()) return;
           if (isDeleted) {
             setCustomerToken(null);
             clearCachedMemberProfile();
@@ -230,6 +232,7 @@ function AppContent() {
                   res.user.phone,
                   res.user.created_at
                 ).catch(() => false);
+                if (isMemberRegistrationInProgress()) return;
                 if (deletedByUidOrPhone) {
                   setCustomerToken(null);
                   clearCachedMemberProfile();
@@ -307,6 +310,7 @@ function AppContent() {
             } catch (err: any) {
               if (err && err.status === 401) {
                 const fsState = await fetchMemberFromFirestoreDetailed(fbUser.uid);
+                if (isMemberRegistrationInProgress()) return;
                 if (!fsState.errorCode && !fsState.exists) {
                   setCustomerToken(null);
                   clearCachedMemberProfile();
@@ -373,6 +377,7 @@ function AppContent() {
             firestoreProfile?.phone ?? cachedProfile?.phone,
             firestoreProfile?.created_at ?? cachedProfile?.created_at
           ).catch(() => false);
+          if (isMemberRegistrationInProgress()) return;
           if (deletedCheck) {
             setCustomerToken(null);
             clearCachedMemberProfile();
@@ -440,6 +445,7 @@ function AppContent() {
               return;
             }
           } catch (sessErr: any) {
+            if (isMemberRegistrationInProgress()) return;
             if (sessErr && (sessErr.status === 401 || sessErr.status === 404)) {
               setCustomerToken(null);
               clearCachedMemberProfile();
@@ -506,7 +512,7 @@ function AppContent() {
     authPersistenceReady.finally(() => {
       if (!mounted) return;
       unsubscribeAuth = onAuthStateChanged(auth, (fbUser) => {
-        if (!settledInitial || (fbUser && !customerUserRef.current)) {
+        if (!isMemberRegistrationInProgress() && (!settledInitial || (fbUser && !customerUserRef.current))) {
           void restoreSession(fbUser);
         }
       });

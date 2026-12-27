@@ -56,10 +56,13 @@ import {
   type RechargeFlowState,
 } from './rechargeFlowShared.ts';
 import {
+  beginMemberRegistration,
   cacheMemberAuthEmail,
+  endMemberRegistration,
   ensureMemberReferralTreeInFirestore,
   fetchMemberTeamTiersFromFirestore,
   isDeletedMemberInFirestore,
+  isMemberRegistrationInProgress,
   normalizeBdPhoneClient,
   normalizeFirebaseAuthErrorMessage,
   registerFirebaseMember,
@@ -1238,9 +1241,26 @@ export async function handleFirebaseApiRequest(
       }
     }
 
-    const rawInvite = String(inviteCode || '').trim().toUpperCase().slice(0, 32);
+    const rawInviteInput = String(inviteCode || '').trim();
+    let rawInvite = rawInviteInput.toUpperCase().slice(0, 32);
+    if (rawInviteInput.includes('?') || /^https?:\/\//i.test(rawInviteInput)) {
+      try {
+        const parsedUrl = new URL(
+          /^https?:\/\//i.test(rawInviteInput)
+            ? rawInviteInput
+            : `https://example.invalid/${rawInviteInput.replace(/^\//, '')}`
+        );
+        const refParam = (parsedUrl.searchParams.get('ref') || parsedUrl.searchParams.get('invite') || '').trim();
+        if (refParam) rawInvite = refParam.toUpperCase().slice(0, 32);
+      } catch {
+        // keep trimmed code
+      }
+    }
     if (!rawInvite) {
       throw Object.assign(new Error('রেফার কোড দিতে হবে।'), { status: 400 });
+    }
+    if (!/^[A-Z0-9_-]{1,32}$/.test(rawInvite)) {
+      throw Object.assign(new Error('রেফার কোডের ফরম্যাট সঠিক নয়। সঠিক রেফার কোড দিন।'), { status: 400 });
     }
     let resolvedRefCode = '';
     let isAdminRef = false;
@@ -1262,39 +1282,45 @@ export async function handleFirebaseApiRequest(
       }
     } catch (err: any) {
       if (err.status === 400) throw err;
-      throw Object.assign(new Error('অস্তিত্বহীন বা ভুল রেফার কোড। সঠিক রেফার কোড দিন।'), { status: 400 });
+      const refErrCode = String(err?.code || 'unknown').trim();
+      throw Object.assign(
+        new Error(`রেফার কোড যাচাই করা যায়নি [${refErrCode}]। অনুগ্রহ করে আবার চেষ্টা করুন।`),
+        { status: refErrCode === 'permission-denied' ? 403 : 500 }
+      );
     }
 
-    let userCred: { user: import('firebase/auth').User; uid: string; idToken: string; authEmail: string };
-    let createdNewAuthUser = false;
-    const preCreatedFbUser = auth.currentUser;
-    const preCreatedEmail = String(preCreatedFbUser?.email || body?.firebaseAuthEmail || '').trim().toLowerCase();
-    const preCreatedMatchesPhone =
-      Boolean(preCreatedFbUser) &&
-      (preCreatedEmail === `member.${cleanPhone}@auth.fruvella.app` ||
-        preCreatedEmail.startsWith(`member.${cleanPhone}.r`));
+    beginMemberRegistration();
+    try {
+      let userCred: { user: import('firebase/auth').User; uid: string; idToken: string; authEmail: string };
+      let createdNewAuthUser = false;
+      const preCreatedFbUser = auth.currentUser;
+      const preCreatedEmail = String(preCreatedFbUser?.email || body?.firebaseAuthEmail || '').trim().toLowerCase();
+      const preCreatedMatchesPhone =
+        Boolean(preCreatedFbUser) &&
+        (preCreatedEmail === `member.${cleanPhone}@auth.fruvella.app` ||
+          preCreatedEmail.startsWith(`member.${cleanPhone}.r`));
 
-    if (preCreatedFbUser && preCreatedMatchesPhone && body?.firebaseIdToken) {
-      userCred = {
-        user: preCreatedFbUser,
-        uid: preCreatedFbUser.uid,
-        idToken: await preCreatedFbUser.getIdToken(),
-        authEmail: preCreatedEmail,
-      };
-    } else {
-      try {
-        userCred = await registerFirebaseMember(cleanPhone, password);
-        createdNewAuthUser = true;
-      } catch (err: any) {
-        if (err?.code === 'fruvella/stale-deleted-phone') {
-          throw Object.assign(new Error(err.message), { status: 409 });
+      if (preCreatedFbUser && preCreatedMatchesPhone && body?.firebaseIdToken) {
+        userCred = {
+          user: preCreatedFbUser,
+          uid: preCreatedFbUser.uid,
+          idToken: await preCreatedFbUser.getIdToken(),
+          authEmail: preCreatedEmail,
+        };
+      } else {
+        try {
+          userCred = await registerFirebaseMember(cleanPhone, password);
+          createdNewAuthUser = true;
+        } catch (err: any) {
+          if (err?.code === 'fruvella/stale-deleted-phone') {
+            throw Object.assign(new Error(err.message), { status: 409 });
+          }
+          if (err?.code === 'fruvella/phone-in-use' || err?.code === 'auth/email-already-in-use') {
+            throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
+          }
+          throw Object.assign(new Error(err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
         }
-        if (err?.code === 'fruvella/phone-in-use' || err?.code === 'auth/email-already-in-use') {
-          throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
-        }
-        throw Object.assign(new Error(err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'), { status: 400 });
       }
-    }
 
     const uid = userCred.uid;
 
@@ -1413,9 +1439,14 @@ export async function handleFirebaseApiRequest(
       await regBatch.commit();
     } catch (commitErr: any) {
       await cleanupNewAuth();
+      const cCode = String(commitErr?.code || 'unknown').trim();
       throw Object.assign(
-        new Error(commitErr?.message || 'অ্যাকাউন্ট প্রোফাইল তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'),
-        { status: commitErr?.code === 'permission-denied' ? 403 : 500 }
+        new Error(
+          commitErr?.message
+            ? `${commitErr.message} [${cCode}]`
+            : `অ্যাকাউন্ট প্রোফাইল তৈরি করা যায়নি [${cCode}]। অনুগ্রহ করে আবার চেষ্টা করুন।`
+        ),
+        { status: cCode === 'permission-denied' ? 403 : 500 }
       );
     }
 
@@ -1456,11 +1487,36 @@ export async function handleFirebaseApiRequest(
       console.warn('[FRUVELLA Signup Login Bonus Skipped]', bonusErr);
     }
 
-    // Read-back verification so registration never silently returns success without members/{uid}
-    const verifySnap = await getDoc(doc(db, 'members', uid)).catch(() => null);
+    // Read-back verification so registration never silently returns success without members/{uid}.
+    // IMPORTANT: regBatch.commit() already succeeded above, so do NOT delete the Auth user on a
+    // read-back failure (that would orphan members/{uid} + phone_index/{phone} and brick the number).
+    let verifySnap: import('firebase/firestore').DocumentSnapshot | null = null;
+    let verifyErrCode = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (!auth.currentUser || auth.currentUser.uid !== uid) {
+          verifyErrCode = auth.currentUser ? 'auth/uid-mismatch' : 'auth/no-current-user';
+          break;
+        }
+        verifySnap = await getDoc(doc(db, 'members', uid));
+        if (verifySnap.exists()) break;
+        verifyErrCode = 'firestore/not-found';
+      } catch (vErr: any) {
+        verifyErrCode = String(vErr?.code || 'firestore/unknown').trim();
+        if (attempt === 0) {
+          await userCred.user.getIdToken(true).catch(() => {});
+          continue;
+        }
+      }
+    }
     if (!verifySnap?.exists()) {
-      await cleanupNewAuth();
-      throw Object.assign(new Error('সদস্য প্রোফাইল যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'), { status: 500 });
+      throw Object.assign(
+        new Error(
+          `সদস্য প্রোফাইল যাচাই করা যায়নি [${verifyErrCode || 'unknown'}]` +
+            '। অ্যাকাউন্ট তৈরি হয়ে থাকলে অনুগ্রহ করে লগইন করুন।'
+        ),
+        { status: verifyErrCode === 'permission-denied' ? 403 : 500 }
+      );
     }
 
     // Link Level B / C / D team_members edges immediately (deduplicated by childUid)
@@ -1475,6 +1531,9 @@ export async function handleFirebaseApiRequest(
 
     _meCache.delete(uid);
     return { ok: true, user: userProfile, token };
+    } finally {
+      endMemberRegistration();
+    }
   }
 
   // 7. Member Login
@@ -1711,6 +1770,9 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/auth/firebase-session' && method === 'POST') {
     const cur = auth.currentUser;
     if (cur) {
+      if (isMemberRegistrationInProgress()) {
+        throw Object.assign(new Error('রেজিস্ট্রেশন প্রক্রিয়াধীন আছে।'), { status: 409 });
+      }
       const [memSnap, isDel] = await Promise.all([
         getDoc(doc(db, 'members', cur.uid)),
         isDeletedMemberInFirestore(cur.uid, null),
@@ -1718,6 +1780,9 @@ export async function handleFirebaseApiRequest(
       if (!isDel && memSnap.exists()) {
         const token = await cur.getIdToken();
         return { ok: true, user: memSnap.data(), token };
+      }
+      if (isMemberRegistrationInProgress()) {
+        throw Object.assign(new Error('রেজিস্ট্রেশন প্রক্রিয়াধীন আছে।'), { status: 409 });
       }
       await signOut(auth).catch(() => {});
       throw Object.assign(new Error('অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401 });
