@@ -92,7 +92,7 @@ import { FruitVisual, FruvellaAppleLogo, FruvellaLogo, isSafeClientLogoUrl, setB
 import { readSavedMemberCreds, saveMemberCreds } from './AuthViews.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
 import { OfflineBanner } from './OfflineBanner.tsx';
-import { localizeMessage, translateCategory, useLang } from '../lib/i18n.tsx';
+import { localizeMessage, useLang } from '../lib/i18n.tsx';
 import {
   AppDownloadView,
   ChangePasswordView,
@@ -213,10 +213,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [orderQty, setOrderQty] = useState(1);
   const [apkDisabledModalOpen, setApkDisabledModalOpen] = useState(false);
   const [apkDisableLogoFailed, setApkDisableLogoFailed] = useState(false);
-
-  // Product Category & Search Filter
-  const [productCategory, setProductCategory] = useState('সব ফল');
-  const [productSearch, setProductSearch] = useState('');
 
   // Top-up form + auto-rotating single merchant number (bKash & Nagad Only)
   const [topupAmount, setTopupAmount] = useState('950');
@@ -1572,21 +1568,6 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     .filter((o) => !['cancelled', 'refunded'].includes(String(o.status || '')))
     .reduce((acc, o) => acc + Math.max(1, Number(o.quantity || 1)), 0);
 
-  const categories = ['সব ফল', ...Array.from(new Set(products.map((p) => p.category)))];
-  const effectiveCategory = categories.includes(productCategory) ? productCategory : 'সব ফল';
-  const normalizedSearch = productSearch.trim().toLowerCase();
-  const filteredProducts = products.filter((p) => {
-    const matchesCat = effectiveCategory === 'সব ফল' || p.category === effectiveCategory;
-    if (!matchesCat) return false;
-    if (!normalizedSearch) return true;
-    return (
-      String(p.name_bn || '').toLowerCase().includes(normalizedSearch) ||
-      String(p.name_en || '').toLowerCase().includes(normalizedSearch) ||
-      String(p.origin_country || '').toLowerCase().includes(normalizedSearch) ||
-      String(p.category || '').toLowerCase().includes(normalizedSearch)
-    );
-  });
-
   const navItems: Array<{ id: CustomerTab; label: string; icon: React.ReactNode }> = [
     {
       id: 'home',
@@ -2242,65 +2223,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             {/* 2. PRODUCTS TAB */}
             {tab === 'products' && (
               <div className="space-y-4 px-4 py-4">
-                {/* Search Box */}
-                <div className="relative">
-                  <input
-                    type="search"
-                    value={productSearch}
-                    onChange={(e) => setProductSearch(e.target.value)}
-                    placeholder={isBn ? 'ফল বা দেশ দিয়ে খুঁজুন…' : 'Search by fruit or country…'}
-                    className="w-full px-4 py-2.5 pr-16 rounded-2xl bg-white border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#C8102E]"
-                  />
-                  {productSearch.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => setProductSearch('')}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-[#C8102E]"
-                    >
-                      {isBn ? 'মুছুন' : 'Clear'}
-                    </button>
-                  )}
-                </div>
-
-                {/* Horizontal Category Pills */}
-                <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                  {categories.map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setProductCategory(cat)}
-                      className={`px-4 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors ${
-                        effectiveCategory === cat
-                          ? 'bg-[#0A0A0C] text-white shadow-sm'
-                          : 'bg-white border border-slate-200 text-slate-800'
-                      }`}
-                    >
-                      {translateCategory(cat, isBn)}
-                    </button>
-                  ))}
-                </div>
-
-                {filteredProducts.length === 0 && (
-                  <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center space-y-2.5">
+                {products.length === 0 && (
+                  <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center">
                     <p className="text-sm font-bold text-slate-700">
                       {isBn ? 'কোনো পণ্য পাওয়া যায়নি।' : 'No products found.'}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProductCategory('সব ফল');
-                        setProductSearch('');
-                      }}
-                      className="px-4 py-2 rounded-full bg-[#C8102E] text-white text-xs font-bold"
-                    >
-                      {isBn ? 'সব ফল দেখুন' : 'View All Fruits'}
-                    </button>
                   </div>
                 )}
 
                 {/* Product Cards */}
                 <div className="grid grid-cols-1 gap-2.5">
-                  {filteredProducts.map((p) => {
+                  {products.map((p) => {
                     const bought = Number((p.slug && productPurchaseCountsBySlug[p.slug]) ?? productPurchaseCounts[p.id] ?? 0);
                     const maxPerUser = Math.max(1, Number(p.max_per_user || 1));
                     const totalReturn = Number(

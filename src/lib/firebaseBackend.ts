@@ -38,6 +38,7 @@ import {
   AGENT_BUSY_AUTO_REPLY_BN,
   AGENT_HANDOFF_DONE_BN,
   AGENT_HANDOFF_QUESTION_BN,
+  APP_TELEGRAM_PROMO_BN,
   generateClientSupportReply,
   generateClientSupportReplyStream,
   IMAGE_ACK_1_BN,
@@ -4078,7 +4079,7 @@ export async function handleFirebaseApiRequest(
     let aiReplyText = '';
     let aiReplyTexts: string[] = [];
     let aiTopicKey = 'general';
-    let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null = null;
+    let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null = null;
     let aiUnanswered = 0;
 
     if (rechargeFlowOut.handled) {
@@ -4290,7 +4291,8 @@ export async function handleFirebaseApiRequest(
             aiSuggestedAction =
               visionRes.suggestedAction === 'forgot_password' ||
               visionRes.suggestedAction === 'escalate_agent' ||
-              visionRes.suggestedAction === 'confirm_agent_handoff'
+              visionRes.suggestedAction === 'confirm_agent_handoff' ||
+              visionRes.suggestedAction === 'app_telegram_cta'
                 ? visionRes.suggestedAction
                 : null;
           } catch (visErr: any) {
@@ -4402,6 +4404,8 @@ export async function handleFirebaseApiRequest(
           'greeting_hello',
           'greeting_day',
           'greeting_thanks',
+          'greeting_goodbye',
+          'issue_resolved',
           'greeting_ack',
           'identity_ai',
           'greeting_how_are_you',
@@ -4452,7 +4456,8 @@ export async function handleFirebaseApiRequest(
               ? 'confirm_agent_handoff'
               : liveAi.suggestedAction === 'forgot_password' ||
                 liveAi.suggestedAction === 'escalate_agent' ||
-                liveAi.suggestedAction === 'confirm_agent_handoff'
+                liveAi.suggestedAction === 'confirm_agent_handoff' ||
+                liveAi.suggestedAction === 'app_telegram_cta'
               ? liveAi.suggestedAction
               : null;
           } catch {
@@ -4646,9 +4651,10 @@ export async function handleFirebaseApiRequest(
       { merge: true }
     );
 
-    const sysId = `msg_${Date.now()}_sys`;
+    const nowTs = Date.now();
+    const sysId = `msg_${nowTs}_sys`;
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', sysId), {
-      id: Date.now(),
+      id: nowTs,
       doc_id: sysId,
       ticket_id: 1,
       sender_type: 'system',
@@ -4661,11 +4667,92 @@ export async function handleFirebaseApiRequest(
       createdAt: serverTimestamp(),
     });
 
+    const promoTs = nowTs + 10;
+    const promoId = `msg_${promoTs}_ai_promo`;
+    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
+      id: promoTs,
+      doc_id: promoId,
+      ticket_id: 1,
+      sender_type: 'ai',
+      sender_name: 'FRUVELLA AI সহায়ক',
+      content: APP_TELEGRAM_PROMO_BN,
+      action_type: 'app_telegram_cta',
+      is_unanswered_by_ai: 0,
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: new Date(promoTs).toISOString(),
+      createdAt: serverTimestamp(),
+    });
+
     const tSnap = await getDoc(ticketRef);
     const messages = await loadSortedSupportMessages(ticketId, false);
     return {
       ok: true,
       ticket: tSnap.data(),
+      messages,
+      ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+    };
+  }
+
+  // Idle promo (Member or Guest): send App Download + Telegram CTA when member stops replying for a while
+  if ((cleanPath === '/api/support/idle-promo' || cleanPath === '/api/support/guest/idle-promo') && method === 'POST') {
+    const isGuest = cleanPath.includes('/guest');
+    const cur = auth.currentUser;
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
+    const ticketRef = doc(db, 'support_tickets', ticketId);
+    const tSnap = await getDoc(ticketRef);
+    if (!tSnap.exists()) return { ok: true, skipped: true };
+    const tData = tSnap.data() || {};
+    if (Number(tData.ai_paused || 0) === 1 || tData.status === 'agent_requested') {
+      return { ok: true, skipped: true };
+    }
+    const existingMsgs = await loadSortedSupportMessages(ticketId, false).catch(() => []);
+    const hasMemberMsg = existingMsgs.some((m) => m.sender_type === 'member');
+    const lastNonSys = [...existingMsgs].reverse().find((m) => m.sender_type !== 'system');
+    if (
+      !hasMemberMsg ||
+      !lastNonSys ||
+      lastNonSys.sender_type !== 'ai' ||
+      lastNonSys.action_type === 'app_telegram_cta' ||
+      String(lastNonSys.content || '').includes(APP_TELEGRAM_PROMO_BN)
+    ) {
+      return { ok: true, skipped: true };
+    }
+
+    const promoTs = Date.now();
+    const promoIso = new Date(promoTs).toISOString();
+    const promoId = `msg_${promoTs}_ai_idle_promo`;
+    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
+      id: promoTs,
+      doc_id: promoId,
+      ticket_id: 1,
+      sender_type: 'ai',
+      sender_name: 'FRUVELLA AI সহায়ক',
+      content: APP_TELEGRAM_PROMO_BN,
+      action_type: 'app_telegram_cta',
+      is_unanswered_by_ai: 0,
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: promoIso,
+      createdAt: serverTimestamp(),
+    });
+    await setDoc(
+      ticketRef,
+      {
+        updated_at: promoIso,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    const updatedSnap = await getDoc(ticketRef);
+    const messages = await loadSortedSupportMessages(ticketId, false);
+    return {
+      ok: true,
+      ticket: updatedSnap.data(),
       messages,
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };

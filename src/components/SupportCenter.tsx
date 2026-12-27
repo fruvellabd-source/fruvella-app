@@ -14,6 +14,7 @@ import {
   ImagePlus,
   Loader2,
   X,
+  Download,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -38,6 +39,7 @@ import { localizeMessage, translateTicketStatus, useLang } from '../lib/i18n.tsx
 import {
   AGENT_HANDOFF_QUESTION_BN,
   APP_DOWNLOAD_URL,
+  APP_TELEGRAM_PROMO_BN,
   IMAGE_ACK_1_BN,
   IMAGE_ACK_2_BN,
   TELEGRAM_URL,
@@ -901,6 +903,76 @@ export function SupportCenter({
     return clearBusyTimer;
   }, [ticket?.status, ticket?.ai_paused, ticket?.wait_notice_sent, ticket?.agent_requested_at, messages, isGuest]);
 
+  const idlePromoTimerRef = useRef<number | null>(null);
+  const idlePromoFiredForRef = useRef<string>('');
+
+  useEffect(() => {
+    const clearIdleTimer = () => {
+      if (idlePromoTimerRef.current) {
+        window.clearTimeout(idlePromoTimerRef.current);
+        idlePromoTimerRef.current = null;
+      }
+    };
+
+    if (
+      viewMode !== 'chat' ||
+      sending ||
+      uploadingMedia ||
+      ticket?.ai_paused === 1 ||
+      ticket?.status === 'agent_requested'
+    ) {
+      clearIdleTimer();
+      return clearIdleTimer;
+    }
+
+    const hasMemberMsg = messages.some((m) => m.sender_type === 'member');
+    const lastNonSys = [...messages].reverse().find((m) => m.sender_type !== 'system');
+    if (
+      !hasMemberMsg ||
+      !lastNonSys ||
+      lastNonSys.sender_type !== 'ai' ||
+      lastNonSys.id < 0 ||
+      lastNonSys.action_type === 'app_telegram_cta' ||
+      String(lastNonSys.content || '').includes(APP_TELEGRAM_PROMO_BN)
+    ) {
+      clearIdleTimer();
+      return clearIdleTimer;
+    }
+
+    const lastMsgKey = String(lastNonSys.doc_id || lastNonSys.id);
+    if (idlePromoFiredForRef.current === lastMsgKey) {
+      clearIdleTimer();
+      return clearIdleTimer;
+    }
+
+    clearIdleTimer();
+    idlePromoTimerRef.current = window.setTimeout(async () => {
+      idlePromoTimerRef.current = null;
+      if (idlePromoFiredForRef.current === lastMsgKey) return;
+      idlePromoFiredForRef.current = lastMsgKey;
+      try {
+        const promoEndpoint = isGuest ? '/api/support/guest/idle-promo' : '/api/support/idle-promo';
+        const promoRes = await apiFetch<{
+          ok?: boolean;
+          skipped?: boolean;
+          ticket?: SupportTicket;
+          messages?: SupportMessage[];
+        }>(promoEndpoint, { method: 'POST' }, isGuest ? null : undefined);
+        if (!promoRes?.skipped) {
+          if (promoRes?.ticket) setTicket(promoRes.ticket);
+          if (Array.isArray(promoRes?.messages) && promoRes.messages.length > 0) {
+            writeLocalMessages(cacheStorageKey, promoRes.messages);
+            setMessages(mergeWithQueued(promoRes.messages));
+          }
+        }
+      } catch {
+        // ignore transient error
+      }
+    }, 60000);
+
+    return clearIdleTimer;
+  }, [viewMode, sending, uploadingMedia, ticket?.ai_paused, ticket?.status, messages, input, isGuest]);
+
   async function handleRequestAgent(customNote?: string) {
     setError('');
     setSending(true);
@@ -1268,8 +1340,10 @@ export function SupportCenter({
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
-                  ? m.content.includes(AGENT_HANDOFF_QUESTION_BN) ||
-                    m.content.includes('এজেন্টের কাছে পাঠিয়ে দেব')
+                  ? m.content.includes(APP_TELEGRAM_PROMO_BN)
+                    ? 'app_telegram_cta'
+                    : m.content.includes(AGENT_HANDOFF_QUESTION_BN) ||
+                      m.content.includes('এজেন্টের কাছে পাঠিয়ে দেব')
                     ? 'confirm_agent_handoff'
                     : m.content.includes('পাসওয়ার্ড রিসেট')
                     ? 'forgot_password'
@@ -1361,7 +1435,30 @@ export function SupportCenter({
                       </div>
                     )}
 
-                    {!isMember && actionType && actionType !== 'confirm_agent_handoff' && (
+                    {!isMember && actionType === 'app_telegram_cta' && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                        <a
+                          href={APP_DOWNLOAD_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          অ্যাপ ডাউনলোড করুন
+                        </a>
+                        <a
+                          href={TELEGRAM_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          টেলিগ্রাম গ্রুপে জয়েন করুন
+                        </a>
+                      </div>
+                    )}
+
+                    {!isMember && actionType && actionType !== 'confirm_agent_handoff' && actionType !== 'app_telegram_cta' && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-2">
                         {actionType === 'forgot_password' && !hidePasswordResetTab && (
                           <button
@@ -1517,24 +1614,6 @@ export function SupportCenter({
                 {isBn ? 'পাঠান' : 'Send'}
               </button>
             </form>
-            <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <a
-                href={APP_DOWNLOAD_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-bold text-emerald-700 hover:underline"
-              >
-                অ্যাপ ডাউনলোড করুন
-              </a>
-              <a
-                href={TELEGRAM_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-bold text-sky-700 hover:underline"
-              >
-                টেলিগ্রাম গ্রুপে জয়েন করুন
-              </a>
-            </div>
           </div>
           {lightboxImageUrl && (
             <div

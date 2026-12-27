@@ -51,6 +51,7 @@ import {
 } from './server/auth.ts';
 import {
   AGENT_HANDOFF_DONE_BN,
+  APP_TELEGRAM_PROMO_BN,
   analyzeSupportImageWithGemini,
   generateContextualSupportChatWithGemini,
   generateSupportReply,
@@ -5057,7 +5058,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       canAnswer: boolean;
       needsAgent: boolean;
       topicKey: string;
-      suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null;
+      suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null;
     };
     if (rechargeStep.handled) {
       const replyText = rechargeStep.replyBn || '';
@@ -5269,6 +5270,48 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
     now
   );
 
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
+  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, new Date(Date.now() + 10).toISOString());
+
+  res.json({
+    ok: true,
+    ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
+    messages: db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id),
+  });
+});
+
+app.post('/api/support/idle-promo', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.authUser!.id;
+  const ticket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(userId) as any;
+  if (!ticket || Number(ticket.ai_paused || 0) === 1 || ticket.status === 'agent_requested') {
+    return res.json({ ok: true, skipped: true });
+  }
+  const rows = db
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+    .all(ticket.id) as any[];
+  const hasMemberMsg = rows.some((m) => m.sender_type === 'member');
+  const lastNonSys = [...rows].reverse().find((m) => m.sender_type !== 'system');
+  if (
+    !hasMemberMsg ||
+    !lastNonSys ||
+    lastNonSys.sender_type !== 'ai' ||
+    lastNonSys.action_type === 'app_telegram_cta' ||
+    String(lastNonSys.content || '').includes(APP_TELEGRAM_PROMO_BN)
+  ) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
+  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, now);
+  db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
   res.json({
     ok: true,
     ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
@@ -5873,6 +5916,51 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
     now
   );
 
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
+  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, new Date(Date.now() + 10).toISOString());
+
+  res.json({
+    ok: true,
+    guestSessionId: sid,
+    ticket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id),
+    messages: db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id),
+  });
+});
+
+app.post('/api/support/guest/idle-promo', (req, res) => {
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const ticket = db
+    .prepare(
+      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+  if (!ticket || Number(ticket.ai_paused || 0) === 1 || ticket.status === 'agent_requested') {
+    return res.json({ ok: true, skipped: true });
+  }
+  const rows = db
+    .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+    .all(ticket.id) as any[];
+  const hasMemberMsg = rows.some((m) => m.sender_type === 'member');
+  const lastNonSys = [...rows].reverse().find((m) => m.sender_type !== 'system');
+  if (
+    !hasMemberMsg ||
+    !lastNonSys ||
+    lastNonSys.sender_type !== 'ai' ||
+    lastNonSys.action_type === 'app_telegram_cta' ||
+    String(lastNonSys.content || '').includes(APP_TELEGRAM_PROMO_BN)
+  ) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
+  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, now);
+  db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
   res.json({
     ok: true,
     guestSessionId: sid,

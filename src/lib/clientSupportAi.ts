@@ -40,7 +40,7 @@ export interface ClientSupportAiResult {
   canAnswer: boolean;
   needsAgent: boolean;
   topicKey: string;
-  suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | null;
+  suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null;
   referralCodeIssued?: string | null;
   otpIssued?: boolean;
 }
@@ -59,16 +59,11 @@ export const AGENT_HANDOFF_DONE_BN =
   'আপনার সমস্যাটি আমাদের এজেন্টের কাছে পাঠানো হয়েছে। কিছুক্ষণের মধ্যে একজন প্রতিনিধি আপনার সাথে কথা বলবেন। দয়া করে অপেক্ষা করুন।';
 export const AGENT_BUSY_AUTO_REPLY_BN =
   'দুঃখিত, আমাদের এজেন্ট এখন অন্য একজন সদস্যের সাথে ব্যস্ত আছেন। দয়া করে একটু অপেক্ষা করুন, শীঘ্রই আপনার সাথে কথা বলা হবে।';
+export const APP_TELEGRAM_PROMO_BN =
+  'আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।';
 
 export function withSupportFooter(text: string): string {
-  const base = String(text || '').trim();
-  const hasTelegram = base.includes(TELEGRAM_URL);
-  const hasDownload = base.includes(APP_DOWNLOAD_URL);
-  if (hasTelegram && hasDownload) return base;
-  const lines: string[] = [];
-  if (!hasDownload) lines.push(`অ্যাপ ডাউনলোড করুন: ${APP_DOWNLOAD_URL}`);
-  if (!hasTelegram) lines.push(`টেলিগ্রাম গ্রুপে জয়েন করুন: ${TELEGRAM_URL}`);
-  return `${base}\n\n${lines.join('\n')}`;
+  return String(text || '').trim();
 }
 
 export const FRUVELLA_INFO_REPLY_BN = `প্রিয় সদস্য, আসসালামু আলাইকুম।
@@ -94,8 +89,14 @@ const GOOD_DAY_GREETING_PATTERN =
   /^(?:good\s*(?:morning|afternoon|evening|night)|শুভ\s*(?:সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত্রি|রাত))[\s!.,?।]*$/i;
 const THANKS_PATTERN =
   /^(?:ধন্যবাদ|অনেক\s*ধন্যবাদ|থ্যাংকস|থ্যাংক\s*ইউ|thanks?(?:\s+you)?|thank\s*u|tnx|tysm|shukriya|শুকরিয়া|শুকরিয়া)[\s!.,?।]*$/i;
+const GOODBYE_PATTERN =
+  /^(?:বাই+|বিদায়(?:\s*নিচ্ছি)?|বিদায়(?:\s*নিচ্ছি)?|আল্লাহ\s*হাফেজ|খোদা\s*হাফেজ|আসি|যাই|চলে\s*যাচ্ছি|পরে\s*কথা\s*হবে|ভালো\s*থাকবেন|ভালো\s*থেকো|শুভ\s*(?:রাত্রি|রাত)|bye+(?:\s*bye+)?|good\s*bye|goodbye|allah\s*hafiz|khoda\s*hafiz|good\s*night|tata|টাটা|see\s*you(?:\s*soon|\s*later)?)[\s!.,?।]*$/i;
+const RESOLVED_ISSUE_NEGATION_PATTERN =
+  /(?:হয়নি|হয়নি|হয়\s*নাই|হয়\s*নাই|পাইনি|পাই\s*নাই|বুঝিনি|বুঝি\s*নাই|কাজ\s*করছে\s*না|কাজ\s*করে\s*না|ঠিক\s*হয়নি|ঠিক\s*হয়নি|সমাধান\s*হয়নি|সমাধান\s*হয়নি|not\s*(?:solved|fixed|working|resolved|done|received)|didn'?t\s*(?:work|get|receive))/i;
+const RESOLVED_ISSUE_PATTERN =
+  /(?:সমাধান\s*(?:হয়েছে|হয়েছে|হয়ে\s*গেছে|হয়ে\s*গেছে|হলো|হল)|(?:ঠিক|কাজ)\s*(?:হয়েছে|হয়েছে|হয়ে\s*গেছে|হয়ে\s*গেছে|করেছে|করছে)|(?:সমস্যা|প্রবলেম|problem|issue)\s*(?:সমাধান|সলভ|solved|fixed|resolved|gone)|(?:বুঝে\s*গেছি|বুঝতে\s*পেরেছি|পেয়ে\s*গেছি|পেয়ে\s*গেছি|টাকা\s*পেয়েছি|টাকা\s*পেয়েছি|সব\s*ঠিক(?:\s*আছে)?)|problem\s*solved|issue\s*resolved|it\s*worked|fixed|solved|all\s*good|got\s*it)/i;
 const SIMPLE_ACK_PATTERN =
-  /^(?:ok+|okay|accha|achha|acha|আচ্ছা|ঠিক\s*আছে|বুঝেছি|বুঝলাম|বাই|bye+|আল্লাহ\s*হাফেজ|allah\s*hafiz|khoda\s*hafiz)[\s!.,?।]*$/i;
+  /^(?:ok+|okay|accha|achha|acha|আচ্ছা|ঠিক\s*আছে|বুঝেছি|বুঝলাম)[\s!.,?।]*$/i;
 const WHO_ARE_YOU_PATTERN =
   /(?:আপনি\s*কে|তুমি\s*কে|আপনার\s*নাম\s*কি|তোমার\s*নাম\s*কি|who\s*are\s*you|what\s*is\s*your\s*name|কি\s*করতে\s*পারো|কী\s*করতে\s*পারেন)/i;
 const HOW_ARE_YOU_PATTERN =
@@ -292,6 +293,9 @@ const HANDOFF_PROMPT_SKIP_TOPICS = new Set([
   'otp_issued',
   'member_proof_mismatch',
   'member_proof_required',
+  'issue_resolved',
+  'greeting_goodbye',
+  'greeting_thanks',
 ]);
 
 function shouldOfferAgentHandoffAfterChat(
@@ -569,20 +573,42 @@ async function generateClientSupportReplyCore(
       topicKey: 'greeting_day',
     };
   }
+  if (GOODBYE_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${APP_TELEGRAM_PROMO_BN}`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_goodbye',
+      suggestedAction: 'app_telegram_cta',
+    };
+  }
   if (THANKS_PATTERN.test(rawMsg)) {
     return {
-      replyBn: 'আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।',
+      replyBn: `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${APP_TELEGRAM_PROMO_BN}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_thanks',
+      suggestedAction: 'app_telegram_cta',
+    };
+  }
+  if (
+    rawMsg.length <= 80 &&
+    !rawMsg.includes('?') &&
+    !rawMsg.includes('？') &&
+    RESOLVED_ISSUE_PATTERN.test(rawMsg) &&
+    !RESOLVED_ISSUE_NEGATION_PATTERN.test(rawMsg)
+  ) {
+    return {
+      replyBn: `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${APP_TELEGRAM_PROMO_BN}`,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'issue_resolved',
+      suggestedAction: 'app_telegram_cta',
     };
   }
   if (SIMPLE_ACK_PATTERN.test(rawMsg)) {
-    const isBye = /(বাই|bye|হাফেজ|hafiz)/i.test(rawMsg);
     return {
-      replyBn: isBye
-        ? 'ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।'
-        : 'ঠিক আছে! আর কিছু জানার বা করার থাকলে আমাকে লিখে জানান।',
+      replyBn: 'ঠিক আছে! আর কিছু জানার বা করার থাকলে আমাকে লিখে জানান।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_ack',
