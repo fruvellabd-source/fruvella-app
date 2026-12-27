@@ -2685,13 +2685,15 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('দয়া করে TrxID দিন'), { status: 400 });
     }
     const cleanScreenshot = typeof screenshotUrl === 'string' ? screenshotUrl.trim() : '';
+    if (!cleanScreenshot) {
+      throw Object.assign(new Error('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া জমা দেওয়া যাবে না।'), { status: 400 });
+    }
     if (cleanScreenshot.length > 700000) {
       throw Object.assign(new Error('স্ক্রিনশট ফাইলটি অনেক বড়। অনুগ্রহ করে ছোট ছবি আপলোড করুন।'), { status: 400 });
     }
     if (
-      cleanScreenshot.length > 0 &&
-      (cleanScreenshot.length < 30 ||
-        !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot))
+      cleanScreenshot.length < 30 ||
+      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot)
     ) {
       throw Object.assign(new Error('সঠিক পেমেন্ট স্ক্রিনশট ফরম্যাট দিন।'), { status: 400 });
     }
@@ -4253,11 +4255,11 @@ export async function handleFirebaseApiRequest(
 
         if (!resolvedImageDataUrl.startsWith('data:image/')) {
           aiReplyText = withSupportFooter(
-            `আমি নিশ্চিত না, ছবিটি লোড করে বিশ্লেষণ করা যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`
+            'ছবিটি এই মুহূর্তে লোড করা যায়নি। অনুগ্রহ করে পরিষ্কার একটি ছবি আবার পাঠান অথবা আপনার সমস্যাটি লিখে জানান।'
           );
           aiTopicKey = 'vision_image_missing';
-          aiSuggestedAction = 'confirm_agent_handoff';
-          aiUnanswered = 1;
+          aiSuggestedAction = null;
+          aiUnanswered = 0;
         } else {
           try {
             const firebaseIdToken = cur ? await cur.getIdToken().catch(() => null) : null;
@@ -4294,15 +4296,11 @@ export async function handleFirebaseApiRequest(
             const rawErr =
               typeof visErr?.message === 'string' && visErr.message.trim()
                 ? visErr.message.trim()
-                : `আমি নিশ্চিত না, ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`;
-            aiReplyText = withSupportFooter(
-              rawErr.includes(AGENT_HANDOFF_QUESTION_BN)
-                ? rawErr
-                : `${rawErr}\n\n${AGENT_HANDOFF_QUESTION_BN}`
-            );
+                : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে সমস্যাটি সংক্ষেপে লিখে জানান অথবা পরিষ্কার একটি ছবি আবার পাঠান।';
+            aiReplyText = withSupportFooter(rawErr.replace(AGENT_HANDOFF_QUESTION_BN, '').trim());
             aiTopicKey = 'vision_error';
-            aiSuggestedAction = 'confirm_agent_handoff';
-            aiUnanswered = 1;
+            aiSuggestedAction = null;
+            aiUnanswered = 0;
           }
         }
       } else {
@@ -4400,6 +4398,10 @@ export async function handleFirebaseApiRequest(
           'member_data_verified',
           'greeting_salam',
           'greeting_hello',
+          'greeting_day',
+          'greeting_thanks',
+          'greeting_ack',
+          'identity_ai',
           'greeting_how_are_you',
           'app_launch_longevity_download',
           'products_info',

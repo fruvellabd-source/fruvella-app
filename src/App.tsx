@@ -98,12 +98,14 @@ function AppContent() {
     let active = true;
     const safetyTimer = setTimeout(() => {
       if (active) setVersionCheckDone(true);
-    }, 3500);
+    }, 1200);
 
     const unsubscribe = subscribeAppVersionConfig(
       (cfg) => {
         if (!active) return;
         setAppVersionConfig(cfg);
+        clearTimeout(safetyTimer);
+        setVersionCheckDone(true);
       },
       () => {
         if (!active) return;
@@ -146,13 +148,28 @@ function AppContent() {
       return;
     }
     let mounted = true;
-    const minSplashTimer = setTimeout(() => {
-      if (mounted) setSplashDone(true);
-    }, 850);
-
     let settledInitial = false;
     let restoringNow = false;
     let unsubscribeAuth = () => {};
+
+    const minSplashTimer = setTimeout(() => {
+      if (mounted) setSplashDone(true);
+    }, 250);
+    const sessionSafetyTimer = setTimeout(() => {
+      if (mounted && !settledInitial) {
+        settledInitial = true;
+        setCheckingSession(false);
+      }
+    }, 1800);
+
+    // If a cached member session exists locally, show the app immediately while verifying in background
+    const earlyCachedProfile = getCachedMemberProfile<UserProfile>();
+    const earlyToken = getCustomerToken();
+    if (earlyCachedProfile && earlyCachedProfile.role === 'member' && earlyToken) {
+      setCustomerUser(earlyCachedProfile);
+      setCheckingSession(false);
+      setSplashDone(true);
+    }
 
     function snapshotToFallbackUser(
       uid: string,
@@ -227,17 +244,23 @@ function AppContent() {
               const res = await apiFetch<{ user?: UserProfile; orders?: any[] }>('/api/me', {}, token);
               if (mounted && res.user && res.user.id > 0 && res.user.role === 'member') {
                 let effectiveUser = res.user;
-                const deletedByUidOrPhone = await isDeletedMemberInFirestore(
-                  fbUser.uid,
-                  res.user.phone,
-                  res.user.created_at
-                ).catch(() => false);
-                if (isMemberRegistrationInProgress()) return;
-                if (deletedByUidOrPhone) {
-                  setCustomerToken(null);
-                  clearCachedMemberProfile();
-                  await signOutFirebaseMember();
-                  return;
+                const alreadyCheckedSamePhone =
+                  Boolean(cachedProfile?.phone) &&
+                  cachedProfile?.phone === res.user.phone &&
+                  cachedProfile?.created_at === res.user.created_at;
+                if (!alreadyCheckedSamePhone) {
+                  const deletedByUidOrPhone = await isDeletedMemberInFirestore(
+                    fbUser.uid,
+                    res.user.phone,
+                    res.user.created_at
+                  ).catch(() => false);
+                  if (isMemberRegistrationInProgress()) return;
+                  if (deletedByUidOrPhone) {
+                    setCustomerToken(null);
+                    clearCachedMemberProfile();
+                    await signOutFirebaseMember();
+                    return;
+                  }
                 }
                 const [fsProfileRes, fsOrders, fsTopups, fsPaymentAccounts] = await Promise.all([
                   fetchMemberFromFirestoreDetailed(fbUser.uid),
@@ -521,6 +544,7 @@ function AppContent() {
     return () => {
       mounted = false;
       clearTimeout(minSplashTimer);
+      clearTimeout(sessionSafetyTimer);
       unsubscribeAuth();
     };
   }, [portalMode]);

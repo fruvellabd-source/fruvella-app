@@ -26,7 +26,9 @@ import {
   RefreshCw,
   AlertCircle,
   Ban,
+  Upload,
 } from 'lucide-react';
+import { compressImageToDataUrl } from '../lib/firebaseMedia.tsx';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
   fetchRemoteApkStatus,
@@ -1294,8 +1296,12 @@ export function TopupFlowView({
   const [revealingNumber, setRevealingNumber] = useState(false);
   const [cashierPageLoading, setCashierPageLoading] = useState(false);
   const [cashierValidationError, setCashierValidationError] = useState<string>('');
+  const [cashierScreenshotDataUrl, setCashierScreenshotDataUrl] = useState<string>('');
+  const [cashierScreenshotError, setCashierScreenshotError] = useState<string>('');
+  const [cashierScreenshotProcessing, setCashierScreenshotProcessing] = useState(false);
   const [zoomGuideOpen, setZoomGuideOpen] = useState(false);
   const [justCopied, setJustCopied] = useState(false);
+  const cashierScreenshotInputRef = useRef<HTMLInputElement | null>(null);
   const revealTimerRef = useRef<number | null>(null);
   const cashierLoadTimerRef = useRef<number | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
@@ -1309,6 +1315,8 @@ export function TopupFlowView({
         window.clearTimeout(revealTimerRef.current);
       }
       setCashierValidationError('');
+      setCashierScreenshotDataUrl('');
+      setCashierScreenshotError('');
       setZoomGuideOpen(false);
       setJustCopied(false);
       setCashierPageLoading(true);
@@ -1330,6 +1338,8 @@ export function TopupFlowView({
       setCashierPageLoading(false);
       setRevealingNumber(false);
       setCashierValidationError('');
+      setCashierScreenshotDataUrl('');
+      setCashierScreenshotError('');
       setZoomGuideOpen(false);
     }
     return () => {
@@ -1352,16 +1362,54 @@ export function TopupFlowView({
     };
   }, []);
 
+  const handleCashierScreenshotChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setCashierScreenshotError('');
+    setCashierValidationError('');
+    if (!file.type.startsWith('image/')) {
+      setCashierScreenshotError('শুধু ছবি ফাইল (PNG/JPG/WEBP) আপলোড করুন।');
+      if (cashierScreenshotInputRef.current) cashierScreenshotInputRef.current.value = '';
+      return;
+    }
+    setCashierScreenshotProcessing(true);
+    try {
+      let { dataUrl } = await compressImageToDataUrl(file, 960, 0.72);
+      if (dataUrl.length > 650000) {
+        const smaller = await compressImageToDataUrl(file, 640, 0.52);
+        dataUrl = smaller.dataUrl;
+      }
+      if (dataUrl.length > 690000) {
+        const tiny = await compressImageToDataUrl(file, 480, 0.42);
+        dataUrl = tiny.dataUrl;
+      }
+      if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(dataUrl) || dataUrl.length > 700000) {
+        setCashierScreenshotError('স্ক্রিনশট প্রসেস করা যায়নি অথবা ফাইলটি অনেক বড়।');
+        return;
+      }
+      setCashierScreenshotDataUrl(dataUrl);
+    } catch {
+      setCashierScreenshotError('স্ক্রিনশট প্রসেস করা যায়নি অথবা ফাইলটি অনেক বড়।');
+    } finally {
+      setCashierScreenshotProcessing(false);
+      if (cashierScreenshotInputRef.current) cashierScreenshotInputRef.current.value = '';
+    }
+  };
+
   const handleCashierConfirmSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (cashierPageLoading || busy || revealingNumber) return;
+    if (cashierPageLoading || busy || revealingNumber || cashierScreenshotProcessing) return;
     const cleanTrx = topupTrxId.trim();
     if (!cleanTrx || cleanTrx.length < 4) {
       setCashierValidationError('দয়া করে সঠিক TrxID নাম্বারটি লিখুন (কমপক্ষে ৪ অক্ষর)');
       return;
     }
+    if (!cashierScreenshotDataUrl) {
+      setCashierValidationError('দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া জমা দেওয়া যাবে না।');
+      return;
+    }
     setCashierValidationError('');
-    onSubmitTopup(e, '');
+    onSubmitTopup(e, cashierScreenshotDataUrl);
   };
 
   const topupEnabled = settings.topup_enabled !== 'false';
@@ -1710,7 +1758,7 @@ export function TopupFlowView({
     const typeInfo = typeInfoMap[currentAccountType];
 
     return (
-      <div className="min-h-[82vh] bg-white">
+      <div className="min-h-[82vh] bg-white pt-10">
         {/* Top Dark Green Header matching screenshot */}
         <div className="bg-[#006937] text-white px-3.5 py-2.5 flex items-center justify-between gap-2">
           <div className="flex items-start gap-1.5 min-w-0">
@@ -1867,6 +1915,72 @@ export function TopupFlowView({
                 placeholder="DIWLD5KLQ9"
                 className="w-full px-4 py-3 rounded-xl border border-[#B91C1C] font-mono-num text-[15px] text-slate-900 placeholder:text-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-[#B91C1C]/25 disabled:bg-slate-100"
               />
+            </div>
+
+            {/* Mandatory Payment Screenshot Upload */}
+            <div>
+              <label className="block text-[14px] font-bold text-slate-900 mb-2">
+                পেমেন্টের স্ক্রিনশট আপলোড করুন{' '}
+                <span className="text-[#DC2626] font-bold">(বাধ্যতামূলক)</span>
+              </label>
+              <input
+                ref={cashierScreenshotInputRef}
+                type="file"
+                accept="image/*"
+                disabled={!topupEnabled || !currentMerchant || revealingNumber || cashierScreenshotProcessing}
+                onChange={handleCashierScreenshotChange}
+                className="hidden"
+              />
+              {cashierScreenshotDataUrl ? (
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 p-2.5 space-y-2">
+                  <img
+                    src={cashierScreenshotDataUrl}
+                    alt="পেমেন্ট স্ক্রিনশট প্রিভিউ"
+                    className="w-full max-h-48 object-contain rounded-lg bg-white border border-slate-200"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-emerald-700">স্ক্রিনশট যুক্ত হয়েছে</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => cashierScreenshotInputRef.current?.click()}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        বদলান
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCashierScreenshotDataUrl('')}
+                        className="px-2.5 py-1 rounded-lg border border-red-200 bg-white text-xs font-semibold text-[#C8102E] hover:bg-red-50"
+                      >
+                        সরান
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!topupEnabled || !currentMerchant || revealingNumber || cashierScreenshotProcessing}
+                  onClick={() => cashierScreenshotInputRef.current?.click()}
+                  className="w-full px-4 py-3 rounded-xl border border-dashed border-[#B91C1C] bg-red-50/30 hover:bg-red-50/60 disabled:opacity-50 text-slate-800 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  {cashierScreenshotProcessing ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-[#B91C1C]" />
+                      <span>স্ক্রিনশট প্রস্তুত হচ্ছে...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-4 h-4 text-[#B91C1C]" />
+                      <span>স্ক্রিনশট বাছাই করুন</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {cashierScreenshotError && (
+                <p className="mt-1.5 text-xs font-bold text-[#C8102E]">{cashierScreenshotError}</p>
+              )}
             </div>
 
             {cashierValidationError && (

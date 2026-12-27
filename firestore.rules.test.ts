@@ -744,7 +744,7 @@ async function run() {
           updatedAt: serverTimestamp(),
         })
       );
-      await assertSucceeds(
+      await assertFails(
         setDoc(doc(db, 'topup_requests', 'TOP_1002'), {
           request_number: 'TOP_1002',
           uid,

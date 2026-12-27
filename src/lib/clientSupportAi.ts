@@ -87,9 +87,17 @@ const APP_LAUNCH_LONGEVITY_PATTERN =
 const SALAM_PATTERN =
   /^(?:আসসালামু\s*আলাইকুম|আস্সালামু\s*আলাইকুম|সালাম|assalamu?\s*alaikum|as[-\s]?salamu?\s*alaikum|salam|slm)[\s!.,?।]*$/i;
 const HI_HELLO_PATTERN =
-  /^(?:হাই|হ্যালো|হেলো|hi+|hello+|hey+|hlw|yo)[\s!.,?।]*$/i;
+  /^(?:হাই|হ্যালো|হেলো|hi+|hello+|hey+|hlw|yo)(?:\s+(?:ভাই|আপু|স্যার|ম্যাম|বন্ধু|admin|sir|bro|brother|vai|apu|there|dear|friend))?[\s!.,?।]*$/i;
+const GOOD_DAY_GREETING_PATTERN =
+  /^(?:good\s*(?:morning|afternoon|evening|night)|শুভ\s*(?:সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত্রি|রাত))[\s!.,?।]*$/i;
+const THANKS_PATTERN =
+  /^(?:ধন্যবাদ|অনেক\s*ধন্যবাদ|থ্যাংকস|থ্যাংক\s*ইউ|thanks?(?:\s+you)?|thank\s*u|tnx|tysm|shukriya|শুকরিয়া|শুকরিয়া)[\s!.,?।]*$/i;
+const SIMPLE_ACK_PATTERN =
+  /^(?:ok+|okay|accha|achha|acha|আচ্ছা|ঠিক\s*আছে|বুঝেছি|বুঝলাম|বাই|bye+|আল্লাহ\s*হাফেজ|allah\s*hafiz|khoda\s*hafiz)[\s!.,?।]*$/i;
+const WHO_ARE_YOU_PATTERN =
+  /(?:আপনি\s*কে|তুমি\s*কে|আপনার\s*নাম\s*কি|তোমার\s*নাম\s*কি|who\s*are\s*you|what\s*is\s*your\s*name|কি\s*করতে\s*পারো|কী\s*করতে\s*পারেন)/i;
 const HOW_ARE_YOU_PATTERN =
-  /(?:কেমন\s*আছেন|কেমন\s*আছো|কেমন\s*আছ|kemon\s*(?:achen|acho|aso|asen)|how\s*are\s*you|ki\s*khobor|কি\s*খবর)/i;
+  /(?:কেমন\s*আছেন|কেমন\s*আছো|কেমন\s*আছ|kemon\s*(?:achen|acho|aso|asen)|how\s*are\s*you|ki\s*khobor|কি\s*খবর|কি\s*অবস্থা|কী\s*অবস্থা)/i;
 const CONFUSED_OR_REPEAT_PATTERN =
   /(?:বুঝিনি|বুঝতে\s*পারছি\s*না|বুঝলাম\s*না|বুঝি\s*নাই|হয়নি|হয়নি|হয়\s*নাই|হয়\s*নাই|কাজ\s*করছে\s*না|কাজ\s*করে\s*না|আবার\s*বলুন|বিস্তারিত\s*বলুন|সমাধান\s*হয়নি|সমাধান\s*হয়নি|still\s*(?:not\s*working|confused)|didn'?t\s*understand|dont\s*understand|not\s*working|same\s*problem|একই\s*সমস্যা)/i;
 const DECLINE_HANDOFF_PATTERN =
@@ -484,16 +492,60 @@ async function generateClientSupportReplyCore(
     };
   }
   if (HI_HELLO_PATTERN.test(rawMsg)) {
+    const isEnglishGreeting = /[a-z]/i.test(rawMsg) && !/[\u0980-\u09FF]/.test(rawMsg);
     return {
-      replyBn: 'হ্যালো! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+      replyBn: isEnglishGreeting ? 'Hello! কীভাবে আপনাকে সাহায্য করতে পারি?' : 'হ্যালো! কীভাবে আপনাকে সাহায্য করতে পারি?',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_hello',
     };
   }
+  if (GOOD_DAY_GREETING_PATTERN.test(rawMsg)) {
+    const lower = rawMsg.toLowerCase();
+    const reply = lower.includes('morning') || rawMsg.includes('সকাল')
+      ? 'শুভ সকাল! কীভাবে আপনাকে সাহায্য করতে পারি?'
+      : lower.includes('afternoon') || rawMsg.includes('দুপুর')
+      ? 'শুভ দুপুর! কীভাবে আপনাকে সাহায্য করতে পারি?'
+      : lower.includes('evening') || rawMsg.includes('সন্ধ্যা') || rawMsg.includes('বিকেল')
+      ? 'শুভ সন্ধ্যা! কীভাবে আপনাকে সাহায্য করতে পারি?'
+      : 'শুভ রাত্রি! কিছু জানার থাকলে লিখুন।';
+    return {
+      replyBn: reply,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_day',
+    };
+  }
+  if (THANKS_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: 'আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_thanks',
+    };
+  }
+  if (SIMPLE_ACK_PATTERN.test(rawMsg)) {
+    const isBye = /(বাই|bye|হাফেজ|hafiz)/i.test(rawMsg);
+    return {
+      replyBn: isBye
+        ? 'ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।'
+        : 'ঠিক আছে! আর কিছু জানার বা করার থাকলে আমাকে লিখে জানান।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'greeting_ack',
+    };
+  }
+  if (WHO_ARE_YOU_PATTERN.test(rawMsg) && rawMsg.length <= 50) {
+    return {
+      replyBn: 'আমি FRUVELLA-র AI সহায়ক। অ্যাপের রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা যেকোনো সাধারণ প্রশ্নের উত্তর দিতে পারি — কী জানতে চান বলুন!',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'identity_ai',
+    };
+  }
   if (hasHowAreYou && rawMsg.length <= 40) {
     return {
-      replyBn: 'ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি! আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+      replyBn: 'আমি ভালো আছি, ধন্যবাদ! আপনি কেমন আছেন? কীভাবে আপনাকে সাহায্য করতে পারি?',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_how_are_you',
@@ -557,7 +609,7 @@ async function generateClientSupportReplyCore(
     };
   }
 
-  // Rule 8: Member says didn't understand / still has issue / repeats problem -> offer representative with হ্যাঁ / না
+  // Rule 8: Member says didn't understand / still has issue / repeats problem -> re-explain clearly instead of auto-handoff
   const lastMemberMsg =
     [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'member')?.content?.trim() || '';
   const isRepeatedSameQuestion =
@@ -566,11 +618,10 @@ async function generateClientSupportReplyCore(
     lastMemberMsg.toLowerCase() === rawMsg.toLowerCase();
   if (CONFUSED_OR_REPEAT_PATTERN.test(rawMsg) || isRepeatedSameQuestion) {
     return {
-      replyBn: `দুঃখিত, আপনার সমস্যাটি পুরোপুরি সমাধান হয়নি বলে মনে হচ্ছে। ${AGENT_HANDOFF_QUESTION_BN}`,
-      canAnswer: false,
-      needsAgent: true,
-      topicKey: 'confirm_handoff_repeat',
-      suggestedAction: 'confirm_agent_handoff',
+      replyBn: buildSimpleReExplanation(ctx),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 're_explained_simple',
     };
   }
 
@@ -677,21 +728,20 @@ async function generateClientSupportReplyCore(
     };
   }
 
-  // Rule 11: When AI is unsure / cannot answer accurately, never fabricate — say "আমি নিশ্চিত না" and offer representative
+  // Rule 11: Never blindly push to a live agent; reply helpfully (live LLM handles contextual questions on the server)
   const isMediaMsg = rawMsg.includes('ছবি') || rawMsg.includes('ভিডিও') || rawMsg.includes('[ছবি') || rawMsg.includes('[ভিডিও');
   if (!APP_TOPIC_PATTERN.test(rawMsg) && !isMediaMsg) {
     return {
-      replyBn: `আমি নিশ্চিত না, এই বিষয়ে সঠিক তথ্য আমার কাছে নেই। ${AGENT_HANDOFF_QUESTION_BN}`,
-      canAnswer: false,
-      needsAgent: true,
-      topicKey: 'unsure_offer_agent',
-      suggestedAction: 'confirm_agent_handoff',
+      replyBn: 'আপনার কথাটা একটু পরিষ্কার করে লিখুন — আপনি কী জানতে চাইছেন বা কোন বিষয়ে সাহায্য লাগবে, আমি সেটিরই উত্তর দেব।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'general_clarify',
     };
   }
 
   const guestHint = ctx.isGuest ? ' অ্যাকাউন্ট সুবিধা পেতে আগে রেজিস্ট্রেশন করুন।' : '';
   return {
-    replyBn: `FRUVELLA গ্রাহক সেবায় স্বাগতম! অর্ডার, রিচার্জ, উত্তোলন, টার্গেট বোনাস বা যেকোনো সমস্যা লিখে বলুন — আমি আপনাকে কীভাবে সাহায্য করতে পারি?${guestHint}`,
+    replyBn: `আপনার প্রশ্ন বা সমস্যাটি একটু বিস্তারিত লিখুন — রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা অন্য যেকোনো বিষয়ে আমি সাহায্য করব।${guestHint}`,
     canAnswer: true,
     needsAgent: false,
     topicKey: 'general',

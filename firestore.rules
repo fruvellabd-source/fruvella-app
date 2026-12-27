@@ -2209,15 +2209,11 @@ service cloud.firestore {
           (!('payment_status' in d) || d.payment_status == null || (d.payment_status is string && d.payment_status.size() <= 40)) &&
           d.trx_id is string && d.trx_id.size() >= 4 && d.trx_id.size() <= 80 &&
           (
-            !('screenshot_url' in d) ||
-            d.screenshot_url == null ||
-            d.screenshot_url == '' ||
-            (
-              d.screenshot_url is string &&
-              d.screenshot_url.size() >= 30 &&
-              d.screenshot_url.size() <= 700000 &&
-              d.screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
-            )
+            'screenshot_url' in d &&
+            d.screenshot_url is string &&
+            d.screenshot_url.size() >= 30 &&
+            d.screenshot_url.size() <= 700000 &&
+            d.screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
           ) &&
           (!('created_at' in d) || (d.created_at is string && d.created_at.size() <= 64)) &&
           (!('updatedAt' in d) || d.updatedAt == request.time) &&

@@ -3265,13 +3265,15 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
     return res.status(400).json({ error: 'দয়া করে TrxID দিন' });
   }
   const cleanScreenshot = typeof screenshotUrl === 'string' ? screenshotUrl.trim() : '';
+  if (!cleanScreenshot) {
+    return res.status(400).json({ error: 'দয়া করে পেমেন্ট স্ক্রিনশট দিন, স্ক্রিনশট ছাড়া জমা দেওয়া যাবে না।' });
+  }
   if (cleanScreenshot.length > 700000) {
     return res.status(400).json({ error: 'স্ক্রিনশট ফাইলটি অনেক বড়। অনুগ্রহ করে ছোট ছবি আপলোড করুন।' });
   }
   if (
-    cleanScreenshot.length > 0 &&
-    (cleanScreenshot.length < 30 ||
-      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot))
+    cleanScreenshot.length < 30 ||
+    !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleanScreenshot)
   ) {
     return res.status(400).json({ error: 'সঠিক পেমেন্ট স্ক্রিনশট ফরম্যাট দিন।' });
   }
@@ -4196,12 +4198,12 @@ app.post('/api/support/ai-chat', async (req, res) => {
     return res.json({
       ok: true,
       replyBn: withSupportFooter(
-        'দুঃখিত, এই মুহূর্তে এআই সার্ভারটি কিছুটা ব্যস্ত থাকায় বিস্তারিত উত্তর তৈরি করতে দেরি হচ্ছে। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা সরাসরি লাইভ এজেন্টের সাথে কথা বলুন।\n\nএখনই আমাদের কাস্টমার কেয়ার প্রতিনিধির (এজেন্ট) সাথে কথা বলবেন?'
+        'আপনার প্রশ্নটি একটু সংক্ষেপে ও পরিষ্কার করে আবার লিখুন — আমি সরাসরি উত্তর দেওয়ার চেষ্টা করছি।'
       ),
       topicKey: 'ai_timeout_fallback',
       canAnswer: true,
-      needsAgent: true,
-      suggestedAction: 'confirm_agent_handoff',
+      needsAgent: false,
+      suggestedAction: null,
     });
   }
 });
