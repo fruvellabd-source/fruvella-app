@@ -2799,7 +2799,7 @@ async function run() {
         'login bonus duplicate'
       );
 
-      // 3. Weekly salary claim (1150 -> 1550) & duplicate blocked
+      // 3. Weekly salary claim is disabled and must be denied without hitting expression limit
       const wscBatch = writeBatch(uDb);
       wscBatch.update(doc(uDb, 'members', uid), {
         wallet_balance: 1550,
@@ -2813,16 +2813,16 @@ async function run() {
         weekKey,
         createdAt: serverTimestamp(),
       });
-      await assertSucceeds(wscBatch.commit());
+      await assertDeniedWithoutExprLimit(wscBatch.commit(), 'weekly bonus claim disabled');
       await assertDeniedWithoutExprLimit(
         updateDoc(doc(uDb, 'members', uid), { wallet_balance: 2000, last_weekly_claim_id: `wsc_${uid}_${weekKey}_10`, updatedAt: serverTimestamp() }),
         'weekly bonus without claim doc'
       );
 
-      // 4. Target bonus claim (1550 -> 2050) & duplicate blocked
+      // 4. Target bonus claim (1150 -> 1650) & duplicate blocked
       const tgBatch = writeBatch(uDb);
       tgBatch.update(doc(uDb, 'members', uid), {
-        wallet_balance: 2050,
+        wallet_balance: 1650,
         last_target_claim_id: '0',
         updatedAt: serverTimestamp(),
       });
@@ -2849,7 +2849,7 @@ async function run() {
       const buy1 = writeBatch(uDb);
       buy1.update(doc(uDb, 'members', uid), {
         topup_wallet_balance: 400,
-        wallet_balance: 2050,
+        wallet_balance: 1650,
         product_bonus_total: 0,
         pending_amount: 450,
         last_order_num: ord1,
@@ -2869,7 +2869,7 @@ async function run() {
       const buy2 = writeBatch(uDb);
       buy2.update(doc(uDb, 'members', uid), {
         topup_wallet_balance: 300,
-        wallet_balance: 2050,
+        wallet_balance: 1650,
         product_bonus_total: 0,
         pending_amount: 600,
         last_order_num: ord2,
@@ -2889,7 +2889,7 @@ async function run() {
       const buy3 = writeBatch(uDb);
       buy3.update(doc(uDb, 'members', uid), {
         topup_wallet_balance: 200,
-        wallet_balance: 2050,
+        wallet_balance: 1650,
         product_bonus_total: 0,
         pending_amount: 750,
         last_order_num: ord3,
@@ -2905,24 +2905,24 @@ async function run() {
       // 6. Daily claim (4-doc atomic) & early claim blocked
       const earlyClm = writeBatch(uDb);
       earlyClm.update(doc(uDb, 'members', uid), {
-        wallet_balance: 2065, pending_amount: 585, received_amount: 15, last_claim_order_num: earlyOrderNum, updatedAt: serverTimestamp(),
+        wallet_balance: 1665, pending_amount: 585, received_amount: 15, last_claim_order_num: earlyOrderNum, updatedAt: serverTimestamp(),
       });
       earlyClm.update(doc(uDb, 'members', uid, 'orders', earlyOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
       earlyClm.update(doc(uDb, 'orders', earlyOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
       earlyClm.set(doc(uDb, 'transactions', `PAY_${earlyOrderNum}_D1`), {
-        tx_number: `PAY_${earlyOrderNum}_D1`, uid, type: 'daily_payout', amount: 15, balance_after: 2065,
+        tx_number: `PAY_${earlyOrderNum}_D1`, uid, type: 'daily_payout', amount: 15, balance_after: 1665,
         status: 'completed', reference_id: earlyOrderNum, createdAt: serverTimestamp(),
       });
       await assertDeniedWithoutExprLimit(earlyClm.commit(), 'early daily claim');
 
       const okClm = writeBatch(uDb);
       okClm.update(doc(uDb, 'members', uid), {
-        wallet_balance: 2065, pending_amount: 585, received_amount: 15, last_claim_order_num: dueOrderNum, updatedAt: serverTimestamp(),
+        wallet_balance: 1665, pending_amount: 585, received_amount: 15, last_claim_order_num: dueOrderNum, updatedAt: serverTimestamp(),
       });
       okClm.update(doc(uDb, 'members', uid, 'orders', dueOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
       okClm.update(doc(uDb, 'orders', dueOrderNum), { days_claimed: 1, status: 'waiting_24h', updatedAt: serverTimestamp() });
       okClm.set(doc(uDb, 'transactions', `PAY_${dueOrderNum}_D1`), {
-        tx_number: `PAY_${dueOrderNum}_D1`, uid, type: 'daily_payout', amount: 15, balance_after: 2065,
+        tx_number: `PAY_${dueOrderNum}_D1`, uid, type: 'daily_payout', amount: 15, balance_after: 1665,
         status: 'completed', reference_id: dueOrderNum, createdAt: serverTimestamp(),
       });
       await assertSucceeds(okClm.commit());
@@ -2930,24 +2930,24 @@ async function run() {
       // 7. Withdrawal (3-doc atomic) & replay blocked
       const wReq = 'EXPR_WDR_1';
       const wBatch = writeBatch(uDb);
-      wBatch.update(doc(uDb, 'members', uid), { wallet_balance: 1565, last_withdraw_req_num: wReq, updatedAt: serverTimestamp() });
+      wBatch.update(doc(uDb, 'members', uid), { wallet_balance: 1165, last_withdraw_req_num: wReq, updatedAt: serverTimestamp() });
       wBatch.set(doc(uDb, 'withdraw_requests', wReq), {
         request_number: wReq, uid, amount: 500, fee_amount: 45, net_amount: 455, method: 'bkash', account_number: '01730000001',
         status: 'pending', createdAt: serverTimestamp(),
       });
       wBatch.set(doc(uDb, 'transactions', `TXW_${wReq}`), {
-        tx_number: `TXW_${wReq}`, uid, type: 'withdraw', amount: -500, balance_after: 1565, status: 'pending', reference_id: wReq,
+        tx_number: `TXW_${wReq}`, uid, type: 'withdraw', amount: -500, balance_after: 1165, status: 'pending', reference_id: wReq,
         createdAt: serverTimestamp(),
       });
       await assertSucceeds(wBatch.commit());
       const wReplay = writeBatch(uDb);
-      wReplay.update(doc(uDb, 'members', uid), { wallet_balance: 1065, last_withdraw_req_num: wReq, updatedAt: serverTimestamp() });
+      wReplay.update(doc(uDb, 'members', uid), { wallet_balance: 665, last_withdraw_req_num: wReq, updatedAt: serverTimestamp() });
       wReplay.set(doc(uDb, 'withdraw_requests', wReq), {
         request_number: wReq, uid, amount: 500, fee_amount: 45, net_amount: 455, method: 'bkash', account_number: '01730000001',
         status: 'pending', createdAt: serverTimestamp(),
       });
       wReplay.set(doc(uDb, 'transactions', `TXW_${wReq}`), {
-        tx_number: `TXW_${wReq}`, uid, type: 'withdraw', amount: -500, balance_after: 1065, status: 'pending', reference_id: wReq,
+        tx_number: `TXW_${wReq}`, uid, type: 'withdraw', amount: -500, balance_after: 665, status: 'pending', reference_id: wReq,
         createdAt: serverTimestamp(),
       });
       await assertDeniedWithoutExprLimit(wReplay.commit(), 'duplicate withdraw replay');

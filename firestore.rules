@@ -9,11 +9,11 @@ service cloud.firestore {
 
     // --- Hardened Global Primitives ---
     function incoming() {
-      return request.resource.data;
+      return request.resource != null ? request.resource.data : {};
     }
 
     function existing() {
-      return resource.data;
+      return resource != null ? resource.data : {};
     }
 
     function hasIncomingMap() {
@@ -52,11 +52,11 @@ service cloud.firestore {
     }
 
     function refHasUid(ref, uid) {
-      return exists(ref) && get(ref).data is map && get(ref).data.get('uid', null) == uid;
+      return exists(ref) ? docHasUid(get(ref).data, uid) : false;
     }
 
     function refAfterHasUid(ref, uid) {
-      return existsAfter(ref) && getAfter(ref).data is map && getAfter(ref).data.get('uid', null) == uid;
+      return existsAfter(ref) ? docHasUid(getAfter(ref).data, uid) : false;
     }
 
     function isPrimaryAdminUid(uid) {
@@ -65,15 +65,17 @@ service cloud.firestore {
 
     function isAdminNoIdCheck(authUid) {
       return isVerifiedOwnerAdminEmail() ||
-        exists(/databases/$(database)/documents/admins/$(authUid)) ||
-        isPrimaryAdminUid(authUid);
+        (isValidId(authUid)
+          ? (exists(/databases/$(database)/documents/admins/$(authUid)) || isPrimaryAdminUid(authUid))
+          : false);
     }
 
     function isAdmin() {
       return isSignedIn() && (
         isVerifiedOwnerAdminEmail() ||
-        (isValidId(request.auth.uid) && exists(/databases/$(database)/documents/admins/$(request.auth.uid))) ||
-        isPrimaryAdminUid(request.auth.uid)
+        (isValidId(request.auth.uid)
+          ? (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) || isPrimaryAdminUid(request.auth.uid))
+          : false)
       );
     }
 
@@ -198,7 +200,9 @@ service cloud.firestore {
         isValidMemberCreateOptionals(d) &&
         !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
         !isDeletedPhoneMatch(d.phone, uid) &&
-        refAfterHasUid(/databases/$(database)/documents/phone_index/$(d.phone), uid);
+        (existsAfter(/databases/$(database)/documents/phone_index/$(d.phone))
+          ? docHasUid(getAfter(/databases/$(database)/documents/phone_index/$(d.phone)).data, uid)
+          : false);
     }
 
     function isValidMemberCreate(uid) {
@@ -841,8 +845,9 @@ service cloud.firestore {
         isNonNegNum(inc.get('wallet_balance', -1)) &&
         isNonNegNum(inc.get('referral_bonus_total', -1)) &&
         !exists(ibcRef) &&
-        existsAfter(ibcRef) &&
-        memberInviteBonusDeltaOk(inc, ex, uid, getAfter(ibcRef).data);
+        (existsAfter(ibcRef)
+          ? memberInviteBonusDeltaOk(inc, ex, uid, getAfter(ibcRef).data)
+          : false);
     }
 
     function memberInviteBonusCreditOk(uid) {
@@ -1260,10 +1265,13 @@ service cloud.firestore {
         inc.get('status', '') == 'active' &&
         inc.get('createdAt', null) == request.time &&
         isValidId(uid) &&
-        isValidId(exUid) &&
-        !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
-        !isDeletedPhoneMatch(phoneId, uid) &&
-        !exists(/databases/$(database)/documents/members/$(exUid))
+        (isValidId(exUid)
+          ? (
+              !exists(/databases/$(database)/documents/deleted_members/$(deletedUidDocId(uid))) &&
+              !isDeletedPhoneMatch(phoneId, uid) &&
+              !exists(/databases/$(database)/documents/members/$(exUid))
+            )
+          : false)
       ) || (
         isAdmin() &&
         inc.get('uid', null) == exUid &&

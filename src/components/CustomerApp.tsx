@@ -2073,7 +2073,74 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   </div>
                 </div>
 
+                {/* Quick Action Bar */}
+                <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-2 shadow-sm">
+                  <a
+                    href="https://t.me/fruvellaofficers"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                      <Send className="w-5 h-5" />
+                    </div>
+                    <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                      {isBn ? 'টেলিগ্রাম' : 'Telegram'}
+                    </span>
+                  </a>
 
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('invite')}
+                    className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                      <UserPlus className="w-5 h-5" />
+                    </div>
+                    <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                      {isBn ? 'বন্ধুদের আমন্ত্রণ' : 'Invite Friends'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const flag = String(settings.apk_download_enabled ?? 'true').trim().toLowerCase();
+                      if (['false', '0', 'off', 'no'].includes(flag)) {
+                        setApkDisableLogoFailed(false);
+                        setApkDisabledModalOpen(true);
+                      } else {
+                        setSubPage('app_download');
+                      }
+                    }}
+                    className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                      <Download className="w-5 h-5" />
+                    </div>
+                    <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                      {isBn ? 'অ্যাপ ডাউনলোড' : 'Get App'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubPage('live_chat')}
+                    className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                  >
+                    <div className="relative w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                      <Headphones className="w-5 h-5" />
+                      {supportUnreadCount > 0 && (
+                        <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#E51923] text-white text-[10px] font-extrabold flex items-center justify-center shadow">
+                          {supportUnreadCount > 99 ? '99+' : supportUnreadCount}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                      {isBn ? 'গ্রাহক পরিষেবা' : 'Support'}
+                    </span>
+                  </button>
+                </div>
 
                 {/* Target Bonus Card */}
                 {(() => {
