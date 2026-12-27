@@ -2433,18 +2433,18 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
             {/* 5. PROFILE / MY ACCOUNT TAB ("আমার") */}
             {tab === 'profile' && (
-              <div className="px-3.5 py-3 space-y-2.5">
+              <div className="w-full px-4 py-4 space-y-3.5 bg-[#F4F5F7] min-h-[calc(100vh-4rem)]">
                 {/* Profile Top Identity Row */}
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-12 h-12 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm shrink-0">
+                <div className="flex items-center justify-between gap-3 bg-white p-4 rounded-2xl shadow-sm border border-slate-200/80">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-13 h-13 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm shrink-0">
                       <FruvellaAppleLogo size="sm" light />
                     </div>
                     <div>
-                      <p className="font-bold text-base text-slate-900 font-mono-num leading-tight">
+                      <p className="font-extrabold text-base sm:text-lg text-slate-900 font-mono-num leading-snug">
                         880{String(user?.phone || '').replace(/^0/, '')}
                       </p>
-                      <p className="text-xs text-slate-600 font-mono-num mt-0.5">
+                      <p className="text-xs sm:text-sm text-slate-600 font-mono-num mt-0.5 font-semibold">
                         ID: {user.member_code} · {user.name}
                       </p>
                     </div>
@@ -2452,19 +2452,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 </div>
 
                 {/* 3 Quick Action Bar: Top Up | Withdraw | Transactions */}
-                <div className="rounded-2xl bg-slate-200/75 py-2.5 px-2 grid grid-cols-3 gap-2">
+                <div className="rounded-2xl bg-slate-200/85 py-3 px-3 grid grid-cols-3 gap-3 shadow-xs">
                   <button
                     type="button"
                     onClick={() => {
                       loadActiveTopupNumbers(true);
                       setSubPage('topup');
                     }}
-                    className="flex flex-col items-center gap-1.5 py-0.5 rounded-xl hover:bg-white/60 transition-colors cursor-pointer"
+                    className="flex flex-col items-center gap-1.5 py-1.5 rounded-xl hover:bg-white/70 transition-colors cursor-pointer"
                   >
-                    <div className="w-9 h-9 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                    <div className="w-10 h-10 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
                       <ArrowUpCircle className="w-5 h-5" />
                     </div>
-                    <span className="text-[11px] font-semibold text-slate-800">
+                    <span className="text-xs sm:text-sm font-bold text-slate-900">
                       {isBn ? 'টপ আপ' : 'Top Up'}
                     </span>
                   </button>
@@ -2472,12 +2472,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('withdraw')}
-                    className="flex flex-col items-center gap-1.5 py-0.5 rounded-xl hover:bg-white/60 transition-colors cursor-pointer"
+                    className="flex flex-col items-center gap-1.5 py-1.5 rounded-xl hover:bg-white/70 transition-colors cursor-pointer"
                   >
-                    <div className="w-9 h-9 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                    <div className="w-10 h-10 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
                       <ArrowDownCircle className="w-5 h-5" />
                     </div>
-                    <span className="text-[11px] font-semibold text-slate-800">
+                    <span className="text-xs sm:text-sm font-bold text-slate-900">
                       {isBn ? 'প্রত্যাহার' : 'Withdraw'}
                     </span>
                   </button>
@@ -2485,61 +2485,61 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('transactions')}
-                    className="flex flex-col items-center gap-1.5 py-0.5 rounded-xl hover:bg-white/60 transition-colors cursor-pointer"
+                    className="flex flex-col items-center gap-1.5 py-1.5 rounded-xl hover:bg-white/70 transition-colors cursor-pointer"
                   >
-                    <div className="w-9 h-9 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
+                    <div className="w-10 h-10 rounded-full bg-[#C8102E] text-white flex items-center justify-center shadow-sm">
                       <FileText className="w-5 h-5" />
                     </div>
-                    <span className="text-[11px] font-semibold text-slate-800">
+                    <span className="text-xs sm:text-sm font-bold text-slate-900">
                       {isBn ? 'তহবিলের বিবরণ' : 'Fund Ledger'}
                     </span>
                   </button>
                 </div>
 
                 {/* 2x3 Crimson Stat Grid (Wallet Cards Open Top-Up & Withdraw Directly) */}
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
                     onClick={() => {
                       loadActiveTopupNumbers(true);
                       setSubPage('topup');
                     }}
-                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm cursor-pointer"
+                    className="w-full rounded-2xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-3.5 sm:p-4 text-center space-y-1 shadow-sm cursor-pointer"
                   >
-                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'টপ-আপ ওয়ালেট' : 'Top-up Wallet'}</p>
-                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
+                    <p className="text-xs sm:text-sm font-semibold text-rose-100">{isBn ? 'টপ-আপ ওয়ালেট' : 'Top-up Wallet'}</p>
+                    <p className="text-lg sm:text-xl font-extrabold font-mono-num tracking-tight">
                       {formatBdt(user.topup_wallet_balance)}
                     </p>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSubPage('withdraw')}
-                    className="w-full rounded-xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm cursor-pointer"
+                    className="w-full rounded-2xl bg-[#C8102E] hover:bg-[#A50D26] active:scale-[0.98] transition-all text-white p-3.5 sm:p-4 text-center space-y-1 shadow-sm cursor-pointer"
                   >
-                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'ব্যালেন্স ওয়ালেট' : 'Balance Wallet'}</p>
-                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
+                    <p className="text-xs sm:text-sm font-semibold text-rose-100">{isBn ? 'ব্যালেন্স ওয়ালেট' : 'Balance Wallet'}</p>
+                    <p className="text-lg sm:text-xl font-extrabold font-mono-num tracking-tight">
                       {formatBdt(user.wallet_balance)}
                     </p>
                   </button>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
-                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'মোট রাজস্ব' : 'Total Revenue'}</p>
-                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
+                  <div className="rounded-2xl bg-[#C8102E] text-white p-3.5 sm:p-4 text-center space-y-1 shadow-sm">
+                    <p className="text-xs sm:text-sm font-semibold text-rose-100">{isBn ? 'মোট রাজস্ব' : 'Total Revenue'}</p>
+                    <p className="text-lg sm:text-xl font-extrabold font-mono-num tracking-tight">
                       {formatBdt(user.received_amount)}
                     </p>
                   </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
-                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'দলের আয়' : 'Team Income'}</p>
-                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">
+                  <div className="rounded-2xl bg-[#C8102E] text-white p-3.5 sm:p-4 text-center space-y-1 shadow-sm">
+                    <p className="text-xs sm:text-sm font-semibold text-rose-100">{isBn ? 'দলের আয়' : 'Team Income'}</p>
+                    <p className="text-lg sm:text-xl font-extrabold font-mono-num tracking-tight">
                       {formatBdt(user.referral_bonus_total)}
                     </p>
                   </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
-                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'আজকের আয়' : "Today's Income"}</p>
-                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">{formatBdt(todayReceived)}</p>
+                  <div className="rounded-2xl bg-[#C8102E] text-white p-3.5 sm:p-4 text-center space-y-1 shadow-sm">
+                    <p className="text-xs sm:text-sm font-semibold text-rose-100">{isBn ? 'আজকের আয়' : "Today's Income"}</p>
+                    <p className="text-lg sm:text-xl font-extrabold font-mono-num tracking-tight">{formatBdt(todayReceived)}</p>
                   </div>
-                  <div className="rounded-xl bg-[#C8102E] text-white p-2.5 sm:p-3 text-center space-y-0.5 shadow-sm">
-                    <p className="text-[11px] font-medium text-rose-100">{isBn ? 'গতকালের লাভ' : "Yesterday's Profit"}</p>
-                    <p className="text-base sm:text-lg font-bold font-mono-num tracking-tight">{formatBdt(yesterdayReceived)}</p>
+                  <div className="rounded-2xl bg-[#C8102E] text-white p-3.5 sm:p-4 text-center space-y-1 shadow-sm">
+                    <p className="text-xs sm:text-sm font-semibold text-rose-100">{isBn ? 'গতকালের লাভ' : "Yesterday's Profit"}</p>
+                    <p className="text-lg sm:text-xl font-extrabold font-mono-num tracking-tight">{formatBdt(yesterdayReceived)}</p>
                   </div>
                 </div>
 
@@ -2548,25 +2548,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('my_products')}
-                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
+                    className="w-full px-5 py-3.5 sm:py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-bold text-left cursor-pointer transition-colors"
                   >
-                    <Package className="w-4 h-4 shrink-0" />
+                    <Package className="w-5 h-5 shrink-0" />
                     <span>{isBn ? 'আমার পণ্য' : 'My Products'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setBonusModalOpen(true)}
-                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
+                    className="w-full px-5 py-3.5 sm:py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-bold text-left cursor-pointer transition-colors"
                   >
-                    <Gift className="w-4 h-4 shrink-0" />
+                    <Gift className="w-5 h-5 shrink-0" />
                     <span>{isBn ? 'বোনাস ও পুরস্কার' : 'Bonuses & Rewards'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSubPage('link_payment')}
-                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
+                    className="w-full px-5 py-3.5 sm:py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-bold text-left cursor-pointer transition-colors"
                   >
-                    <Landmark className="w-4 h-4 shrink-0" />
+                    <Landmark className="w-5 h-5 shrink-0" />
                     <span>
                       {isBn ? 'পেমেন্ট অ্যাকাউন্ট (bKash / Nagad)' : 'Payment Account (bKash / Nagad)'}
                     </span>
@@ -2574,9 +2574,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   <button
                     type="button"
                     onClick={() => setSubPage('password')}
-                    className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-white/10 text-xs sm:text-sm font-semibold text-left cursor-pointer transition-colors"
+                    className="w-full px-5 py-3.5 sm:py-4 flex items-center gap-3.5 hover:bg-white/10 text-sm sm:text-base font-bold text-left cursor-pointer transition-colors"
                   >
-                    <KeyRound className="w-4 h-4 shrink-0" />
+                    <KeyRound className="w-5 h-5 shrink-0" />
                     <span>{isBn ? 'পাসওয়ার্ড' : 'Password'}</span>
                   </button>
                 </div>
@@ -2586,9 +2586,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   onClick={() => {
                     onLogout();
                   }}
-                  className="w-full py-2.5 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 hover:bg-rose-50 cursor-pointer shadow-sm transition-colors"
+                  className="w-full py-3.5 rounded-2xl bg-white border border-slate-200 text-[#C8102E] font-extrabold text-sm sm:text-base inline-flex items-center justify-center gap-2 hover:bg-rose-50 cursor-pointer shadow-sm transition-colors"
                 >
-                  <LogOut className="w-4 h-4" />
+                  <LogOut className="w-5 h-5" />
                   {isBn ? 'লগআউট' : 'Log Out'}
                 </button>
               </div>
