@@ -57,6 +57,11 @@ import {
   type LiveGlobalNotice,
 } from './liveAdminInfo.ts';
 import {
+  advanceAgentHandoffFlow,
+  AGENT_WAIT_MS,
+  resolveEffectiveHandoffStage,
+} from './agentHandoffShared.ts';
+import {
   getMediaHashFromUrl,
   resolveMediaUrl,
   uploadMediaDataUrlToFirestore,
@@ -1248,7 +1253,7 @@ async function resolveExpressSyncBaseUrls(): Promise<string[]> {
 }
 
 const LOCKED_PAYMENT_ACCOUNT_MESSAGE =
-  'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
+  'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
 
 async function resolveLockedPaymentAccountDocs(
   docs: Array<import('firebase/firestore').QueryDocumentSnapshot<any>>,
@@ -4164,6 +4169,102 @@ export async function handleFirebaseApiRequest(
       (m) => m.doc_id !== userMsgId && (!clientId || m.client_id !== String(clientId))
     );
 
+    const lastAiPriorMsg = [...priorMsgs].reverse().find((m) => m.sender_type === 'ai')?.content || '';
+    const effectiveHandoffStage = resolveEffectiveHandoffStage(ticketDocData, lastAiPriorMsg);
+    const liveSupportEnabledNow = String(liveSettingsForAi?.live_support_enabled ?? 'true') !== 'false';
+    const handoffTransition = advanceAgentHandoffFlow({
+      stage: effectiveHandoffStage,
+      userText: String(content || ''),
+      hasMedia: Boolean(mediaUrl),
+      existingDetails: String(ticketDocData.agent_handoff_details || ''),
+      liveSupportEnabled: liveSupportEnabledNow,
+    });
+
+    if (handoffTransition.handled) {
+      const stagePatch: Record<string, any> = {
+        agent_handoff_stage: handoffTransition.nextStage,
+        agent_handoff_details: handoffTransition.nextDetails,
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      };
+      if (handoffTransition.shouldTransfer) {
+        stagePatch.status = 'agent_requested';
+        stagePatch.ai_paused = 1;
+        stagePatch.agent_replied = 0;
+        stagePatch.agent_requested_at = nowIso;
+        stagePatch.wait_notice_sent = 0;
+        stagePatch.unread_for_agent = increment(1);
+        if (handoffTransition.nextDetails) {
+          stagePatch.problem_summary = sanitizeSecretContent(handoffTransition.nextDetails).slice(0, 80);
+        }
+      } else if (handoffTransition.keepAiPaused) {
+        stagePatch.ai_paused = 1;
+      }
+      pendingWrites.push(setDoc(ticketRef, stagePatch, { merge: true }).catch(() => {}));
+      ticketDocData = {
+        ...ticketDocData,
+        ...stagePatch,
+        ...(handoffTransition.shouldTransfer ? { unread_for_agent: Number(ticketDocData.unread_for_agent || 0) + 1 } : {}),
+      };
+      _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: ticketDocData });
+
+      const aiTs = Math.max(Date.now(), msgTs + 2);
+      const aiMsgId = `msg_${aiTs}_ai`;
+      const aiIso = new Date(aiTs).toISOString();
+      const aiReplyText = withSupportFooter(handoffTransition.replyBn);
+      const aiMsgObj: SupportMessage = {
+        id: aiTs,
+        doc_id: aiMsgId,
+        ticket_id: 1,
+        sender_type: 'ai',
+        sender_name: 'FRUVELLA AI সহায়ক',
+        content: aiReplyText,
+        is_unanswered_by_ai: 0,
+        ...(handoffTransition.actionType ? { action_type: handoffTransition.actionType } : {}),
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: aiIso,
+      };
+      onAiDelta?.(aiReplyText);
+      pendingWrites.push(
+        setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
+          ...aiMsgObj,
+          createdAt: serverTimestamp(),
+        })
+      );
+      await Promise.allSettled(pendingWrites);
+      const fullMessages = [...priorMsgs, userMsg, aiMsgObj].slice(-40);
+      _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+      return {
+        ok: true,
+        ticket: ticketDocData,
+        messages: fullMessages,
+        userMessage: userMsg,
+        replyMessage: aiMsgObj,
+        replyMessages: [aiMsgObj],
+        aiResult: {
+          replyBn: aiReplyText,
+          canAnswer: true,
+          needsAgent: handoffTransition.shouldTransfer,
+          topicKey: handoffTransition.topicKey,
+        },
+        ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+      };
+    }
+
+    // If user sent a different question while awaiting_confirm_connect, reset stage to idle and proceed normally
+    if (effectiveHandoffStage !== 'idle' && handoffTransition.nextStage === 'idle') {
+      ticketDocData = { ...ticketDocData, agent_handoff_stage: 'idle', agent_handoff_details: '' };
+      _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: ticketDocData });
+      pendingWrites.push(
+        setDoc(
+          ticketRef,
+          { agent_handoff_stage: 'idle', agent_handoff_details: '', updated_at: nowIso, updatedAt: serverTimestamp() },
+          { merge: true }
+        ).catch(() => {})
+      );
+    }
+
     // When live agent has paused AI for this ticket, preserve message cleanly without AI auto-reply
     if (Number(ticketDocData.ai_paused || 0) === 1) {
       await Promise.allSettled(pendingWrites);
@@ -4653,6 +4754,19 @@ export async function handleFirebaseApiRequest(
       createdAiMsgs.push(aiMsgObj);
     }
 
+    // Persist handoff confirmation stage so closing & reopening the app keeps the exact flow step
+    if (aiSuggestedAction === 'confirm_agent_handoff') {
+      const handoffStagePatch = {
+        agent_handoff_stage: 'awaiting_confirm_connect',
+        agent_handoff_details: '',
+        updated_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      };
+      ticketDocData = { ...ticketDocData, agent_handoff_stage: 'awaiting_confirm_connect', agent_handoff_details: '' };
+      _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: ticketDocData });
+      pendingWrites.push(setDoc(ticketRef, handoffStagePatch, { merge: true }).catch(() => {}));
+    }
+
     // Wait for all queued Firestore writes (ticket, userMsg, aiMsg) in parallel — zero redundant re-read!
     await Promise.allSettled(pendingWrites);
 
@@ -4695,7 +4809,9 @@ export async function handleFirebaseApiRequest(
         ...(cleanGuestPhone ? { guest_phone: cleanGuestPhone } : {}),
         ...(customSummary ? { problem_summary: customSummary } : {}),
         status: 'agent_requested',
-        ai_paused: 0,
+        ai_paused: 1,
+        agent_replied: 0,
+        agent_handoff_stage: 'transferred',
         agent_requested_at: nowIso,
         wait_notice_sent: 0,
         unread_for_agent: increment(1),
@@ -4731,7 +4847,7 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // Auto-reply if no agent connects within 10 seconds after clicking "হ্যাঁ"
+  // Auto-reply once if no agent replies within 30 seconds after transfer
   if ((cleanPath === '/api/support/agent-busy' || cleanPath === '/api/support/guest/agent-busy') && method === 'POST') {
     const isGuest = cleanPath.includes('/guest');
     const cur = auth.currentUser;
@@ -4746,9 +4862,20 @@ export async function handleFirebaseApiRequest(
     const tData = tSnap.data() || {};
     if (
       tData.status !== 'agent_requested' ||
-      Number(tData.ai_paused || 0) === 1 ||
+      Number(tData.agent_replied || 0) === 1 ||
       Number(tData.wait_notice_sent || 0) === 1
     ) {
+      return { ok: true, skipped: true };
+    }
+    const reqAtMs = tData.agent_requested_at ? Date.parse(String(tData.agent_requested_at)) : NaN;
+    if (!Number.isFinite(reqAtMs) || Date.now() - reqAtMs < AGENT_WAIT_MS - 1000) {
+      return { ok: true, skipped: true };
+    }
+    const existingMsgs = await loadSortedSupportMessages(ticketId, false).catch(() => []);
+    const hasAgentAfterReq = existingMsgs.some(
+      (m) => m.sender_type === 'agent' && Date.parse(String(m.created_at || '')) >= reqAtMs
+    );
+    if (hasAgentAfterReq) {
       return { ok: true, skipped: true };
     }
     const nowIso = new Date().toISOString();
@@ -4830,20 +4957,23 @@ export async function handleFirebaseApiRequest(
     const promoTs = nowTs + 10;
     const promoId = `msg_${promoTs}_ai_promo`;
     const promoLinks = resolveSupportLinks(await loadMergedAppSettings().catch(() => null));
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
-      id: promoTs,
-      doc_id: promoId,
-      ticket_id: 1,
-      sender_type: 'ai',
-      sender_name: 'FRUVELLA AI সহায়ক',
-      content: buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl),
-      action_type: 'app_telegram_cta',
-      is_unanswered_by_ai: 0,
-      is_archived: 0,
-      is_hidden: 0,
-      created_at: new Date(promoTs).toISOString(),
-      createdAt: serverTimestamp(),
-    });
+    const promoText = buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl);
+    if (promoText) {
+      await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
+        id: promoTs,
+        doc_id: promoId,
+        ticket_id: 1,
+        sender_type: 'ai',
+        sender_name: 'FRUVELLA AI সহায়ক',
+        content: promoText,
+        action_type: 'app_telegram_cta',
+        is_unanswered_by_ai: 0,
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: new Date(promoTs).toISOString(),
+        createdAt: serverTimestamp(),
+      });
+    }
 
     const tSnap = await getDoc(ticketRef);
     const messages = await loadSortedSupportMessages(ticketId, false);
@@ -4888,13 +5018,17 @@ export async function handleFirebaseApiRequest(
     const promoIso = new Date(promoTs).toISOString();
     const promoId = `msg_${promoTs}_ai_idle_promo`;
     const promoLinks = resolveSupportLinks(await loadMergedAppSettings().catch(() => null));
+    const promoText = buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl);
+    if (!promoText) {
+      return { ok: true, skipped: true };
+    }
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
       id: promoTs,
       doc_id: promoId,
       ticket_id: 1,
       sender_type: 'ai',
       sender_name: 'FRUVELLA AI সহায়ক',
-      content: buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl),
+      content: promoText,
       action_type: 'app_telegram_cta',
       is_unanswered_by_ai: 0,
       is_archived: 0,
@@ -5543,6 +5677,8 @@ export async function handleFirebaseApiRequest(
         status: 'agent_active',
         ai_paused: 1,
         agent_replied: 1,
+        agent_handoff_stage: 'idle',
+        agent_handoff_details: '',
         admin_typing: false,
         admin_typing_at: null,
         unread_for_agent: 0,

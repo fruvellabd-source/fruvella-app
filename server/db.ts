@@ -549,6 +549,8 @@ function ensureMigrations() {
   ensureColumn('support_tickets', 'agent_replied', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('support_tickets', 'agent_requested_at', 'TEXT');
   ensureColumn('support_tickets', 'wait_notice_sent', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('support_tickets', 'agent_handoff_stage', "TEXT NOT NULL DEFAULT 'idle'");
+  ensureColumn('support_tickets', 'agent_handoff_details', "TEXT NOT NULL DEFAULT ''");
   db.prepare(
     `UPDATE support_tickets SET agent_requested_at = updated_at WHERE status = 'agent_requested' AND agent_requested_at IS NULL`
   ).run();

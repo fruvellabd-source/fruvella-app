@@ -5,6 +5,32 @@ import {
   buildReferralRulesReplyBn,
   type LiveAdminPublicInfo,
 } from './liveAdminInfo.ts';
+import {
+  AGENT_BUSY_AUTO_REPLY_BN,
+  AGENT_HANDOFF_ADDED_BN,
+  AGENT_HANDOFF_ASK_DETAILS_BN,
+  AGENT_HANDOFF_CONFIRM_COMPLETE_BN,
+  AGENT_HANDOFF_DECLINED_BN,
+  AGENT_HANDOFF_DONE_BN,
+  AGENT_HANDOFF_MORE_DETAILS_BN,
+  AGENT_HANDOFF_QUESTION_BN,
+  buildNewUserGuideBn,
+  NEW_USER_GUIDE_PATTERN,
+  TELEGRAM_CLOSED_REPLY_BN,
+  TELEGRAM_QUESTION_PATTERN,
+} from './agentHandoffShared.ts';
+
+export {
+  AGENT_BUSY_AUTO_REPLY_BN,
+  AGENT_HANDOFF_ADDED_BN,
+  AGENT_HANDOFF_ASK_DETAILS_BN,
+  AGENT_HANDOFF_CONFIRM_COMPLETE_BN,
+  AGENT_HANDOFF_DECLINED_BN,
+  AGENT_HANDOFF_DONE_BN,
+  AGENT_HANDOFF_MORE_DETAILS_BN,
+  AGENT_HANDOFF_QUESTION_BN,
+  TELEGRAM_CLOSED_REPLY_BN,
+};
 
 export interface ClientSupportAiContext {
   isGuest?: boolean;
@@ -73,13 +99,8 @@ export const IMAGE_ACK_1_BN =
   'আপনার ছবিটি পেয়েছি, আমরা যাচাই করতেছি, একটু অপেক্ষা করুন।';
 export const IMAGE_ACK_2_BN =
   'আপনার সমস্যাটা কী, বিস্তারিত লিখে বলুন। তাহলে যাচাই করতে আমাদের সুবিধা হবে।';
-export const AGENT_HANDOFF_QUESTION_BN =
-  "আপনার সমস্যাটা কি এজেন্টের কাছে পাঠিয়ে দেব? রাজি থাকলে 'হ্যাঁ' চাপ দিন, রাজি না থাকলে 'না' চাপ দিন।";
-export const AGENT_HANDOFF_DONE_BN =
-  'আপনার সমস্যাটি আমাদের এজেন্টের কাছে পাঠানো হয়েছে। কিছুক্ষণের মধ্যে একজন প্রতিনিধি আপনার সাথে কথা বলবেন। দয়া করে অপেক্ষা করুন।';
-export const AGENT_BUSY_AUTO_REPLY_BN =
-  'দুঃখিত, আমাদের এজেন্ট এখন অন্য একজন সদস্যের সাথে ব্যস্ত আছেন। দয়া করে একটু অপেক্ষা করুন, শীঘ্রই আপনার সাথে কথা বলা হবে।';
-export const APP_TELEGRAM_LINKS_BLOCK_BN = '📱 অ্যাপ ডাউনলোড ও টেলিগ্রাম লিংক অ্যাডমিন সেটিংসে এখনো সেট করা হয়নি।';
+export const APP_TELEGRAM_LINKS_BLOCK_BN = '📱 অ্যাপ ডাউনলোড লিংক অ্যাডমিন সেটিংসে এখনো সেট করা হয়নি।';
+export const APP_ONLY_PROMO_BN = 'আমাদের অ্যাপটি ডাউনলোড করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।';
 export const APP_TELEGRAM_PROMO_BN = 'আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।';
 export const PAYMENT_NUMBER_LIVE_NOTICE_BN =
   'নিরাপত্তার জন্য বিকাশ বা নগদ নম্বর এখানে সরাসরি দেওয়া হয় না। অনুগ্রহ করে অ্যাপের "রিচার্জ / টপ-আপ" পেজে গিয়ে চলতি নম্বরটি দেখে টাকা পাঠান।';
@@ -114,13 +135,7 @@ export function buildLiveLinksBlockBn(appDownloadUrl?: string, telegramUrl?: str
   if (appUrl) parts.push(`📱 অ্যাপ ডাউনলোড লিংক:\n${appUrl}`);
   if (tgUrl) parts.push(`📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`);
   if (parts.length === 0) {
-    return '📱 অ্যাপ ডাউনলোড ও টেলিগ্রাম গ্রুপ লিংক এখনো অ্যাডমিন সেটিংসে সেট করা হয়নি।';
-  }
-  if (!appUrl) {
-    parts.unshift('📱 অ্যাপ ডাউনলোড লিংক: এখনো সেট করা হয়নি।');
-  }
-  if (!tgUrl) {
-    parts.push('📢 টেলিগ্রাম গ্রুপ লিংক: এখনো সেট করা হয়নি।');
+    return '📱 অ্যাপ ডাউনলোড লিংক এখনো অ্যাডমিন সেটিংসে সেট করা হয়নি।';
   }
   return parts.join('\n\n');
 }
@@ -129,7 +144,10 @@ export function buildAppTelegramPromoBn(appDownloadUrl?: string, telegramUrl?: s
   const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : '';
   const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : '';
   if (!appUrl && !tgUrl) {
-    return APP_TELEGRAM_PROMO_BN;
+    return '';
+  }
+  if (!tgUrl) {
+    return `${APP_ONLY_PROMO_BN}\n\n${buildLiveLinksBlockBn(appUrl, '')}`;
   }
   return `${APP_TELEGRAM_PROMO_BN}\n\n${buildLiveLinksBlockBn(appUrl, tgUrl)}`;
 }
@@ -145,7 +163,18 @@ export function replaceSupportLinksInText(
   });
   let out = String(text || '');
   out = out.split(APP_DOWNLOAD_URL).join(resolvedApp || '(লিংক এখনো সেট করা হয়নি)');
-  out = out.split(TELEGRAM_URL).join(resolvedTg || '(লিংক এখনো সেট করা হয়নি)');
+  if (resolvedTg) {
+    out = out.split(TELEGRAM_URL).join(resolvedTg);
+  } else {
+    // Strip legacy Telegram lines & URLs from rendered history when Telegram is closed
+    out = out
+      .replace(/📢\s*টেলিগ্রাম গ্রুপ লিংক:\s*\n?\S*(?:\n|$)/g, '')
+      .replace(/https?:\/\/(?:t\.me|telegram\.me)\/\S+/gi, '')
+      .split(TELEGRAM_URL)
+      .join('')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
   return out;
 }
 
@@ -288,7 +317,7 @@ const PASSWORD_OTP_PATTERN =
   /(পাসওয়ার্ড|পাসওয়ার্ড|password|pass\s*(change|reset)|রিসেট|পরিবর্তন)/i;
 
 const AGENT_HANDOFF_PATTERN =
-  /(এজেন্ট|agent|মানুষ|সরাসরি কথা|লাইভ সাপোর্ট|agent er sathe|kotha bolbo|live support)/i;
+  /(এজেন্ট|agent|মানুষ|সরাসরি\s*কথা|লাইভ\s*সাপোর্ট|কাস্টমার\s*প্রতিনিধি|প্রতিনিধি(?:র\s*সাথে)?|গ্রাহক\s*সেবা(?:র\s*সাথে)?|সাপোর্ট\s*এজেন্ট|অফিসার|representative|human|real\s*person|customer\s*service|customer\s*care|agent\s*er\s*sathe|protinidhi|kotha\s*bolbo|kotha\s*bolte\s*chai|live\s*support)/i;
 
 const REFERRAL_REQUEST_PATTERN =
   /(রেফার|রেফারেল|আমন্ত্রণ\s*কোড|ইনভাইট|invite\s*code|refer(?:ral)?\s*code|অ্যাকাউন্ট\s*খুল|নিবন্ধন|সাইন\s*আপ|register|sign\s*up)/i;
@@ -473,26 +502,13 @@ const HANDOFF_PROMPT_SKIP_TOPICS = new Set([
 ]);
 
 function shouldOfferAgentHandoffAfterChat(
-  ctx: ClientSupportAiContext,
-  result: ClientSupportAiResult
+  _ctx: ClientSupportAiContext,
+  _result: ClientSupportAiResult
 ): boolean {
-  if (result.suggestedAction || result.needsAgent) return false;
-  if (HANDOFF_PROMPT_SKIP_TOPICS.has(result.topicKey)) return false;
-  if (result.replyBn.includes(AGENT_HANDOFF_QUESTION_BN)) return false;
-
-  // Count member messages since the last time AI asked the handoff question
-  let memberTurnsSincePrompt = 0;
-  for (let i = ctx.conversationHistory.length - 1; i >= 0; i--) {
-    const m = ctx.conversationHistory[i];
-    if (m.sender_type === 'ai' && (m.content || '').includes(AGENT_HANDOFF_QUESTION_BN)) {
-      break;
-    }
-    if (m.sender_type === 'member') {
-      memberTurnsSincePrompt += 1;
-    }
-  }
-  // Ask after the member has sent 3 messages (2 previous + current message)
-  return memberTurnsSincePrompt >= 2 && memberTurnsSincePrompt % 3 === 2;
+  // Never auto-ask about agent after greetings or normal answered questions.
+  // Agent prompt is triggered ONLY when member explicitly asks for an agent/representative
+  // or when the same unresolved problem repeats.
+  return false;
 }
 
 export async function generateClientSupportReply(
@@ -702,7 +718,7 @@ async function generateClientSupportReplyCore(
     DECLINE_HANDOFF_PATTERN.test(rawMsg)
   ) {
     return {
-      replyBn: 'ঠিক আছে, এজেন্টের কাছে পাঠানো হয়নি। আমিই আপনাকে সাহায্য করছি — বলুন, আর কী জানতে বা করতে চান?',
+      replyBn: AGENT_HANDOFF_DECLINED_BN,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'decline_handoff',
@@ -750,21 +766,21 @@ async function generateClientSupportReplyCore(
   if (GOODBYE_PATTERN.test(rawMsg)) {
     const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
     return {
-      replyBn: `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${promo}`,
+      replyBn: promo ? `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${promo}` : 'ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_goodbye',
-      suggestedAction: isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink) ? 'app_telegram_cta' : null,
+      suggestedAction: promo ? 'app_telegram_cta' : null,
     };
   }
   if (THANKS_PATTERN.test(rawMsg)) {
     const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
     return {
-      replyBn: `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${promo}`,
+      replyBn: promo ? `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${promo}` : 'আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_thanks',
-      suggestedAction: isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink) ? 'app_telegram_cta' : null,
+      suggestedAction: promo ? 'app_telegram_cta' : null,
     };
   }
   if (
@@ -776,11 +792,11 @@ async function generateClientSupportReplyCore(
   ) {
     const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
     return {
-      replyBn: `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${promo}`,
+      replyBn: promo ? `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${promo}` : 'দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'issue_resolved',
-      suggestedAction: isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink) ? 'app_telegram_cta' : null,
+      suggestedAction: promo ? 'app_telegram_cta' : null,
     };
   }
   if (SIMPLE_ACK_PATTERN.test(rawMsg)) {
@@ -823,6 +839,35 @@ async function generateClientSupportReplyCore(
     };
   }
 
+  // Conditional Telegram reply: when link is empty/closed, return exact closed notice without any links
+  if (
+    TELEGRAM_QUESTION_PATTERN.test(rawMsg) &&
+    !OTP_REQUEST_PATTERN.test(rawMsg) &&
+    !FORGOT_PASSWORD_PATTERN.test(rawMsg)
+  ) {
+    const tgUrl = isValidHttpLink(ctx.telegramGroupLink) ? String(ctx.telegramGroupLink).trim() : '';
+    if (!tgUrl) {
+      return {
+        replyBn: TELEGRAM_CLOSED_REPLY_BN,
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'telegram_closed',
+        suggestedAction: null,
+      };
+    }
+    const wantsOnlyTelegram =
+      !/(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|কবে\s*চালু|কতদিন\s*থাকবে)/i.test(rawMsg);
+    if (wantsOnlyTelegram) {
+      return {
+        replyBn: `📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`,
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'telegram_link',
+        suggestedAction: 'app_telegram_cta',
+      };
+    }
+  }
+
   // Immediate Fruvella launch / longevity / download link reply (works even on the very first message)
   if (
     !OTP_REQUEST_PATTERN.test(rawMsg) &&
@@ -836,6 +881,28 @@ async function generateClientSupportReplyCore(
       needsAgent: false,
       topicKey: 'app_launch_longevity_download',
       suggestedAction: hasAnyLink ? 'app_telegram_cta' : null,
+    };
+  }
+
+  // New user step-by-step onboarding guide (live settings only, no agent question)
+  if (NEW_USER_GUIDE_PATTERN.test(rawMsg) && !AGENT_HANDOFF_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: buildNewUserGuideBn({
+        registrationEnabled: ctx.liveAdminInfo?.registrationEnabled,
+        loginBonusEnabled: ctx.liveAdminInfo?.loginBonusEnabled,
+        loginBonusAmount: ctx.loginBonusAmount || ctx.liveAdminInfo?.loginBonusAmount,
+        minTopupAmount: ctx.minTopupAmount || ctx.liveAdminInfo?.minTopupAmount,
+        minWithdrawAmount: ctx.minWithdrawAmount || ctx.liveAdminInfo?.minWithdrawAmount,
+        withdrawFeePercent: ctx.withdrawFeePercent || ctx.liveAdminInfo?.withdrawFeePercent,
+        withdrawTimeLabel: ctx.withdrawTimeLabel || ctx.liveAdminInfo?.withdrawTimeLabel,
+        firstWindowHours: ctx.liveAdminInfo?.firstWindowHours,
+        secondWindowHours: ctx.liveAdminInfo?.secondWindowHours,
+        productsSummary: ctx.productsSummary,
+      }),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'new_user_guide',
+      suggestedAction: null,
     };
   }
 
@@ -872,7 +939,7 @@ async function generateClientSupportReplyCore(
     };
   }
 
-  // Rule 8: Member says didn't understand / still has issue / repeats problem -> re-explain clearly instead of auto-handoff
+  // Rule 8: Same unresolved issue repeated -> offer representative with হ্যাঁ/না; first confusion re-explains simply
   const lastMemberMsg =
     [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'member')?.content?.trim() || '';
   const isRepeatedSameQuestion =
@@ -880,6 +947,15 @@ async function generateClientSupportReplyCore(
     rawMsg.length >= 6 &&
     lastMemberMsg.toLowerCase() === rawMsg.toLowerCase();
   if (CONFUSED_OR_REPEAT_PATTERN.test(rawMsg) || isRepeatedSameQuestion) {
+    if (ctx.unansweredRepeatCount >= 2 || (isRepeatedSameQuestion && ctx.unansweredRepeatCount >= 1)) {
+      return {
+        replyBn: AGENT_HANDOFF_QUESTION_BN,
+        canAnswer: false,
+        needsAgent: true,
+        topicKey: 'agent_handoff',
+        suggestedAction: 'confirm_agent_handoff',
+      };
+    }
     return {
       replyBn: buildSimpleReExplanation(ctx),
       canAnswer: true,

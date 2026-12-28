@@ -48,6 +48,11 @@ import {
   resolveSupportLinks,
   withSupportFooter,
 } from '../lib/clientSupportAi.ts';
+import {
+  AGENT_WAIT_MS,
+  isHandoffPromptMessage,
+} from '../lib/agentHandoffShared.ts';
+import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
 
 interface SupportCenterProps {
   mode?: 'customer' | 'guest' | 'guest_reset';
@@ -164,8 +169,8 @@ export function SupportCenter({
   const [liveAppDownloadUrl, setLiveAppDownloadUrl] = useState<string>('');
   const [liveTelegramUrl, setLiveTelegramUrl] = useState<string>('');
   const { appDownloadUrl: activeAppDownloadUrl, telegramUrl: activeTelegramUrl } = resolveSupportLinks({
-    app_download_link: appDownloadLink || liveAppDownloadUrl,
-    telegram_group_link: telegramGroupLink || liveTelegramUrl,
+    app_download_link: appDownloadLink !== undefined ? appDownloadLink : liveAppDownloadUrl,
+    telegram_group_link: telegramGroupLink !== undefined ? telegramGroupLink : liveTelegramUrl,
   });
   const [guestPhoneInput, setGuestPhoneInput] = useState(defaultPhone);
   const [input, setInput] = useState('');
@@ -259,12 +264,8 @@ export function SupportCenter({
     try {
       const cfg = await apiFetch<{ settings: Record<string, string> }>('/api/config/live', {}, null);
       setLiveSupportEnabled(cfg.settings?.live_support_enabled !== 'false');
-      if (cfg.settings?.app_download_link) {
-        setLiveAppDownloadUrl(String(cfg.settings.app_download_link).trim());
-      }
-      if (cfg.settings?.telegram_group_link) {
-        setLiveTelegramUrl(String(cfg.settings.telegram_group_link).trim());
-      }
+      setLiveAppDownloadUrl(String(cfg.settings?.app_download_link || '').trim());
+      setLiveTelegramUrl(String(cfg.settings?.telegram_group_link || '').trim());
       if (quickTopicsProp && quickTopicsProp.length > 0) {
         setLiveQuickTopics(quickTopicsProp);
       } else {
@@ -356,6 +357,25 @@ export function SupportCenter({
       window.removeEventListener('online', onOnline);
     };
   }, [isGuest]);
+
+  // Live settings sync for Telegram/App link visibility when parent didn't pass props (e.g., Guest mode)
+  useEffect(() => {
+    if (telegramGroupLink !== undefined && appDownloadLink !== undefined) return;
+    if (!isFirebaseDirectMode()) return;
+    const unsub = subscribeAppSettingsFromFirestore((s) => {
+      if (!s) return;
+      setLiveSupportEnabled(s.live_support_enabled !== 'false');
+      if (appDownloadLink === undefined) {
+        setLiveAppDownloadUrl(String(s.app_download_link || '').trim());
+      }
+      if (telegramGroupLink === undefined) {
+        setLiveTelegramUrl(String(s.telegram_group_link || '').trim());
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [telegramGroupLink, appDownloadLink]);
 
   useEffect(() => {
     if (viewMode !== 'chat') {
@@ -887,7 +907,7 @@ export function SupportCenter({
     const reqAt = String(ticket?.agent_requested_at || '').trim();
     const isWaitingForAgent =
       ticket?.status === 'agent_requested' &&
-      ticket?.ai_paused !== 1 &&
+      Number(ticket?.agent_replied || 0) !== 1 &&
       Number(ticket?.wait_notice_sent || 0) !== 1;
 
     if (!isWaitingForAgent || !reqAt) {
@@ -905,7 +925,7 @@ export function SupportCenter({
     }
 
     const elapsedMs = Number.isFinite(reqMs) ? Math.max(0, Date.now() - reqMs) : 0;
-    const delayMs = Math.max(0, 10000 - elapsedMs);
+    const delayMs = Math.max(0, AGENT_WAIT_MS - elapsedMs);
     clearBusyTimer();
     agentBusyTimerRef.current = window.setTimeout(async () => {
       agentBusyTimerRef.current = null;
@@ -932,7 +952,7 @@ export function SupportCenter({
     }, delayMs);
 
     return clearBusyTimer;
-  }, [ticket?.status, ticket?.ai_paused, ticket?.wait_notice_sent, ticket?.agent_requested_at, messages, isGuest]);
+  }, [ticket?.status, ticket?.agent_replied, ticket?.wait_notice_sent, ticket?.agent_requested_at, messages, isGuest]);
 
   const idlePromoTimerRef = useRef<number | null>(null);
   const idlePromoFiredForRef = useRef<string>('');
@@ -964,6 +984,7 @@ export function SupportCenter({
       lastNonSys.sender_type !== 'ai' ||
       lastNonSys.id < 0 ||
       lastNonSys.action_type === 'app_telegram_cta' ||
+      (!activeAppDownloadUrl && !activeTelegramUrl) ||
       String(lastNonSys.content || '').includes(APP_TELEGRAM_PROMO_BN)
     ) {
       clearIdleTimer();
@@ -1294,12 +1315,12 @@ export function SupportCenter({
                     ? `লাইভ এজেন্ট (${ticket?.assigned_agent_name || 'Agent Support'}) এই চ্যাটে যুক্ত আছেন`
                     : `Live agent (${ticket?.assigned_agent_name || 'Agent Support'}) is active in this chat`
                   : isBn
-                  ? `এজেন্টের জন্য অনুরোধ অপেক্ষমাণ${
+                  ? `এজেন্টের জন্য অনুরোধ পাঠানো হয়েছে${
                       ticket?.queue_position ? ` (সিরিয়াল #${ticket.queue_position})` : ''
-                    } — অপেক্ষার সময় নিচে AI সহায়ক সক্রিয় আছে`
+                    } — অনুগ্রহ করে অপেক্ষা করুন, প্রতিনিধি ফ্রি হলেই এখানে উত্তর দেবেন`
                   : `Agent request queued${
                       ticket?.queue_position ? ` (Queue #${ticket.queue_position})` : ''
-                    } — AI support remains active while you wait`}
+                    } — please wait, a representative will reply here shortly`}
               </span>
             </div>
           )}
@@ -1380,11 +1401,10 @@ export function SupportCenter({
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
-                  ? hasAppOrTgLink
-                    ? 'app_telegram_cta'
-                    : msgContent.includes(AGENT_HANDOFF_QUESTION_BN) ||
-                      msgContent.includes('এজেন্টের কাছে পাঠিয়ে দেব')
+                  ? isHandoffPromptMessage(msgContent)
                     ? 'confirm_agent_handoff'
+                    : hasAppOrTgLink
+                    ? 'app_telegram_cta'
                     : msgContent.includes('পাসওয়ার্ড রিসেট')
                     ? 'forgot_password'
                     : msgContent.includes('এজেন্টের সাথে কথা বলুন') ||
@@ -1481,7 +1501,7 @@ export function SupportCenter({
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => handleRequestAgent(undefined)}
+                          onClick={() => sendChatMessage('হ্যাঁ')}
                           disabled={sending}
                           className="inline-flex items-center justify-center min-w-[76px] px-4 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold shadow-xs"
                         >

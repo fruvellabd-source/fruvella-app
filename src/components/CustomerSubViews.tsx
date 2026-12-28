@@ -2684,6 +2684,7 @@ export function LinkPaymentAccountView({
   payOtpCode,
   setPayOtpCode,
   onNavigateSupport,
+  hasTelegramLink = false,
   onRequestAiOtp,
   aiOtpBusy = false,
   feedback,
@@ -2701,6 +2702,7 @@ export function LinkPaymentAccountView({
   payOtpCode: string;
   setPayOtpCode: (v: string) => void;
   onNavigateSupport?: () => void;
+  hasTelegramLink?: boolean;
   onRequestAiOtp?: (proof: string) => Promise<{ ok: boolean; otpCode?: string; message: string } | null>;
   aiOtpBusy?: boolean;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
@@ -2783,7 +2785,9 @@ export function LinkPaymentAccountView({
             </div>
 
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-950 font-semibold leading-relaxed">
-              আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।
+              {hasTelegramLink
+                ? 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'
+                : 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'}
             </div>
 
             {feedback?.type === 'ok' && (

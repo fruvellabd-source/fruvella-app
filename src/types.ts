@@ -247,6 +247,8 @@ export interface SupportTicket {
   agent_replied?: number;
   agent_requested_at?: string | null;
   wait_notice_sent?: number;
+  agent_handoff_stage?: 'idle' | 'awaiting_confirm_connect' | 'awaiting_details' | 'awaiting_confirm_complete' | 'transferred';
+  agent_handoff_details?: string | null;
   queue_position?: number | null;
   admin_typing?: boolean;
   admin_typing_at?: string | null;

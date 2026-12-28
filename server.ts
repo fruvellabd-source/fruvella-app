@@ -72,6 +72,11 @@ import {
   type RechargeFlowState,
 } from './src/lib/rechargeFlowShared.ts';
 import {
+  advanceAgentHandoffFlow,
+  AGENT_WAIT_MS,
+  resolveEffectiveHandoffStage,
+} from './src/lib/agentHandoffShared.ts';
+import {
   buildLiveAdminInfoFromSettings,
   formatRichProductSummaryLine,
   type LiveGlobalNotice,
@@ -390,13 +395,94 @@ function distributeMultiTierReferralBonus(opts: {
   return awarded;
 }
 
+function tryHandleServerHandoffTransition(opts: {
+  ticket: any;
+  rawText: string;
+  hasMedia: boolean;
+  nowIso: string;
+}) {
+  const { ticket, rawText, hasMedia, nowIso } = opts;
+  const lastAiRow = db
+    .prepare(`SELECT content FROM support_messages WHERE ticket_id = ? AND sender_type = 'ai' ORDER BY id DESC LIMIT 1`)
+    .get(ticket.id) as { content?: string } | undefined;
+  const effectiveStage = resolveEffectiveHandoffStage(ticket, lastAiRow?.content || '');
+  const liveSupportEnabled = getSetting('live_support_enabled', 'true') !== 'false';
+  const transition = advanceAgentHandoffFlow({
+    stage: effectiveStage,
+    userText: rawText,
+    hasMedia,
+    existingDetails: String(ticket.agent_handoff_details || ''),
+    liveSupportEnabled,
+  });
+
+  if (transition.handled) {
+    if (transition.shouldTransfer) {
+      db.prepare(
+        `UPDATE support_tickets
+         SET status = 'agent_requested',
+             ai_paused = 1,
+             agent_replied = 0,
+             agent_handoff_stage = ?,
+             agent_handoff_details = ?,
+             agent_requested_at = ?,
+             wait_notice_sent = 0,
+             unread_for_agent = unread_for_agent + 1,
+             problem_summary = COALESCE(NULLIF(?, ''), problem_summary),
+             updated_at = ?
+         WHERE id = ?`
+      ).run(
+        transition.nextStage,
+        transition.nextDetails,
+        nowIso,
+        transition.nextDetails ? sanitizeSecretContent(transition.nextDetails).slice(0, 80) : '',
+        nowIso,
+        ticket.id
+      );
+    } else {
+      db.prepare(
+        `UPDATE support_tickets
+         SET agent_handoff_stage = ?,
+             agent_handoff_details = ?,
+             ${transition.keepAiPaused ? 'ai_paused = 1,' : ''}
+             updated_at = ?
+         WHERE id = ?`
+      ).run(transition.nextStage, transition.nextDetails, nowIso, ticket.id);
+    }
+
+    const aiReplyText = withSupportFooter(transition.replyBn);
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?, ?)`
+    ).run(ticket.id, aiReplyText, transition.actionType, new Date(Date.now() + 2).toISOString());
+
+    return {
+      handled: true,
+      transition,
+      aiReplyText,
+      updatedTicket: db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any,
+      messages: db
+        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+        .all(ticket.id),
+    };
+  }
+
+  if (effectiveStage !== 'idle' && transition.nextStage === 'idle') {
+    db.prepare(
+      `UPDATE support_tickets SET agent_handoff_stage = 'idle', agent_handoff_details = '', updated_at = ? WHERE id = ?`
+    ).run(nowIso, ticket.id);
+    ticket.agent_handoff_stage = 'idle';
+    ticket.agent_handoff_details = '';
+  }
+
+  return { handled: false as const };
+}
+
 function evaluateSupportWaitNotices() {
-  const waitSec = Math.max(5, Number(getSetting('support_agent_wait_seconds', '30')) || 30);
   const rows = db
     .prepare(
       `SELECT id, agent_requested_at FROM support_tickets
        WHERE status = 'agent_requested'
-         AND ai_paused = 0
+         AND COALESCE(agent_replied, 0) = 0
          AND wait_notice_sent = 0
          AND agent_requested_at IS NOT NULL`
     )
@@ -407,25 +493,28 @@ function evaluateSupportWaitNotices() {
 
   for (const t of rows) {
     const reqMs = Date.parse(t.agent_requested_at);
-    if (!Number.isFinite(reqMs) || nowMs - reqMs < waitSec * 1000) continue;
+    if (!Number.isFinite(reqMs) || nowMs - reqMs < AGENT_WAIT_MS) continue;
+
+    const agentMsgAfter = db
+      .prepare(
+        `SELECT 1 AS found FROM support_messages WHERE ticket_id = ? AND sender_type = 'agent' AND created_at >= ? LIMIT 1`
+      )
+      .get(t.id, t.agent_requested_at);
+    if (agentMsgAfter) continue;
 
     const upd = db
       .prepare(
         `UPDATE support_tickets
          SET wait_notice_sent = 1, unread_for_member = unread_for_member + 1, updated_at = ?
-         WHERE id = ? AND status = 'agent_requested' AND ai_paused = 0 AND wait_notice_sent = 0`
+         WHERE id = ? AND status = 'agent_requested' AND COALESCE(agent_replied, 0) = 0 AND wait_notice_sent = 0`
       )
       .run(nowIso, t.id);
 
     if (upd.changes > 0) {
       db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
-         VALUES (?, 'system', 'সিস্টেম', ?, ?)`
-      ).run(
-        t.id,
-        'এই মুহূর্তে আমাদের লাইভ এজেন্টরা সিরিয়াল অনুযায়ী অন্যান্য সদস্যদের সহায়তা করছেন—অনুগ্রহ করে একটু অপেক্ষা করুন। অপেক্ষার এই সময়েও আপনি নিচে AI সহায়কের সাথে কথোপকথন চালিয়ে যেতে পারেন।',
-        nowIso
-      );
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
+      ).run(t.id, withSupportFooter(AGENT_BUSY_AUTO_REPLY_BN), nowIso);
     }
   }
 }
@@ -3241,8 +3330,9 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
       otpResult = {
         ok: false,
         status: 403,
-        error:
-          'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।',
+        error: getSetting('telegram_group_link', '').trim()
+          ? 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'
+          : 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।',
       };
       return;
     }
@@ -4982,6 +5072,21 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
     now
   );
 
+  const handoffResult = tryHandleServerHandoffTransition({
+    ticket,
+    rawText,
+    hasMedia: Boolean(media.mediaUrl),
+    nowIso: now,
+  });
+  if (handoffResult.handled) {
+    return res.json({
+      ticket: handoffResult.updatedTicket,
+      messages: handoffResult.messages,
+      suggestedAction: handoffResult.transition.actionType,
+      showAgentRequestButton: false,
+    });
+  }
+
   // If Agent accepted the request (ai_paused === 1), AI pauses completely
   if (ticket.ai_paused === 1) {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
@@ -5179,8 +5284,15 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
     ).run(ticket.id, aiRes.replyBn, aiRes.canAnswer ? 0 : 1, aiRes.suggestedAction || null, replyNow);
 
     db.prepare(
-      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
-    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
+    ).run(
+      newRepeatCount,
+      aiRes.topicKey,
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      replyNow,
+      ticket.id
+    );
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
     const messages = db
@@ -5267,6 +5379,23 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
   const sendEvent = (event: string, data: any) => {
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
+
+  const handoffResult = tryHandleServerHandoffTransition({
+    ticket,
+    rawText,
+    hasMedia: Boolean(media.mediaUrl),
+    nowIso: now,
+  });
+  if (handoffResult.handled) {
+    sendEvent('delta', { text: handoffResult.aiReplyText });
+    sendEvent('done', {
+      ticket: handoffResult.updatedTicket,
+      messages: handoffResult.messages,
+      suggestedAction: handoffResult.transition.actionType,
+      showAgentRequestButton: false,
+    });
+    return res.end();
+  }
 
   if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
@@ -5468,8 +5597,15 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
     ).run(ticket.id, aiRes.replyBn, aiRes.canAnswer ? 0 : 1, aiRes.suggestedAction || null, replyNow);
 
     db.prepare(
-      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
-    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
+    ).run(
+      newRepeatCount,
+      aiRes.topicKey,
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      replyNow,
+      ticket.id
+    );
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
     const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
@@ -5511,6 +5647,9 @@ app.post('/api/support/request-agent', requireAuth, (req: AuthenticatedRequest, 
   db.prepare(
     `UPDATE support_tickets
      SET status = 'agent_requested',
+         ai_paused = 1,
+         agent_replied = 0,
+         agent_handoff_stage = 'transferred',
          unread_for_agent = unread_for_agent + 1,
          problem_summary = COALESCE(?, problem_summary),
          agent_requested_at = CASE WHEN status = 'agent_requested' THEN COALESCE(agent_requested_at, ?) ELSE ? END,
@@ -5553,7 +5692,7 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE support_tickets
-     SET status = 'resolved', ai_paused = 0, unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
+     SET status = 'resolved', ai_paused = 0, agent_handoff_stage = 'idle', agent_handoff_details = '', unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
      WHERE id = ?`
   ).run(now, now, ticket.id);
 
@@ -5566,14 +5705,13 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
     now
   );
 
-  db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
-     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(
-    ticket.id,
-    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
-    new Date(Date.now() + 10).toISOString()
-  );
+  const memberPromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  if (memberPromo) {
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
+    ).run(ticket.id, memberPromo, new Date(Date.now() + 10).toISOString());
+  }
 
   res.json({
     ok: true,
@@ -5588,7 +5726,17 @@ app.post('/api/support/agent-busy', requireAuth, (req: AuthenticatedRequest, res
   const ticket = db
     .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
     .get(req.authUser!.id) as any;
-  if (!ticket || ticket.status !== 'agent_requested' || Number(ticket.ai_paused || 0) === 1 || Number(ticket.wait_notice_sent || 0) === 1) {
+  if (!ticket || ticket.status !== 'agent_requested' || Number(ticket.agent_replied || 0) === 1 || Number(ticket.wait_notice_sent || 0) === 1) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const reqAtMs = ticket.agent_requested_at ? Date.parse(String(ticket.agent_requested_at)) : NaN;
+  if (!Number.isFinite(reqAtMs) || Date.now() - reqAtMs < AGENT_WAIT_MS - 1000) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const hasAgentAfterReq = db
+    .prepare(`SELECT 1 AS found FROM support_messages WHERE ticket_id = ? AND sender_type = 'agent' AND created_at >= ? LIMIT 1`)
+    .get(ticket.id, String(ticket.agent_requested_at));
+  if (hasAgentAfterReq) {
     return res.json({ ok: true, skipped: true });
   }
   const now = new Date().toISOString();
@@ -5628,15 +5776,15 @@ app.post('/api/support/idle-promo', requireAuth, (req: AuthenticatedRequest, res
   ) {
     return res.json({ ok: true, skipped: true });
   }
+  const idlePromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  if (!idlePromo) {
+    return res.json({ ok: true, skipped: true });
+  }
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
      VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(
-    ticket.id,
-    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
-    now
-  );
+  ).run(ticket.id, idlePromo, now);
   db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
   res.json({
     ok: true,
@@ -5782,6 +5930,22 @@ app.post('/api/support/guest/message', async (req, res) => {
     now
   );
 
+  const handoffResult = tryHandleServerHandoffTransition({
+    ticket,
+    rawText,
+    hasMedia: Boolean(media.mediaUrl),
+    nowIso: now,
+  });
+  if (handoffResult.handled) {
+    return res.json({
+      guestSessionId: sid,
+      ticket: handoffResult.updatedTicket,
+      messages: handoffResult.messages,
+      suggestedAction: handoffResult.transition.actionType,
+      showAgentRequestButton: false,
+    });
+  }
+
   if (ticket.ai_paused === 1) {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db
@@ -5906,8 +6070,15 @@ app.post('/api/support/guest/message', async (req, res) => {
     ).run(ticket.id, aiRes.replyBn, needsAgentNow ? 1 : 0, aiRes.suggestedAction || null, replyNow);
 
     db.prepare(
-      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
-    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
+    ).run(
+      newRepeatCount,
+      aiRes.topicKey,
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      replyNow,
+      ticket.id
+    );
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
     const messages = db
@@ -6001,6 +6172,24 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
   const sendEvent = (event: string, data: any) => {
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
+
+  const handoffResult = tryHandleServerHandoffTransition({
+    ticket,
+    rawText,
+    hasMedia: Boolean(media.mediaUrl),
+    nowIso: now,
+  });
+  if (handoffResult.handled) {
+    sendEvent('delta', { text: handoffResult.aiReplyText });
+    sendEvent('done', {
+      guestSessionId: sid,
+      ticket: handoffResult.updatedTicket,
+      messages: handoffResult.messages,
+      suggestedAction: handoffResult.transition.actionType,
+      showAgentRequestButton: false,
+    });
+    return res.end();
+  }
 
   if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
@@ -6142,8 +6331,15 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     ).run(ticket.id, aiRes.replyBn, needsAgentNow ? 1 : 0, aiRes.suggestedAction || null, replyNow);
 
     db.prepare(
-      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, updated_at = ? WHERE id = ?`
-    ).run(newRepeatCount, aiRes.topicKey, replyNow, ticket.id);
+      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
+    ).run(
+      newRepeatCount,
+      aiRes.topicKey,
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
+      replyNow,
+      ticket.id
+    );
 
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
     const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
@@ -6186,6 +6382,9 @@ app.post('/api/support/guest/request-agent', (req, res) => {
   db.prepare(
     `UPDATE support_tickets
      SET status = 'agent_requested',
+         ai_paused = 1,
+         agent_replied = 0,
+         agent_handoff_stage = 'transferred',
          guest_phone = COALESCE(?, guest_phone),
          problem_summary = COALESCE(?, problem_summary),
          unread_for_agent = unread_for_agent + 1,
@@ -6231,7 +6430,7 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE support_tickets
-     SET status = 'resolved', ai_paused = 0, unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
+     SET status = 'resolved', ai_paused = 0, agent_handoff_stage = 'idle', agent_handoff_details = '', unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
      WHERE id = ?`
   ).run(now, now, ticket.id);
 
@@ -6244,14 +6443,13 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
     now
   );
 
-  db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
-     VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(
-    ticket.id,
-    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
-    new Date(Date.now() + 10).toISOString()
-  );
+  const guestResPromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  if (guestResPromo) {
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
+    ).run(ticket.id, guestResPromo, new Date(Date.now() + 10).toISOString());
+  }
 
   res.json({
     ok: true,
@@ -6268,7 +6466,17 @@ app.post('/api/support/guest/agent-busy', (req, res) => {
   const ticket = db
     .prepare(`SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`)
     .get(sid) as any;
-  if (!ticket || ticket.status !== 'agent_requested' || Number(ticket.ai_paused || 0) === 1 || Number(ticket.wait_notice_sent || 0) === 1) {
+  if (!ticket || ticket.status !== 'agent_requested' || Number(ticket.agent_replied || 0) === 1 || Number(ticket.wait_notice_sent || 0) === 1) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const reqAtMs = ticket.agent_requested_at ? Date.parse(String(ticket.agent_requested_at)) : NaN;
+  if (!Number.isFinite(reqAtMs) || Date.now() - reqAtMs < AGENT_WAIT_MS - 1000) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const hasAgentAfterReq = db
+    .prepare(`SELECT 1 AS found FROM support_messages WHERE ticket_id = ? AND sender_type = 'agent' AND created_at >= ? LIMIT 1`)
+    .get(ticket.id, String(ticket.agent_requested_at));
+  if (hasAgentAfterReq) {
     return res.json({ ok: true, skipped: true });
   }
   const now = new Date().toISOString();
@@ -6311,15 +6519,15 @@ app.post('/api/support/guest/idle-promo', (req, res) => {
   ) {
     return res.json({ ok: true, skipped: true });
   }
+  const guestIdlePromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  if (!guestIdlePromo) {
+    return res.json({ ok: true, skipped: true });
+  }
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
      VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(
-    ticket.id,
-    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
-    now
-  );
+  ).run(ticket.id, guestIdlePromo, now);
   db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
   res.json({
     ok: true,
@@ -7086,11 +7294,11 @@ app.post(
     const now = new Date().toISOString();
     if (ticket.ai_paused === 0) {
       db.prepare(
-        `UPDATE support_tickets SET status = 'agent_active', ai_paused = 1, agent_replied = 1, unread_for_agent = 0, unread_for_member = unread_for_member + 1, assigned_agent_id = COALESCE(assigned_agent_id, ?), updated_at = ? WHERE id = ?`
+        `UPDATE support_tickets SET status = 'agent_active', ai_paused = 1, agent_replied = 1, agent_handoff_stage = 'idle', agent_handoff_details = '', unread_for_agent = 0, unread_for_member = unread_for_member + 1, assigned_agent_id = COALESCE(assigned_agent_id, ?), updated_at = ? WHERE id = ?`
       ).run(req.authUser!.role === 'agent' ? req.authUser!.id : null, now, ticketId);
     } else {
       db.prepare(
-        `UPDATE support_tickets SET agent_replied = 1, unread_for_agent = 0, unread_for_member = unread_for_member + 1, updated_at = ? WHERE id = ?`
+        `UPDATE support_tickets SET status = CASE WHEN status = 'agent_requested' THEN 'agent_active' ELSE status END, agent_replied = 1, agent_handoff_stage = 'idle', agent_handoff_details = '', unread_for_agent = 0, unread_for_member = unread_for_member + 1, updated_at = ? WHERE id = ?`
       ).run(now, ticketId);
     }
 
@@ -10142,14 +10350,14 @@ async function startServer() {
     void ensureDailyBackup(false);
   }, 12 * 3600 * 1000);
 
-  // Check support waiting queue every 30 seconds for the 30-second notice
+  // Check support waiting queue every 10 seconds for the 30-second busy auto-notice
   setInterval(() => {
     try {
       evaluateSupportWaitNotices();
     } catch (err) {
       console.error('Support wait notice scheduler error:', err);
     }
-  }, 30000);
+  }, 10000);
 
   app.post('/api/admin/hydrate-from-firestore', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     const { firestoreProducts, firestoreAppSettings, firestorePaymentChannels } = req.body || {};

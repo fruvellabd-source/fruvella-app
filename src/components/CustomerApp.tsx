@@ -113,6 +113,11 @@ import {
   TopupFlowView,
   WithdrawFlowView,
 } from './CustomerSubViews.tsx';
+import {
+  TELEGRAM_CLOSED_MODAL_BODY_BN,
+  TELEGRAM_CLOSED_MODAL_TITLE_BN,
+} from '../lib/agentHandoffShared.ts';
+import { isValidHttpLink } from '../lib/clientSupportAi.ts';
 
 type CustomerTab = 'home' | 'products' | 'team' | 'news' | 'profile';
 type SubPage =
@@ -207,6 +212,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [orderQty, setOrderQty] = useState(1);
   const [apkDisabledModalOpen, setApkDisabledModalOpen] = useState(false);
   const [apkDisableLogoFailed, setApkDisableLogoFailed] = useState(false);
+  const [telegramClosedModalOpen, setTelegramClosedModalOpen] = useState(false);
   const [selectedProductGroup, setSelectedProductGroup] = useState<string>(DEFAULT_PRODUCT_GROUP_NAME);
 
   // Top-up form + auto-rotating single merchant number (bKash & Nagad Only)
@@ -1428,8 +1434,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) return;
     if (paymentAccounts.length > 0) {
-      const lockedMsg =
-        'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
+      const hasLiveTg = isValidHttpLink(settings.telegram_group_link);
+      const lockedMsg = hasLiveTg
+        ? 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'
+        : 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
       setActionFeedback({ scope: 'payment_account', type: 'err', text: lockedMsg });
       showToast('err', lockedMsg);
       return;
@@ -2049,6 +2057,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             payOtpCode={payOtpCode}
             setPayOtpCode={setPayOtpCode}
             onNavigateSupport={() => setSubPage('live_chat')}
+            hasTelegramLink={isValidHttpLink(settings.telegram_group_link)}
             onRequestAiOtp={(proof) => handleRequestAiOtp('payment_account_change', proof)}
             aiOtpBusy={aiOtpBusy}
             feedback={actionFeedback?.scope === 'payment_account' ? actionFeedback : null}
@@ -2133,19 +2142,34 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
                 {/* Quick Action Bar */}
                 <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-2 shadow-sm">
-                  <a
-                    href={(settings.telegram_group_link || '').trim() || 'https://t.me/fruvellaofficers'}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex flex-col items-center gap-1.5 group cursor-pointer"
-                  >
-                    <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
-                      <Send className="w-5 h-5" />
-                    </div>
-                    <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
-                      {isBn ? 'টেলিগ্রাম' : 'Telegram'}
-                    </span>
-                  </a>
+                  {isValidHttpLink(settings.telegram_group_link) ? (
+                    <a
+                      href={String(settings.telegram_group_link).trim()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                        <Send className="w-5 h-5" />
+                      </div>
+                      <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                        {isBn ? 'টেলিগ্রাম' : 'Telegram'}
+                      </span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setTelegramClosedModalOpen(true)}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                        <Send className="w-5 h-5" />
+                      </div>
+                      <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                        {isBn ? 'টেলিগ্রাম' : 'Telegram'}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -3058,6 +3082,65 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           </div>
         );
       })()}
+      {/* Telegram Channel Closed Notice Modal (when telegram_group_link is empty) */}
+      {telegramClosedModalOpen && (
+        <div
+          className="fixed inset-0 z-[95] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="telegram-closed-modal-title"
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-white border border-rose-200 shadow-2xl overflow-hidden animate-fade-in">
+            <div className="flex justify-end px-4 pt-3">
+              <button
+                type="button"
+                onClick={() => setTelegramClosedModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
+                aria-label={isBn ? 'বন্ধ করুন' : 'Close'}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="px-6 pb-6 pt-1 text-center space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-rose-100 text-[#C8102E] mx-auto flex items-center justify-center">
+                <Send className="w-7 h-7" />
+              </div>
+
+              <div className="space-y-2">
+                <h3
+                  id="telegram-closed-modal-title"
+                  className="text-lg font-extrabold text-slate-900"
+                >
+                  {TELEGRAM_CLOSED_MODAL_TITLE_BN}
+                </h3>
+                <div className="p-3.5 rounded-2xl bg-rose-50/90 border border-rose-200 text-sm text-slate-800 leading-relaxed whitespace-pre-wrap break-words">
+                  {TELEGRAM_CLOSED_MODAL_BODY_BN}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTelegramClosedModalOpen(false);
+                    setSubPage('live_chat');
+                  }}
+                  className="flex-1 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm transition-colors shadow-sm"
+                >
+                  {isBn ? 'গ্রাহক সেবা' : 'Customer Support'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTelegramClosedModalOpen(false)}
+                  className="flex-1 py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-sm transition-colors shadow-sm"
+                >
+                  {isBn ? 'বন্ধ করুন' : 'Close'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
