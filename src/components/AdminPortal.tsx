@@ -6321,324 +6321,371 @@ export function AdminPortal({
               </div>
 
               {/* Support Desk Transcripts & Live Chat */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
-                  <h3 className="font-bold text-sm">গ্রাহক সাপোর্ট কথোপকথন ({tickets.length})</h3>
-                  {tickets.map((t) => (
-                    <div
-                      key={t.id}
-                      onClick={() => {
-                        setSelectedTicketId(t.id);
-                        if ((t.unread_for_agent || 0) > 0) {
-                          markSupportTicketRead(t.id).then(() => { void loadData(); });
-                        }
-                      }}
-                      className={`p-3 rounded-xl border cursor-pointer text-xs space-y-1 ${
-                        selectedTicketId === t.id
-                          ? 'bg-emerald-50 border-emerald-600'
-                          : 'bg-white border-slate-200'
-                      }`}
-                    >
-                      <div className="flex justify-between font-bold gap-1">
-                        <span className="inline-flex items-center gap-1.5 flex-wrap">
-                          <span>{t.member_name}</span>
-                          {(t.is_guest || t.member_code === 'GUEST') && (
-                            <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-bold">
-                              অতিথি (লগইন ছাড়া)
-                            </span>
-                          )}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          {(t.unread_for_agent || 0) > 0 && (
-                            <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px]">
-                              {t.unread_for_agent} অপঠিত
-                            </span>
-                          )}
-                          <span className="text-orange-600 inline-flex items-center gap-1">
-                            {t.queue_position ? (
-                              <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-800 font-mono-num text-[10px]">
-                                সিরিয়াল #{t.queue_position}
+              <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                {selectedTicketId === null ? (
+                  <div className="space-y-4">
+                    <h3 className="font-bold text-sm">গ্রাহক সাপোর্ট কথোপকথন ({tickets.length})</h3>
+                    {tickets.length === 0 ? (
+                      <p className="text-sm text-slate-500 py-8 text-center">এখনো কোনো সাপোর্ট কথোপকথন নেই।</p>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {tickets.map((t) => (
+                          <div
+                            key={t.id}
+                            onClick={() => {
+                              setSelectedTicketId(t.id);
+                              if ((t.unread_for_agent || 0) > 0) {
+                                markSupportTicketRead(t.id).then(() => { void loadData(); });
+                              }
+                            }}
+                            className={`p-4 rounded-xl border cursor-pointer text-xs space-y-2 hover:border-emerald-500 transition-all ${
+                              selectedTicketId === t.id
+                                ? 'bg-emerald-50 border-emerald-600 shadow-sm'
+                                : 'bg-white border-slate-200'
+                            }`}
+                          >
+                            <div className="flex justify-between font-bold gap-1">
+                              <span className="inline-flex items-center gap-1.5 flex-wrap">
+                                <span>{t.member_name}</span>
+                                {(t.is_guest || t.member_code === 'GUEST') && (
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-bold">
+                                    অতিথি
+                                  </span>
+                                )}
                               </span>
-                            ) : null}
-                            {t.status === 'ai_active'
-                              ? 'AI সক্রিয়'
-                              : t.status === 'agent_requested'
-                              ? 'নতুন অনুরোধ / অপেক্ষমাণ'
-                              : t.status === 'agent_active'
-                              ? t.agent_replied === 1
-                                ? 'এজেন্ট উত্তর দিয়েছেন'
-                                : 'এজেন্ট সক্রিয়'
-                              : t.status === 'resolution_proposed'
-                              ? 'সমাধান প্রস্তাবিত'
-                              : 'সমাধান হয়েছে'}
-                          </span>
-                        </div>
+                              <div className="flex items-center gap-1">
+                                {(t.unread_for_agent || 0) > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px]">
+                                    {t.unread_for_agent} অপঠিত
+                                  </span>
+                                )}
+                                <span className="text-orange-600 inline-flex items-center gap-1">
+                                  {t.queue_position ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-800 font-mono-num text-[10px]">
+                                      সিরিয়াল #{t.queue_position}
+                                    </span>
+                                  ) : null}
+                                  {t.status === 'ai_active'
+                                    ? 'AI সক্রিয়'
+                                    : t.status === 'agent_requested'
+                                    ? 'নতুন অনুরোধ / অপেক্ষমাণ'
+                                    : t.status === 'agent_active'
+                                    ? t.agent_replied === 1
+                                      ? 'এজেন্ট উত্তর দিয়েছেন'
+                                      : 'এজেন্ট সক্রিয়'
+                                    : t.status === 'resolution_proposed'
+                                    ? 'সমাধান প্রস্তাবিত'
+                                    : 'সমাধান হয়েছে'}
+                                </span>
+                              </div>
+                            </div>
+                            <p className="text-slate-500 font-mono-num">
+                              {t.ticket_number} {t.agent_replied === 1 ? '· উত্তর দেওয়া হয়েছে' : ''}
+                            </p>
+                            {agents.length > 0 && (
+                              <select
+                                value={t.assigned_agent_id || ''}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  adminAction('/api/admin/support/assign', 'POST', {
+                                    ticketId: t.id,
+                                    agentId: e.target.value,
+                                  })
+                                }
+                                className="w-full mt-1 px-2 py-1 rounded border border-slate-200 text-xs"
+                              >
+                                <option value="">এজেন্ট নির্ধারণ করুন</option>
+                                {agents.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.name}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                      <p className="text-slate-500 font-mono-num">
-                        {t.ticket_number} {t.agent_replied === 1 ? '· উত্তর দেওয়া হয়েছে' : ''}
-                      </p>
-                      {agents.length > 0 && (
-                        <select
-                          value={t.assigned_agent_id || ''}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
-                            adminAction('/api/admin/support/assign', 'POST', {
-                              ticketId: t.id,
-                              agentId: e.target.value,
-                            })
-                          }
-                          className="w-full mt-1 px-2 py-1 rounded border border-slate-200 text-xs"
+                    )}
+                  </div>
+                ) : (
+                  /* Fullscreen Chat View */
+                  <div className="flex flex-col h-[75vh] min-h-[500px]">
+                    <div className="flex flex-wrap justify-between items-center pb-3 border-b border-slate-200 gap-2 mb-3">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTicketId(null)}
+                          className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5"
                         >
-                          <option value="">এজেন্ট নির্ধারণ করুন</option>
-                          {agents.map((a) => (
-                            <option key={a.id} value={a.id}>
-                              {a.name}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 p-4 flex flex-col min-h-[380px]">
-                  {!selectedTicket ? (
-                    <p className="text-sm text-slate-500 m-auto">একটি কথোপকথন নির্বাচন করুন।</p>
-                  ) : (
-                    <>
-                      <div className="flex flex-wrap justify-between items-center pb-3 border-b border-slate-100 gap-2">
+                          <ArrowLeft className="w-4 h-4" /> তালিকায় ফিরুন
+                        </button>
                         <p className="font-bold text-sm flex items-center gap-2 flex-wrap">
                           <span>
-                            {selectedTicket.member_name} ({selectedTicket.member_code})
+                            {selectedTicket?.member_name} ({selectedTicket?.member_code})
                           </span>
-                          {selectedTicket.queue_position ? (
+                          {selectedTicket?.queue_position ? (
                             <span className="px-2 py-0.5 rounded-lg bg-orange-100 text-orange-800 font-mono-num text-xs">
                               অপেক্ষা সিরিয়াল #{selectedTicket.queue_position}
                             </span>
                           ) : null}
                         </p>
-                        <div className="flex flex-wrap gap-2">
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowArchivedMessages((prev) => !prev)}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 border ${
+                            showArchivedMessages
+                              ? 'bg-amber-100 border-amber-300 text-amber-900'
+                              : 'bg-slate-100 border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {showArchivedMessages ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                          {showArchivedMessages ? 'আর্কাইভ/লুকানোসহ সব' : 'আর্কাইভ/লুকানো দেখুন'}
+                        </button>
+                        {selectedTicket?.status === 'agent_requested' && (
                           <button
                             type="button"
-                            onClick={() => setShowArchivedMessages((prev) => !prev)}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 border ${
-                              showArchivedMessages
-                                ? 'bg-amber-100 border-amber-300 text-amber-900'
-                                : 'bg-slate-100 border-slate-200 text-slate-700'
-                            }`}
+                            disabled={busy}
+                            onClick={() =>
+                              adminAction(
+                                `/api/support-desk/tickets/${selectedTicket.id}/accept`,
+                                'POST',
+                                undefined,
+                                'প্রতিনিধি যুক্ত হয়েছে এবং AI থামানো হয়েছে।',
+                                { actionKey: `tkt-accept-${selectedTicket.id}` }
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1"
                           >
-                            {showArchivedMessages ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                            {showArchivedMessages ? 'আর্কাইভ/লুকানোসহ সব' : 'আর্কাইভ/লুকানো দেখুন'}
+                            <UserCheck className="w-3.5 h-3.5" />
+                            {busyActionKey === `tkt-accept-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'গ্রহণ করুন (AI থামান)'}
                           </button>
-                          {(selectedTicket.status === 'agent_requested' ||
-                            (selectedTicket.status === 'ai_active' && selectedTicket.ai_paused === 0)) && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                adminAction(
-                                  `/api/support-desk/tickets/${selectedTicket.id}/accept`,
-                                  'POST',
-                                  undefined,
-                                  'প্রতিনিধি যুক্ত হয়েছে এবং AI থামানো হয়েছে।',
-                                  { actionKey: `tkt-accept-${selectedTicket.id}` }
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1"
-                            >
-                              <UserCheck className="w-3.5 h-3.5" />
-                              {busyActionKey === `tkt-accept-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'গ্রহণ করুন (AI থামান)'}
-                            </button>
-                          )}
-                          {selectedTicket.status !== 'resolved' &&
-                            (selectedTicket.status === 'agent_active' ||
-                              selectedTicket.status === 'agent_requested' ||
-                              selectedTicket.ai_paused === 1) && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                adminAction(
-                                  `/api/support-desk/tickets/${selectedTicket.id}/propose-resolution`,
-                                  'POST',
-                                  undefined,
-                                  'সমাধান হয়ে গেছে বলে জানানো হয়েছে এবং AI পুনরায় চালু হয়েছে।',
-                                  { actionKey: `tkt-resolve-${selectedTicket.id}` }
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-orange-500 disabled:opacity-60 text-white text-xs font-bold"
-                            >
-                              {busyActionKey === `tkt-resolve-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'সমাধান হয়ে গেছে'}
-                            </button>
-                          )}
-                        </div>
+                        )}
+                        {selectedTicket?.status !== 'resolved' &&
+                          (selectedTicket?.status === 'agent_active' ||
+                            selectedTicket?.status === 'agent_requested' ||
+                            selectedTicket?.ai_paused === 1) && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              adminAction(
+                                `/api/support-desk/tickets/${selectedTicket.id}/propose-resolution`,
+                                'POST',
+                                undefined,
+                                'সমাধান হয়ে গেছে বলে জানানো হয়েছে এবং AI পুনরায় চালু হয়েছে।',
+                                { actionKey: `tkt-resolve-${selectedTicket.id}` }
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-orange-500 disabled:opacity-60 text-white text-xs font-bold"
+                          >
+                            {busyActionKey === `tkt-resolve-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'সমাধান হয়ে গেছে'}
+                          </button>
+                        )}
                       </div>
-                      <div className="flex-1 overflow-y-auto py-3 space-y-2 max-h-[300px]">
-                        {(selectedTicket.messages || [])
-                          .filter((m) => showArchivedMessages || (Number(m.is_archived || 0) !== 1 && Number(m.is_hidden || 0) !== 1))
-                          .map((m) => {
-                            const isArchived = Number(m.is_archived || 0) === 1;
-                            const isHidden = Number(m.is_hidden || 0) === 1;
-                            return (
-                              <div
-                                key={m.id}
-                                className={`text-xs p-2.5 rounded-xl border space-y-1.5 ${
-                                  isHidden || isArchived
-                                    ? 'bg-amber-50/70 border-amber-200'
-                                    : 'bg-slate-50 border-slate-100'
-                                }`}
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <div>
-                                    <span className="font-bold text-emerald-800">{m.sender_name}: </span>
-                                    {m.content && <span>{m.content}</span>}
-                                    {isArchived && (
-                                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
-                                        আর্কাইভ
-                                      </span>
-                                    )}
-                                    {isHidden && (
-                                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-300 text-slate-800 text-[10px] font-bold">
-                                        সদস্য থেকে লুকানো
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        adminAction(
-                                          `/api/support-desk/messages/${m.id}/archive`,
-                                          'POST',
-                                          {
-                                            ticketId: selectedTicket.id,
-                                            docId: (m as any).doc_id,
-                                            isArchived: !isArchived,
-                                            isHidden,
-                                          },
-                                          !isArchived ? 'বার্তাটি আর্কাইভে সংরক্ষিত হয়েছে (ডিলিট হয়নি)।' : 'বার্তাটি আর্কাইভ থেকে ফেরত আনা হয়েছে।'
-                                        )
-                                      }
-                                      className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
-                                    >
-                                      {isArchived ? 'আন-আর্কাইভ' : 'আর্কাইভ'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        adminAction(
-                                          `/api/support-desk/messages/${m.id}/archive`,
-                                          'POST',
-                                          {
-                                            ticketId: selectedTicket.id,
-                                            docId: (m as any).doc_id,
-                                            isArchived,
-                                            isHidden: !isHidden,
-                                          },
-                                          !isHidden ? 'বার্তাটি প্রদর্শন থেকে লুকানো হয়েছে (সুরক্ষিত আছে)।' : 'বার্তাটি পুনরায় দেখানো হচ্ছে।'
-                                        )
-                                      }
-                                      className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
-                                    >
-                                      {isHidden ? 'দেখান' : 'লুকান'}
-                                    </button>
-                                  </div>
+                    </div>
+                    <div className="flex-1 overflow-y-auto py-3 space-y-2 pr-1">
+                      {selectedTicket && (selectedTicket.messages || [])
+                        .filter((m) => showArchivedMessages || (Number(m.is_archived || 0) !== 1 && Number(m.is_hidden || 0) !== 1))
+                        .map((m) => {
+                          const isArchived = Number(m.is_archived || 0) === 1;
+                          const isHidden = Number(m.is_hidden || 0) === 1;
+                          return (
+                            <div
+                              key={m.id}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                if (window.confirm('এই বার্তাটি কি স্থায়ীভাবে ডিলিট করতে চান?')) {
+                                  adminAction(
+                                    `/api/support-desk/messages/${m.id}/delete`,
+                                    'POST',
+                                    {
+                                      ticketId: selectedTicket.id,
+                                      docId: (m as any).doc_id,
+                                    },
+                                    'বার্তাটি সফলভাবে ডিলিট করা হয়েছে।'
+                                  );
+                                }
+                              }}
+                              className={`text-xs p-3 rounded-xl border space-y-1.5 ${
+                                isHidden || isArchived
+                                  ? 'bg-amber-50/70 border-amber-200'
+                                  : 'bg-slate-50 border-slate-100'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <span className="font-bold text-emerald-800">{m.sender_name}: </span>
+                                  {m.content && <span>{m.content}</span>}
+                                  {isArchived && (
+                                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
+                                      আর্কাইভ
+                                    </span>
+                                  )}
+                                  {isHidden && (
+                                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-300 text-slate-800 text-[10px] font-bold">
+                                      সদস্য থেকে লুকানো
+                                    </span>
+                                  )}
                                 </div>
-                                <ChatMediaItem
-                                  mediaUrl={m.media_url || undefined}
-                                  mediaType={m.media_type as any}
-                                  mediaName={m.media_name || undefined}
-                                />
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      if (window.confirm('এই বার্তাটি কি স্থায়ীভাবে ডিলিট করতে চান?')) {
+                                        adminAction(
+                                          `/api/support-desk/messages/${m.id}/delete`,
+                                          'POST',
+                                          {
+                                            ticketId: selectedTicket.id,
+                                            docId: (m as any).doc_id,
+                                          },
+                                          'বার্তাটি সফলভাবে ডিলিট করা হয়েছে।'
+                                        );
+                                      }
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-semibold text-red-700 hover:bg-red-100 inline-flex items-center gap-0.5"
+                                  >
+                                    <Trash2 className="w-3 h-3" /> ডিলিট
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      adminAction(
+                                        `/api/support-desk/messages/${m.id}/archive`,
+                                        'POST',
+                                        {
+                                          ticketId: selectedTicket.id,
+                                          docId: (m as any).doc_id,
+                                          isArchived: !isArchived,
+                                          isHidden,
+                                        },
+                                        !isArchived ? 'বার্তাটি আর্কাইভে সংরক্ষিত হয়েছে।' : 'বার্তাটি আর্কাইভ থেকে ফেরত আনা হয়েছে।'
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    {isArchived ? 'আন-আর্কাইভ' : 'আর্কাইভ'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      adminAction(
+                                        `/api/support-desk/messages/${m.id}/archive`,
+                                        'POST',
+                                        {
+                                          ticketId: selectedTicket.id,
+                                          docId: (m as any).doc_id,
+                                          isArchived,
+                                          isHidden: !isHidden,
+                                        },
+                                        !isHidden ? 'বার্তাটি প্রদর্শন থেকে লুকানো হয়েছে।' : 'বার্তাটি পুনরায় দেখানো হচ্ছে।'
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    {isHidden ? 'দেখান' : 'লুকান'}
+                                  </button>
+                                </div>
                               </div>
-                            );
-                          })}
+                              <ChatMediaItem
+                                mediaUrl={m.media_url || undefined}
+                                mediaType={m.media_type as any}
+                                mediaName={m.media_name || undefined}
+                              />
+                            </div>
+                          );
+                        })}
+                    </div>
+                    {adminChatMedia && (
+                      <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-xs mb-2">
+                        <span className="truncate font-semibold text-emerald-900">
+                          সংযুক্ত {adminChatMedia.mediaType === 'video' ? 'ভিডিও' : 'ছবি'}: {adminChatMedia.mediaName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAdminChatMedia(null)}
+                          className="text-red-700 hover:text-red-900 p-0.5"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                      {adminChatMedia && (
-                        <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-xs mb-2">
-                          <span className="truncate font-semibold text-emerald-900">
-                            সংযুক্ত {adminChatMedia.mediaType === 'video' ? 'ভিডিও' : 'ছবি'}: {adminChatMedia.mediaName}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setAdminChatMedia(null)}
-                            className="text-red-700 hover:text-red-900 p-0.5"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          if (!adminChatReply.trim() && !adminChatMedia) return;
+                    )}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!selectedTicket) return;
+                        if (!adminChatReply.trim() && !adminChatMedia) return;
+                        if (adminTypingTimerRef.current) {
+                          window.clearTimeout(adminTypingTimerRef.current);
+                          adminTypingTimerRef.current = null;
+                        }
+                        adminTypingLastSentRef.current = 0;
+                        adminAction(`/api/support-desk/tickets/${selectedTicket.id}/reply`, 'POST', {
+                          content: adminChatReply.trim(),
+                          ...(adminChatMedia ? adminChatMedia : {}),
+                        });
+                        setAdminChatReply('');
+                        setAdminChatMedia(null);
+                      }}
+                      className="pt-2 border-t border-slate-200 flex gap-2 items-center mt-2"
+                    >
+                      <label className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
+                        <Paperclip className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">
+                          {adminUploadingMedia ? 'আপলোড...' : 'ছবি/ভিডিও'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                          onChange={handleSelectAdminChatMedia}
+                          disabled={adminUploadingMedia || busy}
+                          className="hidden"
+                        />
+                      </label>
+                      <input
+                        value={adminChatReply}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAdminChatReply(val);
+                          if (!selectedTicket) return;
                           if (adminTypingTimerRef.current) {
                             window.clearTimeout(adminTypingTimerRef.current);
                             adminTypingTimerRef.current = null;
                           }
-                          adminTypingLastSentRef.current = 0;
-                          adminAction(`/api/support-desk/tickets/${selectedTicket.id}/reply`, 'POST', {
-                            content: adminChatReply.trim(),
-                            ...(adminChatMedia ? adminChatMedia : {}),
-                          });
-                          setAdminChatReply('');
-                          setAdminChatMedia(null);
-                        }}
-                        className="pt-2 border-t border-slate-100 flex gap-2 items-center"
-                      >
-                        <label className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0">
-                          <Paperclip className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">
-                            {adminUploadingMedia ? 'আপলোড...' : 'ছবি/ভিডিও'}
-                          </span>
-                          <input
-                            type="file"
-                            accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
-                            onChange={handleSelectAdminChatMedia}
-                            disabled={adminUploadingMedia || busy}
-                            className="hidden"
-                          />
-                        </label>
-                        <input
-                          value={adminChatReply}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setAdminChatReply(val);
-                            if (adminTypingTimerRef.current) {
-                              window.clearTimeout(adminTypingTimerRef.current);
-                              adminTypingTimerRef.current = null;
+                          if (val.trim()) {
+                            const nowMs = Date.now();
+                            if (nowMs - adminTypingLastSentRef.current >= 3500) {
+                              adminTypingLastSentRef.current = nowMs;
+                              sendAdminTyping(selectedTicket.id, true);
                             }
-                            if (val.trim()) {
-                              const nowMs = Date.now();
-                              if (nowMs - adminTypingLastSentRef.current >= 3500) {
-                                adminTypingLastSentRef.current = nowMs;
-                                sendAdminTyping(selectedTicket.id, true);
-                              }
-                              adminTypingTimerRef.current = window.setTimeout(() => {
-                                adminTypingLastSentRef.current = 0;
-                                adminTypingTimerRef.current = null;
-                                sendAdminTyping(selectedTicket.id, false);
-                              }, 3500);
-                            } else if (adminTypingLastSentRef.current > 0) {
+                            adminTypingTimerRef.current = window.setTimeout(() => {
                               adminTypingLastSentRef.current = 0;
+                              adminTypingTimerRef.current = null;
                               sendAdminTyping(selectedTicket.id, false);
-                            }
-                          }}
-                          placeholder="অ্যাডমিন / এজেন্ট হিসেবে উত্তর দিন..."
-                          className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-sm"
-                        />
-                        <button
-                          type="submit"
-                          disabled={busy || adminUploadingMedia}
-                          className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
-                        >
-                          <Send className="w-3.5 h-3.5" /> পাঠান
-                        </button>
-                      </form>
-                    </>
-                  )}
-                </div>
+                            }, 3500);
+                          } else if (adminTypingLastSentRef.current > 0) {
+                            adminTypingLastSentRef.current = 0;
+                            sendAdminTyping(selectedTicket.id, false);
+                          }
+                        }}
+                        placeholder="অ্যাডমিন / এজেন্ট হিসেবে উত্তর দিন..."
+                        className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy || adminUploadingMedia}
+                        className="px-4 py-2 rounded-xl bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
+                      >
+                        <Send className="w-3.5 h-3.5" /> পাঠান
+                      </button>
+                    </form>
+                  </div>
+                )}
               </div>
             </div>
           )}
