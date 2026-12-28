@@ -1642,6 +1642,7 @@ service cloud.firestore {
       return data.keys().hasAll(['config_version', 'updatedByUid', 'updatedAt']) &&
         data.keys().hasOnly([
           'app_announcement', 'admin_referral_code', 'custom_logo_url', 'site_base_url',
+          'app_download_link', 'telegram_group_link',
           'login_bonus_enabled', 'login_bonus_amount',
           'referral_bonus_enabled', 'referral_bonus_amount', 'product_bonus_amount',
           'referral_tier_b_percent', 'referral_tier_c_percent', 'referral_tier_d_percent',
@@ -1680,6 +1681,10 @@ service cloud.firestore {
         appOptNumMin(d, 'product_bonus_amount', 0) &&
         appOptStr(d, 'custom_logo_url', 700000) &&
         appOptStr(d, 'app_announcement', 500) &&
+        appOptStr(d, 'app_download_link', 500) &&
+        (!('app_download_link' in d) || d.app_download_link == '' || d.app_download_link.matches('^https?://[^\\s]+$')) &&
+        appOptStr(d, 'telegram_group_link', 500) &&
+        (!('telegram_group_link' in d) || d.telegram_group_link == '' || d.telegram_group_link.matches('^https?://[^\\s]+$')) &&
         appOptStr(d, 'product_group_names', 4000) &&
         (!('referral_bonus_basis' in d) || d.referral_bonus_basis in ['daily_return', 'total_return', 'product_price']) &&
         (!('support_quick_topics' in d) || (d.support_quick_topics is list && d.support_quick_topics.size() <= 20));

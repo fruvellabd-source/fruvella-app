@@ -5767,6 +5767,49 @@ export async function handleFirebaseApiRequest(
     return { ok: true, settings: mergedSettings };
   }
 
+  // Admin Brand Logo (Firestore-first parity with Express)
+  if (cleanPath === '/api/admin/logo' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const raw = body?.custom_logo_url !== undefined ? body.custom_logo_url : body?.logoUrl;
+    if (raw === undefined || raw === null || typeof raw !== 'string') {
+      throw Object.assign(new Error('সঠিক লোগো URL বা ছবি প্রদান করুন।'), { status: 400 });
+    }
+    const logoUrl = raw.trim();
+    const isSafeLogo =
+      logoUrl === '' ||
+      (logoUrl.length <= 700000 &&
+        (/^https?:\/\/[^\s<>"']+$/i.test(logoUrl) ||
+          /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(logoUrl)));
+    if (!isSafeLogo) {
+      throw Object.assign(
+        new Error('অননুমোদিত লোগো ফরম্যাট বা অতিরিক্ত বড় ফাইল। শুধুমাত্র PNG/JPG/WEBP/GIF ছবি বা https:// লিংক দিন।'),
+        { status: 400 }
+      );
+    }
+    const mergedSettings: Record<string, string> = { ...(await loadMergedAppSettings(true)) };
+    mergedSettings.custom_logo_url = logoUrl;
+    mergedSettings.config_version = String(Date.now());
+    const syncRes = await syncAppSettingsToFirestore(mergedSettings);
+    if (!syncRes.ok) {
+      throw Object.assign(
+        new Error(syncRes.error || 'Firebase Firestore-এ লোগো সংরক্ষণ ব্যর্থ হয়েছে।'),
+        { status: 403 }
+      );
+    }
+    const products = await loadSortedProducts();
+    await saveConfigSnapshotToFirestore({
+      settings: mergedSettings,
+      products,
+      summaryBn: logoUrl ? 'লোগো আপডেট' : 'লোগো রিসেট',
+      createdBy: cur.email || 'Admin',
+    });
+    invalidateFirebaseReadCaches({ settings: true, overview: true, snapshots: true, uid: 'all' });
+    return { ok: true, logoUrl, custom_logo_url: logoUrl, settings: mergedSettings };
+  }
+
   // Admin Config Versions & Rollback
   if (cleanPath === '/api/admin/config-versions' && method === 'GET') {
     const cur = auth.currentUser;

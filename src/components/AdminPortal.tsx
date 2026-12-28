@@ -1323,7 +1323,7 @@ export function AdminPortal({
       let res: any;
       let ranViaFirebaseFallback = false;
       const shouldWriteSettingsFirestoreFirst =
-        url === '/api/admin/settings' &&
+        (url === '/api/admin/settings' || url === '/api/admin/logo') &&
         Boolean(auth.currentUser && isFirebaseAdminSessionEmail(auth.currentUser.email));
 
       if (shouldWriteSettingsFirestoreFirst) {
@@ -7594,7 +7594,8 @@ export function AdminPortal({
                           '/api/admin/logo',
                           'POST',
                           { logoUrl: logoUrlInput.trim() },
-                          'FRUVELLA ব্র্যান্ড লোগো সম্পূর্ণ অ্যাপে হালনাগাদ হয়েছে!'
+                          'FRUVELLA ব্র্যান্ড লোগো সম্পূর্ণ অ্যাপে হালনাগাদ হয়েছে!',
+                          { savedKeys: ['custom_logo_url'] }
                         );
                         if (res) {
                           setBrandLogoUrl(res.logoUrl || logoUrlInput.trim());
@@ -7617,7 +7618,8 @@ export function AdminPortal({
                           '/api/admin/logo',
                           'POST',
                           { logoUrl: '' },
-                          'ডিফল্ট FRUVELLA লোগো পুনরায় সক্রিয় করা হয়েছে।'
+                          'ডিফল্ট FRUVELLA লোগো পুনরায় সক্রিয় করা হয়েছে।',
+                          { savedKeys: ['custom_logo_url'] }
                         );
                         if (res) {
                           setBrandLogoUrl('');

@@ -290,6 +290,8 @@
         "admin_referral_code": { "type": "string", "maxLength": 64 },
         "custom_logo_url": { "type": "string", "maxLength": 1600000 },
         "site_base_url": { "type": "string", "maxLength": 200 },
+        "app_download_link": { "type": "string", "maxLength": 500, "pattern": "^(|https?://[^\\s]+)$" },
+        "telegram_group_link": { "type": "string", "maxLength": 500, "pattern": "^(|https?://[^\\s]+)$" },
         "login_bonus_enabled": { "type": "boolean" },
         "login_bonus_amount": { "type": "number" },
         "referral_bonus_enabled": { "type": "boolean" },

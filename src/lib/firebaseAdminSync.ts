@@ -816,12 +816,16 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
   const rawDisableLogo = String(settings.apk_disable_logo || '').trim();
   const cleanConfigVersion = String(settings.config_version || '').trim().slice(0, 48) || String(Date.now());
 
+  const sanitizeHttpLink = (raw: unknown): string => {
+    const s = String(raw || '').trim().slice(0, 500);
+    return /^https?:\/\/\S+$/i.test(s) ? s : '';
+  };
   const customLogo = String(settings.custom_logo_url || '').trim();
   const payload: Record<string, any> = {
     app_announcement: String(settings.app_announcement || '').slice(0, 500),
     site_base_url: String(settings.site_base_url || 'https://fruvella.xyz').slice(0, 200),
-    app_download_link: String(settings.app_download_link || '').trim().slice(0, 500),
-    telegram_group_link: String(settings.telegram_group_link || '').trim().slice(0, 500),
+    app_download_link: sanitizeHttpLink(settings.app_download_link),
+    telegram_group_link: sanitizeHttpLink(settings.telegram_group_link),
     login_bonus_enabled: parseBool(settings.login_bonus_enabled, true),
     login_bonus_amount: toNum(settings.login_bonus_amount, 200, 0, 1000000),
     referral_bonus_enabled: parseBool(settings.referral_bonus_enabled, true),
