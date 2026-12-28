@@ -136,6 +136,7 @@ export function FruvellaApkManager({
   const [disableLogoError, setDisableLogoError] = useState('');
   const [savingToggle, setSavingToggle] = useState(false);
   const [savingLogo, setSavingLogo] = useState(false);
+  const [apkEnableDraft, setApkEnableDraft] = useState(false);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -161,6 +162,12 @@ export function FruvellaApkManager({
     setDisableLogoInput(savedDisableLogo);
     setDisableLogoFailed(false);
   }, [savedDisableLogo]);
+
+  useEffect(() => {
+    if (apkDownloadEnabled) {
+      setApkEnableDraft(false);
+    }
+  }, [apkDownloadEnabled]);
 
   const loadStatus = useCallback(async () => {
     const r2Url = `${R2_WORKER_BASE}/api/apk/r2/status`;
@@ -301,6 +308,7 @@ export function FruvellaApkManager({
       );
       if (ok) {
         setShowDisableEditor(false);
+        setApkEnableDraft(false);
         setDisableReasonError('');
       } else {
         setDisableReasonError('চালু করা সেভ হয়নি, তাই ডাউনলোড আগের অবস্থাতেই আছে। আবার চেষ্টা করুন।');
@@ -732,15 +740,46 @@ export function FruvellaApkManager({
             <Ban className="w-4 h-4" />
             ১ চাপে বন্ধ করুন
           </button>
+        ) : apkEnableDraft ? (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 space-y-2">
+            <p className="text-[11px] font-bold text-amber-900">
+              ডাউনলোড পুনরায় চালু করার জন্য প্রস্তুত — এখনো সেভ হয়নি
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={savingToggle || busy}
+                onClick={handleReEnable}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white transition-colors shadow-xs"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {savingToggle ? 'সেট হচ্ছে…' : 'সেট করুন'}
+              </button>
+              <button
+                type="button"
+                disabled={savingToggle || busy}
+                onClick={() => {
+                  setApkEnableDraft(false);
+                  setDisableReasonError('');
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-200 hover:bg-slate-300 text-slate-800 transition-colors"
+              >
+                বাতিল
+              </button>
+            </div>
+          </div>
         ) : (
           <button
             type="button"
             disabled={savingToggle || busy}
-            onClick={handleReEnable}
+            onClick={() => {
+              setDisableReasonError('');
+              setApkEnableDraft(true);
+            }}
             className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white transition-colors shadow-xs"
           >
             <Power className="w-4 h-4" />
-            {savingToggle ? 'চালু হচ্ছে…' : 'পুনরায় চালু করুন'}
+            পুনরায় চালু করুন
           </button>
         )}
         {!showDisableEditor && disableReasonError && (

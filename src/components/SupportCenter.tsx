@@ -43,6 +43,8 @@ import {
   IMAGE_ACK_1_BN,
   IMAGE_ACK_2_BN,
   TELEGRAM_URL,
+  replaceSupportLinksInText,
+  resolveSupportLinks,
   withSupportFooter,
 } from '../lib/clientSupportAi.ts';
 
@@ -51,6 +53,8 @@ interface SupportCenterProps {
   initialSubMode?: 'ai' | 'agent' | 'password';
   hidePasswordResetTab?: boolean;
   quickTopics?: string[];
+  appDownloadLink?: string;
+  telegramGroupLink?: string;
   defaultPhone?: string;
   onBackToLogin?: (prefillPhone?: string) => void;
 }
@@ -89,6 +93,8 @@ export function SupportCenter({
   initialSubMode,
   hidePasswordResetTab = false,
   quickTopics: quickTopicsProp,
+  appDownloadLink,
+  telegramGroupLink,
   defaultPhone = '',
   onBackToLogin,
 }: SupportCenterProps) {
@@ -154,6 +160,12 @@ export function SupportCenter({
   );
   const [liveQuickTopics, setLiveQuickTopics] = useState<string[] | null>(null);
   const [liveSupportEnabled, setLiveSupportEnabled] = useState(true);
+  const [liveAppDownloadUrl, setLiveAppDownloadUrl] = useState<string>('');
+  const [liveTelegramUrl, setLiveTelegramUrl] = useState<string>('');
+  const { appDownloadUrl: activeAppDownloadUrl, telegramUrl: activeTelegramUrl } = resolveSupportLinks({
+    app_download_link: appDownloadLink || liveAppDownloadUrl,
+    telegram_group_link: telegramGroupLink || liveTelegramUrl,
+  });
   const [guestPhoneInput, setGuestPhoneInput] = useState(defaultPhone);
   const [input, setInput] = useState('');
   const [pendingMedia, setPendingMedia] = useState<{
@@ -246,6 +258,12 @@ export function SupportCenter({
     try {
       const cfg = await apiFetch<{ settings: Record<string, string> }>('/api/config/live', {}, null);
       setLiveSupportEnabled(cfg.settings?.live_support_enabled !== 'false');
+      if (cfg.settings?.app_download_link) {
+        setLiveAppDownloadUrl(String(cfg.settings.app_download_link).trim());
+      }
+      if (cfg.settings?.telegram_group_link) {
+        setLiveTelegramUrl(String(cfg.settings.telegram_group_link).trim());
+      }
       if (quickTopicsProp && quickTopicsProp.length > 0) {
         setLiveQuickTopics(quickTopicsProp);
       } else {
@@ -1348,10 +1366,17 @@ export function SupportCenter({
               const isAgent = m.sender_type === 'agent';
               const badgeText = isMember ? 'Member' : isAgent ? 'Agent Support' : 'AI Support';
               const msgContent = String(m.content || '');
+              const displayedContent = replaceSupportLinksInText(
+                msgContent,
+                activeAppDownloadUrl,
+                activeTelegramUrl
+              );
               const hasAppOrTgLink =
                 msgContent.includes(APP_TELEGRAM_PROMO_BN) ||
                 msgContent.includes(APP_DOWNLOAD_URL) ||
-                msgContent.includes(TELEGRAM_URL);
+                msgContent.includes(TELEGRAM_URL) ||
+                displayedContent.includes(activeAppDownloadUrl) ||
+                displayedContent.includes(activeTelegramUrl);
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
@@ -1412,14 +1437,16 @@ export function SupportCenter({
                     />
                     {m.content && (
                       <p className="break-words">
-                        {m.content.split(/(https?:\/\/[^\s]+)/g).map((part, pIdx) =>
+                        {displayedContent.split(/(https?:\/\/[^\s]+)/g).map((part, pIdx) =>
                           /^https?:\/\/[^\s]+$/i.test(part) ? (
                             <a
                               key={pIdx}
                               href={part}
                               target="_blank"
                               rel="noopener noreferrer"
-                              {...(part === APP_DOWNLOAD_URL ? { download: 'Fruvella-App.apk' } : {})}
+                              {...(part === activeAppDownloadUrl || part === APP_DOWNLOAD_URL
+                                ? { download: 'Fruvella-App.apk' }
+                                : {})}
                               className={`underline font-semibold break-all ${
                                 isMember ? 'text-white hover:text-emerald-100' : 'text-emerald-700 hover:text-emerald-900'
                               }`}
@@ -1474,7 +1501,7 @@ export function SupportCenter({
                     {!isMember && actionType === 'app_telegram_cta' && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2">
                         <a
-                          href={APP_DOWNLOAD_URL}
+                          href={activeAppDownloadUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           download="Fruvella-App.apk"
@@ -1484,7 +1511,7 @@ export function SupportCenter({
                           অ্যাপ ডাউনলোড করুন
                         </a>
                         <a
-                          href={TELEGRAM_URL}
+                          href={activeTelegramUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs"

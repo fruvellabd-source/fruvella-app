@@ -6060,6 +6060,8 @@ app.post('/api/admin/login', async (req, res) => {
             'app_announcement',
             'admin_referral_code',
             'site_base_url',
+            'app_download_link',
+            'telegram_group_link',
             'custom_logo_url',
             'referral_tier_b_percent',
             'referral_tier_c_percent',
@@ -8784,6 +8786,8 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'app_announcement',
     'admin_referral_code',
     'site_base_url',
+    'app_download_link',
+    'telegram_group_link',
     'custom_logo_url',
     'referral_tier_b_percent',
     'referral_tier_c_percent',
@@ -8806,6 +8810,20 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'apk_disable_logo',
   ];
 
+  if (req.body.app_download_link !== undefined) {
+    const cleanUrl = String(req.body.app_download_link || '').trim();
+    if (cleanUrl && !/^https?:\/\/\S+$/i.test(cleanUrl)) {
+      return res.status(400).json({ error: 'সঠিক অ্যাপ ডাউনলোড লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।' });
+    }
+    req.body.app_download_link = cleanUrl.slice(0, 500);
+  }
+  if (req.body.telegram_group_link !== undefined) {
+    const cleanUrl = String(req.body.telegram_group_link || '').trim();
+    if (cleanUrl && !/^https?:\/\/\S+$/i.test(cleanUrl)) {
+      return res.status(400).json({ error: 'সঠিক টেলিগ্রাম গ্রুপ লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।' });
+    }
+    req.body.telegram_group_link = cleanUrl.slice(0, 500);
+  }
   if (req.body.apk_version !== undefined) {
     const cleanVer = String(req.body.apk_version || '').trim();
     if (!cleanVer || cleanVer.length > 32) {
@@ -9730,6 +9748,8 @@ async function startServer() {
           'app_announcement',
           'admin_referral_code',
           'site_base_url',
+          'app_download_link',
+          'telegram_group_link',
           'custom_logo_url',
           'referral_tier_b_percent',
           'referral_tier_c_percent',

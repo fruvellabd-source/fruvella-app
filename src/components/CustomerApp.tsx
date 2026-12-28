@@ -1869,7 +1869,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             <div className="min-h-[82vh] bg-[#F4F5F7]">
               <SubPageHeader title={isBn ? 'গ্রাহক সেবা' : 'Customer Support'} onBack={() => setSubPage(null)} />
               <div className="p-3">
-                <SupportCenter mode="customer" hidePasswordResetTab={true} quickTopics={quickTopics} />
+                <SupportCenter
+                  mode="customer"
+                  hidePasswordResetTab={true}
+                  quickTopics={quickTopics}
+                  appDownloadLink={settings.app_download_link}
+                  telegramGroupLink={settings.telegram_group_link}
+                />
               </div>
             </div>
           );
@@ -2128,7 +2134,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 {/* Quick Action Bar */}
                 <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-2 shadow-sm">
                   <a
-                    href="https://t.me/fruvellaofficers"
+                    href={(settings.telegram_group_link || '').trim() || 'https://t.me/fruvellaofficers'}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex flex-col items-center gap-1.5 group cursor-pointer"

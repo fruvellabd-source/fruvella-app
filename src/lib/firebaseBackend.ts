@@ -38,12 +38,17 @@ import {
   AGENT_BUSY_AUTO_REPLY_BN,
   AGENT_HANDOFF_DONE_BN,
   AGENT_HANDOFF_QUESTION_BN,
+  APP_DOWNLOAD_URL,
   APP_TELEGRAM_PROMO_BN,
+  buildAppTelegramPromoBn,
   generateClientSupportReply,
   generateClientSupportReplyStream,
   IMAGE_ACK_1_BN,
   IMAGE_ACK_2_BN,
+  isValidHttpLink,
+  resolveSupportLinks,
   sanitizeSecretContent,
+  TELEGRAM_URL,
   withSupportFooter,
 } from './clientSupportAi.ts';
 import {
@@ -352,6 +357,8 @@ const STATIC_PRODUCTS: Product[] = [
 const DEFAULT_APP_SETTINGS: Record<string, string> = {
   app_announcement: 'FRUVELLA-তে স্বাগতম! নতুন ১০টি প্রিমিয়াম বিদেশি ফল এখন পণ্য পৃষ্ঠায় উপলব্ধ।',
   site_base_url: 'https://fruvella.xyz',
+  app_download_link: APP_DOWNLOAD_URL,
+  telegram_group_link: TELEGRAM_URL,
   login_bonus_enabled: 'true',
   login_bonus_amount: '200',
   referral_bonus_enabled: 'true',
@@ -4559,13 +4566,14 @@ export async function handleFirebaseApiRequest(
 
     const promoTs = nowTs + 10;
     const promoId = `msg_${promoTs}_ai_promo`;
+    const promoLinks = resolveSupportLinks(await loadMergedAppSettings().catch(() => null));
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
       id: promoTs,
       doc_id: promoId,
       ticket_id: 1,
       sender_type: 'ai',
       sender_name: 'FRUVELLA AI সহায়ক',
-      content: APP_TELEGRAM_PROMO_BN,
+      content: buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl),
       action_type: 'app_telegram_cta',
       is_unanswered_by_ai: 0,
       is_archived: 0,
@@ -4616,13 +4624,14 @@ export async function handleFirebaseApiRequest(
     const promoTs = Date.now();
     const promoIso = new Date(promoTs).toISOString();
     const promoId = `msg_${promoTs}_ai_idle_promo`;
+    const promoLinks = resolveSupportLinks(await loadMergedAppSettings().catch(() => null));
     await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
       id: promoTs,
       doc_id: promoId,
       ticket_id: 1,
       sender_type: 'ai',
       sender_name: 'FRUVELLA AI সহায়ক',
-      content: APP_TELEGRAM_PROMO_BN,
+      content: buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl),
       action_type: 'app_telegram_cta',
       is_unanswered_by_ai: 0,
       is_archived: 0,
@@ -5672,6 +5681,20 @@ export async function handleFirebaseApiRequest(
     for (const [k, v] of Object.entries(body || {})) {
       if (v === undefined || v === null) continue;
       mergedSettings[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+    if ('app_download_link' in (body || {})) {
+      const cleanAppUrl = String(mergedSettings.app_download_link || '').trim();
+      if (cleanAppUrl && !isValidHttpLink(cleanAppUrl)) {
+        throw Object.assign(new Error('সঠিক অ্যাপ ডাউনলোড লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।'), { status: 400 });
+      }
+      mergedSettings.app_download_link = cleanAppUrl.slice(0, 500);
+    }
+    if ('telegram_group_link' in (body || {})) {
+      const cleanTgUrl = String(mergedSettings.telegram_group_link || '').trim();
+      if (cleanTgUrl && !isValidHttpLink(cleanTgUrl)) {
+        throw Object.assign(new Error('সঠিক টেলিগ্রাম গ্রুপ লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।'), { status: 400 });
+      }
+      mergedSettings.telegram_group_link = cleanTgUrl.slice(0, 500);
     }
     if ('apk_version' in (body || {})) {
       const cleanVer = String(mergedSettings.apk_version || '').trim();

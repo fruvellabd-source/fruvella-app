@@ -62,6 +62,54 @@ export const AGENT_BUSY_AUTO_REPLY_BN =
 export const APP_TELEGRAM_LINKS_BLOCK_BN = `📱 অ্যাপ ডাউনলোড লিংক:\n${APP_DOWNLOAD_URL}\n\n📢 টেলিগ্রাম গ্রুপ লিংক:\n${TELEGRAM_URL}`;
 export const APP_TELEGRAM_PROMO_BN = `আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।\n\n${APP_TELEGRAM_LINKS_BLOCK_BN}`;
 
+export function isValidHttpLink(raw: unknown): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSupportLinks(settings?: Record<string, string> | null): {
+  appDownloadUrl: string;
+  telegramUrl: string;
+} {
+  const rawApp = String(settings?.app_download_link || '').trim();
+  const rawTg = String(settings?.telegram_group_link || '').trim();
+  return {
+    appDownloadUrl: isValidHttpLink(rawApp) ? rawApp : APP_DOWNLOAD_URL,
+    telegramUrl: isValidHttpLink(rawTg) ? rawTg : TELEGRAM_URL,
+  };
+}
+
+export function buildAppTelegramPromoBn(appDownloadUrl?: string, telegramUrl?: string): string {
+  const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : APP_DOWNLOAD_URL;
+  const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : TELEGRAM_URL;
+  return `আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।\n\n📱 অ্যাপ ডাউনলোড লিংক:\n${appUrl}\n\n📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`;
+}
+
+export function replaceSupportLinksInText(
+  text: string,
+  appDownloadUrl?: string,
+  telegramUrl?: string
+): string {
+  const { appDownloadUrl: resolvedApp, telegramUrl: resolvedTg } = resolveSupportLinks({
+    app_download_link: appDownloadUrl || '',
+    telegram_group_link: telegramUrl || '',
+  });
+  let out = String(text || '');
+  if (resolvedApp !== APP_DOWNLOAD_URL) {
+    out = out.split(APP_DOWNLOAD_URL).join(resolvedApp);
+  }
+  if (resolvedTg !== TELEGRAM_URL) {
+    out = out.split(TELEGRAM_URL).join(resolvedTg);
+  }
+  return out;
+}
+
 export function withSupportFooter(text: string): string {
   return String(text || '').trim();
 }
