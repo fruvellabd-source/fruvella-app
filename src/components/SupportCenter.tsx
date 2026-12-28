@@ -29,7 +29,7 @@ import {
 import { SupportMessage, SupportTicket } from '../types.ts';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
-import { warmSupportAiCaches } from '../lib/firebaseBackend.ts';
+import { invalidateFirebaseReadCaches, warmSupportAiCaches } from '../lib/firebaseBackend.ts';
 import {
   ChatMediaItem,
   compressImageToDataUrl,
@@ -43,7 +43,6 @@ import {
   APP_TELEGRAM_PROMO_BN,
   IMAGE_ACK_1_BN,
   IMAGE_ACK_2_BN,
-  TELEGRAM_URL,
   replaceSupportLinksInText,
   resolveSupportLinks,
   withSupportFooter,
@@ -51,6 +50,7 @@ import {
 import {
   AGENT_WAIT_MS,
   isHandoffPromptMessage,
+  TELEGRAM_CLOSED_REPLY_BN,
 } from '../lib/agentHandoffShared.ts';
 import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
 
@@ -364,6 +364,7 @@ export function SupportCenter({
     if (!isFirebaseDirectMode()) return;
     const unsub = subscribeAppSettingsFromFirestore((s) => {
       if (!s) return;
+      invalidateFirebaseReadCaches({ settings: true });
       setLiveSupportEnabled(s.live_support_enabled !== 'false');
       if (appDownloadLink === undefined) {
         setLiveAppDownloadUrl(String(s.app_download_link || '').trim());
@@ -1216,7 +1217,7 @@ export function SupportCenter({
   const isAgentRequested = ticket?.status === 'agent_requested' && ticket?.ai_paused === 0;
   const isResolutionProposed = ticket?.status === 'resolution_proposed';
   const statusText = translateTicketStatus(ticket?.status || 'ai_active', isBn);
-  const quickTopics =
+  const rawQuickTopics =
     quickTopicsProp && quickTopicsProp.length > 0
       ? quickTopicsProp
       : liveQuickTopics && liveQuickTopics.length > 0
@@ -1224,6 +1225,9 @@ export function SupportCenter({
       : isBn
       ? DEFAULT_QUICK_TOPICS_BN
       : DEFAULT_QUICK_TOPICS_EN;
+  const quickTopics = activeTelegramUrl
+    ? rawQuickTopics
+    : rawQuickTopics.filter((topic) => !/টেলিগ্রাম|telegram/i.test(String(topic || '')));
 
   return (
     <div className="bg-white rounded-3xl border border-emerald-100 shadow-sm overflow-hidden flex flex-col min-h-[540px] max-h-[820px]">
@@ -1395,10 +1399,15 @@ export function SupportCenter({
                 activeAppDownloadUrl,
                 activeTelegramUrl
               );
+              const isTelegramClosedMessage =
+                !activeTelegramUrl &&
+                (displayedContent.includes(TELEGRAM_CLOSED_REPLY_BN) ||
+                  msgContent.includes('টেলিগ্রাম চ্যানেলটি বর্তমানে বন্ধ'));
               const hasAppOrTgLink =
-                Boolean(activeAppDownloadUrl && displayedContent.includes(activeAppDownloadUrl)) ||
-                Boolean(activeTelegramUrl && displayedContent.includes(activeTelegramUrl));
-              const actionType =
+                !isTelegramClosedMessage &&
+                (Boolean(activeAppDownloadUrl && displayedContent.includes(activeAppDownloadUrl)) ||
+                  Boolean(activeTelegramUrl && displayedContent.includes(activeTelegramUrl)));
+              const rawActionType =
                 m.action_type ||
                 (!isMember && !isAgent
                   ? isHandoffPromptMessage(msgContent)
@@ -1412,6 +1421,10 @@ export function SupportCenter({
                     ? 'escalate_agent'
                     : null
                   : null);
+              const actionType =
+                isTelegramClosedMessage && rawActionType === 'app_telegram_cta'
+                  ? null
+                  : rawActionType;
               const isLatestAiPrompt =
                 idx === messages.length - 1 ||
                 messages.slice(idx + 1).every((later) => later.sender_type === 'system');

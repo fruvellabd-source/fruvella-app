@@ -18,6 +18,7 @@ import {
   AGENT_HANDOFF_QUESTION_BN,
   buildNewUserGuideBn,
   NEW_USER_GUIDE_PATTERN,
+  stripTelegramFromTextWhenClosed,
   TELEGRAM_CLOSED_REPLY_BN,
   TELEGRAM_QUESTION_PATTERN,
 } from '../src/lib/agentHandoffShared.ts';
@@ -137,7 +138,6 @@ export interface SupportAiResult {
   otpIssued?: boolean;
 }
 
-export const TELEGRAM_URL = 'https://t.me/fruvellaofficers';
 export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app3';
 export const REFERRAL_AGENT_REPLY_BN =
   'রেফার কোডের জন্য আপনার এজেন্টের সাথে যোগাযোগ করে রেফার কোড নিন।';
@@ -260,17 +260,10 @@ function normalizeCombinedLinksInReply(
     clean = clean.split(APP_DOWNLOAD_URL).join(appUrl || '(লিংক এখনো সেট করা হয়নি)');
   }
   if (tgUrl) {
-    if (clean.includes(TELEGRAM_URL)) {
-      clean = clean.split(TELEGRAM_URL).join(tgUrl);
-    }
+    clean = clean.replace(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s)>\]"'`]+/gi, tgUrl);
   } else {
-    clean = clean
-      .replace(/📢\s*টেলিগ্রাম গ্রুপ লিংক:\s*\n?\S*(?:\n|$)/g, '')
-      .replace(/https?:\/\/(?:t\.me|telegram\.me)\/\S+/gi, '')
-      .split(TELEGRAM_URL)
-      .join('')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    clean = clean.split(APP_TELEGRAM_PROMO_BN).join(appUrl ? APP_ONLY_PROMO_BN : '');
+    clean = stripTelegramFromTextWhenClosed(clean, '');
   }
   const hasApp = Boolean(appUrl && clean.includes(appUrl));
   const hasTg = Boolean(tgUrl && clean.includes(tgUrl));
@@ -940,7 +933,8 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
     return {
       replyBn: buildAnnouncementAndNoticesReplyBn(
         ctx.appAnnouncement ?? ctx.liveAdminInfo?.appAnnouncement,
-        ctx.liveAdminInfo?.globalNotices
+        ctx.liveAdminInfo?.globalNotices,
+        ctx.telegramGroupLink
       ),
       canAnswer: true,
       needsAgent: false,
@@ -1122,7 +1116,9 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
   const liveTgLink = hasLiveTgLink
     ? String(ctx.telegramGroupLink).trim()
     : 'বর্তমানে বন্ধ আছে (কখনোই টেলিগ্রামে যেতে বলবে না বা কোনো টেলিগ্রাম লিংক দিবে না)';
-  const liveAnnouncement = String(ctx.appAnnouncement || '').trim() || 'কোনো ঘোষণা নেই';
+  const liveAnnouncement =
+    stripTelegramFromTextWhenClosed(String(ctx.appAnnouncement || '').trim(), ctx.telegramGroupLink) ||
+    'কোনো ঘোষণা নেই';
   const liveMinTopup = formatMoneyAmount(ctx.minTopupAmount);
   const liveMinWithdraw = formatMoneyAmount(ctx.minWithdrawAmount);
   const liveTargetDays = String(ctx.targetDays || '').trim();
@@ -1133,7 +1129,12 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
   const liveLoginBonus = formatMoneyAmount(ctx.loginBonusAmount);
   const productsRangeLabel = formatProductsRangeLabel(ctx);
 
-  const extraLiveBlock = buildLiveAdminPromptBlock(ctx.liveAdminInfo);
+  const extraLiveBlock = ctx.liveAdminInfo
+    ? buildLiveAdminPromptBlock({
+        ...ctx.liveAdminInfo,
+        telegramGroupLink: ctx.telegramGroupLink ?? ctx.liveAdminInfo.telegramGroupLink,
+      })
+    : '';
   const telegramRuleBn = hasLiveTgLink
     ? '3. সাধারণ উত্তরের ভেতরে বারবার অ্যাপ ডাউনলোড বা টেলিগ্রামের লিংক দিবে না। সদস্য নিজে লিংক চাইলে শুধু একটিই মেসেজের ভেতর নিচের লাইভ লিংকগুলো একটার নিচে আরেকটা দিবে—আলাদা আলাদা মেসেজ বানাবে না। লিংক সেট না থাকলে কোনো পুরোনো লিংক বানিয়ে বলবে না।'
     : `3. টেলিগ্রাম চ্যানেল বর্তমানে বন্ধ রয়েছে। কখনোই টেলিগ্রামে যেতে বলবে না বা কোনো টেলিগ্রাম লিংক দিবে না। কেউ টেলিগ্রাম সম্পর্কে জানতে চাইলে ঠিক এই কথাটাই লিখবে: "${TELEGRAM_CLOSED_REPLY_BN}"। সাধারণ উত্তরের ভেতরে বারবার অ্যাপ ডাউনলোড লিংক দিবে না।`;
@@ -1560,7 +1561,10 @@ export async function generateContextualSupportChatStreamWithGemini(
     for await (const event of stream as AsyncIterable<any>) {
       if (event?.event_type === 'step.delta' && event?.delta?.type === 'text' && event.delta.text) {
         rawText += String(event.delta.text);
-        const preview = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+        const previewBase = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+        const preview = isValidHttpLink(ctx.telegramGroupLink)
+          ? previewBase
+          : stripTelegramFromTextWhenClosed(previewBase, '');
         if (preview) {
           emitted = true;
           onChunk(preview);
@@ -1569,7 +1573,10 @@ export async function generateContextualSupportChatStreamWithGemini(
         const finalText = extractInteractionText(event?.interaction);
         if (!rawText && finalText) {
           rawText = finalText;
-          const preview = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+          const previewBase = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+          const preview = isValidHttpLink(ctx.telegramGroupLink)
+            ? previewBase
+            : stripTelegramFromTextWhenClosed(previewBase, '');
           if (preview) {
             emitted = true;
             onChunk(preview);
@@ -1773,13 +1780,19 @@ export async function generateSupportReplyStream(
     for await (const event of stream as AsyncIterable<any>) {
       if (event?.event_type === 'step.delta' && event?.delta?.type === 'text' && event.delta.text) {
         full += String(event.delta.text);
-        const preview = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+        const previewBase = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+        const preview = isValidHttpLink(ctx.telegramGroupLink)
+          ? previewBase
+          : stripTelegramFromTextWhenClosed(previewBase, '');
         if (preview) onChunk(preview);
       } else if (event?.event_type === 'interaction.completed') {
         const finalText = extractInteractionText(event?.interaction);
         if (!full && finalText) {
           full = finalText;
-          const preview = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+          const previewBase = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+          const preview = isValidHttpLink(ctx.telegramGroupLink)
+            ? previewBase
+            : stripTelegramFromTextWhenClosed(previewBase, '');
           if (preview) onChunk(preview);
         }
       }

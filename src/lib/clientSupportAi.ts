@@ -16,6 +16,7 @@ import {
   AGENT_HANDOFF_QUESTION_BN,
   buildNewUserGuideBn,
   NEW_USER_GUIDE_PATTERN,
+  stripTelegramFromTextWhenClosed,
   TELEGRAM_CLOSED_REPLY_BN,
   TELEGRAM_QUESTION_PATTERN,
 } from './agentHandoffShared.ts';
@@ -91,7 +92,6 @@ export interface ClientSupportAiResult {
   otpIssued?: boolean;
 }
 
-export const TELEGRAM_URL = 'https://t.me/fruvellaofficers';
 export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app3';
 export const REFERRAL_AGENT_REPLY_BN =
   'রেফার কোডের জন্য আপনার এজেন্টের সাথে যোগাযোগ করে রেফার কোড নিন।';
@@ -161,21 +161,18 @@ export function replaceSupportLinksInText(
     app_download_link: appDownloadUrl || '',
     telegram_group_link: telegramUrl || '',
   });
-  let out = String(text || '');
-  out = out.split(APP_DOWNLOAD_URL).join(resolvedApp || '(লিংক এখনো সেট করা হয়নি)');
+  const rawText = String(text || '');
+  let out = rawText.split(APP_DOWNLOAD_URL).join(resolvedApp || '(লিংক এখনো সেট করা হয়নি)');
   if (resolvedTg) {
-    out = out.split(TELEGRAM_URL).join(resolvedTg);
+    out = out.replace(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s)>\]"'`]+/gi, resolvedTg);
   } else {
-    // Strip legacy Telegram lines & URLs from rendered history when Telegram is closed
-    out = out
-      .replace(/📢\s*টেলিগ্রাম গ্রুপ লিংক:\s*\n?\S*(?:\n|$)/g, '')
-      .replace(/https?:\/\/(?:t\.me|telegram\.me)\/\S+/gi, '')
-      .split(TELEGRAM_URL)
-      .join('')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    out = out.split(APP_TELEGRAM_PROMO_BN).join(resolvedApp ? APP_ONLY_PROMO_BN : '');
+    out = stripTelegramFromTextWhenClosed(out, '');
+    if (!out && TELEGRAM_QUESTION_PATTERN.test(rawText) && !/(ডাউনলোড|download|app|অ্যাপ)/i.test(rawText)) {
+      return TELEGRAM_CLOSED_REPLY_BN;
+    }
   }
-  return out;
+  return out.trim();
 }
 
 export function withSupportFooter(text: string): string {
@@ -1054,7 +1051,8 @@ async function generateClientSupportReplyCore(
     return {
       replyBn: buildAnnouncementAndNoticesReplyBn(
         ctx.appAnnouncement ?? ctx.liveAdminInfo?.appAnnouncement,
-        ctx.liveAdminInfo?.globalNotices
+        ctx.liveAdminInfo?.globalNotices,
+        ctx.telegramGroupLink
       ),
       canAnswer: true,
       needsAgent: false,

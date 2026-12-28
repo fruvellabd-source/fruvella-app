@@ -1,3 +1,5 @@
+import { stripTelegramFromTextWhenClosed } from './agentHandoffShared.ts';
+
 export interface LiveGlobalNotice {
   title?: string;
   message?: string;
@@ -280,11 +282,18 @@ export function buildReferralRulesReplyBn(info?: LiveAdminPublicInfo, fallbackRe
 
 export function buildAnnouncementAndNoticesReplyBn(
   appAnnouncement?: string,
-  globalNotices?: LiveGlobalNotice[]
+  globalNotices?: LiveGlobalNotice[],
+  telegramGroupLink?: string
 ): string {
-  const ann = String(appAnnouncement || '').trim();
+  const ann = stripTelegramFromTextWhenClosed(String(appAnnouncement || '').trim(), telegramGroupLink);
   const notices = Array.isArray(globalNotices)
-    ? globalNotices.filter((n) => String(n?.title || '').trim() || String(n?.message || '').trim()).slice(0, 5)
+    ? globalNotices
+        .map((n) => ({
+          title: stripTelegramFromTextWhenClosed(String(n?.title || '').trim(), telegramGroupLink),
+          message: stripTelegramFromTextWhenClosed(String(n?.message || '').trim(), telegramGroupLink),
+        }))
+        .filter((n) => n.title || n.message)
+        .slice(0, 5)
     : [];
   const sections: string[] = [];
   if (ann) {
@@ -293,8 +302,8 @@ export function buildAnnouncementAndNoticesReplyBn(
   if (notices.length > 0) {
     const list = notices
       .map((n, i) => {
-        const t = String(n.title || '').trim();
-        const m = String(n.message || '').trim();
+        const t = n.title;
+        const m = n.message;
         return `${i + 1}. ${t && m ? `${t}: ${m}` : t || m}`;
       })
       .join('\n');
@@ -329,14 +338,18 @@ export function buildApkAndSiteReplyBn(
 
 export function buildLiveAdminPromptBlock(info?: LiveAdminPublicInfo): string {
   if (!info) return '';
-  const noticesText =
+  const noticesList =
     Array.isArray(info.globalNotices) && info.globalNotices.length > 0
       ? info.globalNotices
           .slice(0, 5)
-          .map((n) => `${n.title ? `${n.title}: ` : ''}${n.message || ''}`.trim())
+          .map((n) => {
+            const titleClean = stripTelegramFromTextWhenClosed(String(n.title || '').trim(), info.telegramGroupLink);
+            const msgClean = stripTelegramFromTextWhenClosed(String(n.message || '').trim(), info.telegramGroupLink);
+            return `${titleClean ? `${titleClean}: ` : ''}${msgClean}`.trim();
+          })
           .filter(Boolean)
-          .join(' | ')
-      : 'কোনো প্রকাশিত বিজ্ঞপ্তি নেই';
+      : [];
+  const noticesText = noticesList.length > 0 ? noticesList.join(' | ') : 'কোনো প্রকাশিত বিজ্ঞপ্তি নেই';
   const basisLabel =
     info.referralBonusBasis === 'price'
       ? 'পণ্যের দামের উপর'
@@ -356,6 +369,9 @@ export function buildLiveAdminPromptBlock(info?: LiveAdminPublicInfo): string {
   ]
     .filter(Boolean)
     .join(', ');
+  const visibleQuickTopics = (info.supportQuickTopics || []).filter(
+    (topic) => isValidLiveHttpUrl(info.telegramGroupLink) || !/টেলিগ্রাম|telegram/i.test(topic)
+  );
 
   return [
     `- প্রকাশিত বিজ্ঞপ্তিসমূহ: ${noticesText}`,
@@ -368,8 +384,8 @@ export function buildLiveAdminPromptBlock(info?: LiveAdminPublicInfo): string {
     `- বিকাশ/নগদ চ্যানেল অবস্থা (নম্বর কখনো বলবে না): বিকাশ=${onOffBn(info.bkashEnabled)}, নগদ=${onOffBn(info.nagadEnabled)}`,
     `- রক্ষণাবেক্ষণ মোড: ${info.maintenanceMode ? `চালু (বার্তা: ${info.maintenanceMessage || 'রক্ষণাবেক্ষণ চলছে'})` : 'বন্ধ'}`,
     info.supportAgentWaitSeconds ? `- লাইভ এজেন্ট অপেক্ষার সময়: ${info.supportAgentWaitSeconds} সেকেন্ড` : '',
-    info.supportQuickTopics && info.supportQuickTopics.length > 0
-      ? `- সাপোর্ট কুইক টপিক: ${info.supportQuickTopics.join(', ')}`
+    visibleQuickTopics.length > 0
+      ? `- সাপোর্ট কুইক টপিক: ${visibleQuickTopics.join(', ')}`
       : '',
     info.productGroupNames && info.productGroupNames.length > 0
       ? `- পণ্যের গ্রুপসমূহ: ${info.productGroupNames.join(', ')}`

@@ -59,6 +59,7 @@ import {
   syncMemberTopupToFirestore,
   updateMemberPendingTopupTrxInFirestore,
 } from '../lib/firebaseMemberSync.ts';
+import { invalidateFirebaseReadCaches } from '../lib/firebaseBackend.ts';
 import { fetchPaymentChannelsFromFirestore } from '../lib/firebaseAdminSync.ts';
 import {
   fetchAppSettingsFromFirestore,
@@ -694,6 +695,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     });
     const unsubFbSettings = subscribeAppSettingsFromFirestore((fsSettings) => {
       firestoreHasSettingsRef.current = true;
+      invalidateFirebaseReadCaches({ settings: true });
       setSettings((prev) => ({ ...prev, ...fsSettings }));
       if (fsSettings.custom_logo_url !== undefined) {
         setBrandLogoUrl(fsSettings.custom_logo_url || '');

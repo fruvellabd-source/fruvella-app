@@ -8,7 +8,43 @@
  */
 
 export const TELEGRAM_CLOSED_REPLY_BN =
-  'আন্তরিকভাবে দুঃখিত, আমাদের টেলিগ্রাম চ্যানেলটি বর্তমানে বন্ধ রয়েছে।';
+  'আন্তরিকভাবে দুঃখিত, আমাদের টেলিগ্রাম চ্যানেলটি বর্তমানে বন্ধ রয়েছে। চ্যানেলটি আবার চালু হলে অ্যাপেই জানিয়ে দেওয়া হবে।';
+
+export function stripTelegramFromTextWhenClosed(text: string, liveTelegramUrl?: string): string {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  const tg = String(liveTelegramUrl || '').trim();
+  if (tg) {
+    try {
+      const u = new URL(tg);
+      if (u.protocol === 'https:' || u.protocol === 'http:') return raw;
+    } catch {
+      // treat invalid URL as closed
+    }
+  }
+  const out = raw
+    .replace(/📢\s*টেলিগ্রাম\s*গ্রুপ\s*লিংক\s*:\s*\n?[^\n]*(?:\n|$)/gi, '\n')
+    .replace(/(?:আমাদের\s*)?টেলিগ্রাম(?:ে|\s*(?:গ্রুপ|চ্যানেল)(?:ে|ের)?)\s*(?:লিংক|জয়েন|জয়েন|যুক্ত)[^.\n।]*https?:\/\/(?:t\.me|telegram\.me)\/\S*[\s।.]*/gi, '')
+    .replace(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s)>\]"'`]+/gi, '');
+  const lines = out
+    .split('\n')
+    .map((line) => line.replace(/[ \t]{2,}/g, ' ').trimEnd())
+    .filter((line) => {
+      const t = line.trim();
+      if (!t) return true;
+      if (/^(?:[•\-*📢🔗👉📣]*\s*)?(?:আমাদের\s*)?(?:অফিশিয়াল\s*|অফিশিয়াল\s*|সরকারি\s*)?টেলিগ্রাম\s*(?:গ্রুপ|চ্যানেল)?\s*(?:লিংক|লিঙ্ক)?\s*[:\-–—]?\s*$/i.test(t)) {
+        return false;
+      }
+      if (/^(?:[•\-*📢🔗👉📣]*\s*)?telegram\s*(?:group|channel)?\s*(?:link)?\s*[:\-–—]?\s*$/i.test(t)) {
+        return false;
+      }
+      return true;
+    });
+  return lines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 export const TELEGRAM_CLOSED_MODAL_TITLE_BN = 'আন্তরিকভাবে দুঃখিত 🙏';
 export const TELEGRAM_CLOSED_MODAL_BODY_BN =

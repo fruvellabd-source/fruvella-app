@@ -48,7 +48,6 @@ import {
   isValidHttpLink,
   resolveSupportLinks,
   sanitizeSecretContent,
-  TELEGRAM_URL,
   withSupportFooter,
 } from './clientSupportAi.ts';
 import {
@@ -4630,6 +4629,8 @@ export async function handleFirebaseApiRequest(
           'identity_ai',
           'greeting_how_are_you',
           'app_launch_longevity_download',
+          'telegram_closed',
+          'telegram_link',
           'products_info',
           'product_count_info',
           'min_topup_info',
