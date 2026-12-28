@@ -22,6 +22,7 @@ import {
   isMemberRegistrationInProgress,
   signOutFirebaseMember,
 } from './lib/firebaseMemberSync.ts';
+import { warmPublicAiCaches } from './lib/firebaseBackend.ts';
 import { UserProfile } from './types.ts';
 import { AuthViews } from './components/AuthViews.tsx';
 import { CustomerApp } from './components/CustomerApp.tsx';
@@ -129,6 +130,7 @@ function AppContent() {
 
   useEffect(() => {
     let active = true;
+    warmPublicAiCaches();
     apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
       .then((cfg) => {
         if (active && cfg.settings) {

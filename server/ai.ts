@@ -1407,6 +1407,139 @@ export async function generateContextualSupportChatWithGemini(
   };
 }
 
+export async function generateContextualSupportChatStreamWithGemini(
+  ctx: SupportAiContext,
+  onChunk: (cleanAccumulatedText: string) => void
+): Promise<SupportAiResult> {
+  const rawMsg = String(ctx.userMessage || '').trim();
+  if (!rawMsg) {
+    const emptyRes: SupportAiResult = {
+      replyBn: withSupportFooter('আপনার প্রশ্ন বা সমস্যাটি একটু লিখে বলুন, আমি সাহায্য করার চেষ্টা করছি।'),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'empty_prompt',
+    };
+    onChunk(emptyRes.replyBn);
+    return emptyRes;
+  }
+  const fast = await resolveFastPathSupportReply(ctx);
+  if (fast) {
+    const finalFast: SupportAiResult = { ...fast, replyBn: withSupportFooter(fast.replyBn) };
+    onChunk(finalFast.replyBn);
+    return finalFast;
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    const clarifyRes: SupportAiResult = {
+      replyBn: withSupportFooter('আপনার প্রশ্নটি একটু পরিষ্কার করে লিখুন। রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা আপনার অ্যাকাউন্ট সংক্রান্ত যেকোনো তথ্য জানতে সরাসরি প্রশ্ন করুন।'),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'general_clarify',
+    };
+    onChunk(clarifyRes.replyBn);
+    return clarifyRes;
+  }
+
+  const basePrompt = buildSupportPrompt(ctx);
+  const recentHistory = ctx.conversationHistory
+    .slice(-6)
+    .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${String(m.content || '').slice(0, 260)}`)
+    .join('\n');
+  const systemInstruction = `${basePrompt.systemInstruction}
+সংক্ষিপ্ত নির্দেশনা: সহজ, প্রাকৃতিক বাংলায় ১-৩ বাক্যে সরাসরি উত্তর দাও। ফুটারে লিংক নিজে লিখবে না।`;
+  const prompt = `${recentHistory ? `পূর্ববর্তী কথা:\n${recentHistory}\n\n` : ''}গ্রাহকের বার্তা: ${rawMsg}`;
+
+  let rawText = '';
+  const HARD_DEADLINE_MS = 4500;
+  try {
+    const stream = await runWithHardDeadline(HARD_DEADLINE_MS, (signal) =>
+      ai.interactions.create(
+        {
+          model: 'gemini-3.5-flash-lite',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'minimal' },
+          stream: true,
+          store: false,
+        },
+        { timeout: HARD_DEADLINE_MS, maxRetries: 0, signal } as any
+      )
+    );
+    let emitted = false;
+    for await (const event of stream as AsyncIterable<any>) {
+      if (event?.event_type === 'step.delta' && event?.delta?.type === 'text' && event.delta.text) {
+        rawText += String(event.delta.text);
+        const preview = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+        if (preview) {
+          emitted = true;
+          onChunk(preview);
+        }
+      } else if (event?.event_type === 'interaction.completed') {
+        const finalText = extractInteractionText(event?.interaction);
+        if (!rawText && finalText) {
+          rawText = finalText;
+          const preview = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+          if (preview) {
+            emitted = true;
+            onChunk(preview);
+          }
+        }
+      }
+    }
+    rawText = rawText.trim();
+    if (!rawText && !emitted) {
+      rawText = '';
+    }
+  } catch {
+    rawText = rawText.trim();
+  }
+
+  if (!rawText) {
+    const ruleFb = await resolveRuleBasedSupportReply(ctx);
+    if (ruleFb.topicKey && ruleFb.topicKey !== 'general') {
+      const finalFb: SupportAiResult = { ...ruleFb, replyBn: withSupportFooter(ruleFb.replyBn) };
+      onChunk(finalFb.replyBn);
+      return finalFb;
+    }
+    const timeoutRes: SupportAiResult = {
+      replyBn: withSupportFooter(
+        'আপনার প্রশ্নটি একটু ছোট ও পরিষ্কার করে আবার লিখুন, আমি সাথে সাথে উত্তর দেওয়ার চেষ্টা করছি।'
+      ),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'ai_timeout_fallback',
+    };
+    onChunk(timeoutRes.replyBn);
+    return timeoutRes;
+  }
+
+  const needsAgent = rawText.trim().startsWith('[AGENT]');
+  rawText = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
+  const normalized = normalizeCombinedLinksInReply(
+    rawText,
+    needsAgent,
+    ctx.appDownloadLink,
+    ctx.telegramGroupLink
+  );
+  const finalText = withSupportFooter(
+    needsAgent && !normalized.text.includes(AGENT_HANDOFF_QUESTION_BN)
+      ? `${normalized.text}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      : normalized.text
+  );
+  onChunk(finalText);
+
+  return {
+    replyBn: finalText,
+    canAnswer: !needsAgent,
+    needsAgent,
+    topicKey: needsAgent ? 'agent_needed' : 'ai_contextual',
+    suggestedAction: needsAgent
+      ? 'confirm_agent_handoff'
+      : normalized.hasCombinedLinks
+      ? 'app_telegram_cta'
+      : null,
+  };
+}
+
 async function runWithHardDeadline<T>(
   timeoutMs: number,
   fn: (signal: AbortSignal) => Promise<T>

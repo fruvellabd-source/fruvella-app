@@ -428,25 +428,42 @@ async function handleClientStreamingResponse(
   _tokenOverride?: string | null
 ): Promise<Response> {
   const fallbackEndpoint = path.replace('/stream', '');
-  const result = await handleFirebaseApiRequest(fallbackEndpoint, options);
-  if (result && typeof result.guestSessionId === 'string') {
-    setGuestSupportId(result.guestSessionId);
-  }
-
   const enc = new TextEncoder();
+
   const stream = new ReadableStream({
     async start(controller) {
+      let closed = false;
+      let lastDelta = '';
+      const emit = (event: string, data: Record<string, any>) => {
+        if (closed) return;
+        try {
+          controller.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
       try {
+        const result = await handleFirebaseApiRequest(fallbackEndpoint, options, (partialText) => {
+          if (partialText && partialText !== lastDelta) {
+            lastDelta = partialText;
+            emit('delta', { text: partialText });
+          }
+        });
+        if (result && typeof result.guestSessionId === 'string') {
+          setGuestSupportId(result.guestSessionId);
+        }
+
         const fullText = result.replyMessage?.content || result.aiResult?.replyBn || '';
-        if (fullText) {
-          controller.enqueue(enc.encode(`event: delta\ndata: ${JSON.stringify({ text: fullText })}\n\n`));
+        if (fullText && fullText !== lastDelta) {
+          lastDelta = fullText;
+          emit('delta', { text: fullText });
         }
 
         const messages =
           Array.isArray(result.messages) && result.messages.length > 0
             ? result.messages
             : undefined;
-        const donePayload = JSON.stringify({
+        emit('done', {
           ticket: result.ticket || { id: 1, status: 'ai_active' },
           ...(messages ? { messages } : {}),
           userMessage: result.userMessage,
@@ -454,11 +471,17 @@ async function handleClientStreamingResponse(
           ...(Array.isArray(result.replyMessages) ? { replyMessages: result.replyMessages } : {}),
           guestSessionId: result.guestSessionId,
         });
-        controller.enqueue(enc.encode(`event: done\ndata: ${donePayload}\n\n`));
       } catch (err: any) {
-        controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify({ error: err?.message || SERVER_BUSY_BN })}\n\n`));
+        emit('error', { error: err?.message || SERVER_BUSY_BN });
       } finally {
-        controller.close();
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // ignore already closed
+          }
+        }
       }
     },
   });
@@ -692,6 +715,103 @@ export async function callServerSupportAiChat(payload: {
     throw err;
   }
   return data;
+}
+
+export async function callServerSupportAiChatStream(
+  payload: Parameters<typeof callServerSupportAiChat>[0],
+  onDelta: (partialText: string) => void
+): Promise<{
+  ok: boolean;
+  replyBn: string;
+  topicKey: string;
+  canAnswer: boolean;
+  needsAgent: boolean;
+  suggestedAction?: string | null;
+}> {
+  const headers = {
+    ...buildApiHeaders({ method: 'POST' }, payload.isGuest ? null : undefined),
+    Accept: 'text/event-stream',
+  };
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4500);
+  let res: Response;
+  try {
+    res = await fetchWithBaseResolution(
+      '/api/support/ai-chat?stream=1',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...payload, stream: true }),
+        signal: controller.signal,
+      },
+      true,
+      0
+    );
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok) {
+      throw new Error(SERVER_BUSY_BN);
+    }
+    if (!ct.includes('text/event-stream') || !res.body) {
+      const json = await res.json().catch(() => null);
+      if (!json?.replyBn) throw new Error(SERVER_BUSY_BN);
+      onDelta(String(json.replyBn));
+      return json;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalData: any = null;
+    let lastText = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        const lines = frame.split('\n');
+        let eventName = 'message';
+        let dataStr = '';
+        for (const line of lines) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        try {
+          const parsed = JSON.parse(dataStr);
+          if (eventName === 'delta' && typeof parsed.text === 'string' && parsed.text) {
+            lastText = parsed.text;
+            onDelta(parsed.text);
+          } else if (eventName === 'done') {
+            finalData = parsed;
+          } else if (eventName === 'error') {
+            throw new Error(parsed.error || SERVER_BUSY_BN);
+          }
+        } catch (err) {
+          if (eventName === 'error') throw err;
+        }
+      }
+    }
+
+    if (finalData?.replyBn) {
+      return finalData;
+    }
+    if (lastText) {
+      return {
+        ok: true,
+        replyBn: lastText,
+        topicKey: 'ai_contextual',
+        canAnswer: true,
+        needsAgent: false,
+        suggestedAction: null,
+      };
+    }
+    throw new Error(SERVER_BUSY_BN);
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 export async function fetchServerSessionMe<T = any>(

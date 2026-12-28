@@ -56,6 +56,7 @@ import {
   APP_TELEGRAM_PROMO_BN,
   buildAppTelegramPromoBn,
   analyzeSupportImageWithGemini,
+  generateContextualSupportChatStreamWithGemini,
   generateContextualSupportChatWithGemini,
   generateSupportReply,
   generateSupportReplyStream,
@@ -465,9 +466,19 @@ function recomputeProductSortOrders() {
 
 let _configLiveCache: { ts: number; payload: any } | null = null;
 const CONFIG_LIVE_CACHE_TTL_MS = 30_000;
+let _serverProductCatalogCache: {
+  ts: number;
+  data: { summary: string; count: number; minPrice?: number; maxPrice?: number };
+} | null = null;
+let _serverGlobalNoticesCache: { ts: number; data: LiveGlobalNotice[] } | null = null;
+let _serverAiSettingsCache: { ts: number; data: ReturnType<typeof computeLiveAiSettingsPayload> } | null = null;
+const SERVER_AI_CACHE_TTL_MS = 30_000;
 
 function invalidateConfigLiveCache() {
   _configLiveCache = null;
+  _serverProductCatalogCache = null;
+  _serverGlobalNoticesCache = null;
+  _serverAiSettingsCache = null;
 }
 
 app.use((req, _res, next) => {
@@ -1090,6 +1101,9 @@ function buildServerProductCatalogStats(): {
   minPrice?: number;
   maxPrice?: number;
 } {
+  if (_serverProductCatalogCache && Date.now() - _serverProductCatalogCache.ts < SERVER_AI_CACHE_TTL_MS) {
+    return _serverProductCatalogCache.data;
+  }
   try {
     const rows = db
       .prepare(
@@ -1114,12 +1128,14 @@ function buildServerProductCatalogStats(): {
     }>;
     if (!rows.length) return { summary: 'সক্রিয় পণ্য তালিকা লোড হচ্ছে', count: 0 };
     const prices = rows.map((p) => Number(p.price || 0)).filter((n) => Number.isFinite(n) && n > 0);
-    return {
+    const result = {
       summary: rows.map((p) => formatRichProductSummaryLine(p)).join('\n'),
       count: rows.length,
       minPrice: prices.length > 0 ? Math.min(...prices) : undefined,
       maxPrice: prices.length > 0 ? Math.max(...prices) : undefined,
     };
+    _serverProductCatalogCache = { ts: Date.now(), data: result };
+    return result;
   } catch {
     return { summary: 'সক্রিয় পণ্য তালিকা লোড হচ্ছে', count: 0 };
   }
@@ -1203,12 +1219,15 @@ async function syncSettingsFromFirestoreIfNeeded(force = false): Promise<void> {
   if (!force && now - _lastFirestoreSettingsPullTs < FIRESTORE_SETTINGS_PULL_COOLDOWN_MS) {
     return;
   }
+  const hasWarmPull = _lastFirestoreSettingsPullTs > 0 && !force;
   if (_firestoreSettingsPullInFlight) {
-    await _firestoreSettingsPullInFlight;
+    if (!hasWarmPull) {
+      await _firestoreSettingsPullInFlight;
+    }
     return;
   }
   _lastFirestoreSettingsPullTs = now;
-  _firestoreSettingsPullInFlight = (async () => {
+  const pullPromise = (async () => {
     try {
       const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
       if (!fs.existsSync(cfgPath)) return;
@@ -1224,7 +1243,7 @@ async function syncSettingsFromFirestoreIfNeeded(force = false): Promise<void> {
         try {
           const resp = await fetch(`${baseDocsUrl}/${docName}`, {
             method: 'GET',
-            signal: AbortSignal.timeout(2500),
+            signal: AbortSignal.timeout(hasWarmPull ? 2500 : 1200),
           });
           if (!resp.ok) return null;
           const data = (await resp.json().catch(() => null)) as { fields?: Record<string, any> } | null;
@@ -1316,10 +1335,19 @@ async function syncSettingsFromFirestoreIfNeeded(force = false): Promise<void> {
   })().finally(() => {
     _firestoreSettingsPullInFlight = null;
   });
-  await _firestoreSettingsPullInFlight;
+  _firestoreSettingsPullInFlight = pullPromise;
+  // Stale-while-revalidate: never block AI reply after the first sync; keep refreshing in background every 30s
+  if (!hasWarmPull) {
+    await pullPromise;
+  } else {
+    void pullPromise;
+  }
 }
 
 function getPublishedGlobalNoticesForAi(): LiveGlobalNotice[] {
+  if (_serverGlobalNoticesCache && Date.now() - _serverGlobalNoticesCache.ts < SERVER_AI_CACHE_TTL_MS) {
+    return _serverGlobalNoticesCache.data;
+  }
   try {
     const rows = db
       .prepare(
@@ -1330,13 +1358,15 @@ function getPublishedGlobalNoticesForAi(): LiveGlobalNotice[] {
          LIMIT 6`
       )
       .all() as Array<{ title_bn: string; body_bn: string; created_at: string }>;
-    return rows
+    const items = rows
       .map((r) => ({
         title: String(r.title_bn || '').trim().slice(0, 120),
         message: String(r.body_bn || '').trim().slice(0, 400),
         createdAt: String(r.created_at || ''),
       }))
       .filter((n) => n.title || n.message);
+    _serverGlobalNoticesCache = { ts: Date.now(), data: items };
+    return items;
   } catch {
     return [];
   }
@@ -1354,7 +1384,7 @@ function sanitizeIncomingGlobalNotices(raw: unknown): LiveGlobalNotice[] {
     .filter((n) => n.title || n.message);
 }
 
-function buildLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
+function computeLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
   const safeSettings: Record<string, string> = {
     login_bonus_enabled: getSetting('login_bonus_enabled', 'true'),
     login_bonus_amount: getSetting('login_bonus_amount', '200'),
@@ -1428,6 +1458,18 @@ function buildLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
     aiCustomInstructions: getSetting('ai_custom_instructions', ''),
     liveAdminInfo,
   };
+}
+
+function buildLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
+  if (overrideNotices && overrideNotices.length > 0) {
+    return computeLiveAiSettingsPayload(overrideNotices);
+  }
+  if (_serverAiSettingsCache && Date.now() - _serverAiSettingsCache.ts < SERVER_AI_CACHE_TTL_MS) {
+    return _serverAiSettingsCache.data;
+  }
+  const computed = computeLiveAiSettingsPayload();
+  _serverAiSettingsCache = { ts: Date.now(), data: computed };
+  return computed;
 }
 
 app.get('/api/auth/check-phone/:phone', (req, res) => {
@@ -4333,7 +4375,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
       incoming !== undefined && incoming !== null && String(incoming).trim() !== ''
         ? String(incoming).trim()
         : fallback;
-    const aiRes = await generateContextualSupportChatWithGemini({
+    const aiCtx = {
       isGuest: Boolean(req.body?.isGuest),
       verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
       verifiedMemberPhone: typeof req.body?.memberPhone === 'string' ? req.body.memberPhone : null,
@@ -4368,7 +4410,47 @@ app.post('/api/support/ai-chat', async (req, res) => {
       unansweredRepeatCount: 0,
       conversationHistory: cleanHistory,
       userMessage,
-    });
+    };
+
+    const wantsStream =
+      String(req.headers.accept || '').includes('text/event-stream') ||
+      String(req.query?.stream || '') === '1' ||
+      req.body?.stream === true;
+
+    if (wantsStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      let clientClosed = false;
+      req.on('close', () => {
+        clientClosed = true;
+      });
+      const sendEvent = (event: string, data: Record<string, any>) => {
+        if (clientClosed || res.writableEnded) return;
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      let lastStreamText = '';
+      const aiRes = await generateContextualSupportChatStreamWithGemini(aiCtx, (partialText) => {
+        if (partialText && partialText !== lastStreamText) {
+          lastStreamText = partialText;
+          sendEvent('delta', { text: partialText });
+        }
+      });
+      sendEvent('done', {
+        ok: aiRes.topicKey !== 'ai_unavailable',
+        replyBn: aiRes.replyBn,
+        topicKey: aiRes.topicKey,
+        canAnswer: aiRes.canAnswer,
+        needsAgent: aiRes.needsAgent,
+        suggestedAction: aiRes.suggestedAction || null,
+      });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    const aiRes = await generateContextualSupportChatWithGemini(aiCtx);
 
     if (aiRes.topicKey === 'ai_unavailable') {
       return res.status(502).json({
@@ -4388,6 +4470,24 @@ app.post('/api/support/ai-chat', async (req, res) => {
       suggestedAction: aiRes.suggestedAction || null,
     });
   } catch {
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.write(
+          `event: done\ndata: ${JSON.stringify({
+            ok: true,
+            replyBn: withSupportFooter(
+              'আপনার প্রশ্নটি একটু সংক্ষেপে ও পরিষ্কার করে আবার লিখুন — আমি সরাসরি উত্তর দেওয়ার চেষ্টা করছি।'
+            ),
+            topicKey: 'ai_timeout_fallback',
+            canAnswer: true,
+            needsAgent: false,
+            suggestedAction: null,
+          })}\n\n`
+        );
+        res.end();
+      }
+      return;
+    }
     return res.json({
       ok: true,
       replyBn: withSupportFooter(

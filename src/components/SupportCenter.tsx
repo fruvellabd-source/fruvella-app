@@ -29,6 +29,7 @@ import {
 import { SupportMessage, SupportTicket } from '../types.ts';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
+import { warmSupportAiCaches } from '../lib/firebaseBackend.ts';
 import {
   ChatMediaItem,
   compressImageToDataUrl,
@@ -333,6 +334,7 @@ export function SupportCenter({
   }
 
   useEffect(() => {
+    warmSupportAiCaches(isGuest);
     loadTicket();
     loadQuickTopics();
     flushQueuedMessages();
@@ -345,6 +347,7 @@ export function SupportCenter({
     }, 10000);
     const onOnline = () => {
       setError('');
+      warmSupportAiCaches(isGuest);
       flushQueuedMessages().then(() => loadTicket());
     };
     window.addEventListener('online', onOnline);

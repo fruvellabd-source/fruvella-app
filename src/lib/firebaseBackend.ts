@@ -62,7 +62,7 @@ import {
   uploadMediaDataUrlToFirestore,
   uploadMediaToFirestore,
 } from './firebaseMedia';
-import { callServerSupportAiChat, callServerSupportVision } from '../api.ts';
+import { callServerSupportAiChat, callServerSupportAiChatStream, callServerSupportVision } from '../api.ts';
 import {
   advanceRechargeFlow,
   type RechargeFlowState,
@@ -594,12 +594,33 @@ let _snapshotsCache: { ts: number; data: any[] } | null = null;
 let _adminOverviewCache: { ts: number; data: any } | null = null;
 const _meCache = new Map<string, { ts: number; data: any }>();
 
+const _supportMemberProfileCache = new Map<string, { ts: number; data: UserProfile | null }>();
+const _supportMemberStatsCache = new Map<
+  string,
+  {
+    ts: number;
+    data: {
+      activeOrdersCount: number;
+      claimableOrdersCount: number;
+      ownRechargesCount: number;
+      ownRechargesTotal: number;
+    };
+  }
+>();
+const _supportTicketCache = new Map<string, { ts: number; exists: boolean; data: Record<string, any> }>();
+const _supportMessagesCache = new Map<string, { ts: number; data: SupportMessage[] }>();
+let _firebaseIdTokenCache: { uid: string; ts: number; token: string } | null = null;
+
 const SETTINGS_CACHE_TTL_MS = 60_000;
 const PRODUCTS_CACHE_TTL_MS = 60_000;
 const GLOBAL_NOTICES_CACHE_TTL_MS = 60_000;
 const SNAPSHOTS_CACHE_TTL_MS = 120_000;
 const ADMIN_OVERVIEW_CACHE_TTL_MS = 20_000;
 const ME_CACHE_TTL_MS = 60_000;
+const SUPPORT_PROFILE_CACHE_TTL_MS = 60_000;
+const SUPPORT_STATS_CACHE_TTL_MS = 30_000;
+const SUPPORT_THREAD_CACHE_TTL_MS = 30_000;
+const ID_TOKEN_CACHE_TTL_MS = 5 * 60_000;
 
 export function invalidateFirebaseReadCaches(options?: {
   settings?: boolean;
@@ -615,6 +636,11 @@ export function invalidateFirebaseReadCaches(options?: {
     _snapshotsCache = null;
     _adminOverviewCache = null;
     _meCache.clear();
+    _supportMemberProfileCache.clear();
+    _supportMemberStatsCache.clear();
+    _supportTicketCache.clear();
+    _supportMessagesCache.clear();
+    _firebaseIdTokenCache = null;
     return;
   }
   if (options.settings) {
@@ -624,8 +650,125 @@ export function invalidateFirebaseReadCaches(options?: {
   if (options.products) _productsCache = null;
   if (options.snapshots) _snapshotsCache = null;
   if (options.overview) _adminOverviewCache = null;
-  if (options.uid === 'all') _meCache.clear();
-  else if (options.uid) _meCache.delete(options.uid);
+  if (options.uid === 'all') {
+    _meCache.clear();
+    _supportMemberProfileCache.clear();
+    _supportMemberStatsCache.clear();
+    _supportTicketCache.clear();
+    _supportMessagesCache.clear();
+    _firebaseIdTokenCache = null;
+  } else if (options.uid) {
+    _meCache.delete(options.uid);
+    _supportMemberProfileCache.delete(options.uid);
+    _supportMemberStatsCache.delete(options.uid);
+  }
+}
+
+async function getCachedFirebaseIdToken(cur: NonNullable<typeof auth.currentUser>): Promise<string | null> {
+  if (
+    _firebaseIdTokenCache &&
+    _firebaseIdTokenCache.uid === cur.uid &&
+    Date.now() - _firebaseIdTokenCache.ts < ID_TOKEN_CACHE_TTL_MS
+  ) {
+    return _firebaseIdTokenCache.token;
+  }
+  try {
+    const token = await cur.getIdToken();
+    if (token) {
+      _firebaseIdTokenCache = { uid: cur.uid, ts: Date.now(), token };
+    }
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadSupportMemberProfileCached(uid: string): Promise<UserProfile | null> {
+  const cached = _supportMemberProfileCache.get(uid);
+  if (cached && Date.now() - cached.ts < SUPPORT_PROFILE_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  try {
+    const memSnap = await getDoc(doc(db, 'members', uid));
+    const profile = memSnap.exists()
+      ? firestoreMemberToUserProfile(uid, memSnap.data() as Record<string, any>)
+      : null;
+    _supportMemberProfileCache.set(uid, { ts: Date.now(), data: profile });
+    return profile;
+  } catch {
+    return cached?.data ?? null;
+  }
+}
+
+async function loadSupportMemberStatsCached(uid: string): Promise<{
+  activeOrdersCount: number;
+  claimableOrdersCount: number;
+  ownRechargesCount: number;
+  ownRechargesTotal: number;
+}> {
+  const cached = _supportMemberStatsCache.get(uid);
+  if (cached && Date.now() - cached.ts < SUPPORT_STATS_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  try {
+    const [ordSnap, topSnap] = await Promise.all([
+      getDocs(query(collection(db, 'orders'), where('uid', '==', uid), limit(100))),
+      getDocs(query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(200))),
+    ]);
+    let activeOrdersCount = 0;
+    let claimableOrdersCount = 0;
+    let ownRechargesCount = 0;
+    let ownRechargesTotal = 0;
+    for (const d of ordSnap.docs) {
+      const st = String(d.data()?.status || '');
+      if (st === 'waiting_24h' || st === 'claim_window_open') activeOrdersCount++;
+      if (st === 'claim_window_open') claimableOrdersCount++;
+    }
+    for (const td of topSnap.docs) {
+      const tData = td.data();
+      if (String(tData?.status || '') === 'approved') {
+        ownRechargesCount++;
+        ownRechargesTotal += Number(tData?.amount || 0);
+      }
+    }
+    ownRechargesTotal = Math.round(ownRechargesTotal * 100) / 100;
+    const result = { activeOrdersCount, claimableOrdersCount, ownRechargesCount, ownRechargesTotal };
+    _supportMemberStatsCache.set(uid, { ts: Date.now(), data: result });
+    return result;
+  } catch {
+    return (
+      cached?.data ?? {
+        activeOrdersCount: 0,
+        claimableOrdersCount: 0,
+        ownRechargesCount: 0,
+        ownRechargesTotal: 0,
+      }
+    );
+  }
+}
+
+export function warmPublicAiCaches(): void {
+  void Promise.allSettled([
+    loadMergedAppSettings(),
+    loadSortedProducts(),
+  ]);
+}
+
+export function warmSupportAiCaches(isGuest: boolean): void {
+  const cur = auth.currentUser;
+  const tasks: Array<Promise<unknown>> = [
+    loadMergedAppSettings(),
+    loadSortedProducts(),
+  ];
+  if (!isGuest && cur) {
+    tasks.push(
+      loadPublishedGlobalNoticesForAi(),
+      loadSupportMemberProfileCached(cur.uid),
+      loadSupportMemberStatsCached(cur.uid),
+      getCachedFirebaseIdToken(cur)
+    );
+  }
+  void Promise.allSettled(tasks);
 }
 
 async function loadPublishedGlobalNoticesForAi(forceRefresh = false): Promise<LiveGlobalNotice[]> {
@@ -1183,7 +1326,8 @@ async function resolveLockedPaymentAccountDocs(
 
 export async function handleFirebaseApiRequest(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  onAiDelta?: (partialText: string) => void
 ): Promise<any> {
   const method = (options.method || 'GET').toUpperCase();
   const cleanPath = path.split('?')[0].replace(/\/+$/, '');
@@ -1192,6 +1336,10 @@ export async function handleFirebaseApiRequest(
   const body = parseRequestBody(options);
 
   if (method !== 'GET') {
+    const isSupportChatMutation =
+      cleanPath === '/api/support/message' ||
+      cleanPath === '/api/support/guest/message' ||
+      cleanPath === '/api/support/read';
     if (cleanPath.startsWith('/api/admin/')) {
       invalidateFirebaseReadCaches({
         settings: cleanPath.includes('settings') || cleanPath.includes('payment-channels') || cleanPath.includes('logo') || cleanPath.includes('config-versions'),
@@ -1200,7 +1348,7 @@ export async function handleFirebaseApiRequest(
         overview: true,
         uid: 'all',
       });
-    } else if (!cleanPath.startsWith('/api/ai') && !cleanPath.startsWith('/api/support/ai')) {
+    } else if (!cleanPath.startsWith('/api/ai') && !cleanPath.startsWith('/api/support/ai') && !isSupportChatMutation) {
       invalidateFirebaseReadCaches({
         overview: true,
         uid: auth.currentUser?.uid || 'all',
@@ -3812,16 +3960,24 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    const snap = await getDoc(doc(db, 'support_tickets', ticketId));
+    const [snap, loadedMessages] = await Promise.all([
+      getDoc(doc(db, 'support_tickets', ticketId)),
+      loadSortedSupportMessages(ticketId, false),
+    ]);
     if (snap.exists()) {
-      ticket = { ...ticket, ...(snap.data() as Record<string, any>) } as SupportTicket;
+      const tData = snap.data() as Record<string, any>;
+      ticket = { ...ticket, ...tData } as SupportTicket;
+      _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: tData });
+    } else {
+      _supportTicketCache.set(ticketId, { ts: Date.now(), exists: false, data: {} });
     }
     if (!isGuest && Number(ticket.unread_for_member || 0) > 0 && snap.exists()) {
       updateDoc(doc(db, 'support_tickets', ticketId), { unread_for_member: 0 }).catch(() => {});
       ticket.unread_for_member = 0;
     }
 
-    let messages = await loadSortedSupportMessages(ticketId, false);
+    let messages = loadedMessages;
+    _supportMessagesCache.set(ticketId, { ts: Date.now(), data: loadedMessages });
     if (messages.length === 0) {
       messages = [
         {
@@ -3859,25 +4015,56 @@ export async function handleFirebaseApiRequest(
         : 'লগইন-পূর্ব গ্রাহক'
       : 'সদস্য';
 
-    let memberProfile: UserProfile | null = null;
-    if (cur && !isGuest) {
-      try {
-        const memSnap = await getDoc(doc(db, 'members', cur.uid));
-        if (memSnap.exists()) {
-          memberProfile = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
-        }
-      } catch {
-        // continue with default member label
-      }
-    }
-
     const ticketRef = doc(db, 'support_tickets', ticketId);
-    const tSnap = await getDoc(ticketRef);
+    const cachedTicket = _supportTicketCache.get(ticketId);
+    const cachedMsgs = _supportMessagesCache.get(ticketId);
+    const hasFreshTicket = Boolean(cachedTicket && Date.now() - cachedTicket.ts < SUPPORT_THREAD_CACHE_TTL_MS);
+    const hasFreshMsgs = Boolean(cachedMsgs && Date.now() - cachedMsgs.ts < SUPPORT_THREAD_CACHE_TTL_MS);
+
+    // Parallelize all support reads up front (hitting warm caches when available = ~0ms)
+    const [
+      memberProfile,
+      ticketLookup,
+      loadedPriorMsgs,
+      memberStats,
+      sortedProdsForAi,
+      liveSettingsForAi,
+      globalNoticesForAi,
+      prefetchedIdToken,
+    ] = await Promise.all([
+      cur && !isGuest ? loadSupportMemberProfileCached(cur.uid) : Promise.resolve(null),
+      hasFreshTicket
+        ? Promise.resolve({ exists: cachedTicket!.exists, data: cachedTicket!.data })
+        : getDoc(ticketRef)
+            .then((s) => {
+              const entry = { exists: s.exists(), data: s.exists() ? s.data() || {} : {} };
+              _supportTicketCache.set(ticketId, { ts: Date.now(), ...entry });
+              return entry;
+            })
+            .catch(() => ({ exists: Boolean(cachedTicket?.exists), data: cachedTicket?.data || {} })),
+      hasFreshMsgs
+        ? Promise.resolve(cachedMsgs!.data)
+        : loadSortedSupportMessages(ticketId, false)
+            .then((rows) => {
+              _supportMessagesCache.set(ticketId, { ts: Date.now(), data: rows });
+              return rows;
+            })
+            .catch(() => cachedMsgs?.data || []),
+      cur && !isGuest
+        ? loadSupportMemberStatsCached(cur.uid)
+        : Promise.resolve({ activeOrdersCount: 0, claimableOrdersCount: 0, ownRechargesCount: 0, ownRechargesTotal: 0 }),
+      loadSortedProducts().catch(() => STATIC_PRODUCTS),
+      loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
+      !isGuest && cur ? loadPublishedGlobalNoticesForAi().catch(() => []) : Promise.resolve([]),
+      !isGuest && cur ? getCachedFirebaseIdToken(cur) : Promise.resolve(null),
+    ]);
+
     const nowIso = new Date().toISOString();
+    const pendingWrites: Array<Promise<unknown>> = [];
     let ticketDocData: Record<string, any> = {};
 
-    if (tSnap.exists()) {
-      ticketDocData = tSnap.data() || {};
+    if (ticketLookup.exists) {
+      ticketDocData = ticketLookup.data || {};
       const nextStatus = ticketDocData.status === 'resolved' ? 'ai_active' : (ticketDocData.status || 'ai_active');
       const nextAiPaused = ticketDocData.status === 'resolved' ? 0 : Number(ticketDocData.ai_paused || 0);
       ticketDocData = {
@@ -3887,18 +4074,20 @@ export async function handleFirebaseApiRequest(
         unread_for_member: 0,
         updated_at: nowIso,
       };
-      await setDoc(
-        ticketRef,
-        {
-          status: nextStatus,
-          ai_paused: nextAiPaused,
-          ...(cleanGuestPhone && !ticketDocData.guest_phone ? { guest_phone: cleanGuestPhone } : {}),
-          unread_for_member: 0,
-          unread_for_agent: increment(1),
-          updated_at: nowIso,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
+      pendingWrites.push(
+        setDoc(
+          ticketRef,
+          {
+            status: nextStatus,
+            ai_paused: nextAiPaused,
+            ...(cleanGuestPhone && !ticketDocData.guest_phone ? { guest_phone: cleanGuestPhone } : {}),
+            unread_for_member: 0,
+            unread_for_agent: increment(1),
+            updated_at: nowIso,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {})
       );
     } else {
       const initialTicket = {
@@ -3919,27 +4108,30 @@ export async function handleFirebaseApiRequest(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
-      await setDoc(ticketRef, initialTicket);
+      pendingWrites.push(setDoc(ticketRef, initialTicket).catch(() => {}));
       ticketDocData = initialTicket;
 
       // Persist welcome message in thread so history stays complete
       const welcomeId = `msg_${Date.now() - 1}_welcome`;
-      await setDoc(doc(db, 'support_tickets', ticketId, 'messages', welcomeId), {
-        id: Date.now() - 1,
-        doc_id: welcomeId,
-        ticket_id: 1,
-        sender_type: 'ai',
-        sender_name: 'FRUVELLA AI সহায়ক',
-        content: isGuest
-          ? 'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন।'
-          : 'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।',
-        is_unanswered_by_ai: 0,
-        is_archived: 0,
-        is_hidden: 0,
-        created_at: new Date(Date.now() - 500).toISOString(),
-        createdAt: serverTimestamp(),
-      });
+      pendingWrites.push(
+        setDoc(doc(db, 'support_tickets', ticketId, 'messages', welcomeId), {
+          id: Date.now() - 1,
+          doc_id: welcomeId,
+          ticket_id: 1,
+          sender_type: 'ai',
+          sender_name: 'FRUVELLA AI সহায়ক',
+          content: isGuest
+            ? 'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন।'
+            : 'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।',
+          is_unanswered_by_ai: 0,
+          is_archived: 0,
+          is_hidden: 0,
+          created_at: new Date(Date.now() - 500).toISOString(),
+          createdAt: serverTimestamp(),
+        }).catch(() => {})
+      );
     }
+    _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: ticketDocData });
 
     const msgTs = Date.now();
     const userMsgId = clientId ? `msg_${String(clientId).replace(/[^a-zA-Z0-9_-]/g, '')}` : `msg_${msgTs}_u`;
@@ -3961,17 +4153,22 @@ export async function handleFirebaseApiRequest(
       created_at: nowIso,
     };
 
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', userMsgId), {
-      ...userMsg,
-      createdAt: serverTimestamp(),
-    });
+    pendingWrites.push(
+      setDoc(doc(db, 'support_tickets', ticketId, 'messages', userMsgId), {
+        ...userMsg,
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    const priorMsgs = loadedPriorMsgs.filter(
+      (m) => m.doc_id !== userMsgId && (!clientId || m.client_id !== String(clientId))
+    );
 
     // When live agent has paused AI for this ticket, preserve message cleanly without AI auto-reply
     if (Number(ticketDocData.ai_paused || 0) === 1) {
-      const fullMessages = await loadSortedSupportMessages(ticketId, false).catch(() => [userMsg]);
-      if (!fullMessages.some((m) => m.doc_id === userMsgId || (clientId && m.client_id === clientId))) {
-        fullMessages.push(userMsg);
-      }
+      await Promise.allSettled(pendingWrites);
+      const fullMessages = [...priorMsgs, userMsg].slice(-40);
+      _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
       return {
         ok: true,
         ticket: ticketDocData,
@@ -4083,36 +4280,7 @@ export async function handleFirebaseApiRequest(
         }
       }
     } else {
-      const priorMsgs = (await loadSortedSupportMessages(ticketId, false).catch(() => [])).filter(
-        (m) => m.doc_id !== userMsgId && (!clientId || m.client_id !== String(clientId))
-      );
-      let activeOrdersCount = 0;
-      let claimableOrdersCount = 0;
-      let ownRechargesCount = 0;
-      let ownRechargesTotal = 0;
-      if (!isGuest && cur) {
-        try {
-          const [ordSnap, topSnap] = await Promise.all([
-            getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid), limit(100))),
-            getDocs(query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(200))),
-          ]);
-          for (const d of ordSnap.docs) {
-            const st = String(d.data()?.status || '');
-            if (st === 'waiting_24h' || st === 'claim_window_open') activeOrdersCount++;
-            if (st === 'claim_window_open') claimableOrdersCount++;
-          }
-          for (const td of topSnap.docs) {
-            const tData = td.data();
-            if (String(tData?.status || '') === 'approved') {
-              ownRechargesCount++;
-              ownRechargesTotal += Number(tData?.amount || 0);
-            }
-          }
-          ownRechargesTotal = Math.round(ownRechargesTotal * 100) / 100;
-        } catch {
-          // ignore read error; keep 0
-        }
-      }
+      const { activeOrdersCount, claimableOrdersCount, ownRechargesCount, ownRechargesTotal } = memberStats;
 
       const trimmedContent = String(content || '').trim();
       const isBriefCaption = !trimmedContent || trimmedContent === '[ছবি সংযুক্ত]' || trimmedContent.length < 8;
@@ -4235,11 +4403,6 @@ export async function handleFirebaseApiRequest(
           }
         }
       } else {
-        const [sortedProdsForAi, liveSettingsForAi, globalNoticesForAi] = await Promise.all([
-          loadSortedProducts().catch(() => STATIC_PRODUCTS),
-          loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
-          !isGuest && cur ? loadPublishedGlobalNoticesForAi().catch(() => []) : Promise.resolve([]),
-        ]);
         const liveProductsSummary = formatProductsSummaryForAi(sortedProdsForAi);
         const activeProdsForAi = sortedProdsForAi.filter((p) => normalizeProductActiveFlag(p) === 1);
         const statsPoolForAi = activeProdsForAi.length > 0 ? activeProdsForAi : sortedProdsForAi;
@@ -4384,8 +4547,8 @@ export async function handleFirebaseApiRequest(
         ]);
         if (!deterministicTopicKeys.has(String(aiRes.topicKey || ''))) {
           try {
-            const firebaseIdToken = cur ? await cur.getIdToken().catch(() => null) : null;
-            const liveAi = await callServerSupportAiChat({
+            const firebaseIdToken = prefetchedIdToken;
+            const liveAiPayload = {
               userMessage: content || '',
               isGuest,
               firebaseIdToken,
@@ -4422,7 +4585,12 @@ export async function handleFirebaseApiRequest(
                 sender_name: m.sender_name,
                 content: m.content,
               })),
-            });
+            };
+            const liveAi = onAiDelta
+              ? await callServerSupportAiChatStream(liveAiPayload, (partial) => {
+                  onAiDelta(partial);
+                })
+              : await callServerSupportAiChat(liveAiPayload);
             const shouldPreserveHandoffPrompt =
               aiRes.suggestedAction === 'confirm_agent_handoff' &&
               aiRes.replyBn.includes(AGENT_HANDOFF_QUESTION_BN);
@@ -4441,14 +4609,23 @@ export async function handleFirebaseApiRequest(
                 liveAi.suggestedAction === 'app_telegram_cta'
               ? liveAi.suggestedAction
               : null;
+            onAiDelta?.(aiReplyText);
           } catch {
             // Keep deterministic local fallback if server AI endpoint is unreachable (e.g. offline/static hosting)
+            if (aiReplyText) onAiDelta?.(aiReplyText);
           }
+        } else if (aiReplyText) {
+          // Deterministic reply: push to UI immediately before Firestore writes finish!
+          onAiDelta?.(aiReplyText);
         }
       }
     }
 
     const textsToSave = aiReplyTexts.length > 0 ? aiReplyTexts : [aiReplyText];
+    // Push non-streamed replies (e.g. recharge flow / vision) immediately as well
+    if (onAiDelta && textsToSave.length > 0 && textsToSave[textsToSave.length - 1]) {
+      onAiDelta(textsToSave[textsToSave.length - 1]);
+    }
     const createdAiMsgs: SupportMessage[] = [];
     for (let i = 0; i < textsToSave.length; i++) {
       const aiTs = Math.max(Date.now(), msgTs + 2 + i * 5);
@@ -4467,19 +4644,21 @@ export async function handleFirebaseApiRequest(
         is_hidden: 0,
         created_at: aiIso,
       };
-      await setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
-        ...aiMsgObj,
-        createdAt: serverTimestamp(),
-      });
+      pendingWrites.push(
+        setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
+          ...aiMsgObj,
+          createdAt: serverTimestamp(),
+        })
+      );
       createdAiMsgs.push(aiMsgObj);
     }
 
+    // Wait for all queued Firestore writes (ticket, userMsg, aiMsg) in parallel — zero redundant re-read!
+    await Promise.allSettled(pendingWrites);
+
     const lastAiMsg = createdAiMsgs[createdAiMsgs.length - 1];
-    const fullMessages = await loadSortedSupportMessages(ticketId, false).catch(() => [userMsg, ...createdAiMsgs]);
-    if (!fullMessages.some((m) => m.doc_id === userMsgId)) fullMessages.push(userMsg);
-    for (const cm of createdAiMsgs) {
-      if (!fullMessages.some((m) => m.doc_id === cm.doc_id)) fullMessages.push(cm);
-    }
+    const fullMessages = [...priorMsgs, userMsg, ...createdAiMsgs].slice(-40);
+    _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
 
     return {
       ok: true,
