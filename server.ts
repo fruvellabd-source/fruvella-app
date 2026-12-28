@@ -7646,6 +7646,25 @@ app.post(
   }
 );
 
+app.post(
+  '/api/support-desk/messages/:id/delete',
+  requireAuth,
+  requireAgentOrAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const msgId = Number(req.params.id);
+    const existing = db.prepare(`SELECT * FROM support_messages WHERE id = ?`).get(msgId) as any;
+    if (!existing) {
+      return res.status(404).json({ error: 'বার্তাটি খুঁজে পাওয়া যায়নি।' });
+    }
+    db.prepare(`DELETE FROM support_messages WHERE id = ?`).run(msgId);
+    logAdminAudit(req.authUser!.id, req.authUser!.name, 'SUPPORT_MESSAGE_DELETE', 'support_message', String(msgId), {
+      ticket_id: existing.ticket_id,
+      content: String(existing.content || '').slice(0, 100),
+    });
+    res.json({ ok: true, id: msgId });
+  }
+);
+
 // ============================================================================
 // ADMIN FULL CONTROL ROUTES
 // ============================================================================

@@ -6019,6 +6019,18 @@ export async function handleFirebaseApiRequest(
     return { ok: true };
   }
 
+  if (cleanPath.startsWith('/api/support-desk/messages/') && (cleanPath.endsWith('/delete') || method === 'DELETE')) {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const { ticketId, docId } = body || {};
+    if (ticketId && docId) {
+      await deleteDoc(doc(db, 'support_tickets', String(ticketId), 'messages', String(docId))).catch(() => {});
+    }
+    return { ok: true };
+  }
+
   // Admin Withdraw Verify (Transactional tx.get lock: single-winner, refunds once on reject)
   if (cleanPath.startsWith('/api/admin/withdrawals/') && cleanPath.endsWith('/verify') && method === 'POST') {
     const cur = auth.currentUser;
