@@ -73,7 +73,10 @@ import {
 } from './src/lib/rechargeFlowShared.ts';
 import {
   advanceAgentHandoffFlow,
+  AGENT_JOINED_NOTICE_BN,
+  AGENT_RESOLVED_NOTICE_BN,
   AGENT_WAIT_MS,
+  normalizeTelegramUrl,
   resolveEffectiveHandoffStage,
 } from './src/lib/agentHandoffShared.ts';
 import {
@@ -475,6 +478,146 @@ function tryHandleServerHandoffTransition(opts: {
   }
 
   return { handled: false as const };
+}
+
+const expressGuestChatRateMap = new Map<string, number[]>();
+
+function checkExpressGuestChatRateLimit(guestSessionId: string): { allowed: true } | { allowed: false; error: string } {
+  const key = String(guestSessionId || '').trim() || 'anon';
+  const now = Date.now();
+  const prev = (expressGuestChatRateMap.get(key) || []).filter((ts) => now - ts < 60_000);
+  const recent5s = prev.filter((ts) => now - ts < 5_000);
+  if (recent5s.length >= 5) {
+    expressGuestChatRateMap.set(key, prev);
+    return {
+      allowed: false,
+      error: 'অতিরিক্ত দ্রুত মেসেজ পাঠানো হয়েছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।',
+    };
+  }
+  if (prev.length >= 18) {
+    expressGuestChatRateMap.set(key, prev);
+    return {
+      allowed: false,
+      error: 'খুব বেশি মেসেজ পাঠানো হয়েছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।',
+    };
+  }
+  prev.push(now);
+  expressGuestChatRateMap.set(key, prev);
+  return { allowed: true };
+}
+
+function migrateExpressGuestSupportToMember(
+  req: express.Request,
+  res: express.Response,
+  userId: number,
+  userName: string
+) {
+  const fromCookie = parseCookie(req, 'fruvella_guest_support');
+  const fromHeader = String(req.headers['x-guest-support-id'] || '').trim();
+  const sid = fromCookie || fromHeader;
+  clearSessionCookie(res, 'fruvella_guest_support');
+  if (!sid || !/^[a-zA-Z0-9_-]{12,64}$/.test(sid)) return;
+
+  const guestTicket = db
+    .prepare(`SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`)
+    .get(sid) as any;
+  if (!guestTicket) return;
+
+  const realMsgCount = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM support_messages WHERE ticket_id = ? AND sender_type IN ('member', 'agent')`)
+    .get(guestTicket.id) as { cnt?: number } | undefined;
+  const nowIso = new Date().toISOString();
+
+  if (!realMsgCount?.cnt) {
+    db.prepare(`DELETE FROM support_messages WHERE ticket_id = ?`).run(guestTicket.id);
+    db.prepare(`DELETE FROM support_tickets WHERE id = ?`).run(guestTicket.id);
+    return;
+  }
+
+  const memberTicket = db
+    .prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(userId) as any;
+
+  db.transaction(() => {
+    if (!memberTicket) {
+      db.prepare(
+        `UPDATE support_tickets SET user_id = ?, guest_session_id = NULL, updated_at = ? WHERE id = ?`
+      ).run(userId, nowIso, guestTicket.id);
+      db.prepare(
+        `UPDATE support_messages SET sender_id = ?, sender_name = CASE WHEN sender_name LIKE 'অতিথি%' OR sender_name LIKE 'লগইন-পূর্ব%' THEN ? ELSE sender_name END WHERE ticket_id = ? AND sender_type = 'member'`
+      ).run(userId, userName, guestTicket.id);
+      return;
+    }
+
+    const guestMsgs = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
+      .all(guestTicket.id) as any[];
+    for (let i = 0; i < guestMsgs.length; i++) {
+      const m = guestMsgs[i];
+      if (i === 0 && m.sender_type === 'ai' && String(m.content || '').startsWith('আসসালামু আলাইকুম! আমি FRUVELLA')) {
+        continue;
+      }
+      db.prepare(
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, is_unanswered_by_ai, action_type, is_archived, is_hidden, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        memberTicket.id,
+        m.sender_type,
+        m.sender_type === 'member' ? userId : m.sender_id ?? null,
+        m.sender_type === 'member' && (String(m.sender_name || '').startsWith('অতিথি') || String(m.sender_name || '').startsWith('লগইন-পূর্ব'))
+          ? userName
+          : m.sender_name,
+        m.content,
+        m.media_url ?? null,
+        m.media_type ?? null,
+        m.media_name ?? null,
+        m.is_unanswered_by_ai ?? 0,
+        m.action_type ?? null,
+        m.is_archived ?? 0,
+        m.is_hidden ?? 0,
+        m.created_at
+      );
+    }
+
+    const shouldCarry =
+      guestTicket.status === 'agent_requested' ||
+      guestTicket.status === 'agent_active' ||
+      Number(guestTicket.ai_paused || 0) === 1 ||
+      (guestTicket.agent_handoff_stage && guestTicket.agent_handoff_stage !== 'idle');
+    if (shouldCarry) {
+      db.prepare(
+        `UPDATE support_tickets
+         SET status = ?,
+             ai_paused = ?,
+             agent_replied = ?,
+             agent_handoff_stage = ?,
+             agent_handoff_details = ?,
+             assigned_agent_id = COALESCE(?, assigned_agent_id),
+             agent_requested_at = COALESCE(?, agent_requested_at),
+             wait_notice_sent = COALESCE(?, wait_notice_sent),
+             problem_summary = COALESCE(NULLIF(?, ''), problem_summary),
+             updated_at = ?
+         WHERE id = ?`
+      ).run(
+        guestTicket.status,
+        Number(guestTicket.ai_paused || 0),
+        Number(guestTicket.agent_replied || 0),
+        guestTicket.agent_handoff_stage || 'idle',
+        guestTicket.agent_handoff_details || '',
+        guestTicket.assigned_agent_id ?? null,
+        guestTicket.agent_requested_at ?? null,
+        guestTicket.wait_notice_sent ?? 0,
+        guestTicket.problem_summary || '',
+        nowIso,
+        memberTicket.id
+      );
+    } else {
+      db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(nowIso, memberTicket.id);
+    }
+
+    db.prepare(`DELETE FROM support_messages WHERE ticket_id = ?`).run(guestTicket.id);
+    db.prepare(`DELETE FROM support_tickets WHERE id = ?`).run(guestTicket.id);
+  })();
 }
 
 function evaluateSupportWaitNotices() {
@@ -1364,7 +1507,7 @@ async function syncSettingsFromFirestoreIfNeeded(force = false): Promise<void> {
             const parsed = readFirestoreRestField(appFields[key]);
             if (parsed === undefined) continue;
             if (key === 'app_download_link' || key === 'telegram_group_link' || key === 'site_base_url') {
-              const cleanUrl = parsed.trim();
+              const cleanUrl = key === 'telegram_group_link' ? normalizeTelegramUrl(parsed) : parsed.trim();
               if (cleanUrl && !/^https?:\/\/\S+$/i.test(cleanUrl)) continue;
               if (getSetting(key, '') !== cleanUrl) {
                 setSetting(key, cleanUrl.slice(0, 500));
@@ -1789,7 +1932,8 @@ app.post('/api/auth/register', async (req, res) => {
   } catch (err: any) {
     return res.status(400).json({ error: err?.message || 'নিবন্ধন সম্পন্ন করা যায়নি।' });
   }
-  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(newUserId);
+  const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(newUserId) as any;
+  migrateExpressGuestSupportToMember(req, res, newUserId, String(user?.name || name).trim());
   const token = signSessionToken({ userId: newUserId, role: 'member', memberCode });
   setSessionCookie(res, 'fruvella_session', token);
 
@@ -1913,6 +2057,9 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   const freshUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
+  if (freshUser?.role === 'member') {
+    migrateExpressGuestSupportToMember(req, res, freshUser.id, String(freshUser.name || 'সদস্য'));
+  }
   const token = signSessionToken({
     userId: freshUser.id,
     role: freshUser.role,
@@ -2256,6 +2403,7 @@ app.post('/api/auth/firebase-session', async (req, res) => {
     });
   }
 
+  migrateExpressGuestSupportToMember(req, res, user.id, String(user.name || 'সদস্য'));
   const token = signSessionToken({
     userId: user.id,
     role: user.role,
@@ -2273,6 +2421,7 @@ app.post('/api/auth/firebase-session', async (req, res) => {
 
 app.post('/api/auth/logout', (_req, res) => {
   clearSessionCookie(res, 'fruvella_session');
+  clearSessionCookie(res, 'fruvella_guest_support');
   res.json({ ok: true });
 });
 
@@ -5087,14 +5236,14 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
     });
   }
 
-  // If Agent accepted the request (ai_paused === 1), AI pauses completely
-  if (ticket.ai_paused === 1) {
+  // If Agent joined or AI paused for this ticket, preserve message cleanly with complete AI silence
+  if (ticket.ai_paused === 1 || ticket.status === 'agent_active') {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db
       .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
-    return res.json({ ticket: updatedTicket, messages, showAgentRequestButton: false });
+    return res.json({ ticket: updatedTicket, messages, aiSilent: true, showAgentRequestButton: false });
   }
 
   const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
@@ -5397,14 +5546,16 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
     return res.end();
   }
 
-  if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
+  if (ticket.ai_paused === 1 || ticket.status === 'agent_active' || getSetting('ai_enabled', 'true') !== 'true') {
+    const isAgentSilent = ticket.ai_paused === 1 || ticket.status === 'agent_active';
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
     sendEvent('done', {
       ticket: updatedTicket,
       messages,
-      showAgentRequestButton: ticket.ai_paused === 0,
+      aiSilent: isAgentSilent,
+      showAgentRequestButton: !isAgentSilent,
     });
     return res.end();
   }
@@ -5875,13 +6026,17 @@ app.post('/api/support/guest/message', async (req, res) => {
   if (!rawText && !media.mediaUrl) {
     return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const rateCheck = checkExpressGuestChatRateLimit(sid);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({ error: rateCheck.error });
+  }
   const displayOrDefaultText = rawText
     ? sanitizeSecretContent(rawText)
     : media.mediaType === 'video'
     ? '[ভিডিও সংযুক্ত]'
     : '[ছবি সংযুক্ত]';
 
-  const sid = getOrCreateGuestSupportSessionId(req, res);
   const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
 
   let ticket = db
@@ -5922,7 +6077,7 @@ app.post('/api/support/guest/message', async (req, res) => {
      VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
   ).run(
     ticket.id,
-    cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক',
+    cleanPhone ? `অতিথি (${cleanPhone})` : 'অতিথি (লগইন ছাড়া)',
     rawText ? displayOrDefaultText : '',
     media.mediaUrl,
     media.mediaType,
@@ -5946,13 +6101,13 @@ app.post('/api/support/guest/message', async (req, res) => {
     });
   }
 
-  if (ticket.ai_paused === 1) {
+  if (ticket.ai_paused === 1 || ticket.status === 'agent_active') {
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db
       .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
       .all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
-    return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
+    return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, aiSilent: true, showAgentRequestButton: false });
   }
 
   const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
@@ -6025,7 +6180,7 @@ app.post('/api/support/guest/message', async (req, res) => {
     const guestLiveSettings = buildLiveAiSettingsPayload();
     const aiRes = await generateSupportReply({
       isGuest: true,
-      memberName: 'লগইন-পূর্ব গ্রাহক',
+      memberName: 'অতিথি (লগইন ছাড়া)',
       memberCode: 'GUEST',
       walletBalance: 0,
       pendingAmount: 0,
@@ -6108,13 +6263,17 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
   if (!rawText && !media.mediaUrl) {
     return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const rateCheck = checkExpressGuestChatRateLimit(sid);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({ error: rateCheck.error });
+  }
   const displayOrDefaultText = rawText
     ? sanitizeSecretContent(rawText)
     : media.mediaType === 'video'
     ? '[ভিডিও সংযুক্ত]'
     : '[ছবি সংযুক্ত]';
 
-  const sid = getOrCreateGuestSupportSessionId(req, res);
   const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
 
   let ticket = db
@@ -6155,7 +6314,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
      VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
   ).run(
     ticket.id,
-    cleanPhone ? `অতিথি (${cleanPhone})` : 'লগইন-পূর্ব গ্রাহক',
+    cleanPhone ? `অতিথি (${cleanPhone})` : 'অতিথি (লগইন ছাড়া)',
     rawText ? displayOrDefaultText : '',
     media.mediaUrl,
     media.mediaType,
@@ -6191,7 +6350,8 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     return res.end();
   }
 
-  if (ticket.ai_paused === 1 || getSetting('ai_enabled', 'true') !== 'true') {
+  if (ticket.ai_paused === 1 || ticket.status === 'agent_active' || getSetting('ai_enabled', 'true') !== 'true') {
+    const isAgentSilent = ticket.ai_paused === 1 || ticket.status === 'agent_active';
     db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
     const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
     const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
@@ -6199,7 +6359,8 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       guestSessionId: sid,
       ticket: updatedTicket,
       messages,
-      showAgentRequestButton: ticket.ai_paused === 0,
+      aiSilent: isAgentSilent,
+      showAgentRequestButton: !isAgentSilent,
     });
     return res.end();
   }
@@ -6284,7 +6445,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     const aiRes = await generateSupportReplyStream(
       {
         isGuest: true,
-        memberName: 'লগইন-পূর্ব গ্রাহক',
+        memberName: 'অতিথি (লগইন ছাড়া)',
         memberCode: 'GUEST',
         walletBalance: 0,
         pendingAmount: 0,
@@ -7166,9 +7327,10 @@ app.get('/api/support-desk/tickets', requireAuth, requireAgentOrAdmin, (req: Aut
   const rows = db
     .prepare(
       `SELECT t.*,
-              COALESCE(u.name, 'লগইন-পূর্ব গ্রাহক (অতিথি)') as member_name,
+              COALESCE(u.name, 'অতিথি (লগইন ছাড়া)') as member_name,
               COALESCE(u.phone, t.guest_phone, 'অতিথি') as member_phone,
               COALESCE(u.member_code, 'GUEST') as member_code,
+              (CASE WHEN t.user_id IS NULL THEN 1 ELSE 0 END) as is_guest,
               ag.name as assigned_agent_name
        FROM support_tickets t
        LEFT JOIN users u ON t.user_id = u.id
@@ -7232,6 +7394,9 @@ app.post(
       .prepare(
         `UPDATE support_tickets
          SET status = 'agent_active', ai_paused = 1,
+             agent_handoff_stage = 'idle',
+             agent_handoff_details = '',
+             unread_for_member = unread_for_member + 1,
              assigned_agent_id = COALESCE(assigned_agent_id, ?),
              accepted_at = COALESCE(accepted_at, ?),
              updated_at = ?
@@ -7256,7 +7421,7 @@ app.post(
     ).run(
       ticketId,
       req.authUser!.id,
-      `${req.authUser!.name} আপনার কথোপকথন গ্রহণ করেছেন। এআই উত্তর সাময়িকভাবে বন্ধ রয়েছে।`,
+      AGENT_JOINED_NOTICE_BN,
       now
     );
 
@@ -7291,15 +7456,35 @@ app.post(
       return res.status(403).json({ error: 'এই কথোপকথনটি অন্য এজেন্টের অধীনে রয়েছে।' });
     }
 
-    const now = new Date().toISOString();
-    if (ticket.ai_paused === 0) {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const needsJoinNotice = ticket.status !== 'agent_active' && Number(ticket.agent_replied || 0) !== 1;
+    db.prepare(
+      `UPDATE support_tickets
+       SET status = 'agent_active',
+           ai_paused = 1,
+           agent_replied = 1,
+           agent_handoff_stage = 'idle',
+           agent_handoff_details = '',
+           accepted_at = COALESCE(accepted_at, ?),
+           unread_for_agent = 0,
+           unread_for_member = unread_for_member + ?,
+           assigned_agent_id = COALESCE(assigned_agent_id, ?),
+           updated_at = ?
+       WHERE id = ?`
+    ).run(
+      now,
+      needsJoinNotice ? 2 : 1,
+      req.authUser!.role === 'agent' ? req.authUser!.id : null,
+      now,
+      ticketId
+    );
+
+    if (needsJoinNotice) {
       db.prepare(
-        `UPDATE support_tickets SET status = 'agent_active', ai_paused = 1, agent_replied = 1, agent_handoff_stage = 'idle', agent_handoff_details = '', unread_for_agent = 0, unread_for_member = unread_for_member + 1, assigned_agent_id = COALESCE(assigned_agent_id, ?), updated_at = ? WHERE id = ?`
-      ).run(req.authUser!.role === 'agent' ? req.authUser!.id : null, now, ticketId);
-    } else {
-      db.prepare(
-        `UPDATE support_tickets SET status = CASE WHEN status = 'agent_requested' THEN 'agent_active' ELSE status END, agent_replied = 1, agent_handoff_stage = 'idle', agent_handoff_details = '', unread_for_agent = 0, unread_for_member = unread_for_member + 1, updated_at = ? WHERE id = ?`
-      ).run(now, ticketId);
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+         VALUES (?, 'system', ?, 'সিস্টেম', ?, ?)`
+      ).run(ticketId, req.authUser!.id, AGENT_JOINED_NOTICE_BN, new Date(nowMs - 2).toISOString());
     }
 
     const safeContent = rawText ? sanitizeSecretContent(rawText, { preserveSixDigitOtp: true }) : '';
@@ -7386,7 +7571,16 @@ app.post(
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE support_tickets
-       SET status = 'resolved', ai_paused = 0, unanswered_repeat_count = 0, resolution_confirmed_at = ?, updated_at = ?
+       SET status = 'resolved',
+           ai_paused = 0,
+           agent_replied = 0,
+           agent_handoff_stage = 'idle',
+           agent_handoff_details = '',
+           assigned_agent_id = NULL,
+           unanswered_repeat_count = 0,
+           unread_for_member = unread_for_member + 1,
+           resolution_confirmed_at = ?,
+           updated_at = ?
        WHERE id = ?`
     ).run(now, now, ticketId);
 
@@ -7396,7 +7590,7 @@ app.post(
     ).run(
       ticketId,
       req.authUser!.id,
-      `${req.authUser!.name} সমাধান নিশ্চিত করেছেন। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।`,
+      AGENT_RESOLVED_NOTICE_BN,
       now
     );
 
@@ -9497,9 +9691,10 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     req.body.app_download_link = cleanUrl.slice(0, 500);
   }
   if (req.body.telegram_group_link !== undefined) {
-    const cleanUrl = String(req.body.telegram_group_link || '').trim();
-    if (cleanUrl && !/^https?:\/\/\S+$/i.test(cleanUrl)) {
-      return res.status(400).json({ error: 'সঠিক টেলিগ্রাম গ্রুপ লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।' });
+    const rawUrl = String(req.body.telegram_group_link || '').trim();
+    const cleanUrl = normalizeTelegramUrl(rawUrl);
+    if (rawUrl && !cleanUrl) {
+      return res.status(400).json({ error: 'সঠিক টেলিগ্রাম গ্রুপ লিংক দিন (https://t.me/... বা @username)।' });
     }
     req.body.telegram_group_link = cleanUrl.slice(0, 500);
   }

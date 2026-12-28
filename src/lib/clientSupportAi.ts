@@ -14,8 +14,12 @@ import {
   AGENT_HANDOFF_DONE_BN,
   AGENT_HANDOFF_MORE_DETAILS_BN,
   AGENT_HANDOFF_QUESTION_BN,
+  AGENT_JOINED_NOTICE_BN,
+  AGENT_RESOLVED_NOTICE_BN,
   buildNewUserGuideBn,
+  GUEST_LOGIN_REQUIRED_BN,
   NEW_USER_GUIDE_PATTERN,
+  normalizeTelegramUrl,
   stripTelegramFromTextWhenClosed,
   TELEGRAM_CLOSED_REPLY_BN,
   TELEGRAM_QUESTION_PATTERN,
@@ -30,6 +34,9 @@ export {
   AGENT_HANDOFF_DONE_BN,
   AGENT_HANDOFF_MORE_DETAILS_BN,
   AGENT_HANDOFF_QUESTION_BN,
+  AGENT_JOINED_NOTICE_BN,
+  AGENT_RESOLVED_NOTICE_BN,
+  GUEST_LOGIN_REQUIRED_BN,
   TELEGRAM_CLOSED_REPLY_BN,
 };
 
@@ -124,13 +131,13 @@ export function resolveSupportLinks(settings?: Record<string, string> | null): {
   const rawTg = String(settings?.telegram_group_link || '').trim();
   return {
     appDownloadUrl: isValidHttpLink(rawApp) ? rawApp : '',
-    telegramUrl: isValidHttpLink(rawTg) ? rawTg : '',
+    telegramUrl: normalizeTelegramUrl(rawTg),
   };
 }
 
 export function buildLiveLinksBlockBn(appDownloadUrl?: string, telegramUrl?: string): string {
   const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : '';
-  const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : '';
+  const tgUrl = normalizeTelegramUrl(telegramUrl);
   const parts: string[] = [];
   if (appUrl) parts.push(`📱 অ্যাপ ডাউনলোড লিংক:\n${appUrl}`);
   if (tgUrl) parts.push(`📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`);
@@ -142,7 +149,7 @@ export function buildLiveLinksBlockBn(appDownloadUrl?: string, telegramUrl?: str
 
 export function buildAppTelegramPromoBn(appDownloadUrl?: string, telegramUrl?: string): string {
   const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : '';
-  const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : '';
+  const tgUrl = normalizeTelegramUrl(telegramUrl);
   if (!appUrl && !tgUrl) {
     return '';
   }
@@ -164,7 +171,9 @@ export function replaceSupportLinksInText(
   const rawText = String(text || '');
   let out = rawText.split(APP_DOWNLOAD_URL).join(resolvedApp || '(লিংক এখনো সেট করা হয়নি)');
   if (resolvedTg) {
-    out = out.replace(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s)>\]"'`]+/gi, resolvedTg);
+    out = out
+      .replace(/https?:\/\/(?:t\.me|telegram\.me|telegram\.dog)\/[^\s)>\]"'`]+/gi, resolvedTg)
+      .replace(/tg:(?:\/\/)?resolve[^\s)>\]"'`]+/gi, resolvedTg);
   } else {
     out = out.split(APP_TELEGRAM_PROMO_BN).join(resolvedApp ? APP_ONLY_PROMO_BN : '');
     out = stripTelegramFromTextWhenClosed(out, '');
@@ -287,7 +296,7 @@ const OTHER_MEMBER_PATTERN =
   /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|otp|ওটিপি|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
 
 const PERSONAL_DATA_PATTERN =
-  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|পেন্ডিং)\s*(?:কত|দেখাও|বলো|জানাও|চেক|কি)|my\s*(?:balance|order|wallet|recharge|withdraw|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|account|info|recharge|withdraw))/i;
+  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|লেনদেন|পেন্ডিং|প্রাপ্ত(?:\s*টাকা)?|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|লেনদেন|পেন্ডিং|প্রাপ্ত\s*টাকা)\s*(?:কত|কয়টা|কয়টা|দেখাও|দেখব|বলো|বলুন|জানাও|জানান|চেক|কি|কী|হিস্ট্রি)|(?:অ্যাকাউন্ট|একাউন্ট)(?:ের)?\s*(?:তথ্য|ডিটেইলস|অবস্থা|স্ট্যাটাস|ব্যালেন্স|হিস্ট্রি)|^(?:ব্যালেন্স|ওয়ালেট|ওয়ালেট|পেন্ডিং\s*টাকা|প্রাপ্ত\s*টাকা|আমার\s*অ্যাকাউন্ট|আমার\s*লেনদেন|লেনদেন|transaction\s*history|my\s*transactions|pending\s*amount|received\s*amount)\s*[?!।.]*$|my\s*(?:balance|order|orders|wallet|recharge|withdraw|transactions?|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|orders|wallet|lenden|transaction|pending|account|info|recharge|withdraw))/i;
 
 const DOWNLOAD_LINK_PATTERN =
   /(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|টেলিগ্রাম|telegram|app\s*link|link\s*dao|লিংক\s*দাও)/i;
@@ -842,7 +851,7 @@ async function generateClientSupportReplyCore(
     !OTP_REQUEST_PATTERN.test(rawMsg) &&
     !FORGOT_PASSWORD_PATTERN.test(rawMsg)
   ) {
-    const tgUrl = isValidHttpLink(ctx.telegramGroupLink) ? String(ctx.telegramGroupLink).trim() : '';
+    const tgUrl = normalizeTelegramUrl(ctx.telegramGroupLink);
     if (!tgUrl) {
       return {
         replyBn: TELEGRAM_CLOSED_REPLY_BN,
@@ -871,9 +880,10 @@ async function generateClientSupportReplyCore(
     !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
     (DOWNLOAD_LINK_PATTERN.test(rawMsg) || APP_LAUNCH_LONGEVITY_PATTERN.test(rawMsg))
   ) {
-    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink);
+    const normalizedTg = normalizeTelegramUrl(ctx.telegramGroupLink);
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || Boolean(normalizedTg);
     return {
-      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, ctx.telegramGroupLink),
+      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, normalizedTg),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'app_launch_longevity_download',
@@ -903,10 +913,10 @@ async function generateClientSupportReplyCore(
     };
   }
 
-  // Rule 6: Strict guest gate — unregistered users never get private/secret/account info
+  // Rule 6: Strict guest gate — unregistered/logged-out users never get private/personal account info
   if (ctx.isGuest && PERSONAL_DATA_PATTERN.test(rawMsg)) {
     return {
-      replyBn: 'দুঃখিত, রেজিস্ট্রেশন ও লগইন ছাড়া কোনো ব্যক্তিগত বা গোপন তথ্য দেওয়া যাবে না। শুধু সাধারণ তথ্য দেওয়া হয়। অনুগ্রহ করে আগে রেজিস্ট্রেশন করুন অথবা লগইন করুন।',
+      replyBn: GUEST_LOGIN_REQUIRED_BN,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'guest_restricted',

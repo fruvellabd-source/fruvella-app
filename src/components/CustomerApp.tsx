@@ -115,6 +115,7 @@ import {
   WithdrawFlowView,
 } from './CustomerSubViews.tsx';
 import {
+  normalizeTelegramUrl,
   TELEGRAM_CLOSED_MODAL_BODY_BN,
   TELEGRAM_CLOSED_MODAL_TITLE_BN,
 } from '../lib/agentHandoffShared.ts';
@@ -1436,7 +1437,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) return;
     if (paymentAccounts.length > 0) {
-      const hasLiveTg = isValidHttpLink(settings.telegram_group_link);
+      const hasLiveTg = Boolean(normalizeTelegramUrl(settings.telegram_group_link));
       const lockedMsg = hasLiveTg
         ? 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'
         : 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
@@ -1884,7 +1885,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   hidePasswordResetTab={true}
                   quickTopics={quickTopics}
                   appDownloadLink={settings.app_download_link}
-                  telegramGroupLink={settings.telegram_group_link}
+                  telegramGroupLink={normalizeTelegramUrl(settings.telegram_group_link)}
                 />
               </div>
             </div>
@@ -2059,7 +2060,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             payOtpCode={payOtpCode}
             setPayOtpCode={setPayOtpCode}
             onNavigateSupport={() => setSubPage('live_chat')}
-            hasTelegramLink={isValidHttpLink(settings.telegram_group_link)}
+            hasTelegramLink={Boolean(normalizeTelegramUrl(settings.telegram_group_link))}
             onRequestAiOtp={(proof) => handleRequestAiOtp('payment_account_change', proof)}
             aiOtpBusy={aiOtpBusy}
             feedback={actionFeedback?.scope === 'payment_account' ? actionFeedback : null}
@@ -2144,34 +2145,40 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
                 {/* Quick Action Bar */}
                 <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-2 shadow-sm">
-                  {isValidHttpLink(settings.telegram_group_link) ? (
-                    <a
-                      href={String(settings.telegram_group_link).trim()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
-                    >
-                      <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
-                        <Send className="w-5 h-5" />
-                      </div>
-                      <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
-                        {isBn ? 'টেলিগ্রাম' : 'Telegram'}
-                      </span>
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setTelegramClosedModalOpen(true)}
-                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
-                    >
-                      <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
-                        <Send className="w-5 h-5" />
-                      </div>
-                      <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
-                        {isBn ? 'টেলিগ্রাম' : 'Telegram'}
-                      </span>
-                    </button>
-                  )}
+                  {(() => {
+                    const liveTgUrl = normalizeTelegramUrl(settings.telegram_group_link);
+                    if (liveTgUrl) {
+                      return (
+                        <a
+                          href={liveTgUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                        >
+                          <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                            <Send className="w-5 h-5" />
+                          </div>
+                          <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                            {isBn ? 'টেলিগ্রাম' : 'Telegram'}
+                          </span>
+                        </a>
+                      );
+                    }
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setTelegramClosedModalOpen(true)}
+                        className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                      >
+                        <div className="w-11 h-11 rounded-full bg-[#C8102E] group-hover:bg-[#A80D26] transition-colors flex items-center justify-center text-white">
+                          <Send className="w-5 h-5" />
+                        </div>
+                        <span className="text-[11px] font-semibold text-white/95 text-center leading-tight">
+                          {isBn ? 'টেলিগ্রাম' : 'Telegram'}
+                        </span>
+                      </button>
+                    );
+                  })()}
 
                   <button
                     type="button"

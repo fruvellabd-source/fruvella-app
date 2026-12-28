@@ -8,6 +8,7 @@ import {
   getCustomerToken,
   saveCachedMemberProfile,
   setCustomerToken,
+  setGuestSupportId,
 } from './api.ts';
 import { auth, authPersistenceReady } from './firebase.ts';
 import {
@@ -22,7 +23,7 @@ import {
   isMemberRegistrationInProgress,
   signOutFirebaseMember,
 } from './lib/firebaseMemberSync.ts';
-import { warmPublicAiCaches } from './lib/firebaseBackend.ts';
+import { invalidateFirebaseReadCaches, warmPublicAiCaches } from './lib/firebaseBackend.ts';
 import { UserProfile } from './types.ts';
 import { AuthViews } from './components/AuthViews.tsx';
 import { CustomerApp } from './components/CustomerApp.tsx';
@@ -605,6 +606,20 @@ function AppContent() {
           const currentToken = getCustomerToken();
           signOutFirebaseMember().catch(() => {});
           apiFetch('/api/auth/logout', { method: 'POST' }, currentToken).catch(() => {});
+          setGuestSupportId(null);
+          invalidateFirebaseReadCaches({ uid: 'all' });
+          try {
+            Object.keys(window.localStorage).forEach((k) => {
+              if (
+                k.startsWith('fruvella_support_cache_guest') ||
+                k.startsWith('fruvella_support_outbox_guest')
+              ) {
+                window.localStorage.removeItem(k);
+              }
+            });
+          } catch {
+            // ignore storage errors
+          }
           setCustomerToken(null);
           clearCachedMemberProfile();
           setSessionNotice(typeof reason === 'string' ? reason : '');

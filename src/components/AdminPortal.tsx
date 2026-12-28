@@ -55,6 +55,7 @@ import {
   resolveApiUrl,
   setAdminToken,
 } from '../api.ts';
+import { normalizeTelegramUrl } from '../lib/agentHandoffShared.ts';
 import {
   AdminReferralCode,
   MerchantAccountType,
@@ -6339,7 +6340,14 @@ export function AdminPortal({
                       }`}
                     >
                       <div className="flex justify-between font-bold gap-1">
-                        <span>{t.member_name}</span>
+                        <span className="inline-flex items-center gap-1.5 flex-wrap">
+                          <span>{t.member_name}</span>
+                          {(t.is_guest || t.member_code === 'GUEST') && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-bold">
+                              অতিথি (লগইন ছাড়া)
+                            </span>
+                          )}
+                        </span>
                         <div className="flex items-center gap-1">
                           {(t.unread_for_agent || 0) > 0 && (
                             <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px]">
@@ -6422,7 +6430,8 @@ export function AdminPortal({
                             {showArchivedMessages ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                             {showArchivedMessages ? 'আর্কাইভ/লুকানোসহ সব' : 'আর্কাইভ/লুকানো দেখুন'}
                           </button>
-                          {selectedTicket.ai_paused === 0 && selectedTicket.status !== 'resolved' && (
+                          {(selectedTicket.status === 'agent_requested' ||
+                            (selectedTicket.status === 'ai_active' && selectedTicket.ai_paused === 0)) && (
                             <button
                               type="button"
                               disabled={busy}
@@ -6431,7 +6440,7 @@ export function AdminPortal({
                                   `/api/support-desk/tickets/${selectedTicket.id}/accept`,
                                   'POST',
                                   undefined,
-                                  'টিকিটটি গ্রহণ করা হয়েছে এবং AI থামানো হয়েছে।',
+                                  'প্রতিনিধি যুক্ত হয়েছে এবং AI থামানো হয়েছে।',
                                   { actionKey: `tkt-accept-${selectedTicket.id}` }
                                 )
                               }
@@ -6441,7 +6450,10 @@ export function AdminPortal({
                               {busyActionKey === `tkt-accept-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'গ্রহণ করুন (AI থামান)'}
                             </button>
                           )}
-                          {selectedTicket.ai_paused === 1 && (
+                          {selectedTicket.status !== 'resolved' &&
+                            (selectedTicket.status === 'agent_active' ||
+                              selectedTicket.status === 'agent_requested' ||
+                              selectedTicket.ai_paused === 1) && (
                             <button
                               type="button"
                               disabled={busy}
@@ -6450,13 +6462,13 @@ export function AdminPortal({
                                   `/api/support-desk/tickets/${selectedTicket.id}/propose-resolution`,
                                   'POST',
                                   undefined,
-                                  'গ্রাহককে সমাধানের প্রস্তাব পাঠানো হয়েছে।',
+                                  'সমাধান হয়ে গেছে বলে জানানো হয়েছে এবং AI পুনরায় চালু হয়েছে।',
                                   { actionKey: `tkt-resolve-${selectedTicket.id}` }
                                 )
                               }
                               className="px-3 py-1.5 rounded-lg bg-orange-500 disabled:opacity-60 text-white text-xs font-bold"
                             >
-                              {busyActionKey === `tkt-resolve-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'সমাধান প্রস্তাব করুন'}
+                              {busyActionKey === `tkt-resolve-${selectedTicket.id}` ? 'অপেক্ষা করুন...' : 'সমাধান হয়ে গেছে'}
                             </button>
                           )}
                         </div>
@@ -7664,7 +7676,7 @@ export function AdminPortal({
                     for (const k of scopedKeys) {
                       const val = settingsForm[k] ?? overview?.settings?.[k];
                       if (val !== undefined) {
-                        payload[k] = val;
+                        payload[k] = k === 'telegram_group_link' ? normalizeTelegramUrl(val) : val;
                       }
                     }
                     adminAction(
@@ -8509,9 +8521,21 @@ export function AdminPortal({
                               type="button"
                               disabled={busy}
                               onClick={() => {
-                                const clean = draftLink.trim();
-                                if (clean && !/^https?:\/\/\S+$/i.test(clean)) {
-                                  notify('সঠিক লিংক দিন (অবশ্যই http:// বা https:// দিয়ে শুরু হতে হবে)।', 'err');
+                                const raw = draftLink.trim();
+                                const clean =
+                                  linkKey === 'telegram_group_link' ? normalizeTelegramUrl(raw) : raw;
+                                if (
+                                  raw &&
+                                  (!clean ||
+                                    (linkKey === 'app_download_link' &&
+                                      !/^https?:\/\/\S+$/i.test(clean)))
+                                ) {
+                                  notify(
+                                    linkKey === 'telegram_group_link'
+                                      ? 'সঠিক টেলিগ্রাম লিংক দিন (https://t.me/... বা @username)।'
+                                      : 'সঠিক লিংক দিন (অবশ্যই http:// বা https:// দিয়ে শুরু হতে হবে)।',
+                                    'err'
+                                  );
                                   return;
                                 }
                                 adminAction(

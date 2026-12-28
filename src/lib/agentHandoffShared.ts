@@ -10,22 +10,56 @@
 export const TELEGRAM_CLOSED_REPLY_BN =
   'আন্তরিকভাবে দুঃখিত, আমাদের টেলিগ্রাম চ্যানেলটি বর্তমানে বন্ধ রয়েছে। চ্যানেলটি আবার চালু হলে অ্যাপেই জানিয়ে দেওয়া হবে।';
 
+export function normalizeTelegramUrl(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+
+  // Convert tg:resolve?domain=USERNAME or tg://resolve?domain=USERNAME into safe https://t.me/USERNAME
+  const tgSchemeMatch = s.match(/^tg:(?:\/\/)?resolve\?(?:.*&)?domain=([A-Za-z0-9_]{3,64})/i);
+  if (tgSchemeMatch?.[1]) {
+    return `https://t.me/${tgSchemeMatch[1]}`;
+  }
+  if (/^tg:/i.test(s)) {
+    return '';
+  }
+
+  // Convert @username handle to https://t.me/username
+  if (/^@[A-Za-z0-9_]{3,64}$/.test(s)) {
+    return `https://t.me/${s.slice(1)}`;
+  }
+
+  // Add https:// if protocol-less t.me / telegram.me / telegram.dog link
+  const withProto = /^(?:t\.me|telegram\.me|telegram\.dog)\//i.test(s) ? `https://${s}` : s;
+
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 't.me' || host === 'www.t.me' || host === 'telegram.me' || host === 'www.telegram.me' || host === 'telegram.dog') {
+      const cleanPath = parsed.pathname.replace(/\/+$/, '');
+      if (!cleanPath || cleanPath === '/') return '';
+      return `https://t.me${cleanPath}${parsed.search || ''}`;
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
 export function stripTelegramFromTextWhenClosed(text: string, liveTelegramUrl?: string): string {
   const raw = String(text || '').trim();
   if (!raw) return '';
-  const tg = String(liveTelegramUrl || '').trim();
+  const tg = normalizeTelegramUrl(liveTelegramUrl);
   if (tg) {
-    try {
-      const u = new URL(tg);
-      if (u.protocol === 'https:' || u.protocol === 'http:') return raw;
-    } catch {
-      // treat invalid URL as closed
-    }
+    return raw;
   }
   const out = raw
     .replace(/📢\s*টেলিগ্রাম\s*গ্রুপ\s*লিংক\s*:\s*\n?[^\n]*(?:\n|$)/gi, '\n')
-    .replace(/(?:আমাদের\s*)?টেলিগ্রাম(?:ে|\s*(?:গ্রুপ|চ্যানেল)(?:ে|ের)?)\s*(?:লিংক|জয়েন|জয়েন|যুক্ত)[^.\n।]*https?:\/\/(?:t\.me|telegram\.me)\/\S*[\s।.]*/gi, '')
-    .replace(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s)>\]"'`]+/gi, '');
+    .replace(/(?:আমাদের\s*)?টেলিগ্রাম(?:ে|\s*(?:গ্রুপ|চ্যানেল)(?:ে|ের)?)\s*(?:লিংক|জয়েন|জয়েন|যুক্ত)[^.\n।]*(?:https?:\/\/(?:t\.me|telegram\.me|telegram\.dog)\/\S*|tg:(?:\/\/)?resolve\S*)[\s।.]*/gi, '')
+    .replace(/https?:\/\/(?:t\.me|telegram\.me|telegram\.dog)\/[^\s)>\]"'`]+/gi, '')
+    .replace(/tg:(?:\/\/)?resolve[^\s)>\]"'`]+/gi, '');
   const lines = out
     .split('\n')
     .map((line) => line.replace(/[ \t]{2,}/g, ' ').trimEnd())
@@ -70,7 +104,16 @@ export const AGENT_HANDOFF_DONE_BN =
   'ধন্যবাদ। আপনার সমস্যাটি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠানো হয়েছে। খুব শিগগিরই একজন এজেন্ট এখানেই আপনার সাথে যোগাযোগ করবেন। অনুগ্রহ করে অপেক্ষা করুন।';
 
 export const AGENT_HANDOFF_ADDED_BN =
-  'ধন্যবাদ, আপনার তথ্যটি কাস্টমার প্রতিনিধির কাছে যোগ করা হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন।';
+  'আপনার সমস্যাটি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠানো হয়েছে, আপনার নতুন মেসেজটিও যোগ করা হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন, প্রতিনিধি যুক্ত হলেই এখানে উত্তর দেবেন।';
+
+export const AGENT_JOINED_NOTICE_BN =
+  'আমাদের কাস্টমার প্রতিনিধি যুক্ত হয়েছেন, এখন থেকে তিনি আপনার সাথে কথা বলবেন।';
+
+export const AGENT_RESOLVED_NOTICE_BN =
+  'আপনার সমস্যাটির সমাধান হয়ে গেছে বলে জানানো হয়েছে। আর কোনো সাহায্য লাগলে এখানে লিখুন, আমি আছি। ধন্যবাদ।';
+
+export const GUEST_LOGIN_REQUIRED_BN =
+  'এই তথ্য দেখতে হলে আগে আপনার অ্যাকাউন্টে লগইন করুন। লগইন করতে সমস্যা হলে বলুন, সাহায্য করছি।';
 
 export const AGENT_BUSY_AUTO_REPLY_BN =
   'আন্তরিকভাবে দুঃখিত, আমাদের প্রতিনিধিরা এই মুহূর্তে অন্য সদস্যদের সেবা দিচ্ছেন, তাই একটু সময় লাগছে। আপনার সমস্যাটি আমরা পেয়েছি এবং লাইনে রাখা হয়েছে। অনুগ্রহ করে এই চ্যাটেই অপেক্ষা করুন, প্রতিনিধি ফ্রি হলেই এখানে উত্তর দেবেন। একই সমস্যা বারবার পাঠানোর দরকার নেই।';

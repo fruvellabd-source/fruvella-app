@@ -2,6 +2,7 @@ import { collection, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore
 import { db } from '../firebase.ts';
 import type { Product } from '../types.ts';
 import { resolveProductGroupName } from './productGroups.ts';
+import { normalizeTelegramUrl } from './agentHandoffShared.ts';
 
 export function normalizeProductActiveFlag(raw: unknown): 0 | 1 {
   if (raw && typeof raw === 'object') {
@@ -130,6 +131,9 @@ function docToAppSettings(data: Record<string, any>): Record<string, string> {
     } else {
       out[k] = String(v);
     }
+  }
+  if ('telegram_group_link' in out) {
+    out.telegram_group_link = normalizeTelegramUrl(out.telegram_group_link);
   }
   return out;
 }

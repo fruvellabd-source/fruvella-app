@@ -472,7 +472,14 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                   }`}
                 >
                   <div className="flex justify-between items-center text-xs gap-1">
-                    <span className="font-bold text-slate-900 truncate">{t.member_name}</span>
+                    <span className="font-bold text-slate-900 truncate inline-flex items-center gap-1.5">
+                      <span className="truncate">{t.member_name}</span>
+                      {(t.is_guest || t.member_code === 'GUEST') && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-bold shrink-0">
+                          অতিথি
+                        </span>
+                      )}
+                    </span>
                     <div className="flex items-center gap-1 shrink-0">
                       {(t.unread_for_agent || 0) > 0 && (
                         <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold">
@@ -532,7 +539,8 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  {selectedTicket.ai_paused === 0 && selectedTicket.status !== 'resolved' && (
+                  {(selectedTicket.status === 'agent_requested' ||
+                    (selectedTicket.status === 'ai_active' && selectedTicket.ai_paused === 0)) && (
                     <button
                       type="button"
                       disabled={busy}
@@ -543,7 +551,10 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                       রিকোয়েস্ট গ্রহণ করুন (AI থামান)
                     </button>
                   )}
-                  {selectedTicket.ai_paused === 1 && selectedTicket.status !== 'resolved' && (
+                  {selectedTicket.status !== 'resolved' &&
+                    (selectedTicket.status === 'agent_active' ||
+                      selectedTicket.status === 'agent_requested' ||
+                      selectedTicket.ai_paused === 1) && (
                     <button
                       type="button"
                       disabled={busy}
@@ -551,7 +562,7 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                       className="px-3.5 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      সমাধান নিশ্চিত করুন (AI পুনরায় চালু)
+                      সমাধান হয়ে গেছে
                     </button>
                   )}
                 </div>
@@ -560,22 +571,24 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F7FAF7] max-h-[430px]">
                 {(selectedTicket.messages || []).map((m) => {
                   const mediaSrc = m.media_url ? resolveApiUrl(m.media_url) : '';
+                  const isAgentSender =
+                    m.sender_type === 'agent' || (m as any).migrated_sender_type === 'agent';
                   return (
                     <div
                       key={m.id}
                       className={`flex flex-col ${
-                        m.sender_type === 'agent' ? 'items-end' : 'items-start'
+                        isAgentSender ? 'items-end' : 'items-start'
                       }`}
                     >
                       <span className="text-[11px] text-slate-500 mb-0.5">
                         <span className="font-bold mr-1">
-                          [{m.sender_type === 'agent' ? 'Agent Support' : m.sender_type === 'member' ? 'Member' : 'AI Support'}]
+                          [{isAgentSender ? 'Agent Support' : m.sender_type === 'member' ? 'Member' : 'AI Support'}]
                         </span>
                         {m.sender_name} · {formatDateTimeBn(m.created_at)}
                       </span>
                       <div
                         className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm whitespace-pre-wrap space-y-2 ${
-                          m.sender_type === 'agent'
+                          isAgentSender
                             ? 'bg-orange-500 text-white'
                             : m.sender_type === 'member'
                             ? 'bg-white border border-slate-200 text-slate-900'

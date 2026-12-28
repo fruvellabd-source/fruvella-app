@@ -57,7 +57,10 @@ import {
 } from './liveAdminInfo.ts';
 import {
   advanceAgentHandoffFlow,
+  AGENT_JOINED_NOTICE_BN,
+  AGENT_RESOLVED_NOTICE_BN,
   AGENT_WAIT_MS,
+  normalizeTelegramUrl,
   resolveEffectiveHandoffStage,
 } from './agentHandoffShared.ts';
 import {
@@ -665,6 +668,201 @@ export function invalidateFirebaseReadCaches(options?: {
     _meCache.delete(options.uid);
     _supportMemberProfileCache.delete(options.uid);
     _supportMemberStatsCache.delete(options.uid);
+  }
+}
+
+const _guestRateBuckets = new Map<string, number[]>();
+
+function checkGuestChatRateLimit(guestId: string): void {
+  const now = Date.now();
+  const storageKey = `fruvella_guest_rate_${guestId}`;
+  let timestamps = _guestRateBuckets.get(guestId) || [];
+  try {
+    if (timestamps.length === 0 && typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          timestamps = parsed.filter((n) => typeof n === 'number' && Number.isFinite(n));
+        }
+      }
+    }
+  } catch {
+    // ignore storage read error
+  }
+  timestamps = timestamps.filter((ts) => now - ts < 60_000);
+  const recent5sCount = timestamps.filter((ts) => now - ts < 5_000).length;
+  if (recent5sCount >= 5 || timestamps.length >= 18) {
+    throw Object.assign(
+      new Error('অনেক দ্রুত মেসেজ পাঠানো হচ্ছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।'),
+      { status: 429 }
+    );
+  }
+  timestamps.push(now);
+  _guestRateBuckets.set(guestId, timestamps);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(storageKey, JSON.stringify(timestamps));
+    }
+  } catch {
+    // ignore storage write error
+  }
+}
+
+async function migrateGuestSupportTicketToMember(
+  uid: string,
+  memberProfile?: Partial<UserProfile> | null
+): Promise<void> {
+  if (!uid || typeof window === 'undefined' || !window.localStorage) return;
+  let guestId = '';
+  try {
+    guestId = String(window.localStorage.getItem('fruvella_guest_support_id') || '').trim();
+  } catch {
+    return;
+  }
+  if (!guestId || !/^[a-zA-Z0-9_-]{8,64}$/.test(guestId)) return;
+
+  const mergedFlagKey = `fruvella_guest_merged_${uid}_${guestId}`;
+  try {
+    if (window.localStorage.getItem(mergedFlagKey) === '1') {
+      return;
+    }
+  } catch {
+    // continue
+  }
+
+  const guestTicketId = `tkt_guest_${guestId}`;
+  const memTicketId = `tkt_mem_${uid}`;
+  const guestRef = doc(db, 'support_tickets', guestTicketId);
+  const memRef = doc(db, 'support_tickets', memTicketId);
+
+  const [guestSnap, guestMsgSnap] = await Promise.all([
+    getDoc(guestRef).catch(() => null),
+    getDocs(query(collection(db, 'support_tickets', guestTicketId, 'messages'), limit(40))).catch(() => null),
+  ]);
+
+  const guestMsgs = (guestMsgSnap?.docs || []).map((d, idx) => {
+    const raw = d.data() as Record<string, any>;
+    return {
+      docId: d.id,
+      ...raw,
+      id: Number(raw.id || idx + 1),
+      created_at:
+        typeof raw.created_at === 'string' && raw.created_at
+          ? raw.created_at
+          : raw.createdAt && typeof raw.createdAt.toDate === 'function'
+          ? raw.createdAt.toDate().toISOString()
+          : new Date().toISOString(),
+    };
+  });
+
+  const hasMeaningfulGuestMsgs = guestMsgs.some(
+    (m: any) => m.sender_type === 'member' || m.sender_type === 'agent' || m.sender_type === 'guest'
+  );
+  if (!guestSnap?.exists() && !hasMeaningfulGuestMsgs) {
+    return;
+  }
+
+  guestMsgs.sort((a: any, b: any) => {
+    const ta = Date.parse(String(a.created_at || '')) || 0;
+    const tb = Date.parse(String(b.created_at || '')) || 0;
+    return ta !== tb ? ta - tb : Number(a.id || 0) - Number(b.id || 0);
+  });
+
+  const [memSnap, memMsgSnap] = await Promise.all([
+    getDoc(memRef).catch(() => null),
+    getDocs(query(collection(db, 'support_tickets', memTicketId, 'messages'), limit(40))).catch(() => null),
+  ]);
+
+  const existingMemDocIds = new Set((memMsgSnap?.docs || []).map((d) => d.id));
+  const guestData = guestSnap?.exists() ? guestSnap.data() || {} : {};
+  const memData = memSnap?.exists() ? memSnap.data() || {} : null;
+  const nowIso = new Date().toISOString();
+
+  const shouldCarryGuestHandoff =
+    (!memData || memData.status === 'ai_active' || memData.status === 'resolved') &&
+    (guestData.status === 'agent_requested' ||
+      guestData.status === 'agent_active' ||
+      (guestData.agent_handoff_stage && guestData.agent_handoff_stage !== 'idle'));
+
+  if (!memData) {
+    await setDoc(memRef, {
+      ticket_number: `SUP-${memTicketId.slice(-8).toUpperCase()}`,
+      uid,
+      member_name: memberProfile?.name || 'সদস্য',
+      member_code: memberProfile?.member_code || 'FRV-200001',
+      problem_summary: String(guestData.problem_summary || 'সাধারণ সহায়তা').slice(0, 80),
+      status: shouldCarryGuestHandoff ? guestData.status || 'ai_active' : 'ai_active',
+      ai_paused: shouldCarryGuestHandoff ? Number(guestData.ai_paused || 0) : 0,
+      agent_replied: shouldCarryGuestHandoff ? Number(guestData.agent_replied || 0) : 0,
+      agent_handoff_stage: shouldCarryGuestHandoff ? guestData.agent_handoff_stage || 'idle' : 'idle',
+      agent_handoff_details: shouldCarryGuestHandoff ? String(guestData.agent_handoff_details || '') : '',
+      ...(shouldCarryGuestHandoff && guestData.agent_requested_at
+        ? { agent_requested_at: guestData.agent_requested_at }
+        : {}),
+      wait_notice_sent: shouldCarryGuestHandoff ? Number(guestData.wait_notice_sent || 0) : 0,
+      unanswered_repeat_count: Number(guestData.unanswered_repeat_count || 0),
+      unread_for_agent: Number(guestData.unread_for_agent || 0),
+      unread_for_member: 0,
+      created_at: String(guestData.created_at || nowIso),
+      updated_at: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else if (shouldCarryGuestHandoff) {
+    await setDoc(
+      memRef,
+      {
+        status: guestData.status || memData.status || 'ai_active',
+        ai_paused: Number(guestData.ai_paused || 0),
+        agent_replied: Number(guestData.agent_replied || 0),
+        agent_handoff_stage: guestData.agent_handoff_stage || 'idle',
+        agent_handoff_details: String(guestData.agent_handoff_details || ''),
+        ...(guestData.agent_requested_at ? { agent_requested_at: guestData.agent_requested_at } : {}),
+        wait_notice_sent: Number(guestData.wait_notice_sent || 0),
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
+  for (const m of guestMsgs as Array<Record<string, any>>) {
+    const migDocId = `mig_${guestId}_${String(m.doc_id || m.docId || m.id).replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 100);
+    if (existingMemDocIds.has(migDocId)) continue;
+    const origSender = String(m.sender_type || 'ai');
+    const safeSender = origSender === 'agent' ? 'system' : origSender === 'guest' ? 'member' : origSender;
+    await setDoc(doc(db, 'support_tickets', memTicketId, 'messages', migDocId), {
+      id: Number(m.id || Date.now()),
+      doc_id: migDocId,
+      ticket_id: 1,
+      sender_type: safeSender,
+      ...(origSender === 'agent' ? { migrated_sender_type: 'agent' } : {}),
+      sender_name:
+        safeSender === 'member'
+          ? memberProfile?.name || String(m.sender_name || 'সদস্য')
+          : String(m.sender_name || 'FRUVELLA'),
+      content: String(m.content || ''),
+      ...(m.media_url ? { media_url: m.media_url } : {}),
+      ...(m.media_type ? { media_type: m.media_type } : {}),
+      ...(m.media_name ? { media_name: m.media_name } : {}),
+      ...(m.action_type ? { action_type: m.action_type } : {}),
+      is_unanswered_by_ai: Number(m.is_unanswered_by_ai || 0),
+      is_archived: Number(m.is_archived || 0),
+      is_hidden: Number(m.is_hidden || 0),
+      created_at: String(m.created_at || nowIso),
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  _supportTicketCache.delete(memTicketId);
+  _supportMessagesCache.delete(memTicketId);
+
+  try {
+    window.localStorage.setItem(mergedFlagKey, '1');
+    window.localStorage.removeItem('fruvella_guest_support_id');
+  } catch {
+    // ignore
   }
 }
 
@@ -1820,6 +2018,7 @@ export async function handleFirebaseApiRequest(
     }
 
     _meCache.delete(uid);
+    await migrateGuestSupportTicketToMember(uid, userProfile).catch(() => {});
     return { ok: true, user: userProfile, token };
     } finally {
       endMemberRegistration();
@@ -2010,6 +2209,7 @@ export async function handleFirebaseApiRequest(
               console.warn('[FRUVELLA Legacy Migration Login Bonus Skipped]', bonusErr);
             }
 
+            await migrateGuestSupportTicketToMember(uid, userProfile).catch(() => {});
             return { ok: true, user: userProfile, token };
           }
         } else {
@@ -2048,6 +2248,7 @@ export async function handleFirebaseApiRequest(
       .catch(() => {});
 
     void ensureMemberReferralTreeInFirestore(uid, loadedProfile).catch(() => {});
+    await migrateGuestSupportTicketToMember(uid, loadedProfile).catch(() => {});
 
     return {
       ok: true,
@@ -2083,6 +2284,14 @@ export async function handleFirebaseApiRequest(
   // 9. /api/auth/logout
   if (cleanPath === '/api/auth/logout' && method === 'POST') {
     await signOut(auth).catch(() => {});
+    invalidateFirebaseReadCaches({ uid: 'all' });
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem('fruvella_guest_support_id');
+      }
+    } catch {
+      // ignore
+    }
     return { ok: true };
   }
 
@@ -3952,6 +4161,10 @@ export async function handleFirebaseApiRequest(
     if (!isGuest && !cur) {
       throw Object.assign(new Error('সদস্য সহায়তা দেখতে লগইন প্রয়োজন।'), { status: 401 });
     }
+    if (!isGuest && cur) {
+      const memProf = await loadSupportMemberProfileCached(cur.uid).catch(() => null);
+      await migrateGuestSupportTicketToMember(cur.uid, memProf).catch(() => {});
+    }
     const guestId = isGuest ? resolveGuestSupportSessionId() : null;
     const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
 
@@ -4009,14 +4222,17 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('সদস্য সহায়তা ব্যবহার করতে লগইন প্রয়োজন।'), { status: 401 });
     }
     const guestId = isGuest ? resolveGuestSupportSessionId() : null;
+    if (isGuest && guestId) {
+      checkGuestChatRateLimit(guestId);
+    }
     const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
     const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId, guestPhone } = body || {};
 
     const cleanGuestPhone = guestPhone ? normalizeBdPhoneClient(String(guestPhone)) : null;
     const senderName = isGuest
       ? cleanGuestPhone
-        ? `অতিথি (${cleanGuestPhone})`
-        : 'লগইন-পূর্ব গ্রাহক'
+        ? `অতিথি (লগইন ছাড়া · ${cleanGuestPhone})`
+        : 'অতিথি (লগইন ছাড়া)'
       : 'সদস্য';
 
     const ticketRef = doc(db, 'support_tickets', ticketId);
@@ -4097,9 +4313,10 @@ export async function handleFirebaseApiRequest(
       const initialTicket = {
         ticket_number: `SUP-${ticketId.slice(-8).toUpperCase()}`,
         uid: isGuest ? null : cur!.uid,
+        is_guest: isGuest,
         guest_session_id: isGuest ? String(guestId) : null,
         ...(cleanGuestPhone ? { guest_phone: cleanGuestPhone } : {}),
-        member_name: memberProfile?.name || senderName,
+        member_name: isGuest ? senderName : (memberProfile?.name || senderName),
         member_code: memberProfile?.member_code || (isGuest ? 'GUEST' : 'FRV-200001'),
         problem_summary: sanitizeSecretContent(String(content || 'সাধারণ সহায়তা')).slice(0, 80),
         status: 'ai_active',
@@ -4264,13 +4481,14 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    // When live agent has paused AI for this ticket, preserve message cleanly without AI auto-reply
-    if (Number(ticketDocData.ai_paused || 0) === 1) {
+    // When live agent has joined/paused AI for this ticket, preserve message cleanly without AI auto-reply
+    if (Number(ticketDocData.ai_paused || 0) === 1 || ticketDocData.status === 'agent_active') {
       await Promise.allSettled(pendingWrites);
       const fullMessages = [...priorMsgs, userMsg].slice(-40);
       _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
       return {
         ok: true,
+        aiSilent: true,
         ticket: ticketDocData,
         messages: fullMessages,
         userMessage: userMsg,
@@ -4655,7 +4873,7 @@ export async function handleFirebaseApiRequest(
               isGuest,
               firebaseIdToken,
               memberPhone: isGuest ? null : memberProfile?.phone || null,
-              memberName: isGuest ? 'লগইন-পূর্ব গ্রাহক' : memberProfile?.name || senderName,
+              memberName: isGuest ? 'অতিথি (লগইন ছাড়া)' : memberProfile?.name || senderName,
               memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
               walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
               pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
@@ -5603,11 +5821,17 @@ export async function handleFirebaseApiRequest(
       tSnap.docs.map(async (d, idx) => {
         const td = d.data();
         const messages = await loadSortedSupportMessages(d.id, true).catch(() => []);
+        const isGuestTicket = Boolean(td.is_guest || !td.uid || String(d.id).startsWith('tkt_guest_') || td.member_code === 'GUEST');
         return {
           id: d.id,
           ticket_number: String(td.ticket_number || d.id),
-          member_name: String(td.member_name || 'সদস্য'),
-          member_code: String(td.member_code || 'FRV'),
+          is_guest: isGuestTicket,
+          member_name: isGuestTicket
+            ? td.guest_phone
+              ? `অতিথি (লগইন ছাড়া · ${td.guest_phone})`
+              : 'অতিথি (লগইন ছাড়া)'
+            : String(td.member_name || 'সদস্য'),
+          member_code: isGuestTicket ? 'GUEST' : String(td.member_code || 'FRV'),
           guest_phone: td.guest_phone || null,
           problem_summary: td.problem_summary || null,
           status: td.status || 'ai_active',
@@ -5639,11 +5863,74 @@ export async function handleFirebaseApiRequest(
       return { ok: true };
     }
     if (subAction === 'accept') {
-      await updateDoc(tRef, { status: 'agent_active', ai_paused: 1, updated_at: new Date().toISOString(), updatedAt: serverTimestamp() });
+      const existingSnap = await getDoc(tRef).catch(() => null);
+      const existingData = existingSnap?.exists() ? existingSnap.data() || {} : {};
+      const nowIso = new Date().toISOString();
+      const needsJoinNotice = existingData.status !== 'agent_active';
+      await updateDoc(tRef, {
+        status: 'agent_active',
+        ai_paused: 1,
+        agent_handoff_stage: 'idle',
+        agent_handoff_details: '',
+        assigned_agent_name: 'FRUVELLA অ্যাডমিন',
+        ...(needsJoinNotice ? { unread_for_member: increment(1) } : {}),
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+      if (needsJoinNotice) {
+        const joinTs = Date.now();
+        const joinId = `msg_${joinTs}_sys_join`;
+        await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', joinId), {
+          id: joinTs,
+          doc_id: joinId,
+          ticket_id: 1,
+          sender_type: 'system',
+          sender_name: 'সিস্টেম',
+          content: AGENT_JOINED_NOTICE_BN,
+          is_unanswered_by_ai: 0,
+          is_archived: 0,
+          is_hidden: 0,
+          created_at: nowIso,
+          createdAt: serverTimestamp(),
+        });
+      }
+      _supportTicketCache.delete(ticketDocId);
+      _supportMessagesCache.delete(ticketDocId);
       return { ok: true };
     }
     if (subAction === 'propose-resolution') {
-      await updateDoc(tRef, { status: 'resolution_proposed', updated_at: new Date().toISOString(), updatedAt: serverTimestamp() });
+      const nowIso = new Date().toISOString();
+      const resTs = Date.now();
+      const resId = `msg_${resTs}_sys_resolved`;
+      await updateDoc(tRef, {
+        status: 'resolved',
+        ai_paused: 0,
+        agent_replied: 0,
+        agent_handoff_stage: 'idle',
+        agent_handoff_details: '',
+        assigned_agent_id: null,
+        assigned_agent_name: null,
+        unanswered_repeat_count: 0,
+        resolution_confirmed_at: nowIso,
+        unread_for_member: increment(1),
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', resId), {
+        id: resTs,
+        doc_id: resId,
+        ticket_id: 1,
+        sender_type: 'system',
+        sender_name: 'সিস্টেম',
+        content: AGENT_RESOLVED_NOTICE_BN,
+        is_unanswered_by_ai: 0,
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+      _supportTicketCache.delete(ticketDocId);
+      _supportMessagesCache.delete(ticketDocId);
       return { ok: true };
     }
     if (subAction === 'typing') {
@@ -5655,9 +5942,30 @@ export async function handleFirebaseApiRequest(
       return { ok: true };
     }
     if (subAction === 'reply') {
+      const existingSnap = await getDoc(tRef).catch(() => null);
+      const existingData = existingSnap?.exists() ? existingSnap.data() || {} : {};
       const msgTs = Date.now();
+      const nowIso = new Date(msgTs).toISOString();
+      const needsJoinNotice =
+        existingData.status !== 'agent_active' && Number(existingData.agent_replied || 0) !== 1;
+      if (needsJoinNotice) {
+        const joinTs = msgTs - 2;
+        const joinId = `msg_${joinTs}_sys_join`;
+        await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', joinId), {
+          doc_id: joinId,
+          id: joinTs,
+          ticket_id: 1,
+          sender_type: 'system',
+          sender_name: 'সিস্টেম',
+          content: AGENT_JOINED_NOTICE_BN,
+          is_unanswered_by_ai: 0,
+          is_archived: 0,
+          is_hidden: 0,
+          created_at: new Date(joinTs).toISOString(),
+          createdAt: serverTimestamp(),
+        });
+      }
       const msgId = `msg_${msgTs}_ag`;
-      const nowIso = new Date().toISOString();
       await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', msgId), {
         doc_id: msgId,
         id: msgTs,
@@ -5680,6 +5988,7 @@ export async function handleFirebaseApiRequest(
         agent_replied: 1,
         agent_handoff_stage: 'idle',
         agent_handoff_details: '',
+        assigned_agent_name: 'FRUVELLA অ্যাডমিন',
         admin_typing: false,
         admin_typing_at: null,
         unread_for_agent: 0,
@@ -5687,6 +5996,8 @@ export async function handleFirebaseApiRequest(
         updated_at: nowIso,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
+      _supportTicketCache.delete(ticketDocId);
+      _supportMessagesCache.delete(ticketDocId);
       const messages = await loadSortedSupportMessages(ticketDocId, true).catch(() => []);
       return { ok: true, messages };
     }
@@ -6090,11 +6401,12 @@ export async function handleFirebaseApiRequest(
       mergedSettings.app_download_link = cleanAppUrl.slice(0, 500);
     }
     if ('telegram_group_link' in (body || {})) {
-      const cleanTgUrl = String(mergedSettings.telegram_group_link || '').trim();
-      if (cleanTgUrl && !isValidHttpLink(cleanTgUrl)) {
-        throw Object.assign(new Error('সঠিক টেলিগ্রাম গ্রুপ লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।'), { status: 400 });
+      const rawTgUrl = String(mergedSettings.telegram_group_link || '').trim();
+      const normalizedTgUrl = normalizeTelegramUrl(rawTgUrl);
+      if (rawTgUrl && !normalizedTgUrl) {
+        throw Object.assign(new Error('সঠিক টেলিগ্রাম গ্রুপ লিংক দিন (যেমন: https://t.me/... বা @username)।'), { status: 400 });
       }
-      mergedSettings.telegram_group_link = cleanTgUrl.slice(0, 500);
+      mergedSettings.telegram_group_link = normalizedTgUrl.slice(0, 500);
     }
     if ('apk_version' in (body || {})) {
       const cleanVer = String(mergedSettings.apk_version || '').trim();

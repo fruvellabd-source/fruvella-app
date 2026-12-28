@@ -50,6 +50,7 @@ import {
 import {
   AGENT_WAIT_MS,
   isHandoffPromptMessage,
+  normalizeTelegramUrl,
   TELEGRAM_CLOSED_REPLY_BN,
 } from '../lib/agentHandoffShared.ts';
 import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
@@ -265,7 +266,7 @@ export function SupportCenter({
       const cfg = await apiFetch<{ settings: Record<string, string> }>('/api/config/live', {}, null);
       setLiveSupportEnabled(cfg.settings?.live_support_enabled !== 'false');
       setLiveAppDownloadUrl(String(cfg.settings?.app_download_link || '').trim());
-      setLiveTelegramUrl(String(cfg.settings?.telegram_group_link || '').trim());
+      setLiveTelegramUrl(normalizeTelegramUrl(cfg.settings?.telegram_group_link));
       if (quickTopicsProp && quickTopicsProp.length > 0) {
         setLiveQuickTopics(quickTopicsProp);
       } else {
@@ -370,7 +371,7 @@ export function SupportCenter({
         setLiveAppDownloadUrl(String(s.app_download_link || '').trim());
       }
       if (telegramGroupLink === undefined) {
-        setLiveTelegramUrl(String(s.telegram_group_link || '').trim());
+        setLiveTelegramUrl(normalizeTelegramUrl(s.telegram_group_link));
       }
     });
     return () => {
@@ -720,7 +721,7 @@ export function SupportCenter({
             },
             isGuest ? null : undefined
           );
-          if (res.ok || (res.status !== 429 && res.status < 500)) {
+          if (res.ok || res.status < 500) {
             break;
           }
           streamBusyErr = new Error(SERVER_BUSY_BN);
@@ -742,11 +743,16 @@ export function SupportCenter({
         } catch {
           parsedErr = {};
         }
-        throw new Error(
+        const errObj = new Error(
           typeof parsedErr.error === 'string' && parsedErr.error.trim()
             ? parsedErr.error
             : SERVER_BUSY_BN
-        );
+        ) as Error & { status?: number; noOutbox?: boolean };
+        errObj.status = res.status;
+        if (res.status === 429 || res.status === 400) {
+          errObj.noOutbox = true;
+        }
+        throw errObj;
       }
 
       if (contentType.includes('text/event-stream') && res.body) {
@@ -824,7 +830,17 @@ export function SupportCenter({
                   });
                 }
               } else if (eventName === 'error') {
-                throw new Error(parsed.error || SERVER_BUSY_BN);
+                const errObj = new Error(parsed.error || SERVER_BUSY_BN) as Error & {
+                  status?: number;
+                  noOutbox?: boolean;
+                };
+                if (typeof parsed.status === 'number') {
+                  errObj.status = parsed.status;
+                  if (parsed.status === 429 || parsed.status === 400) {
+                    errObj.noOutbox = true;
+                  }
+                }
+                throw errObj;
               }
             } catch (parseErr: any) {
               if (eventName === 'error') throw parseErr;
@@ -854,6 +870,14 @@ export function SupportCenter({
         }
       }
     } catch (err: any) {
+      const rawMsg = String(err?.message || '');
+      if (err?.noOutbox || err?.status === 429 || err?.status === 400) {
+        setMessages((prev) =>
+          prev.filter((m) => m.id !== -999999 && m.id !== -999998 && m.id !== optimisticMsg.id)
+        );
+        setError(rawMsg || SERVER_BUSY_BN);
+        return;
+      }
       // NEVER delete the member's sent message — save it into persistent offline outbox & mark as queued!
       const queuedMsg: SupportMessage = {
         ...optimisticMsg,
@@ -868,7 +892,6 @@ export function SupportCenter({
           .filter((m) => m.id !== -999999 && m.id !== -999998)
           .map((m) => (m.id === optimisticMsg.id ? queuedMsg : m))
       );
-      const rawMsg = String(err?.message || '');
       const looksTechnical =
         /json|unexpected token|syntaxerror|failed to fetch|network|timeout|503|502|429/i.test(
           rawMsg
@@ -1213,8 +1236,10 @@ export function SupportCenter({
     }
   }
 
-  const isAgentAccepted = ticket?.ai_paused === 1;
-  const isAgentRequested = ticket?.status === 'agent_requested' && ticket?.ai_paused === 0;
+  const isAgentAccepted =
+    ticket?.status === 'agent_active' ||
+    (ticket?.ai_paused === 1 && ticket?.status !== 'agent_requested' && ticket?.status !== 'resolved');
+  const isAgentRequested = ticket?.status === 'agent_requested';
   const isResolutionProposed = ticket?.status === 'resolution_proposed';
   const statusText = translateTicketStatus(ticket?.status || 'ai_active', isBn);
   const rawQuickTopics =
@@ -1381,7 +1406,7 @@ export function SupportCenter({
 
           <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-[#F7FAF7]">
             {messages.map((m, idx) => {
-              if (m.sender_type === 'system') {
+              if (m.sender_type === 'system' && (m as any).migrated_sender_type !== 'agent') {
                 return (
                   <div key={m.id} className="text-center">
                     <span className="inline-block px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-slate-700">
@@ -1391,7 +1416,7 @@ export function SupportCenter({
                 );
               }
               const isMember = m.sender_type === 'member';
-              const isAgent = m.sender_type === 'agent';
+              const isAgent = m.sender_type === 'agent' || (m as any).migrated_sender_type === 'agent';
               const badgeText = isMember ? 'Member' : isAgent ? 'Agent Support' : 'AI Support';
               const msgContent = String(m.content || '');
               const displayedContent = replaceSupportLinksInText(

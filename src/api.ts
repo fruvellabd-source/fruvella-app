@@ -468,11 +468,15 @@ async function handleClientStreamingResponse(
           ...(messages ? { messages } : {}),
           userMessage: result.userMessage,
           replyMessage: result.replyMessage,
+          ...(result.aiSilent ? { aiSilent: true } : {}),
           ...(Array.isArray(result.replyMessages) ? { replyMessages: result.replyMessages } : {}),
           guestSessionId: result.guestSessionId,
         });
       } catch (err: any) {
-        emit('error', { error: err?.message || SERVER_BUSY_BN });
+        emit('error', {
+          error: err?.message || SERVER_BUSY_BN,
+          ...(err?.status ? { status: err.status } : {}),
+        });
       } finally {
         if (!closed) {
           closed = true;

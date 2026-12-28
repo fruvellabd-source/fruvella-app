@@ -234,6 +234,7 @@ export interface SupportTicket {
   ticket_number: string;
   user_id?: number | null;
   guest_phone?: string | null;
+  is_guest?: boolean | number;
   problem_summary?: string | null;
   status: 'ai_active' | 'agent_requested' | 'agent_active' | 'resolution_proposed' | 'resolved';
   ai_paused: number;

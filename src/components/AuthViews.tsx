@@ -130,6 +130,7 @@ export function AuthViews({
     isAdminCode?: boolean;
   } | null>(null);
   const [supportInitialTab, setSupportInitialTab] = useState<'ai' | 'agent' | 'password'>('ai');
+  const [supportReturnScreen, setSupportReturnScreen] = useState<'login' | 'register'>('login');
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(initialError || '');
@@ -655,10 +656,12 @@ export function AuthViews({
           <SupportCenter
             mode="guest"
             initialSubMode={supportInitialTab}
+            appDownloadLink={liveSettings.app_download_link}
+            telegramGroupLink={liveSettings.telegram_group_link}
             defaultPhone={loginPhone}
             onBackToLogin={(prefillPhone) => {
               if (prefillPhone) setLoginPhone(prefillPhone);
-              setScreen('login');
+              setScreen(supportReturnScreen);
             }}
           />
         </div>
@@ -866,6 +869,7 @@ export function AuthViews({
                   onClick={() => {
                     setError('');
                     setSupportInitialTab('password');
+                    setSupportReturnScreen('login');
                     setScreen('support_reset');
                   }}
                   className="hover:text-rose-200 underline-offset-4 hover:underline"
@@ -1043,12 +1047,13 @@ export function AuthViews({
             </form>
           )}
 
-          {/* Customer Support CTA on pre-login login page */}
-          {screen === 'login' && (
+          {/* Customer Support CTA on both Login and Register pages */}
+          {(screen === 'login' || screen === 'register') && (
             <div className="w-full mt-6 pt-5 border-t border-white/20 space-y-2.5">
               <button
                 type="button"
                 onClick={() => {
+                  setSupportReturnScreen(screen === 'register' ? 'register' : 'login');
                   setSupportInitialTab('ai');
                   setScreen('support_reset');
                 }}

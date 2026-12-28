@@ -1,4 +1,4 @@
-import { stripTelegramFromTextWhenClosed } from './agentHandoffShared.ts';
+import { normalizeTelegramUrl, stripTelegramFromTextWhenClosed } from './agentHandoffShared.ts';
 
 export interface LiveGlobalNotice {
   title?: string;
@@ -170,7 +170,7 @@ export function buildLiveAdminInfoFromSettings(
     globalNotices: cleanNotices,
 
     appDownloadLink: isValidLiveHttpUrl(rawAppLink) ? rawAppLink : '',
-    telegramGroupLink: isValidLiveHttpUrl(rawTgLink) ? rawTgLink : '',
+    telegramGroupLink: normalizeTelegramUrl(rawTgLink),
     siteBaseUrl: isValidLiveHttpUrl(rawSiteUrl) ? rawSiteUrl : '',
     apkVersion: String(settings.apk_version ?? '').trim().slice(0, 32),
     apkVersionCode: String(settings.apk_version_code ?? '').trim().slice(0, 16),

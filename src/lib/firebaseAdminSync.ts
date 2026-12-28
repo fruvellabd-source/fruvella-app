@@ -28,6 +28,7 @@ import type { ConfigSnapshot, MerchantEntry, Product, UserProfile } from '../typ
 import { normalizeBdPhoneClient } from './firebaseMemberSync.ts';
 import { normalizeProductActiveFlag } from './firebaseCatalogSync.ts';
 import { resolveProductGroupName } from './productGroups.ts';
+import { normalizeTelegramUrl } from './agentHandoffShared.ts';
 
 export interface FirestoreSyncResult {
   ok: boolean;
@@ -825,7 +826,7 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     app_announcement: String(settings.app_announcement || '').slice(0, 500),
     site_base_url: String(settings.site_base_url || 'https://fruvella.xyz').slice(0, 200),
     app_download_link: sanitizeHttpLink(settings.app_download_link),
-    telegram_group_link: sanitizeHttpLink(settings.telegram_group_link),
+    telegram_group_link: normalizeTelegramUrl(settings.telegram_group_link),
     login_bonus_enabled: parseBool(settings.login_bonus_enabled, true),
     login_bonus_amount: toNum(settings.login_bonus_amount, 200, 0, 1000000),
     referral_bonus_enabled: parseBool(settings.referral_bonus_enabled, true),
