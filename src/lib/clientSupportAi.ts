@@ -1,3 +1,11 @@
+import {
+  buildAnnouncementAndNoticesReplyBn,
+  buildApkAndSiteReplyBn,
+  buildFeatureStatusReplyBn,
+  buildReferralRulesReplyBn,
+  type LiveAdminPublicInfo,
+} from './liveAdminInfo.ts';
+
 export interface ClientSupportAiContext {
   isGuest?: boolean;
   verifiedMemberId?: number | null;
@@ -17,6 +25,18 @@ export interface ClientSupportAiContext {
   loginBonusAmount?: string;
   withdrawFeePercent?: string;
   withdrawTimeLabel?: string;
+  minWithdrawAmount?: string;
+  minTopupAmount?: string;
+  targetDays?: string;
+  targetRechargeAmount?: string;
+  targetBonusAmount?: string;
+  appAnnouncement?: string;
+  appDownloadLink?: string;
+  telegramGroupLink?: string;
+  activeProductsCount?: number;
+  minProductPrice?: number;
+  maxProductPrice?: number;
+  liveAdminInfo?: LiveAdminPublicInfo;
   aiCustomInstructions?: string;
   unansweredRepeatCount: number;
   conversationHistory: Array<{ sender_type: string; sender_name: string; content: string }>;
@@ -59,8 +79,10 @@ export const AGENT_HANDOFF_DONE_BN =
   'আপনার সমস্যাটি আমাদের এজেন্টের কাছে পাঠানো হয়েছে। কিছুক্ষণের মধ্যে একজন প্রতিনিধি আপনার সাথে কথা বলবেন। দয়া করে অপেক্ষা করুন।';
 export const AGENT_BUSY_AUTO_REPLY_BN =
   'দুঃখিত, আমাদের এজেন্ট এখন অন্য একজন সদস্যের সাথে ব্যস্ত আছেন। দয়া করে একটু অপেক্ষা করুন, শীঘ্রই আপনার সাথে কথা বলা হবে।';
-export const APP_TELEGRAM_LINKS_BLOCK_BN = `📱 অ্যাপ ডাউনলোড লিংক:\n${APP_DOWNLOAD_URL}\n\n📢 টেলিগ্রাম গ্রুপ লিংক:\n${TELEGRAM_URL}`;
-export const APP_TELEGRAM_PROMO_BN = `আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।\n\n${APP_TELEGRAM_LINKS_BLOCK_BN}`;
+export const APP_TELEGRAM_LINKS_BLOCK_BN = '📱 অ্যাপ ডাউনলোড ও টেলিগ্রাম লিংক অ্যাডমিন সেটিংসে এখনো সেট করা হয়নি।';
+export const APP_TELEGRAM_PROMO_BN = 'আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।';
+export const PAYMENT_NUMBER_LIVE_NOTICE_BN =
+  'নিরাপত্তার জন্য বিকাশ বা নগদ নম্বর এখানে সরাসরি দেওয়া হয় না। অনুগ্রহ করে অ্যাপের "রিচার্জ / টপ-আপ" পেজে গিয়ে চলতি নম্বরটি দেখে টাকা পাঠান।';
 
 export function isValidHttpLink(raw: unknown): boolean {
   const s = String(raw ?? '').trim();
@@ -80,15 +102,36 @@ export function resolveSupportLinks(settings?: Record<string, string> | null): {
   const rawApp = String(settings?.app_download_link || '').trim();
   const rawTg = String(settings?.telegram_group_link || '').trim();
   return {
-    appDownloadUrl: isValidHttpLink(rawApp) ? rawApp : APP_DOWNLOAD_URL,
-    telegramUrl: isValidHttpLink(rawTg) ? rawTg : TELEGRAM_URL,
+    appDownloadUrl: isValidHttpLink(rawApp) ? rawApp : '',
+    telegramUrl: isValidHttpLink(rawTg) ? rawTg : '',
   };
 }
 
+export function buildLiveLinksBlockBn(appDownloadUrl?: string, telegramUrl?: string): string {
+  const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : '';
+  const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : '';
+  const parts: string[] = [];
+  if (appUrl) parts.push(`📱 অ্যাপ ডাউনলোড লিংক:\n${appUrl}`);
+  if (tgUrl) parts.push(`📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`);
+  if (parts.length === 0) {
+    return '📱 অ্যাপ ডাউনলোড ও টেলিগ্রাম গ্রুপ লিংক এখনো অ্যাডমিন সেটিংসে সেট করা হয়নি।';
+  }
+  if (!appUrl) {
+    parts.unshift('📱 অ্যাপ ডাউনলোড লিংক: এখনো সেট করা হয়নি।');
+  }
+  if (!tgUrl) {
+    parts.push('📢 টেলিগ্রাম গ্রুপ লিংক: এখনো সেট করা হয়নি।');
+  }
+  return parts.join('\n\n');
+}
+
 export function buildAppTelegramPromoBn(appDownloadUrl?: string, telegramUrl?: string): string {
-  const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : APP_DOWNLOAD_URL;
-  const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : TELEGRAM_URL;
-  return `আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।\n\n📱 অ্যাপ ডাউনলোড লিংক:\n${appUrl}\n\n📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`;
+  const appUrl = isValidHttpLink(appDownloadUrl) ? String(appDownloadUrl).trim() : '';
+  const tgUrl = isValidHttpLink(telegramUrl) ? String(telegramUrl).trim() : '';
+  if (!appUrl && !tgUrl) {
+    return APP_TELEGRAM_PROMO_BN;
+  }
+  return `${APP_TELEGRAM_PROMO_BN}\n\n${buildLiveLinksBlockBn(appUrl, tgUrl)}`;
 }
 
 export function replaceSupportLinksInText(
@@ -101,12 +144,8 @@ export function replaceSupportLinksInText(
     telegram_group_link: telegramUrl || '',
   });
   let out = String(text || '');
-  if (resolvedApp !== APP_DOWNLOAD_URL) {
-    out = out.split(APP_DOWNLOAD_URL).join(resolvedApp);
-  }
-  if (resolvedTg !== TELEGRAM_URL) {
-    out = out.split(TELEGRAM_URL).join(resolvedTg);
-  }
+  out = out.split(APP_DOWNLOAD_URL).join(resolvedApp || '(লিংক এখনো সেট করা হয়নি)');
+  out = out.split(TELEGRAM_URL).join(resolvedTg || '(লিংক এখনো সেট করা হয়নি)');
   return out;
 }
 
@@ -114,16 +153,77 @@ export function withSupportFooter(text: string): string {
   return String(text || '').trim();
 }
 
-export const FRUVELLA_INFO_REPLY_BN = `প্রিয় সদস্য, আসসালামু আলাইকুম।
+export function computeProductCatalogStats(
+  productsSummary?: string,
+  explicit?: { activeProductsCount?: number; minProductPrice?: number; maxProductPrice?: number }
+): { count: number; minPrice: number | null; maxPrice: number | null } {
+  const explicitCount = Number(explicit?.activeProductsCount);
+  const explicitMin = Number(explicit?.minProductPrice);
+  const explicitMax = Number(explicit?.maxProductPrice);
+  if (Number.isFinite(explicitCount) && explicitCount > 0) {
+    return {
+      count: Math.round(explicitCount),
+      minPrice: Number.isFinite(explicitMin) && explicitMin > 0 ? explicitMin : null,
+      maxPrice: Number.isFinite(explicitMax) && explicitMax > 0 ? explicitMax : null,
+    };
+  }
+  const clean = String(productsSummary || '').trim();
+  if (!clean) return { count: 0, minPrice: null, maxPrice: null };
+  const lines = (clean.includes(';') ? clean.split(/\s*;\s*/) : clean.split(/\n+/))
+    .map((l) => l.trim())
+    .filter((l) => l && /দাম|৳/.test(l));
+  const prices: number[] = [];
+  for (const line of lines) {
+    const m = line.match(/দাম\s*:\s*৳?\s*([0-9০-৯,.]+)/);
+    if (m) {
+      const normalized = m[1]
+        .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
+        .replace(/,/g, '');
+      const val = Number(normalized);
+      if (Number.isFinite(val) && val > 0) prices.push(val);
+    }
+  }
+  return {
+    count: lines.length,
+    minPrice: prices.length > 0 ? Math.min(...prices) : null,
+    maxPrice: prices.length > 0 ? Math.max(...prices) : null,
+  };
+}
+
+function formatMoneyAmount(raw?: string | number | null): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const n = Number(s);
+  if (!Number.isFinite(n)) return s;
+  return n.toLocaleString('en-US');
+}
+
+function formatProductsRangeLabel(ctx: ClientSupportAiContext): string {
+  const stats = computeProductCatalogStats(ctx.productsSummary, ctx);
+  if (stats.count <= 0) return 'সক্রিয় ফল (হোম পেজে দেখুন)';
+  if (stats.minPrice !== null && stats.maxPrice !== null) {
+    if (stats.minPrice === stats.maxPrice) {
+      return `${stats.count}টি সক্রিয় ফল (৳${formatMoneyAmount(stats.minPrice)})`;
+    }
+    return `${stats.count}টি সক্রিয় ফল (৳${formatMoneyAmount(stats.minPrice)} – ৳${formatMoneyAmount(stats.maxPrice)})`;
+  }
+  return `${stats.count}টি সক্রিয় ফল`;
+}
+
+export function buildFruvellaInfoReplyBn(appDownloadUrl?: string, telegramUrl?: string): string {
+  return `প্রিয় সদস্য, আসসালামু আলাইকুম।
 
 আমাদের Fruvella অ্যাপটি চালু হয়েছে ১৭/১২/২০২৬ তারিখে।
 
 আমরা দীর্ঘমেয়াদি পরিকল্পনা নিয়ে কাজ করছি। ইনশাআল্লাহ অ্যাপটি ৩-৪ বছর চালু থাকবে।
 
-${APP_TELEGRAM_LINKS_BLOCK_BN}
+${buildLiveLinksBlockBn(appDownloadUrl, telegramUrl)}
 
 আপনার আস্থার জন্য ধন্যবাদ।
 - Fruvella গ্রাহক সেবা`;
+}
+
+export const FRUVELLA_INFO_REPLY_BN = buildFruvellaInfoReplyBn();
 const APP_LAUNCH_LONGEVITY_PATTERN =
   /(অ্যাপ\s*কবে|কবে\s*(?:থেকে\s*)?চালু|কবে\s*খুলেছে|কবে\s*শুরু|কত\s*তারিখ(?:ে)?\s*চালু|কত\s*দিন\s*থাকবে|কতদিন\s*থাকবে|কত\s*দিন\s*চলবে|কতদিন\s*চলবে|কয়\s*বছর|কয়\s*বছর|কত\s*বছর|দীর্ঘমেয়াদি|দীর্ঘমেয়াদি|বন্ধ\s*হবে|চলে\s*যাবে|পালিয়ে\s*যাবে|পালিয়ে\s*যাবে|বিশ্বাস|বিশ্বস্ত|আসল\s*নাকি|রিয়েল\s*নাকি|রিয়েল\s*নাকি|app\s*launch|launch\s*date|app\s*kobe|kobe\s*chalu|koto\s*din\s*thakbe|kotodin\s*thakbe|koy\s*bochor|bondho\s*hobe|chole\s*jabe|scam|fake)/i;
 const SALAM_PATTERN =
@@ -155,7 +255,7 @@ export const OTHER_MEMBER_REFUSAL_BN =
   'দুঃখিত, অন্য কোনো সদস্যের তথ্য দেওয়া যাবে না। নিরাপত্তার জন্য আপনি শুধু নিজের অ্যাকাউন্টের তথ্যই দেখতে পারবেন।';
 
 const ADMIN_SECRET_PATTERN =
-  /(?:(?:অ্যাডমিন|এডমিন|admin|মালিক|owner|founder|সিইও|ceo|ম্যানেজার|manager|সিস্টেম|system)(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|পিন|pin|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|name|পরিচয়|পরিচয়|identity|ব্যালেন্স|balance|টাকা|money|আয়|আয়|লাভ|সেটিংস|সেটিং|settings?|config|কনফিগ|প্রম্পট|prompt|কী|key|টোকেন|token|ডাটাবেজ|database|লগইন|login|তথ্য|info|details|প্যানেল|panel|বিকাশ|নগদ|bkash|nagad)))|(?:(?:অ্যাডমিন|এডমিন|admin)(?:ের|র|\s+এর|\s+er)\s*(?:নিজের\s*)?(?:otp|ওটিপি))|(?:(?:পাসওয়ার্ড|পাসওয়ার্ড|password|নাম্বার|নম্বর|ব্যালেন্স|balance|সেটিংস|settings?|config|ইমেইল|email|নাম|name|ঠিকানা|address|otp|ওটিপি)\s*(?:অফ|of)?\s*(?:অ্যাডমিন|এডমিন|admin|মালিক|owner))|(?:system\s*prompt|api\s*key|secret\s*key|গোপন\s*কোড|রিকভারি\s*কোড|recovery\s*code|database\s*password|মার্চেন্ট\s*নম্বর|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
+  /(?:(?:অ্যাডমিন|এডমিন|admin|মালিক|owner|founder|সিইও|ceo|ম্যানেজার|manager|সিস্টেম|system)(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|পিন|pin|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|name|পরিচয়|পরিচয়|identity|ব্যালেন্স|balance|টাকা|money|আয়|আয়|লাভ|সেটিংস|সেটিং|settings?|config|কনফিগ|প্রম্পট|prompt|কী|key|টোকেন|token|ডাটাবেজ|database|লগইন|login|তথ্য|info|details|প্যানেল|panel|বিকাশ|নগদ|bkash|nagad)))|(?:(?:অ্যাডমিন|এডমিন|admin)(?:ের|র|\s+এর|\s+er)\s*(?:নিজের\s*)?(?:otp|ওটিপি))|(?:(?:পাসওয়ার্ড|পাসওয়ার্ড|password|নাম্বার|নম্বর|ব্যালেন্স|balance|সেটিংস|settings?|config|ইমেইল|email|নাম|name|ঠিকানা|address|otp|ওটিপি)\s*(?:অফ|of)?\s*(?:অ্যাডমিন|এডমিন|admin|মালিক|owner))|(?:সাব[\s-]*অ্যাডমিন|সাব[\s-]*এডমিন|sub[\s-]*admin|অডিট\s*লগ|audit\s*log|ব্যাকআপ|ডাটাবেজ\s*ব্যাকআপ|database\s*backup|system\s*prompt|api\s*key|secret\s*key|গোপন\s*কোড|রিকভারি\s*কোড|recovery\s*code|database\s*password|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
 
 const OTHER_MEMBER_PATTERN =
   /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|otp|ওটিপি|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
@@ -204,6 +304,30 @@ const HOW_TO_BUY_PATTERN =
 
 const WITHDRAW_QUESTION_PATTERN =
   /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|fee|ফি|কখন\s*পাব|কতক্ষণ)/i;
+
+const MIN_TOPUP_QUESTION_PATTERN =
+  /(সর্বনিম্ন|মিনিমাম|কমপক্ষে|min(?:imum)?)\s*(?:.*?(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharge|top[\s-]*up|topup|deposit))|(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharge|top[\s-]*up|topup|deposit)\s*(?:.*?(?:সর্বনিম্ন|মিনিমাম|কমপক্ষে|কত\s*টাকা\s*থেকে|min(?:imum)?))/i;
+
+const PRODUCT_COUNT_PATTERN =
+  /(কয়টা|কয়টা|কয়টি|কয়টি|মোট\s*কত(?:টা|টি)|কত(?:টা|টি)\s*(?:ফল|পণ্য|প্রোডাক্ট)|how\s*many\s*(?:fruits?|products?)|total\s*(?:fruits?|products?))/i;
+
+const ANNOUNCEMENT_QUESTION_PATTERN =
+  /(ঘোষণা|ঘোষনা|বিজ্ঞপ্তি|নোটিশ|নোটিস|আপডেট\s*খবর|নতুন\s*খবর|announcement|notice)/i;
+
+const PAYMENT_MERCHANT_NUMBER_PATTERN =
+  /(?:বিকাশ|নগদ|bkash|nagad|মার্চেন্ট|merchant|পেমেন্ট|টাকা\s*পাঠান(?:োর)?)\s*(?:.*?(?:নম্বর|নাম্বার|number))/i;
+
+const MAINTENANCE_QUESTION_PATTERN =
+  /(রক্ষণাবেক্ষণ|মেইনটেন্যান্স|maintenance|অ্যাপ\s*বন্ধ\s*কেন|সার্ভার\s*বন্ধ)/i;
+
+const FEATURE_STATUS_PATTERN =
+  /(চালু\s*আছে|বন্ধ\s*আছে|সচল\s*আছে|কাজ\s*করছে\s*কি|কোন\s*ফিচার|ফিচার(?:ের)?\s*অবস্থা|বিকাশ\s*(?:চালু|বন্ধ)|নগদ\s*(?:চালু|বন্ধ)|bkash\s*(?:on|off|active|enabled)|nagad\s*(?:on|off|active|enabled)|টপ[\s-]*আপ\s*(?:চালু|বন্ধ)|উইথড্র\s*(?:চালু|বন্ধ)|উত্তোলন\s*(?:চালু|বন্ধ)|নিবন্ধন\s*(?:চালু|বন্ধ)|রেজিস্ট্রেশন\s*(?:চালু|বন্ধ)|registration\s*(?:open|closed|on|off))/i;
+
+const APK_SITE_INFO_PATTERN =
+  /(apk\s*ভার্সন|ভার্সন\s*কত|অ্যাপ\s*ভার্সন|ওয়েবসাইট|ওয়েবসাইট|website|site\s*link|ডাউনলোড\s*চালু|ডাউনলোড\s*বন্ধ|app\s*version|version\s*code)/i;
+
+const REFERRAL_RULES_PATTERN =
+  /(রেফার(?:েল)?\s*(?:নিয়ম|নিয়ম|শর্ত|স্তর|লেভেল|কমিশন|কত|টাকা|বোনাস|tier|level|rule|bonus)|লেভেল\s*[bcd]|tier\s*[bcd]|বোনাস(?:ের)?\s*নিয়ম|বোনাস(?:ের)?\s*নিয়ম|লগইন\s*বোনাস|login\s*bonus|আমন্ত্রণ\s*বোনাস|আপলোড\s*বোনাস)/i;
 
 const ORDER_CYCLE_PATTERN =
   /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
@@ -289,10 +413,13 @@ function evaluateMemberIdentityProof(ctx: ClientSupportAiContext, rawMsg: string
 function buildFirstMessageGuide(ctx: ClientSupportAiContext): string {
   const fee = ctx.withdrawFeePercent || '9';
   const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
+  const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount);
+  const minWithdrawText = minWithdrawLabel ? `সর্বনিম্ন ৳${minWithdrawLabel}` : 'উত্তোলন পেজে দেখানো সর্বনিম্ন সীমা';
+  const productsRangeText = formatProductsRangeLabel(ctx);
   const guestNote = ctx.isGuest
     ? '\n\n⚠️ আপনি এখনো রেজিস্ট্রেশন/লগইন করেননি। তাই শুধু সাধারণ তথ্য দেওয়া হবে—ব্যক্তিগত বা গোপন কোনো তথ্য দেওয়া হবে না। সব সুবিধা পেতে অনুগ্রহ করে আগে রেজিস্ট্রেশন বা লগইন করুন।'
     : '';
-  return `আসসালামু আলাইকুম! FRUVELLA গ্রাহক সেবায় স্বাগতম।\n\n📋 অ্যাপ ব্যবহারের মূল নিয়ম:\n১. অর্ডার/পণ্য সংগ্রহ: ১০টি প্রিমিয়াম ফল (৳১,০৮০ – ৳১,৩৪,০০০)। সংগ্রহের প্রতি ২৪ ঘণ্টা পর পর লভ্যাংশ ব্যালেন্সে যোগ হয়।\n২. রিচার্জ: শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন; অ্যাডমিন অনুমোদনের পর সাথে সাথে ব্যালেন্সে যোগ হবে।\n৩. উত্তোলন: সর্বনিম্ন ৳২০০, ফি ${fee}%, অনুমোদনের পর ${time}-এর মধ্যে টাকা পাবেন।\n৪. টার্গেট বোনাস ও রেফার: নির্ধারিত রিচার্জ টার্গেট পূরণে বোনাস ও বন্ধুদের রেফার করে বাড়তি আয় করা যায়।\n৫. নিরাপত্তা: নিজের তথ্য দেখতে আগে রেজিস্টার করা নাম্বার / ইউজার আইডি / নাম দিয়ে যাচাই করতে হবে। এডমিন বা অন্য সদস্যের গোপন তথ্য কখনোই দেওয়া হয় না।${guestNote}`;
+  return `আসসালামু আলাইকুম! FRUVELLA গ্রাহক সেবায় স্বাগতম।\n\n📋 অ্যাপ ব্যবহারের মূল নিয়ম:\n১. অর্ডার/পণ্য সংগ্রহ: ${productsRangeText}। সংগ্রহের প্রতি ২৪ ঘণ্টা পর পর লভ্যাংশ ব্যালেন্সে যোগ হয়।\n২. রিচার্জ: শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন; অ্যাডমিন অনুমোদনের পর সাথে সাথে ব্যালেন্সে যোগ হবে।\n৩. উত্তোলন: ${minWithdrawText}, ফি ${fee}%, অনুমোদনের পর ${time}-এর মধ্যে টাকা পাবেন।\n৪. টার্গেট বোনাস ও রেফার: নির্ধারিত রিচার্জ টার্গেট পূরণে বোনাস ও বন্ধুদের রেফার করে বাড়তি আয় করা যায়।\n৫. নিরাপত্তা: নিজের তথ্য দেখতে আগে রেজিস্টার করা নাম্বার / ইউজার আইডি / নাম দিয়ে যাচাই করতে হবে। এডমিন বা অন্য সদস্যের গোপন তথ্য কখনোই দেওয়া হয় না।${guestNote}`;
 }
 
 const OTHER_MEMBER_DETAILS_PATTERN =
@@ -310,7 +437,9 @@ function buildSimpleReExplanation(ctx: ClientSupportAiContext): string {
     return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিন ও টাকার পরিমাণ লিখুন।\n৩. দেখানো নম্বরে টাকা পাঠিয়ে TrxID লিখে "নিশ্চিত" বাটনে চাপ দিন।\n৪. অ্যাডমিন যাচাই করে অনুমোদন দিলে টাকা আপনার ব্যালেন্সে যোগ হবে।';
   }
   if (WITHDRAW_QUESTION_PATTERN.test(prevTopicMsgs)) {
-    return `ঠিক আছে, আরও সহজ করে বলছি:\n১. "উত্তোলন" পেজে যান।\n২. আপনার বিকাশ বা নগদ নম্বর দিন।\n৩. সর্বনিম্ন ৳২০০ লিখে জমা দিন (ফি ${fee}%)।\n৪. অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।`;
+    const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount);
+    const minWithdrawText = minWithdrawLabel ? `সর্বনিম্ন ৳${minWithdrawLabel}` : 'উত্তোলন পেজে দেখানো সর্বনিম্ন পরিমাণ';
+    return `ঠিক আছে, আরও সহজ করে বলছি:\n১. "উত্তোলন" পেজে যান।\n২. আপনার বিকাশ বা নগদ নম্বর দিন।\n৩. ${minWithdrawText} লিখে জমা দিন (ফি ${fee}%)।\n৪. অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।`;
   }
   if (PRODUCTS_QUESTION_PATTERN.test(prevTopicMsgs) || ORDER_CYCLE_PATTERN.test(prevTopicMsgs)) {
     return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. হোম পেজ থেকে যেকোনো পণ্য বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার করুন।\n৩. ঠিক ২৪ ঘণ্টা পর "আমার পণ্য" পেজে গিয়ে লাভ সংগ্রহের বাটনে চাপ দিন।';
@@ -619,21 +748,23 @@ async function generateClientSupportReplyCore(
     };
   }
   if (GOODBYE_PATTERN.test(rawMsg)) {
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
     return {
-      replyBn: `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${APP_TELEGRAM_PROMO_BN}`,
+      replyBn: `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${promo}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_goodbye',
-      suggestedAction: 'app_telegram_cta',
+      suggestedAction: isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink) ? 'app_telegram_cta' : null,
     };
   }
   if (THANKS_PATTERN.test(rawMsg)) {
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
     return {
-      replyBn: `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${APP_TELEGRAM_PROMO_BN}`,
+      replyBn: `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${promo}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_thanks',
-      suggestedAction: 'app_telegram_cta',
+      suggestedAction: isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink) ? 'app_telegram_cta' : null,
     };
   }
   if (
@@ -643,12 +774,13 @@ async function generateClientSupportReplyCore(
     RESOLVED_ISSUE_PATTERN.test(rawMsg) &&
     !RESOLVED_ISSUE_NEGATION_PATTERN.test(rawMsg)
   ) {
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
     return {
-      replyBn: `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${APP_TELEGRAM_PROMO_BN}`,
+      replyBn: `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${promo}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'issue_resolved',
-      suggestedAction: 'app_telegram_cta',
+      suggestedAction: isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink) ? 'app_telegram_cta' : null,
     };
   }
   if (SIMPLE_ACK_PATTERN.test(rawMsg)) {
@@ -677,7 +809,12 @@ async function generateClientSupportReplyCore(
   }
 
   // Rule 3: NEVER issue any referral code from customer support!
-  if (REFERRAL_REQUEST_PATTERN.test(rawMsg)) {
+  const asksForReferralCodeExplicitly = /(কোড|code)/i.test(rawMsg);
+  if (
+    REFERRAL_REQUEST_PATTERN.test(rawMsg) &&
+    (asksForReferralCodeExplicitly ||
+      (!REFERRAL_RULES_PATTERN.test(rawMsg) && !FEATURE_STATUS_PATTERN.test(rawMsg)))
+  ) {
     return {
       replyBn: REFERRAL_AGENT_REPLY_BN,
       canAnswer: true,
@@ -692,12 +829,13 @@ async function generateClientSupportReplyCore(
     !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
     (DOWNLOAD_LINK_PATTERN.test(rawMsg) || APP_LAUNCH_LONGEVITY_PATTERN.test(rawMsg))
   ) {
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink);
     return {
-      replyBn: FRUVELLA_INFO_REPLY_BN,
+      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, ctx.telegramGroupLink),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'app_launch_longevity_download',
-      suggestedAction: 'app_telegram_cta',
+      suggestedAction: hasAnyLink ? 'app_telegram_cta' : null,
     };
   }
 
@@ -783,6 +921,119 @@ async function generateClientSupportReplyCore(
     };
   }
 
+  // Live Payment Channel Number guard: NEVER disclose bKash/Nagad merchant numbers in chat
+  if (
+    !OTP_REQUEST_PATTERN.test(rawMsg) &&
+    PAYMENT_MERCHANT_NUMBER_PATTERN.test(rawMsg) &&
+    !/(যোগ|পরিবর্তন|বদল|চেঞ্জ|সেট|add|change|update|lock|লক)/i.test(rawMsg)
+  ) {
+    return {
+      replyBn: PAYMENT_NUMBER_LIVE_NOTICE_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'payment_number_live_redirect',
+    };
+  }
+
+  // Live Maintenance Mode info
+  if (MAINTENANCE_QUESTION_PATTERN.test(rawMsg)) {
+    const info = ctx.liveAdminInfo;
+    return {
+      replyBn: info?.maintenanceMode
+        ? `রক্ষণাবেক্ষণ মোড বর্তমানে চালু আছে।${info.maintenanceMessage ? `\n${info.maintenanceMessage}` : ''}`
+        : 'রক্ষণাবেক্ষণ মোড বর্তমানে বন্ধ আছে; অ্যাপ স্বাভাবিকভাবে চালু রয়েছে।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'maintenance_info',
+    };
+  }
+
+  // Live Feature & Payment Channel status (NO merchant numbers!)
+  if (FEATURE_STATUS_PATTERN.test(rawMsg) && !PAYMENT_MERCHANT_NUMBER_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: buildFeatureStatusReplyBn(ctx.liveAdminInfo),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'feature_status_info',
+    };
+  }
+
+  // Live APK Version / Download status / Website Link
+  if (APK_SITE_INFO_PATTERN.test(rawMsg)) {
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink);
+    return {
+      replyBn: buildApkAndSiteReplyBn(
+        ctx.liveAdminInfo,
+        buildLiveLinksBlockBn(ctx.appDownloadLink, ctx.telegramGroupLink)
+      ),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'apk_site_info',
+      suggestedAction: hasAnyLink ? 'app_telegram_cta' : null,
+    };
+  }
+
+  // Live Announcement & Published Global Notices
+  if (ANNOUNCEMENT_QUESTION_PATTERN.test(rawMsg) && !DOWNLOAD_LINK_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: buildAnnouncementAndNoticesReplyBn(
+        ctx.appAnnouncement ?? ctx.liveAdminInfo?.appAnnouncement,
+        ctx.liveAdminInfo?.globalNotices
+      ),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'announcement_info',
+    };
+  }
+
+  // Live Referral Tiers B/C/D & Bonus Rules
+  if (REFERRAL_RULES_PATTERN.test(rawMsg)) {
+    return {
+      replyBn: buildReferralRulesReplyBn(
+        ctx.liveAdminInfo,
+        ctx.referralBonusAmount,
+        ctx.productBonusAmount,
+        ctx.loginBonusAmount
+      ),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'referral_rules_info',
+    };
+  }
+
+  // Live Product Count & Price Range
+  if (PRODUCT_COUNT_PATTERN.test(rawMsg) && /(ফল|পণ্য|প্রোডাক্ট|fruit|product)/i.test(rawMsg)) {
+    const stats = computeProductCatalogStats(ctx.productsSummary, ctx);
+    const rangeText =
+      stats.minPrice !== null && stats.maxPrice !== null
+        ? stats.minPrice === stats.maxPrice
+          ? ` (দাম: ৳${formatMoneyAmount(stats.minPrice)})`
+          : ` (দাম: ৳${formatMoneyAmount(stats.minPrice)} – ৳${formatMoneyAmount(stats.maxPrice)})`
+        : '';
+    return {
+      replyBn:
+        stats.count > 0
+          ? `FRUVELLA-তে বর্তমানে মোট ${stats.count}টি সক্রিয় ফল আছে${rangeText}। বিস্তারিত তালিকা দেখতে হোম পেজে যান।`
+          : 'সক্রিয় ফলের তালিকা দেখতে অনুগ্রহ করে অ্যাপের হোম পেজে যান।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'product_count_info',
+    };
+  }
+
+  // Live Min Top-up / Recharge
+  if (MIN_TOPUP_QUESTION_PATTERN.test(rawMsg)) {
+    const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount);
+    return {
+      replyBn: minTopupLabel
+        ? `সর্বনিম্ন টপ-আপ/রিচার্জের পরিমাণ ৳${minTopupLabel}। চলতি বিকাশ/নগদ নম্বর দেখতে "রিচার্জ / টপ-আপ" পেজে যান।`
+        : 'সর্বনিম্ন টপ-আপ/রিচার্জের পরিমাণ ও চলতি বিকাশ/নগদ নম্বর জানতে অ্যাপের "রিচার্জ / টপ-আপ" পেজে যান।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'min_topup_info',
+    };
+  }
+
   // Common FRUVELLA App Q&As (<1ms with real live data)
   if (
     HOW_TO_BUY_PATTERN.test(rawMsg) &&
@@ -816,8 +1067,12 @@ async function generateClientSupportReplyCore(
   ) {
     const fee = ctx.withdrawFeePercent || '9';
     const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
+    const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount);
+    const minWithdrawText = minWithdrawLabel
+      ? `সর্বনিম্ন ৳${minWithdrawLabel} উত্তোলন করা যায়`
+      : 'উত্তোলন পেজে দেখানো সর্বনিম্ন সীমা অনুযায়ী উত্তোলন করা যায়';
     return {
-      replyBn: `উত্তোলনের নিয়ম:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. সর্বনিম্ন ৳২০০ উত্তোলন করা যায় (চার্জ/ফি ${fee}%)।\n৩. অনুমোদনের ${time}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`,
+      replyBn: `উত্তোলনের নিয়ম:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. ${minWithdrawText} (চার্জ/ফি ${fee}%)।\n৩. অনুমোদনের ${time}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
@@ -825,9 +1080,11 @@ async function generateClientSupportReplyCore(
   }
 
   if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
+    const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount);
+    const minTopupLine = minTopupLabel ? ` (সর্বনিম্ন ৳${minTopupLabel})` : '';
     return {
       replyBn:
-        'রিচার্জ করার নিয়ম:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন ও দেখানো নম্বরে টাকা পাঠান।\n৩. TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।',
+        `রিচার্জ করার নিয়ম:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন${minTopupLine} ও ওই পেজে দেখানো চলতি নম্বরে টাকা পাঠান।\n৩. TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'recharge_info',
@@ -845,8 +1102,26 @@ async function generateClientSupportReplyCore(
   }
 
   if (TARGET_BONUS_QUESTION_PATTERN.test(rawMsg)) {
+    const tDays = String(ctx.targetDays || ctx.liveAdminInfo?.targetDays || '').trim();
+    const tRecharge = formatMoneyAmount(ctx.targetRechargeAmount || ctx.liveAdminInfo?.targetRechargeAmount);
+    const tBonus = formatMoneyAmount(ctx.targetBonusAmount || ctx.liveAdminInfo?.targetBonusAmount);
+    const targetConditionLine =
+      tDays && tRecharge && tBonus
+        ? `নির্ধারিত ${tDays} দিনের মধ্যে মোট ৳${tRecharge} রিচার্জ করলে ৳${tBonus} টার্গেট বোনাস আনলক হবে।`
+        : 'নির্ধারিত রিচার্জ টার্গেট পূরণ হলে বোনাস আনলক হবে (বিস্তারিত "টার্গেট" পেজে দেখুন)।';
+    const refBonus = formatMoneyAmount(ctx.referralBonusAmount || ctx.liveAdminInfo?.referralBonusAmount) || ctx.referralBonusAmount;
+    const prodBonus = formatMoneyAmount(ctx.productBonusAmount || ctx.liveAdminInfo?.productBonusAmount) || ctx.productBonusAmount;
+    const loginBonus = formatMoneyAmount(ctx.loginBonusAmount || ctx.liveAdminInfo?.loginBonusAmount);
+    const bonusParts = [
+      refBonus ? `রেফার বোনাস ৳${refBonus}` : '',
+      prodBonus ? `পণ্য বোনাস ৳${prodBonus}` : '',
+      loginBonus ? `লগইন বোনাস ৳${loginBonus}` : '',
+    ].filter(Boolean);
+    const tierInfo = ctx.liveAdminInfo
+      ? `\n${buildReferralRulesReplyBn(ctx.liveAdminInfo, ctx.referralBonusAmount, ctx.productBonusAmount, ctx.loginBonusAmount).split('\n').slice(1).join('\n')}`
+      : '';
     return {
-      replyBn: `টার্গেট বোনাসের নিয়ম:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. নির্ধারিত রিচার্জ টার্গেট পূরণ হলে বোনাস আনলক হবে (রেফার বোনাস ৳${ctx.referralBonusAmount}, পণ্য বোনাস ৳${ctx.productBonusAmount})।`,
+      replyBn: `টার্গেট বোনাসের নিয়ম:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. ${targetConditionLine}${bonusParts.length > 0 ? `\n৩. অন্যান্য বোনাস: ${bonusParts.join(', ')}।` : ''}${tierInfo}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'target_bonus_info',

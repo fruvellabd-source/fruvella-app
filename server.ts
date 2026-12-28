@@ -54,6 +54,7 @@ import {
   AGENT_BUSY_AUTO_REPLY_BN,
   AGENT_HANDOFF_DONE_BN,
   APP_TELEGRAM_PROMO_BN,
+  buildAppTelegramPromoBn,
   analyzeSupportImageWithGemini,
   generateContextualSupportChatWithGemini,
   generateSupportReply,
@@ -69,6 +70,11 @@ import {
   advanceRechargeFlow,
   type RechargeFlowState,
 } from './src/lib/rechargeFlowShared.ts';
+import {
+  buildLiveAdminInfoFromSettings,
+  formatRichProductSummaryLine,
+  type LiveGlobalNotice,
+} from './src/lib/liveAdminInfo.ts';
 
 initDatabase();
 
@@ -1078,11 +1084,17 @@ function rehydrateMemberFromFirestore(opts: {
   return db.prepare(`SELECT * FROM users WHERE id = ?`).get(newId);
 }
 
-function buildServerProductsSummary(): string {
+function buildServerProductCatalogStats(): {
+  summary: string;
+  count: number;
+  minPrice?: number;
+  maxPrice?: number;
+} {
   try {
     const rows = db
       .prepare(
-        `SELECT name_bn, price, daily_return, cycle_days, total_return
+        `SELECT name_bn, price, daily_return, cycle_days, total_return,
+                stock_qty, availability_status, max_per_user, invite_bonus, upload_bonus, description_bn
          FROM products
          WHERE is_active = 1
          ORDER BY price ASC, sort_order ASC, id ASC`
@@ -1093,17 +1105,329 @@ function buildServerProductsSummary(): string {
       daily_return: number;
       cycle_days: number;
       total_return: number;
+      stock_qty: number;
+      availability_status: string;
+      max_per_user: number;
+      invite_bonus: number;
+      upload_bonus: number;
+      description_bn: string;
     }>;
-    if (!rows.length) return 'সক্রিয় পণ্য তালিকা লোড হচ্ছে';
-    return rows
-      .map(
-        (p) =>
-          `• ${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
-      )
-      .join('\n');
+    if (!rows.length) return { summary: 'সক্রিয় পণ্য তালিকা লোড হচ্ছে', count: 0 };
+    const prices = rows.map((p) => Number(p.price || 0)).filter((n) => Number.isFinite(n) && n > 0);
+    return {
+      summary: rows.map((p) => formatRichProductSummaryLine(p)).join('\n'),
+      count: rows.length,
+      minPrice: prices.length > 0 ? Math.min(...prices) : undefined,
+      maxPrice: prices.length > 0 ? Math.max(...prices) : undefined,
+    };
   } catch {
-    return 'সক্রিয় পণ্য তালিকা লোড হচ্ছে';
+    return { summary: 'সক্রিয় পণ্য তালিকা লোড হচ্ছে', count: 0 };
   }
+}
+
+function buildServerProductsSummary(): string {
+  return buildServerProductCatalogStats().summary;
+}
+
+const FIRESTORE_SETTINGS_SYNC_ALLOWED_KEYS = [
+  'app_announcement',
+  'app_download_link',
+  'telegram_group_link',
+  'site_base_url',
+  'apk_version',
+  'apk_version_code',
+  'apk_download_enabled',
+  'apk_disable_reason',
+  'login_bonus_enabled',
+  'login_bonus_amount',
+  'referral_bonus_enabled',
+  'referral_bonus_amount',
+  'product_bonus_amount',
+  'referral_tier_b_percent',
+  'referral_tier_c_percent',
+  'referral_tier_d_percent',
+  'referral_tier_b_amount',
+  'referral_tier_c_amount',
+  'referral_tier_d_amount',
+  'referral_min_product_price',
+  'referral_require_referrer_product',
+  'referral_referrer_min_product_price',
+  'referral_bonus_basis',
+  'withdraw_fee_percent',
+  'withdraw_time_label',
+  'min_withdraw',
+  'min_topup',
+  'target_days',
+  'target_recharge_amount',
+  'target_bonus_amount',
+  'first_window_hours',
+  'second_window_hours',
+  'missed_window_policy',
+  'topup_enabled',
+  'withdraw_enabled',
+  'orders_enabled',
+  'registration_enabled',
+  'weekly_salary_enabled',
+  'ai_referral_code_share_enabled',
+  'agent_referral_code_share_enabled',
+  'support_agent_wait_seconds',
+  'support_quick_topics',
+  'product_group_names',
+  'ai_custom_instructions',
+  'live_support_enabled',
+  'ai_enabled',
+  'config_version',
+];
+
+let _lastFirestoreSettingsPullTs = 0;
+let _firestoreSettingsPullInFlight: Promise<void> | null = null;
+const FIRESTORE_SETTINGS_PULL_COOLDOWN_MS = 30_000;
+
+function readFirestoreRestField(fieldVal: any): string | undefined {
+  if (!fieldVal || typeof fieldVal !== 'object') return undefined;
+  if ('stringValue' in fieldVal) return String(fieldVal.stringValue ?? '');
+  if ('integerValue' in fieldVal) return String(fieldVal.integerValue ?? '');
+  if ('doubleValue' in fieldVal) return String(fieldVal.doubleValue ?? '');
+  if ('booleanValue' in fieldVal) return fieldVal.booleanValue ? 'true' : 'false';
+  if ('arrayValue' in fieldVal && Array.isArray(fieldVal.arrayValue?.values)) {
+    const items = fieldVal.arrayValue.values
+      .map((item: any) => readFirestoreRestField(item))
+      .filter((v: string | undefined): v is string => v !== undefined && v.trim() !== '');
+    return JSON.stringify(items);
+  }
+  return undefined;
+}
+
+async function syncSettingsFromFirestoreIfNeeded(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - _lastFirestoreSettingsPullTs < FIRESTORE_SETTINGS_PULL_COOLDOWN_MS) {
+    return;
+  }
+  if (_firestoreSettingsPullInFlight) {
+    await _firestoreSettingsPullInFlight;
+    return;
+  }
+  _lastFirestoreSettingsPullTs = now;
+  _firestoreSettingsPullInFlight = (async () => {
+    try {
+      const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+      if (!fs.existsSync(cfgPath)) return;
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (!cfg?.projectId || !cfg?.firestoreDatabaseId) return;
+      const baseDocsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        String(cfg.projectId)
+      )}/databases/${encodeURIComponent(
+        String(cfg.firestoreDatabaseId)
+      )}/documents/public_config`;
+
+      const fetchDoc = async (docName: string): Promise<Record<string, any> | null> => {
+        try {
+          const resp = await fetch(`${baseDocsUrl}/${docName}`, {
+            method: 'GET',
+            signal: AbortSignal.timeout(2500),
+          });
+          if (!resp.ok) return null;
+          const data = (await resp.json().catch(() => null)) as { fields?: Record<string, any> } | null;
+          return data?.fields && typeof data.fields === 'object' ? data.fields : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const [appFields, payFields, maintFields] = await Promise.all([
+        fetchDoc('app_settings'),
+        fetchDoc('payment_channels'),
+        fetchDoc('maintenance'),
+      ]);
+
+      let changed = false;
+
+      if (appFields) {
+        const remoteVerStr = readFirestoreRestField(appFields.config_version) || '';
+        const localVerStr = getSetting('config_version', '0');
+        const remoteVer = Number(remoteVerStr);
+        const localVer = Number(localVerStr);
+        const shouldApplyAppSettings =
+          !(Number.isFinite(remoteVer) && Number.isFinite(localVer) && remoteVer > 0 && remoteVer <= localVer);
+
+        if (shouldApplyAppSettings) {
+          for (const key of FIRESTORE_SETTINGS_SYNC_ALLOWED_KEYS) {
+            if (!(key in appFields)) continue;
+            const parsed = readFirestoreRestField(appFields[key]);
+            if (parsed === undefined) continue;
+            if (key === 'app_download_link' || key === 'telegram_group_link' || key === 'site_base_url') {
+              const cleanUrl = parsed.trim();
+              if (cleanUrl && !/^https?:\/\/\S+$/i.test(cleanUrl)) continue;
+              if (getSetting(key, '') !== cleanUrl) {
+                setSetting(key, cleanUrl.slice(0, 500));
+                changed = true;
+              }
+              continue;
+            }
+            if (getSetting(key, '') !== parsed) {
+              setSetting(key, parsed);
+              changed = true;
+            }
+          }
+        }
+      }
+
+      // Strictly sync ONLY enabled/disabled channel flags — NEVER merchant phone numbers
+      if (payFields) {
+        for (const key of ['bkash_enabled', 'nagad_enabled'] as const) {
+          if (!(key in payFields)) continue;
+          const parsed = readFirestoreRestField(payFields[key]);
+          if (parsed === undefined) continue;
+          const norm = parsed === 'false' ? 'false' : 'true';
+          if (getSetting(key, 'true') !== norm) {
+            setSetting(key, norm);
+            changed = true;
+          }
+        }
+      }
+
+      // Always sync maintenance flags even if app_settings.config_version did not bump
+      if (maintFields) {
+        if ('maintenance_mode' in maintFields) {
+          const parsed = readFirestoreRestField(maintFields.maintenance_mode);
+          if (parsed !== undefined) {
+            const norm = parsed === 'true' ? 'true' : 'false';
+            if (getSetting('maintenance_mode', 'false') !== norm) {
+              setSetting('maintenance_mode', norm);
+              changed = true;
+            }
+          }
+        }
+        if ('maintenance_message' in maintFields) {
+          const parsed = readFirestoreRestField(maintFields.maintenance_message);
+          if (parsed !== undefined && getSetting('maintenance_message', '') !== parsed) {
+            setSetting('maintenance_message', parsed.slice(0, 500));
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        invalidateConfigLiveCache();
+      }
+    } catch {
+      // Best-effort sync; keep existing SQLite settings if Firestore is unreachable
+    }
+  })().finally(() => {
+    _firestoreSettingsPullInFlight = null;
+  });
+  await _firestoreSettingsPullInFlight;
+}
+
+function getPublishedGlobalNoticesForAi(): LiveGlobalNotice[] {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT title_bn, body_bn, created_at
+         FROM notifications
+         WHERE user_id IS NULL
+         ORDER BY id DESC
+         LIMIT 6`
+      )
+      .all() as Array<{ title_bn: string; body_bn: string; created_at: string }>;
+    return rows
+      .map((r) => ({
+        title: String(r.title_bn || '').trim().slice(0, 120),
+        message: String(r.body_bn || '').trim().slice(0, 400),
+        createdAt: String(r.created_at || ''),
+      }))
+      .filter((n) => n.title || n.message);
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeIncomingGlobalNotices(raw: unknown): LiveGlobalNotice[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 6)
+    .map((item: any) => ({
+      title: String(item?.title || '').trim().slice(0, 120),
+      message: String(item?.message || '').trim().slice(0, 400),
+      createdAt: String(item?.createdAt || '').trim().slice(0, 64),
+    }))
+    .filter((n) => n.title || n.message);
+}
+
+function buildLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
+  const safeSettings: Record<string, string> = {
+    login_bonus_enabled: getSetting('login_bonus_enabled', 'true'),
+    login_bonus_amount: getSetting('login_bonus_amount', '200'),
+    referral_bonus_enabled: getSetting('referral_bonus_enabled', 'true'),
+    referral_bonus_amount: getSetting('referral_bonus_amount', '120'),
+    product_bonus_amount: getSetting('product_bonus_amount', '80'),
+    referral_tier_b_percent: getSetting('referral_tier_b_percent', ''),
+    referral_tier_c_percent: getSetting('referral_tier_c_percent', ''),
+    referral_tier_d_percent: getSetting('referral_tier_d_percent', ''),
+    referral_tier_b_amount: getSetting('referral_tier_b_amount', ''),
+    referral_tier_c_amount: getSetting('referral_tier_c_amount', ''),
+    referral_tier_d_amount: getSetting('referral_tier_d_amount', ''),
+    referral_min_product_price: getSetting('referral_min_product_price', ''),
+    referral_require_referrer_product: getSetting('referral_require_referrer_product', 'false'),
+    referral_referrer_min_product_price: getSetting('referral_referrer_min_product_price', ''),
+    referral_bonus_basis: getSetting('referral_bonus_basis', ''),
+    target_days: getSetting('target_days', ''),
+    target_recharge_amount: getSetting('target_recharge_amount', ''),
+    target_bonus_amount: getSetting('target_bonus_amount', ''),
+    min_topup: getSetting('min_topup', ''),
+    min_withdraw: getSetting('min_withdraw', ''),
+    withdraw_fee_percent: getSetting('withdraw_fee_percent', '9'),
+    withdraw_time_label: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
+    first_window_hours: getSetting('first_window_hours', '24'),
+    second_window_hours: getSetting('second_window_hours', '24'),
+    missed_window_policy: getSetting('missed_window_policy', ''),
+    app_announcement: getSetting('app_announcement', ''),
+    app_download_link: getSetting('app_download_link', ''),
+    telegram_group_link: getSetting('telegram_group_link', ''),
+    site_base_url: getSetting('site_base_url', ''),
+    apk_version: getSetting('apk_version', ''),
+    apk_version_code: getSetting('apk_version_code', ''),
+    apk_download_enabled: getSetting('apk_download_enabled', 'true'),
+    apk_disable_reason: getSetting('apk_disable_reason', ''),
+    topup_enabled: getSetting('topup_enabled', 'true'),
+    withdraw_enabled: getSetting('withdraw_enabled', 'true'),
+    orders_enabled: getSetting('orders_enabled', 'true'),
+    registration_enabled: getSetting('registration_enabled', 'true'),
+    weekly_salary_enabled: getSetting('weekly_salary_enabled', 'false'),
+    ai_enabled: getSetting('ai_enabled', 'true'),
+    live_support_enabled: getSetting('live_support_enabled', 'true'),
+    ai_referral_code_share_enabled: getSetting('ai_referral_code_share_enabled', 'true'),
+    agent_referral_code_share_enabled: getSetting('agent_referral_code_share_enabled', 'true'),
+    maintenance_mode: getSetting('maintenance_mode', 'false'),
+    maintenance_message: getSetting('maintenance_message', ''),
+    bkash_enabled: getSetting('bkash_enabled', 'true'),
+    nagad_enabled: getSetting('nagad_enabled', 'true'),
+    support_agent_wait_seconds: getSetting('support_agent_wait_seconds', ''),
+    support_quick_topics: getSetting('support_quick_topics', ''),
+    product_group_names: getSetting('product_group_names', ''),
+  };
+  const notices =
+    Array.isArray(overrideNotices) && overrideNotices.length > 0
+      ? overrideNotices
+      : getPublishedGlobalNoticesForAi();
+  const liveAdminInfo = buildLiveAdminInfoFromSettings(safeSettings, notices);
+  return {
+    referralBonusAmount: safeSettings.referral_bonus_amount,
+    productBonusAmount: safeSettings.product_bonus_amount,
+    loginBonusAmount: safeSettings.login_bonus_amount,
+    withdrawFeePercent: safeSettings.withdraw_fee_percent,
+    withdrawTimeLabel: safeSettings.withdraw_time_label,
+    minWithdrawAmount: safeSettings.min_withdraw,
+    minTopupAmount: safeSettings.min_topup,
+    targetDays: safeSettings.target_days,
+    targetRechargeAmount: safeSettings.target_recharge_amount,
+    targetBonusAmount: safeSettings.target_bonus_amount,
+    appAnnouncement: safeSettings.app_announcement,
+    appDownloadLink: safeSettings.app_download_link,
+    telegramGroupLink: safeSettings.telegram_group_link,
+    aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+    liveAdminInfo,
+  };
 }
 
 app.get('/api/auth/check-phone/:phone', (req, res) => {
@@ -3918,6 +4242,9 @@ app.post('/api/support/ai-vision', async (req, res) => {
       content: String(m?.content || '').slice(0, 400),
     }));
 
+    await syncSettingsFromFirestoreIfNeeded();
+    const visionProdStats = buildServerProductCatalogStats();
+    const visionLiveSettings = buildLiveAiSettingsPayload();
     const aiRes = await analyzeSupportImageWithGemini({
       isGuest: Boolean(req.body?.isGuest),
       verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
@@ -3931,12 +4258,11 @@ app.post('/api/support/ai-vision', async (req, res) => {
       claimableOrdersCount: Number(req.body?.claimableOrdersCount || 0),
       ownRechargesCount: Number(req.body?.ownRechargesCount || 0),
       ownRechargesTotal: Number(req.body?.ownRechargesTotal || 0),
-      productsSummary: String(req.body?.productsSummary || buildServerProductsSummary()),
-      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-      productBonusAmount: getSetting('product_bonus_amount', '80'),
-      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      productsSummary: String(req.body?.productsSummary || visionProdStats.summary),
+      activeProductsCount: Number(req.body?.activeProductsCount) || visionProdStats.count,
+      minProductPrice: Number(req.body?.minProductPrice) || visionProdStats.minPrice,
+      maxProductPrice: Number(req.body?.maxProductPrice) || visionProdStats.maxPrice,
+      ...visionLiveSettings,
       unansweredRepeatCount: 0,
       conversationHistory: cleanHistory,
       userMessage: String(req.body?.userMessage || ''),
@@ -3996,6 +4322,17 @@ app.post('/api/support/ai-chat', async (req, res) => {
       content: String(m?.content || '').slice(0, 400),
     }));
 
+    await syncSettingsFromFirestoreIfNeeded();
+    const chatProdStats = buildServerProductCatalogStats();
+    const incomingNotices =
+      !req.body?.isGuest && (fbDecoded || sessionOk)
+        ? sanitizeIncomingGlobalNotices(req.body?.liveAdminInfo?.globalNotices)
+        : [];
+    const chatLiveSettings = buildLiveAiSettingsPayload(incomingNotices);
+    const pickLive = (incoming: unknown, fallback: string) =>
+      incoming !== undefined && incoming !== null && String(incoming).trim() !== ''
+        ? String(incoming).trim()
+        : fallback;
     const aiRes = await generateContextualSupportChatWithGemini({
       isGuest: Boolean(req.body?.isGuest),
       verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
@@ -4009,13 +4346,25 @@ app.post('/api/support/ai-chat', async (req, res) => {
       claimableOrdersCount: Number(req.body?.claimableOrdersCount || 0),
       ownRechargesCount: Number(req.body?.ownRechargesCount || 0),
       ownRechargesTotal: Number(req.body?.ownRechargesTotal || 0),
-      productsSummary: String(req.body?.productsSummary || buildServerProductsSummary()),
-      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-      productBonusAmount: getSetting('product_bonus_amount', '80'),
-      loginBonusAmount: getSetting('login_bonus_amount', '200'),
-      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      productsSummary: String(req.body?.productsSummary || chatProdStats.summary),
+      activeProductsCount: Number(req.body?.activeProductsCount) || chatProdStats.count,
+      minProductPrice: Number(req.body?.minProductPrice) || chatProdStats.minPrice,
+      maxProductPrice: Number(req.body?.maxProductPrice) || chatProdStats.maxPrice,
+      referralBonusAmount: pickLive(req.body?.referralBonusAmount, chatLiveSettings.referralBonusAmount),
+      productBonusAmount: pickLive(req.body?.productBonusAmount, chatLiveSettings.productBonusAmount),
+      loginBonusAmount: pickLive(req.body?.loginBonusAmount, chatLiveSettings.loginBonusAmount),
+      withdrawFeePercent: pickLive(req.body?.withdrawFeePercent, chatLiveSettings.withdrawFeePercent),
+      withdrawTimeLabel: pickLive(req.body?.withdrawTimeLabel, chatLiveSettings.withdrawTimeLabel),
+      minWithdrawAmount: pickLive(req.body?.minWithdrawAmount, chatLiveSettings.minWithdrawAmount),
+      minTopupAmount: pickLive(req.body?.minTopupAmount, chatLiveSettings.minTopupAmount),
+      targetDays: pickLive(req.body?.targetDays, chatLiveSettings.targetDays),
+      targetRechargeAmount: pickLive(req.body?.targetRechargeAmount, chatLiveSettings.targetRechargeAmount),
+      targetBonusAmount: pickLive(req.body?.targetBonusAmount, chatLiveSettings.targetBonusAmount),
+      appAnnouncement: req.body?.appAnnouncement !== undefined ? String(req.body.appAnnouncement).trim() : chatLiveSettings.appAnnouncement,
+      appDownloadLink: req.body?.appDownloadLink !== undefined ? String(req.body.appDownloadLink).trim() : chatLiveSettings.appDownloadLink,
+      telegramGroupLink: req.body?.telegramGroupLink !== undefined ? String(req.body.telegramGroupLink).trim() : chatLiveSettings.telegramGroupLink,
+      aiCustomInstructions: chatLiveSettings.aiCustomInstructions,
+      liveAdminInfo: chatLiveSettings.liveAdminInfo,
       unansweredRepeatCount: 0,
       conversationHistory: cleanHistory,
       userMessage,
@@ -4620,6 +4969,11 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       ? ''
       : `সদস্য একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। প্রয়োজনে সংক্ষিপ্ত সহায়তা দিন অথবা লাইভ এজেন্টের সাথে কথা বলার পরামর্শ দিন।`;
 
+    if (!rechargeStep.handled) {
+      await syncSettingsFromFirestoreIfNeeded();
+    }
+    const memProdStats = buildServerProductCatalogStats();
+    const memLiveSettings = buildLiveAiSettingsPayload();
     const aiRes = rechargeStep.handled
       ? {
           replyBn: rechargeStep.replyBn || '',
@@ -4642,13 +4996,11 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
           claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
           ownRechargesCount: Number(ownTopupStats?.cnt || 0),
           ownRechargesTotal: Math.round(Number(ownTopupStats?.total || 0) * 100) / 100,
-          productsSummary: buildServerProductsSummary(),
-          referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-          productBonusAmount: getSetting('product_bonus_amount', '80'),
-          withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-          withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-          aiCustomInstructions: getSetting('ai_custom_instructions', ''),
-          loginBonusAmount: getSetting('login_bonus_amount', '200'),
+          productsSummary: memProdStats.summary,
+          activeProductsCount: memProdStats.count,
+          minProductPrice: memProdStats.minPrice,
+          maxProductPrice: memProdStats.maxPrice,
+          ...memLiveSettings,
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
@@ -4914,6 +5266,9 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
         suggestedAction: null,
       };
     } else {
+      await syncSettingsFromFirestoreIfNeeded();
+      const memStreamProdStats = buildServerProductCatalogStats();
+      const memStreamLiveSettings = buildLiveAiSettingsPayload();
       aiRes = await generateSupportReplyStream(
         {
           verifiedMemberId: user.id,
@@ -4929,13 +5284,11 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
           claimableOrdersCount: orders.filter((o) => o.status === 'claim_window_open').length,
           ownRechargesCount: Number(ownTopupStats?.cnt || 0),
           ownRechargesTotal: Math.round(Number(ownTopupStats?.total || 0) * 100) / 100,
-          productsSummary: buildServerProductsSummary(),
-          referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-          productBonusAmount: getSetting('product_bonus_amount', '80'),
-          withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-          withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-          aiCustomInstructions: getSetting('ai_custom_instructions', ''),
-          loginBonusAmount: getSetting('login_bonus_amount', '200'),
+          productsSummary: memStreamProdStats.summary,
+          activeProductsCount: memStreamProdStats.count,
+          minProductPrice: memStreamProdStats.minPrice,
+          maxProductPrice: memStreamProdStats.maxPrice,
+          ...memStreamLiveSettings,
           unansweredRepeatCount: ticket.unanswered_repeat_count,
           conversationHistory: history.slice(0, -1),
           userMessage: aiUserPrompt,
@@ -5116,7 +5469,11 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
      VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, new Date(Date.now() + 10).toISOString());
+  ).run(
+    ticket.id,
+    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
+    new Date(Date.now() + 10).toISOString()
+  );
 
   res.json({
     ok: true,
@@ -5175,7 +5532,11 @@ app.post('/api/support/idle-promo', requireAuth, (req: AuthenticatedRequest, res
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
      VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, now);
+  ).run(
+    ticket.id,
+    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
+    now
+  );
   db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
   res.json({
     ok: true,
@@ -5395,6 +5756,9 @@ app.post('/api/support/guest/message', async (req, res) => {
       ? ''
       : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
 
+    await syncSettingsFromFirestoreIfNeeded();
+    const guestProdStats = buildServerProductCatalogStats();
+    const guestLiveSettings = buildLiveAiSettingsPayload();
     const aiRes = await generateSupportReply({
       isGuest: true,
       memberName: 'লগইন-পূর্ব গ্রাহক',
@@ -5404,13 +5768,11 @@ app.post('/api/support/guest/message', async (req, res) => {
       receivedAmount: 0,
       activeOrdersCount: 0,
       claimableOrdersCount: 0,
-      productsSummary: buildServerProductsSummary(),
-      referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-      productBonusAmount: getSetting('product_bonus_amount', '80'),
-      loginBonusAmount: getSetting('login_bonus_amount', '200'),
-      withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-      withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-      aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+      productsSummary: guestProdStats.summary,
+      activeProductsCount: guestProdStats.count,
+      minProductPrice: guestProdStats.minPrice,
+      maxProductPrice: guestProdStats.maxPrice,
+      ...guestLiveSettings,
       unansweredRepeatCount: ticket.unanswered_repeat_count,
       conversationHistory: history.slice(0, -1),
       userMessage: aiUserPrompt,
@@ -5627,6 +5989,9 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       ? ''
       : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
 
+    await syncSettingsFromFirestoreIfNeeded();
+    const guestStreamProdStats = buildServerProductCatalogStats();
+    const guestStreamLiveSettings = buildLiveAiSettingsPayload();
     const aiRes = await generateSupportReplyStream(
       {
         isGuest: true,
@@ -5637,13 +6002,11 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
         receivedAmount: 0,
         activeOrdersCount: 0,
         claimableOrdersCount: 0,
-        productsSummary: buildServerProductsSummary(),
-        referralBonusAmount: getSetting('referral_bonus_amount', '120'),
-        productBonusAmount: getSetting('product_bonus_amount', '80'),
-        loginBonusAmount: getSetting('login_bonus_amount', '200'),
-        withdrawFeePercent: getSetting('withdraw_fee_percent', '9'),
-        withdrawTimeLabel: getSetting('withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'),
-        aiCustomInstructions: getSetting('ai_custom_instructions', ''),
+        productsSummary: guestStreamProdStats.summary,
+        activeProductsCount: guestStreamProdStats.count,
+        minProductPrice: guestStreamProdStats.minPrice,
+        maxProductPrice: guestStreamProdStats.maxPrice,
+        ...guestStreamLiveSettings,
         unansweredRepeatCount: ticket.unanswered_repeat_count,
         conversationHistory: history.slice(0, -1),
         userMessage: aiUserPrompt,
@@ -5784,7 +6147,11 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
      VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, new Date(Date.now() + 10).toISOString());
+  ).run(
+    ticket.id,
+    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
+    new Date(Date.now() + 10).toISOString()
+  );
 
   res.json({
     ok: true,
@@ -5848,7 +6215,11 @@ app.post('/api/support/guest/idle-promo', (req, res) => {
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
      VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, 'app_telegram_cta', ?)`
-  ).run(ticket.id, APP_TELEGRAM_PROMO_BN, now);
+  ).run(
+    ticket.id,
+    buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', '')),
+    now
+  );
   db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
   res.json({
     ok: true,

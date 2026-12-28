@@ -1372,11 +1372,8 @@ export function SupportCenter({
                 activeTelegramUrl
               );
               const hasAppOrTgLink =
-                msgContent.includes(APP_TELEGRAM_PROMO_BN) ||
-                msgContent.includes(APP_DOWNLOAD_URL) ||
-                msgContent.includes(TELEGRAM_URL) ||
-                displayedContent.includes(activeAppDownloadUrl) ||
-                displayedContent.includes(activeTelegramUrl);
+                Boolean(activeAppDownloadUrl && displayedContent.includes(activeAppDownloadUrl)) ||
+                Boolean(activeTelegramUrl && displayedContent.includes(activeTelegramUrl));
               const actionType =
                 m.action_type ||
                 (!isMember && !isAgent
@@ -1444,7 +1441,7 @@ export function SupportCenter({
                               href={part}
                               target="_blank"
                               rel="noopener noreferrer"
-                              {...(part === activeAppDownloadUrl || part === APP_DOWNLOAD_URL
+                              {...(activeAppDownloadUrl && part === activeAppDownloadUrl
                                 ? { download: 'Fruvella-App.apk' }
                                 : {})}
                               className={`underline font-semibold break-all ${
@@ -1498,27 +1495,31 @@ export function SupportCenter({
                       </div>
                     )}
 
-                    {!isMember && actionType === 'app_telegram_cta' && (
+                    {!isMember && actionType === 'app_telegram_cta' && (activeAppDownloadUrl || activeTelegramUrl) && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2">
-                        <a
-                          href={activeAppDownloadUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          download="Fruvella-App.apk"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          অ্যাপ ডাউনলোড করুন
-                        </a>
-                        <a
-                          href={activeTelegramUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          টেলিগ্রাম গ্রুপে জয়েন করুন
-                        </a>
+                        {activeAppDownloadUrl && (
+                          <a
+                            href={activeAppDownloadUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            download="Fruvella-App.apk"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            অ্যাপ ডাউনলোড করুন
+                          </a>
+                        )}
+                        {activeTelegramUrl && (
+                          <a
+                            href={activeTelegramUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            টেলিগ্রাম গ্রুপে জয়েন করুন
+                          </a>
+                        )}
                       </div>
                     )}
 

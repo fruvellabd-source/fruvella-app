@@ -1,6 +1,7 @@
 import { handleFirebaseApiRequest } from './lib/firebaseBackend.ts';
 import { auth } from './firebase.ts';
 import { isFirebaseAdminSessionEmail } from './lib/firebaseAdminSync.ts';
+import type { LiveAdminPublicInfo } from './lib/liveAdminInfo.ts';
 
 // Express Bearer tokens are kept strictly in JS memory (Firebase Auth manages persistent login securely)
 const CUSTOMER_PROFILE_CACHE_KEY = 'fruvella_cached_member_profile';
@@ -624,6 +625,23 @@ export async function callServerSupportAiChat(payload: {
   ownRechargesCount?: number;
   ownRechargesTotal?: number;
   productsSummary?: string;
+  activeProductsCount?: number;
+  minProductPrice?: number;
+  maxProductPrice?: number;
+  referralBonusAmount?: string;
+  productBonusAmount?: string;
+  loginBonusAmount?: string;
+  withdrawFeePercent?: string;
+  withdrawTimeLabel?: string;
+  minWithdrawAmount?: string;
+  minTopupAmount?: string;
+  targetDays?: string;
+  targetRechargeAmount?: string;
+  targetBonusAmount?: string;
+  appAnnouncement?: string;
+  appDownloadLink?: string;
+  telegramGroupLink?: string;
+  liveAdminInfo?: LiveAdminPublicInfo;
   conversationHistory?: Array<{ sender_type: string; sender_name: string; content: string }>;
 }): Promise<{
   ok: boolean;

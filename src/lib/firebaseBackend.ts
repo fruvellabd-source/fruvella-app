@@ -52,6 +52,11 @@ import {
   withSupportFooter,
 } from './clientSupportAi.ts';
 import {
+  buildLiveAdminInfoFromSettings,
+  formatRichProductSummaryLine,
+  type LiveGlobalNotice,
+} from './liveAdminInfo.ts';
+import {
   getMediaHashFromUrl,
   resolveMediaUrl,
   uploadMediaDataUrlToFirestore,
@@ -357,8 +362,8 @@ const STATIC_PRODUCTS: Product[] = [
 const DEFAULT_APP_SETTINGS: Record<string, string> = {
   app_announcement: 'FRUVELLA-তে স্বাগতম! নতুন ১০টি প্রিমিয়াম বিদেশি ফল এখন পণ্য পৃষ্ঠায় উপলব্ধ।',
   site_base_url: 'https://fruvella.xyz',
-  app_download_link: APP_DOWNLOAD_URL,
-  telegram_group_link: TELEGRAM_URL,
+  app_download_link: '',
+  telegram_group_link: '',
   login_bonus_enabled: 'true',
   login_bonus_amount: '200',
   referral_bonus_enabled: 'true',
@@ -584,12 +589,14 @@ function firestoreMemberToUserProfile(uid: string, d: Record<string, any>, fallb
 
 let _appSettingsCache: { ts: number; data: Record<string, string> } | null = null;
 let _productsCache: { ts: number; data: Product[] } | null = null;
+let _globalNoticesCache: { ts: number; data: LiveGlobalNotice[] } | null = null;
 let _snapshotsCache: { ts: number; data: any[] } | null = null;
 let _adminOverviewCache: { ts: number; data: any } | null = null;
 const _meCache = new Map<string, { ts: number; data: any }>();
 
 const SETTINGS_CACHE_TTL_MS = 60_000;
 const PRODUCTS_CACHE_TTL_MS = 60_000;
+const GLOBAL_NOTICES_CACHE_TTL_MS = 60_000;
 const SNAPSHOTS_CACHE_TTL_MS = 120_000;
 const ADMIN_OVERVIEW_CACHE_TTL_MS = 20_000;
 const ME_CACHE_TTL_MS = 60_000;
@@ -604,17 +611,51 @@ export function invalidateFirebaseReadCaches(options?: {
   if (!options) {
     _appSettingsCache = null;
     _productsCache = null;
+    _globalNoticesCache = null;
     _snapshotsCache = null;
     _adminOverviewCache = null;
     _meCache.clear();
     return;
   }
-  if (options.settings) _appSettingsCache = null;
+  if (options.settings) {
+    _appSettingsCache = null;
+    _globalNoticesCache = null;
+  }
   if (options.products) _productsCache = null;
   if (options.snapshots) _snapshotsCache = null;
   if (options.overview) _adminOverviewCache = null;
   if (options.uid === 'all') _meCache.clear();
   else if (options.uid) _meCache.delete(options.uid);
+}
+
+async function loadPublishedGlobalNoticesForAi(forceRefresh = false): Promise<LiveGlobalNotice[]> {
+  if (!auth.currentUser) return [];
+  if (!forceRefresh && _globalNoticesCache && Date.now() - _globalNoticesCache.ts < GLOBAL_NOTICES_CACHE_TTL_MS) {
+    return _globalNoticesCache.data;
+  }
+  try {
+    const snap = await getDocs(query(collection(db, 'notifications'), where('uid', '==', null), limit(6)));
+    const items = snap.docs
+      .map((d) => {
+        const nd = d.data() || {};
+        const createdAt =
+          typeof nd.createdAt?.toDate === 'function'
+            ? nd.createdAt.toDate().toISOString()
+            : String(nd.created_at || '');
+        return {
+          title: String(nd.title_bn || '').trim().slice(0, 120),
+          message: String(nd.body_bn || '').trim().slice(0, 400),
+          createdAt,
+        };
+      })
+      .filter((n) => n.title || n.message)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, 6);
+    _globalNoticesCache = { ts: Date.now(), data: items };
+    return items;
+  } catch {
+    return [];
+  }
 }
 
 async function loadMergedAppSettings(forceRefresh = false): Promise<Record<string, string>> {
@@ -753,12 +794,7 @@ function formatProductsSummaryForAi(products: Product[]): string {
   const active = products.filter((p) => normalizeProductActiveFlag(p) === 1);
   const list = active.length > 0 ? active : products;
   if (list.length === 0) return 'পণ্য তালিকা এই মুহূর্তে পাওয়া যাচ্ছে না';
-  return list
-    .map(
-      (p) =>
-        `• ${p.name_bn} — দাম: ৳${Number(p.price || 0)}, দৈনিক লাভ: ৳${Number(p.daily_return || 0)}, মেয়াদ: ${Number(p.cycle_days || 1)} দিন, মোট রিটার্ন: ৳${Number(p.total_return || 0)}`
-    )
-    .join('\n');
+  return list.map((p) => formatRichProductSummaryLine(p)).join('\n');
 }
 
 function normalizeNameClient(name: unknown): string {
@@ -4199,11 +4235,22 @@ export async function handleFirebaseApiRequest(
           }
         }
       } else {
-        const [sortedProdsForAi, liveSettingsForAi] = await Promise.all([
+        const [sortedProdsForAi, liveSettingsForAi, globalNoticesForAi] = await Promise.all([
           loadSortedProducts().catch(() => STATIC_PRODUCTS),
           loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
+          !isGuest && cur ? loadPublishedGlobalNoticesForAi().catch(() => []) : Promise.resolve([]),
         ]);
         const liveProductsSummary = formatProductsSummaryForAi(sortedProdsForAi);
+        const activeProdsForAi = sortedProdsForAi.filter((p) => normalizeProductActiveFlag(p) === 1);
+        const statsPoolForAi = activeProdsForAi.length > 0 ? activeProdsForAi : sortedProdsForAi;
+        const prodPricesForAi = statsPoolForAi
+          .map((p) => Number(p.price || 0))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const activeProductsCount = statsPoolForAi.length;
+        const minProductPrice = prodPricesForAi.length > 0 ? Math.min(...prodPricesForAi) : undefined;
+        const maxProductPrice = prodPricesForAi.length > 0 ? Math.max(...prodPricesForAi) : undefined;
+        const liveLinksForAi = resolveSupportLinks(liveSettingsForAi);
+        const liveAdminInfo = buildLiveAdminInfoFromSettings(liveSettingsForAi, globalNoticesForAi);
         const aiRes = await generateClientSupportReply({
           isGuest,
           verifiedMemberId: isGuest ? null : cur ? 1 : null,
@@ -4218,11 +4265,23 @@ export async function handleFirebaseApiRequest(
           ownRechargesCount,
           ownRechargesTotal,
           productsSummary: liveProductsSummary,
+          activeProductsCount,
+          minProductPrice,
+          maxProductPrice,
           referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount || '120'),
           productBonusAmount: String(liveSettingsForAi.product_bonus_amount || '80'),
           loginBonusAmount: String(liveSettingsForAi.login_bonus_amount || '200'),
           withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent || '9'),
           withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা'),
+          minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
+          minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
+          targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
+          targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
+          targetBonusAmount: String(liveSettingsForAi.target_bonus_amount ?? '').trim(),
+          appAnnouncement: String(liveSettingsForAi.app_announcement ?? '').trim(),
+          appDownloadLink: liveLinksForAi.appDownloadUrl,
+          telegramGroupLink: liveLinksForAi.telegramUrl,
+          liveAdminInfo,
           unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
           conversationHistory: priorMsgs.slice(-10).map((m) => ({
             sender_type: m.sender_type,
@@ -4308,6 +4367,14 @@ export async function handleFirebaseApiRequest(
           'greeting_how_are_you',
           'app_launch_longevity_download',
           'products_info',
+          'product_count_info',
+          'min_topup_info',
+          'announcement_info',
+          'maintenance_info',
+          'feature_status_info',
+          'apk_site_info',
+          'referral_rules_info',
+          'payment_number_live_redirect',
           'products_how_to_buy',
           'daily_profit_info',
           'withdraw_info',
@@ -4333,6 +4400,23 @@ export async function handleFirebaseApiRequest(
               ownRechargesCount,
               ownRechargesTotal,
               productsSummary: liveProductsSummary,
+              activeProductsCount,
+              minProductPrice,
+              maxProductPrice,
+              referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount || '120'),
+              productBonusAmount: String(liveSettingsForAi.product_bonus_amount || '80'),
+              loginBonusAmount: String(liveSettingsForAi.login_bonus_amount || '200'),
+              withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent || '9'),
+              withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা'),
+              minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
+              minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
+              targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
+              targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
+              targetBonusAmount: String(liveSettingsForAi.target_bonus_amount ?? '').trim(),
+              appAnnouncement: String(liveSettingsForAi.app_announcement ?? '').trim(),
+              appDownloadLink: liveLinksForAi.appDownloadUrl,
+              telegramGroupLink: liveLinksForAi.telegramUrl,
+              liveAdminInfo,
               conversationHistory: priorMsgs.slice(-10).map((m) => ({
                 sender_type: m.sender_type,
                 sender_name: m.sender_name,
