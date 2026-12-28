@@ -4316,6 +4316,13 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
   if (!ord) {
     return res.status(404).json({ error: 'পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।' });
   }
+  const claimableLedger = db
+    .prepare(`SELECT * FROM daily_ledgers WHERE order_id = ? AND payment_status = 'claimable'`)
+    .get(ord.id) as any;
+
+  if (ord.status === 'completed' || (!claimableLedger && ord.status === 'waiting_24h')) {
+    return res.status(400).json({ error: 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।' });
+  }
   if (new Date().toISOString() < ord.first_24h_ends_at || ord.status === 'waiting_24h') {
     return res
       .status(400)

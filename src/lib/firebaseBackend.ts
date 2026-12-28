@@ -3907,6 +3907,11 @@ export async function handleFirebaseApiRequest(
           const waitSec = Number.isFinite(effectiveFirstEndsMs)
             ? Math.max(1, Math.ceil((effectiveFirstEndsMs - effectiveNowMs) / 1000))
             : 0;
+          const lastClaimedMs = oData.claimed_at ? new Date(oData.claimed_at).getTime() : 0;
+          const isRecentClaim = lastClaimedMs > 0 && (effectiveNowMs - lastClaimedMs) < 60 * 1000;
+          if (isRecentClaim || oData.status === 'waiting_24h') {
+            throw new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
+          }
           throw new Error(
             waitSec > 0 && waitSec <= 300
               ? `২৪ ঘণ্টা পূর্ণ হতে আর মাত্র ${waitSec} সেকেন্ড বাকি আছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।`
