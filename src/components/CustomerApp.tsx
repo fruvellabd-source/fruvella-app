@@ -776,7 +776,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         setTimeout(() => setSyncingOnReconnect(false), 1200);
       }
     };
-    const pollIntervalMs = 30000;
+    const pollIntervalMs = 180000;
     const poll = setInterval(() => {
       if (document.visibilityState === 'visible') refreshAll();
     }, pollIntervalMs);

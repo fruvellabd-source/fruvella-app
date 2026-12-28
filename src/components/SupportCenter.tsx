@@ -174,6 +174,7 @@ export function SupportCenter({
   const flushingOutboxRef = useRef(false);
   const adminTypingExpiryRef = useRef<number | null>(null);
   const lastTicketUpdatedAtRef = useRef<string>('');
+  const supportSnapshotActiveRef = useRef<boolean>(false);
 
   // Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP — Admin-only 3 min, never AI)
   const [resetStep, setResetStep] = useState<number>(2);
@@ -319,7 +320,9 @@ export function SupportCenter({
     flushQueuedMessages();
     const timer = setInterval(() => {
       if (document.visibilityState !== 'visible') return;
-      loadTicket();
+      if (!supportSnapshotActiveRef.current) {
+        loadTicket();
+      }
       flushQueuedMessages();
     }, 10000);
     const onOnline = () => {
@@ -335,6 +338,7 @@ export function SupportCenter({
 
   useEffect(() => {
     if (viewMode !== 'chat') {
+      supportSnapshotActiveRef.current = false;
       setAdminTyping(false);
       return;
     }
@@ -347,11 +351,15 @@ export function SupportCenter({
       : curUid
       ? `tkt_mem_${curUid}`
       : null;
-    if (!liveTicketDocId) return;
+    if (!liveTicketDocId) {
+      supportSnapshotActiveRef.current = false;
+      return;
+    }
 
     const unsubscribe = onSnapshot(
       doc(db, 'support_tickets', liveTicketDocId),
       (snap) => {
+        supportSnapshotActiveRef.current = true;
         if (!snap.exists()) {
           setAdminTyping(false);
           return;
@@ -389,11 +397,13 @@ export function SupportCenter({
         }
       },
       () => {
-        // Ignore transient listener errors; polling fallback continues cleanly
+        // Ignore transient listener errors; polling fallback resumes cleanly
+        supportSnapshotActiveRef.current = false;
       }
     );
 
     return () => {
+      supportSnapshotActiveRef.current = false;
       if (adminTypingExpiryRef.current) {
         window.clearTimeout(adminTypingExpiryRef.current);
         adminTypingExpiryRef.current = null;

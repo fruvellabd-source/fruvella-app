@@ -585,7 +585,7 @@ const SETTINGS_CACHE_TTL_MS = 60_000;
 const PRODUCTS_CACHE_TTL_MS = 60_000;
 const SNAPSHOTS_CACHE_TTL_MS = 120_000;
 const ADMIN_OVERVIEW_CACHE_TTL_MS = 20_000;
-const ME_CACHE_TTL_MS = 15_000;
+const ME_CACHE_TTL_MS = 60_000;
 
 export function invalidateFirebaseReadCaches(options?: {
   settings?: boolean;
