@@ -1427,6 +1427,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   async function handleSavePaymentAccount(e: React.FormEvent) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) return;
+    if (paymentAccounts.length > 0) {
+      const lockedMsg =
+        'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
+      setActionFeedback({ scope: 'payment_account', type: 'err', text: lockedMsg });
+      showToast('err', lockedMsg);
+      return;
+    }
     setActionFeedback(null);
     const cleanHolder = payHolder.trim();
     const cleanNumber = payNumber.replace(/\D/g, '');
@@ -1459,6 +1466,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             method: string;
             account_holder: string;
             account_number: string;
+            approval_status?: string;
             is_primary?: number | boolean;
             updated_at?: string;
           };
@@ -1475,13 +1483,23 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (!isFirebaseDirectMode() && auth.currentUser && res.paymentAccount) {
         await withActionTimeout(syncMemberPaymentAccountToFirestore(auth.currentUser.uid, res.paymentAccount));
       }
-      const localized = localizeMessage(res.message || 'সম্পন্ন হয়েছে।', isBn);
+      const savedAccount: PaymentAccount = {
+        id: 1,
+        user_id: user.id,
+        method: (res.paymentAccount?.method === 'nagad' ? 'nagad' : payMethod) as 'bkash' | 'nagad',
+        account_holder: res.paymentAccount?.account_holder || cleanHolder,
+        account_number: res.paymentAccount?.account_number || cleanNumber,
+        approval_status: 'approved',
+        is_primary: 1,
+        updated_at: res.paymentAccount?.updated_at || new Date().toISOString(),
+      };
+      setPaymentAccounts([savedAccount]);
+      setPaymentChangeRequests([]);
+      const localized = localizeMessage(res.message || 'বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে এবং লক করা হয়েছে।', isBn);
       setActionFeedback({ scope: 'payment_account', type: 'ok', text: localized });
       showToast('ok', localized);
       setPayOtpCode('');
-      setSubPage(null);
-      setTab('profile');
-      await loadMe();
+      await loadMe(true);
     } catch (err: any) {
       const msg = localizeMessage(String(err?.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), isBn);
       setActionFeedback({ scope: 'payment_account', type: 'err', text: msg });
@@ -2015,6 +2033,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
         {subPage === 'link_payment' && (
           <LinkPaymentAccountView
+            primaryPayAccount={primaryPayAccount}
             payMethod={payMethod}
             setPayMethod={setPayMethod}
             payHolder={payHolder}
@@ -2027,7 +2046,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             onRequestAiOtp={(proof) => handleRequestAiOtp('payment_account_change', proof)}
             aiOtpBusy={aiOtpBusy}
             feedback={actionFeedback?.scope === 'payment_account' ? actionFeedback : null}
-            pendingRequests={paymentChangeRequests}
+            pendingRequests={[]}
             busy={busy}
             onSubmit={handleSavePaymentAccount}
             onBack={() => {

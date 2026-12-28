@@ -270,6 +270,11 @@ export function AdminPortal({
     amount: '',
     note: '',
   });
+  const [adminPayForm, setAdminPayForm] = useState({
+    method: 'bkash' as 'bkash' | 'nagad',
+    accountHolder: '',
+    accountNumber: '',
+  });
 
   // Optional Rejection Reason Modal for Topups & Withdrawals
   const [rejectionModal, setRejectionModal] = useState<{
@@ -1560,6 +1565,12 @@ export function AdminPortal({
       }
       setMemberDetails(res);
       setCreditForm({ walletType: 'wallet_balance', amount: '', note: '' });
+      const firstPa = Array.isArray(res?.paymentAccounts) && res.paymentAccounts[0] ? res.paymentAccounts[0] : null;
+      setAdminPayForm({
+        method: firstPa?.method === 'nagad' ? 'nagad' : 'bkash',
+        accountHolder: String(firstPa?.account_holder || ''),
+        accountNumber: String(firstPa?.account_number || ''),
+      });
     } catch (err: any) {
       console.error('[FRUVELLA Open Member Details Error]', userIdOrUid, err);
       const rawMsg = String(err?.message || '').trim();
@@ -3760,7 +3771,7 @@ export function AdminPortal({
 
                     {/* Payment Accounts, Orders, Topups & Withdrawals */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                      <div className="p-3.5 rounded-2xl border border-slate-200 space-y-1.5">
+                      <div className="p-3.5 rounded-2xl border border-slate-200 space-y-2.5">
                         <h4 className="font-bold text-slate-900">
                           যুক্ত পেমেন্ট অ্যাকাউন্ট ({memberDetails.paymentAccounts?.length || 0})
                         </h4>
@@ -3768,11 +3779,116 @@ export function AdminPortal({
                           <p className="text-slate-500">কোনো পেমেন্ট অ্যাকাউন্ট যুক্ত নেই।</p>
                         ) : (
                           memberDetails.paymentAccounts.map((pa: any) => (
-                            <p key={pa.id} className="font-mono-num">
-                              <strong className="uppercase">{pa.method}</strong>: {pa.account_number} ({pa.account_holder})
+                            <p key={pa.id || pa.docId || pa.account_number} className="font-mono-num">
+                              <strong className="uppercase">{pa.method}</strong>: {pa.account_number} ({pa.account_holder}){' '}
+                              <span className="text-emerald-700 font-bold">· লকড ও সক্রিয়</span>
                             </p>
                           ))
                         )}
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (busy) return;
+                            const cleanHolder = adminPayForm.accountHolder.trim();
+                            const cleanNum = adminPayForm.accountNumber.trim();
+                            if (cleanHolder.length < 2 || cleanNum.replace(/\D/g, '').length < 10) {
+                              notify('সঠিক নাম ও ১১ সংখ্যার বিকাশ/নগদ নম্বর লিখুন।', 'err');
+                              setAdminFeedback({
+                                scope: 'payment_account',
+                                type: 'err',
+                                text: 'সঠিক নাম ও ১১ সংখ্যার বিকাশ/নগদ নম্বর লিখুন।',
+                              });
+                              return;
+                            }
+                            const targetId =
+                              memberDetails.member.firebase_uid ||
+                              memberDetails.member.phone ||
+                              memberDetails.member.id;
+                            const payActionKey = `member-payment-${targetId}`;
+                            const res = await adminAction(
+                              `/api/admin/members/${encodeURIComponent(String(targetId))}/payment-account`,
+                              'POST',
+                              {
+                                method: adminPayForm.method,
+                                accountHolder: cleanHolder,
+                                accountNumber: cleanNum,
+                              },
+                              'সদস্যের পেমেন্ট অ্যাকাউন্ট সরাসরি আপডেট ও লক হয়েছে!',
+                              { actionKey: payActionKey, feedbackScope: 'payment_account' }
+                            );
+                            if (res && res.paymentAccount) {
+                              setMemberDetails((prev: any) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      paymentAccounts: [res.paymentAccount],
+                                    }
+                                  : prev
+                              );
+                              setAdminPayForm({
+                                method: res.paymentAccount.method === 'nagad' ? 'nagad' : 'bkash',
+                                accountHolder: String(res.paymentAccount.account_holder || cleanHolder),
+                                accountNumber: String(res.paymentAccount.account_number || cleanNum),
+                              });
+                            }
+                          }}
+                          className="pt-2 border-t border-slate-100 space-y-2"
+                        >
+                          <p className="text-[11px] font-bold text-slate-700">
+                            অ্যাডমিন সরাসরি পরিবর্তন (কোনো অনুমোদন ধাপ নেই):
+                          </p>
+                          <div className="grid grid-cols-1 gap-2">
+                            <select
+                              value={adminPayForm.method}
+                              onChange={(e) =>
+                                setAdminPayForm({
+                                  ...adminPayForm,
+                                  method: e.target.value === 'nagad' ? 'nagad' : 'bkash',
+                                })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold"
+                            >
+                              <option value="bkash">bKash (বিকাশ)</option>
+                              <option value="nagad">Nagad (নগদ)</option>
+                            </select>
+                            <input
+                              type="text"
+                              value={adminPayForm.accountHolder}
+                              onChange={(e) =>
+                                setAdminPayForm({ ...adminPayForm, accountHolder: e.target.value })
+                              }
+                              placeholder="অ্যাকাউন্টধারীর নাম"
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={adminPayForm.accountNumber}
+                              onChange={(e) =>
+                                setAdminPayForm({ ...adminPayForm, accountNumber: e.target.value })
+                              }
+                              placeholder="01XXXXXXXXX"
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono-num"
+                            />
+                          </div>
+                          {adminFeedback?.scope === 'payment_account' && (
+                            <p
+                              className={`text-[11px] font-bold ${
+                                adminFeedback.type === 'ok' ? 'text-emerald-700' : 'text-red-600'
+                              }`}
+                            >
+                              {adminFeedback.text}
+                            </p>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={busy}
+                            className="w-full px-3 py-1.5 rounded-lg bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white text-xs font-bold"
+                          >
+                            {busyActionKey?.includes('/payment-account')
+                              ? 'আপডেট হচ্ছে...'
+                              : 'সরাসরি আপডেট ও লক করুন'}
+                          </button>
+                        </form>
                       </div>
                       <div className="p-3.5 rounded-2xl border border-slate-200 space-y-1.5">
                         <h4 className="font-bold text-slate-900">

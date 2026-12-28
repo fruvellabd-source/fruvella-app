@@ -1061,6 +1061,83 @@ async function resolveExpressSyncBaseUrls(): Promise<string[]> {
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
+const LOCKED_PAYMENT_ACCOUNT_MESSAGE =
+  'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
+
+async function resolveLockedPaymentAccountDocs(
+  docs: Array<import('firebase/firestore').QueryDocumentSnapshot<any>>,
+  autoPromoteFirstPending: boolean
+): Promise<{
+  selectedDoc: import('firebase/firestore').QueryDocumentSnapshot<any> | null;
+  selectedData: Record<string, any> | null;
+  promotedLegacyPending: boolean;
+}> {
+  if (!docs.length) {
+    return { selectedDoc: null, selectedData: null, promotedLegacyPending: false };
+  }
+  const toIso = (val: any): string =>
+    typeof val?.toDate === 'function' ? val.toDate().toISOString() : String(val || '');
+  const approvedDocs = docs
+    .filter((d) => {
+      const st = String((d.data() as Record<string, any>).approval_status || 'approved');
+      return st === 'approved';
+    })
+    .sort((a, b) => {
+      const ad = a.data() as Record<string, any>;
+      const bd = b.data() as Record<string, any>;
+      const ap = ad.is_primary ? 1 : 0;
+      const bp = bd.is_primary ? 1 : 0;
+      if (bp !== ap) return bp - ap;
+      return toIso(bd.updatedAt || bd.updated_at).localeCompare(toIso(ad.updatedAt || ad.updated_at));
+    });
+
+  if (approvedDocs.length > 0) {
+    const picked = approvedDocs[0];
+    return {
+      selectedDoc: picked,
+      selectedData: { ...(picked.data() as Record<string, any>), approval_status: 'approved', is_primary: true },
+      promotedLegacyPending: false,
+    };
+  }
+
+  const pendingDocs = docs
+    .filter((d) => {
+      const st = String((d.data() as Record<string, any>).approval_status || '');
+      return st === 'pending' || st === 'pending_admin';
+    })
+    .sort((a, b) => {
+      const ad = a.data() as Record<string, any>;
+      const bd = b.data() as Record<string, any>;
+      return toIso(ad.createdAt || ad.created_at || ad.updated_at).localeCompare(
+        toIso(bd.createdAt || bd.created_at || bd.updated_at)
+      );
+    });
+
+  if (pendingDocs.length > 0) {
+    const firstPending = pendingDocs[0];
+    const nowIso = new Date().toISOString();
+    if (autoPromoteFirstPending) {
+      await updateDoc(firstPending.ref, {
+        approval_status: 'approved',
+        is_primary: true,
+        updated_at: nowIso,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    return {
+      selectedDoc: firstPending,
+      selectedData: {
+        ...(firstPending.data() as Record<string, any>),
+        approval_status: 'approved',
+        is_primary: true,
+      },
+      promotedLegacyPending: true,
+    };
+  }
+
+  return { selectedDoc: null, selectedData: null, promotedLegacyPending: false };
+}
+
 export async function handleFirebaseApiRequest(
   path: string,
   options: RequestInit = {}
@@ -2147,53 +2224,41 @@ export async function handleFirebaseApiRequest(
       }
     }
 
-    // Payment Accounts (sorted primary first, newest updated first)
+    // Payment Accounts (Rule 5: strictly return the single locked approved account, auto-promoting legacy first-time pending if no approved exists)
     let paymentAccounts: any[] = [];
     try {
       const paSnap = await getDocs(
         query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
       );
-      paymentAccounts = paSnap.docs
-        .map((d, i) => {
-          const pd = d.data() as Record<string, any>;
-          const updatedIso =
-            typeof pd.updatedAt?.toDate === 'function'
-              ? pd.updatedAt.toDate().toISOString()
-              : typeof pd.createdAt?.toDate === 'function'
-                ? pd.createdAt.toDate().toISOString()
-                : String(pd.updated_at || pd.created_at || new Date().toISOString());
-          return {
-            id: i + 1,
-            docId: d.id,
+      const resolved = await resolveLockedPaymentAccountDocs(paSnap.docs, true);
+      if (resolved.selectedDoc && resolved.selectedData) {
+        const pd = resolved.selectedData;
+        const updatedIso =
+          typeof pd.updatedAt?.toDate === 'function'
+            ? pd.updatedAt.toDate().toISOString()
+            : typeof pd.createdAt?.toDate === 'function'
+              ? pd.createdAt.toDate().toISOString()
+              : String(pd.updated_at || pd.created_at || new Date().toISOString());
+        paymentAccounts = [
+          {
+            id: 1,
+            docId: resolved.selectedDoc.id,
             user_id: user.id,
             method: pd.method === 'nagad' ? 'nagad' : 'bkash',
             account_holder: String(pd.account_holder || ''),
             account_number: String(pd.account_number || ''),
-            approval_status: String(pd.approval_status || 'approved'),
-            is_primary: pd.is_primary ? 1 : 0,
+            approval_status: 'approved',
+            is_primary: 1,
             updated_at: updatedIso,
-          };
-        })
-        .sort((a, b) => {
-          if (b.is_primary !== a.is_primary) return b.is_primary - a.is_primary;
-          return a.updated_at < b.updated_at ? 1 : -1;
-        });
+          },
+        ];
+      }
     } catch {
       // ignore
     }
 
-    // Payment Change Requests
-    let paymentChangeRequests: any[] = [];
-    try {
-      const pcrSnap = await getDocs(
-        query(collection(db, 'payment_change_requests'), where('uid', '==', cur.uid), limit(30))
-      );
-      paymentChangeRequests = pcrSnap.docs
-        .map((d, i) => ({ id: i + 1, ...d.data() }))
-        .sort((a: any, b: any) => (String(a.created_at || '') < String(b.created_at || '') ? 1 : -1));
-    } catch {
-      // ignore
-    }
+    // Payment Change Requests are no longer active for members under locked-account policy
+    const paymentChangeRequests: any[] = [];
 
     // Transactions
     let transactions: any[] = [];
@@ -2709,11 +2774,8 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    const payAccounts = payAccountsSnap.docs.map((d) => d.data() as Record<string, any>);
-    const selectedPayAccount =
-      payAccounts.find((pa) => paymentAccountId && String(pa.docId) === String(paymentAccountId)) ||
-      payAccounts.find((pa) => pa.is_primary) ||
-      payAccounts[0];
+    const resolvedPay = await resolveLockedPaymentAccountDocs(payAccountsSnap.docs, true);
+    const selectedPayAccount = resolvedPay.selectedData;
     if (!selectedPayAccount || !selectedPayAccount.account_number) {
       throw Object.assign(
         new Error('প্রত্যাহারের আগে অনুগ্রহ করে বিকাশ অথবা নগদ অ্যাকাউন্ট যুক্ত করুন।'),
@@ -2814,12 +2876,21 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // 17. Payment Accounts (bKash/Nagad — strictly requires 2-min single-use OTP on BOTH add & update)
+  // 17. Payment Accounts (bKash/Nagad — first-time OTP save approves & locks immediately; member can never change after)
   if (cleanPath === '/api/payment-accounts' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
     }
+    const existingSnap = await getDocs(
+      query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
+    );
+    if (!existingSnap.empty) {
+      await resolveLockedPaymentAccountDocs(existingSnap.docs, true);
+      invalidateFirebaseReadCaches({ uid: cur.uid });
+      throw Object.assign(new Error(LOCKED_PAYMENT_ACCOUNT_MESSAGE), { status: 403 });
+    }
+
     const { method: payMethod, accountNumber, accountHolder, otpCode } = body || {};
     const cleanMethod: 'bkash' | 'nagad' = payMethod === 'nagad' ? 'nagad' : 'bkash';
     const cleanNum = normalizeBdPhoneClient(accountNumber);
@@ -2841,75 +2912,43 @@ export async function handleFirebaseApiRequest(
       purpose: 'payment_account_change',
     });
 
-    const liveSettings = await loadMergedAppSettings();
-    const requireAdminApproval = liveSettings.otp_require_admin_approval === 'true';
-
     const nowIso = new Date().toISOString();
     const docId = `pa_${cur.uid}_${cleanNum}`;
-    const existingSnap = await getDocs(
-      query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
-    );
-    const batch = writeBatch(db);
-    for (const d of existingSnap.docs) {
-      if (d.id === docId) continue;
-      const dData = d.data() as Record<string, any>;
-      if (dData.method === cleanMethod) {
-        batch.delete(d.ref);
-      } else if (dData.is_primary && !requireAdminApproval) {
-        batch.update(d.ref, {
-          is_primary: false,
-          updated_at: nowIso,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
     const targetRef = doc(db, 'payment_accounts', docId);
     const autoCode = generateUniqueId('ACC');
-    batch.set(targetRef, {
+    const savedPayload = {
       docId,
       uid: cur.uid,
       method: cleanMethod,
       account_number: cleanNum,
       account_holder: cleanHolder,
-      approval_status: requireAdminApproval ? 'pending_admin' : 'approved',
+      approval_status: 'approved',
       verified_via_otp_id: verifiedOtp.otpId,
-      is_primary: !requireAdminApproval,
+      is_primary: true,
       auto_code: autoCode,
       created_at: nowIso,
       updated_at: nowIso,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
-
-    if (requireAdminApproval) {
-      const pcrRef = doc(db, 'payment_change_requests', `pcr_${cur.uid}_${cleanNum}`);
-      batch.set(pcrRef, {
-        id: `pcr_${cur.uid}_${cleanNum}`,
-        uid: cur.uid,
-        member_name: memSnap.data()?.name || '',
-        member_code: memSnap.data()?.member_code || '',
-        phone: memPhone,
-        method: cleanMethod,
-        account_number: cleanNum,
-        account_holder: cleanHolder,
-        status: 'pending_admin',
-        created_at: nowIso,
-        updated_at: nowIso,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await batch.commit();
+    };
+    await setDoc(targetRef, savedPayload);
     invalidateFirebaseReadCaches({ uid: cur.uid });
 
     return {
       ok: true,
-      pendingAdmin: requireAdminApproval,
+      pendingAdmin: false,
       autoCode,
-      message: requireAdminApproval
-        ? `বিকাশ/নগদ নম্বর পরিবর্তনের আবেদন জমা হয়েছে। অ্যাডমিনের অনুমোদনের পর অ্যাকাউন্ট সক্রিয় হবে। অ্যাকাউন্ট কোড: ${autoCode}`
-        : `বিকাশ/নগদ অ্যাকাউন্ট OTP যাচাইসহ সাথে সাথে সক্রিয় হয়েছে এবং ব্যবহৃত OTP বাতিল হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
+      paymentAccount: {
+        docId,
+        method: cleanMethod,
+        account_number: cleanNum,
+        account_holder: cleanHolder,
+        approval_status: 'approved',
+        is_primary: 1,
+        auto_code: autoCode,
+        updated_at: nowIso,
+      },
+      message: `বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে এবং লক করা হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
     };
   }
 
@@ -6228,14 +6267,116 @@ export async function handleFirebaseApiRequest(
       }
     }
 
+    let normalizedPaymentAccounts: any[] = [];
+    if (paySnap && !paySnap.empty) {
+      const resolvedPay = await resolveLockedPaymentAccountDocs(paySnap.docs, true);
+      if (resolvedPay.selectedDoc && resolvedPay.selectedData) {
+        normalizedPaymentAccounts = [
+          {
+            id: 1,
+            docId: resolvedPay.selectedDoc.id,
+            ...resolvedPay.selectedData,
+            approval_status: 'approved',
+            is_primary: 1,
+          },
+        ];
+      }
+    }
+
     return {
       member,
-      paymentAccounts: paySnap ? paySnap.docs.map((d, i) => ({ id: i + 1, ...d.data() })) : [],
+      paymentAccounts: normalizedPaymentAccounts,
       orders: Array.from(mergedOrdersMap.values()).map((od, i) => ({ id: i + 1, ...od })),
       topups: topSnap ? topSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() })) : [],
       withdrawals: wdrSnap ? wdrSnap.docs.map((d, i) => ({ id: i + 1, request_number: d.id, ...d.data() })) : [],
       transactions: txSnap ? txSnap.docs.map((d, i) => ({ id: i + 1, tx_number: d.id, ...d.data() })) : [],
       referrals: [],
+    };
+  }
+
+  // Admin Direct Update Member Payment Account (no approval step needed; immediately locked & active)
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/payment-account') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(
+      cleanPath.replace('/api/admin/members/', '').replace('/payment-account', '').trim()
+    );
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const targetUid = mSnap.id;
+    const { method: payMethod, accountHolder, accountNumber } = body || {};
+    const cleanMethod: 'bkash' | 'nagad' = payMethod === 'nagad' ? 'nagad' : 'bkash';
+    const cleanNum = normalizeBdPhoneClient(accountNumber);
+    const cleanHolder = String(accountHolder || '').trim().slice(0, 120);
+    if (!cleanNum || cleanHolder.length < 2) {
+      throw Object.assign(new Error('সঠিক নাম ও ১১ সংখ্যার বিকাশ/নগদ নম্বর দিন।'), { status: 400 });
+    }
+
+    const nowIso = new Date().toISOString();
+    const docId = `pa_${targetUid}_${cleanNum}`;
+    const [existingPaySnap, oldPcrSnap] = await Promise.all([
+      getDocs(query(collection(db, 'payment_accounts'), where('uid', '==', targetUid), limit(30))),
+      getDocs(query(collection(db, 'payment_change_requests'), where('uid', '==', targetUid), limit(30))).catch(
+        () => null
+      ),
+    ]);
+    const batch = writeBatch(db);
+    for (const d of existingPaySnap.docs) {
+      if (d.id !== docId) {
+        batch.delete(d.ref);
+      }
+    }
+    const targetRef = doc(db, 'payment_accounts', docId);
+    const autoCode = generateUniqueId('ACC');
+    batch.set(targetRef, {
+      docId,
+      uid: targetUid,
+      method: cleanMethod,
+      account_number: cleanNum,
+      account_holder: cleanHolder,
+      approval_status: 'approved',
+      is_primary: true,
+      auto_code: autoCode,
+      updated_by_admin: cur.uid,
+      created_at: nowIso,
+      updated_at: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (oldPcrSnap) {
+      for (const pdoc of oldPcrSnap.docs) {
+        const pdata = pdoc.data() as Record<string, any>;
+        if (pdata.status === 'pending' || pdata.status === 'pending_admin') {
+          batch.update(pdoc.ref, {
+            status: 'rejected',
+            admin_note: 'অ্যাডমিন সরাসরি নতুন পেমেন্ট অ্যাকাউন্ট সেট করেছেন।',
+            updated_at: nowIso,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    }
+    await batch.commit();
+    invalidateFirebaseReadCaches({ overview: true, uid: targetUid });
+    return {
+      ok: true,
+      paymentAccount: {
+        id: 1,
+        docId,
+        uid: targetUid,
+        method: cleanMethod,
+        account_number: cleanNum,
+        account_holder: cleanHolder,
+        approval_status: 'approved',
+        is_primary: 1,
+        auto_code: autoCode,
+        updated_at: nowIso,
+      },
+      message: 'সদস্যের পেমেন্ট অ্যাকাউন্ট সরাসরি আপডেট ও লক হয়েছে!',
     };
   }
 

@@ -2436,17 +2436,26 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
-      allow create: if isSignedIn() &&
+      allow create: if isAdmin() || (
+        isSignedIn() &&
         docHasUid(incoming(), request.auth.uid) &&
         incoming().get('method', '') in ['bkash', 'nagad'] &&
-        isValidPhone(incoming().get('account_number', ''));
+        isValidPhone(incoming().get('account_number', '')) &&
+        incoming().get('approval_status', 'approved') == 'approved'
+      );
       allow update: if resource != null && request.auth != null && request.resource != null && resource.data is map && request.resource.data is map && (
-        (docHasUid(existing(), request.auth.uid) && docHasUid(incoming(), request.auth.uid)) ||
-        isAdmin()
+        isAdmin() ||
+        (
+          docHasUid(existing(), request.auth.uid) &&
+          docHasUid(incoming(), request.auth.uid) &&
+          existing().get('approval_status', 'approved') in ['pending', 'pending_admin'] &&
+          incoming().get('approval_status', '') == 'approved' &&
+          incoming().get('method', '') == existing().get('method', '') &&
+          incoming().get('account_number', '') == existing().get('account_number', '') &&
+          incoming().get('account_holder', '') == existing().get('account_holder', '')
+        )
       );
-      allow delete: if isAdmin() || (
-        isSignedIn() && resource != null && docHasUid(existing(), request.auth.uid)
-      );
+      allow delete: if isAdmin();
     }
 
     // --- Collection: /payment_change_requests/{reqNum} ---

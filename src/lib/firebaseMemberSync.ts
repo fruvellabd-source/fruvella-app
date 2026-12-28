@@ -669,6 +669,7 @@ export function subscribeMemberLiveCollections(
   let sawFirstTarget = false;
   let sawFirstNotifs = false;
   let sawFirstTeam = false;
+  let sawFirstPayAccounts = false;
 
   const scheduleData = () => {
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -757,6 +758,19 @@ export function subscribeMemberLiveCollections(
         () => {
           if (!sawFirstTeam) {
             sawFirstTeam = true;
+            return;
+          }
+          scheduleData();
+        },
+        () => {}
+      )
+    );
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(10)),
+        () => {
+          if (!sawFirstPayAccounts) {
+            sawFirstPayAccounts = true;
             return;
           }
           scheduleData();
@@ -1490,35 +1504,47 @@ export async function syncMemberPaymentAccountToFirestore(
     const existingSnap = await getDocs(
       query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(30))
     );
-    const batch = writeBatch(db);
-    for (const d of existingSnap.docs) {
-      if (d.id === docId) continue;
-      const dData = d.data() as Record<string, any>;
-      if (dData.method === method) {
-        // Mirror SQLite behavior where saving a method replaces that method's saved number cleanly
-        batch.delete(d.ref);
-      } else if (dData.is_primary) {
-        batch.update(d.ref, {
-          is_primary: false,
+    // Once a member has any payment account set, members cannot overwrite or delete it.
+    if (!existingSnap.empty) {
+      const hasApproved = existingSnap.docs.some((d) => {
+        const st = String((d.data() as Record<string, any>).approval_status || 'approved');
+        return st === 'approved';
+      });
+      if (!hasApproved) {
+        const sortedPending = [...existingSnap.docs].sort((a, b) => {
+          const ad = a.data() as Record<string, any>;
+          const bd = b.data() as Record<string, any>;
+          return String(ad.created_at || ad.updated_at || '').localeCompare(
+            String(bd.created_at || bd.updated_at || '')
+          );
+        });
+        await updateDoc(sortedPending[0].ref, {
+          approval_status: 'approved',
+          is_primary: true,
           updated_at: nowIso,
           updatedAt: serverTimestamp(),
-        });
+        }).catch(() => {});
       }
+      return {
+        ok: false,
+        error:
+          'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।',
+      };
     }
+
     const targetRef = doc(db, 'payment_accounts', docId);
-    batch.set(targetRef, {
+    await setDoc(targetRef, {
       docId,
       uid,
       method,
       account_number: cleanNum,
       account_holder: cleanHolder,
       approval_status: 'approved',
-      is_primary: account.is_primary === undefined ? true : Boolean(account.is_primary),
+      is_primary: true,
       updated_at: nowIso,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await batch.commit();
 
     // Read-back confirmation
     const confirmSnap = await getDoc(targetRef);
@@ -1538,27 +1564,45 @@ export async function fetchMemberPaymentAccountsFromFirestore(uid: string): Prom
     const snap = await getDocs(
       query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(30))
     );
-    return snap.docs
-      .map((d, i) => {
-        const data = d.data() as Record<string, any>;
-        return {
-          id: i + 1,
-          user_id: 1,
-          method: (data.method === 'nagad' ? 'nagad' : 'bkash') as 'bkash' | 'nagad',
-          account_holder: String(data.account_holder || ''),
-          account_number: String(data.account_number || ''),
-          approval_status: String(data.approval_status || 'approved'),
-          is_primary: data.is_primary ? 1 : 0,
-          updated_at:
-            typeof data.updatedAt?.toDate === 'function'
-              ? data.updatedAt.toDate().toISOString()
-              : String(data.updated_at || new Date().toISOString()),
-        } as PaymentAccount;
-      })
+    if (snap.empty) return [];
+    const mapped = snap.docs.map((d, i) => {
+      const data = d.data() as Record<string, any>;
+      const rawStatus = String(data.approval_status || 'approved');
+      const createdIso =
+        typeof data.createdAt?.toDate === 'function'
+          ? data.createdAt.toDate().toISOString()
+          : String(data.created_at || data.updated_at || '');
+      const updatedIso =
+        typeof data.updatedAt?.toDate === 'function'
+          ? data.updatedAt.toDate().toISOString()
+          : String(data.updated_at || data.created_at || new Date().toISOString());
+      return {
+        id: i + 1,
+        user_id: 1,
+        method: (data.method === 'nagad' ? 'nagad' : 'bkash') as 'bkash' | 'nagad',
+        account_holder: String(data.account_holder || ''),
+        account_number: String(data.account_number || ''),
+        approval_status: rawStatus,
+        is_primary: data.is_primary ? 1 : 0,
+        updated_at: updatedIso,
+        _createdIso: createdIso,
+      };
+    });
+    const approved = mapped
+      .filter((a) => a.approval_status === 'approved')
       .sort((a, b) => {
         if (b.is_primary !== a.is_primary) return b.is_primary - a.is_primary;
         return a.updated_at < b.updated_at ? 1 : -1;
       });
+    const chosen =
+      approved.length > 0
+        ? approved[0]
+        : mapped
+            .filter((a) => a.approval_status === 'pending' || a.approval_status === 'pending_admin')
+            .sort((a, b) => a._createdIso.localeCompare(b._createdIso))[0];
+    if (!chosen) return [];
+    const { _createdIso: _ignore, ...clean } = chosen;
+    return [{ ...clean, approval_status: 'approved', is_primary: 1 }];
   } catch {
     return [];
   }

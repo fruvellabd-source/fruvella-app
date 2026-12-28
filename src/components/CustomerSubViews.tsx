@@ -27,6 +27,7 @@ import {
   AlertCircle,
   Ban,
   Upload,
+  Lock,
 } from 'lucide-react';
 import { compressImageToDataUrl } from '../lib/firebaseMedia.tsx';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
@@ -2518,7 +2519,13 @@ export function WithdrawFlowView({
               onClick={onGoToLinkPayment}
               className="font-bold text-slate-900 hover:text-[#C8102E] text-xs sm:text-sm"
             >
-              {isBn ? 'পেমেন্ট অ্যাকাউন্ট পরিবর্তন করুন' : 'Change Payment Account'}
+              {primaryPayAccount
+                ? isBn
+                  ? 'বিস্তারিত দেখুন'
+                  : 'View Details'
+                : isBn
+                ? 'অ্যাকাউন্ট যুক্ত করুন'
+                : 'Link Account'}
             </button>
           </div>
           {primaryPayAccount ? (
@@ -2667,6 +2674,7 @@ export function WithdrawFlowView({
  *    CHANGE PASSWORD (+ Mandatory Single-Use OTP) & LEDGER
  * ========================================================================== */
 export function LinkPaymentAccountView({
+  primaryPayAccount = null,
   payMethod,
   setPayMethod,
   payHolder,
@@ -2679,11 +2687,11 @@ export function LinkPaymentAccountView({
   onRequestAiOtp,
   aiOtpBusy = false,
   feedback,
-  pendingRequests,
   busy,
   onSubmit,
   onBack,
 }: {
+  primaryPayAccount?: PaymentAccount | null;
   payMethod: 'bkash' | 'nagad';
   setPayMethod: (m: 'bkash' | 'nagad') => void;
   payHolder: string;
@@ -2696,7 +2704,7 @@ export function LinkPaymentAccountView({
   onRequestAiOtp?: (proof: string) => Promise<{ ok: boolean; otpCode?: string; message: string } | null>;
   aiOtpBusy?: boolean;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
-  pendingRequests: PaymentChangeRequest[];
+  pendingRequests?: PaymentChangeRequest[];
   busy: boolean;
   onSubmit: (e: React.FormEvent) => void;
   onBack: () => void;
@@ -2732,6 +2740,63 @@ export function LinkPaymentAccountView({
     }
   }
 
+  if (primaryPayAccount) {
+    return (
+      <div className="min-h-[82vh] bg-[#F4F5F7]">
+        <SubPageHeader
+          title={isBn ? 'পেমেন্ট অ্যাকাউন্ট (লকড)' : 'Payment Account (Locked)'}
+          onBack={onBack}
+        />
+        <div className="max-w-lg mx-auto p-4">
+          <div className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <span className="w-8 h-8 rounded-full bg-amber-100 text-amber-800 inline-flex items-center justify-center shrink-0">
+                  <Lock className="w-4 h-4" />
+                </span>
+                <span className="text-sm font-extrabold text-slate-900">
+                  {isBn ? 'সক্রিয় ও লক করা পেমেন্ট অ্যাকাউন্ট' : 'Active & Locked Payment Account'}
+                </span>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
+                {isBn ? 'সক্রিয়' : 'Active'}
+              </span>
+            </div>
+
+            <div className="rounded-xl bg-[#F4F5F7] p-4 space-y-3 text-sm">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-slate-500">{isBn ? 'অ্যাকাউন্টধারীর নাম' : 'Account Holder Name'}</span>
+                <span className="font-bold text-slate-900 text-right">{primaryPayAccount.account_holder}</span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-slate-500">{isBn ? 'পেমেন্ট মাধ্যম' : 'Payment Method'}</span>
+                <span className="font-bold text-[#C8102E] uppercase">
+                  {primaryPayAccount.method === 'nagad' ? (isBn ? 'নগদ (Nagad)' : 'Nagad') : isBn ? 'বিকাশ (bKash)' : 'bKash'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-slate-500">{isBn ? 'নম্বর' : 'Number'}</span>
+                <span className="font-mono-num font-extrabold text-slate-900">
+                  {primaryPayAccount.account_number}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-950 font-semibold leading-relaxed">
+              আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।
+            </div>
+
+            {feedback?.type === 'ok' && (
+              <div className="p-3 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-800">
+                {localizeMessage(feedback.text, isBn)}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-[82vh] bg-[#F4F5F7]">
       <SubPageHeader
@@ -2740,14 +2805,6 @@ export function LinkPaymentAccountView({
       />
       <div className="max-w-lg mx-auto p-4">
         <div className="rounded-2xl bg-white p-5 space-y-4 shadow-sm border border-slate-200/80">
-          {pendingRequests.length > 0 && (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 font-semibold">
-              {isBn
-                ? `অপেক্ষমাণ অনুরোধ: ${pendingRequests.length}টি`
-                : `Pending Requests: ${pendingRequests.length}`}
-            </div>
-          )}
-
           <form onSubmit={onSubmit} noValidate className="space-y-4">
             <div>
               <label className="block text-sm font-semibold text-slate-800 mb-1.5">

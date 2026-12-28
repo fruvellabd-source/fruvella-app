@@ -2861,25 +2861,32 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
     otpResult = verifyAndConsumeSingleUseOtp(user.id, String(otpCode || ''), ['payment_account_change']);
     if (!otpResult.ok) return;
 
-    const existing = db
-      .prepare(`SELECT id FROM payment_accounts WHERE user_id = ? AND method = ?`)
-      .get(user.id, method) as { id: number } | undefined;
+    const existingAny = db
+      .prepare(`SELECT id, approval_status FROM payment_accounts WHERE user_id = ? ORDER BY id ASC LIMIT 1`)
+      .get(user.id) as { id: number; approval_status?: string } | undefined;
 
-    if (existing) {
-      db.prepare(
-        `UPDATE payment_accounts
-         SET account_holder = ?, account_number = ?, bank_name = NULL, branch_name = NULL, routing_number = NULL, is_primary = 1, verified_via_otp_id = ?, approval_status = 'approved', updated_at = ?
-         WHERE id = ?`
-      ).run(cleanHolder, normalizedNum, otpResult.otpId, now, existing.id);
-    } else {
-      db.prepare(`UPDATE payment_accounts SET is_primary = 0 WHERE user_id = ?`).run(user.id);
-      db.prepare(
-        `INSERT INTO payment_accounts (
-          user_id, method, account_holder, account_number, bank_name, branch_name, routing_number,
-          is_primary, verified_via_otp_id, approval_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 1, ?, 'approved', ?, ?)`
-      ).run(user.id, method, cleanHolder, normalizedNum, otpResult.otpId, now, now);
+    if (existingAny) {
+      if (existingAny.approval_status && existingAny.approval_status !== 'approved') {
+        db.prepare(`UPDATE payment_accounts SET approval_status = 'approved', is_primary = 1, updated_at = ? WHERE id = ?`).run(
+          now,
+          existingAny.id
+        );
+      }
+      otpResult = {
+        ok: false,
+        status: 403,
+        error:
+          'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।',
+      };
+      return;
     }
+
+    db.prepare(
+      `INSERT INTO payment_accounts (
+        user_id, method, account_holder, account_number, bank_name, branch_name, routing_number,
+        is_primary, verified_via_otp_id, approval_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 1, ?, 'approved', ?, ?)`
+    ).run(user.id, method, cleanHolder, normalizedNum, otpResult.otpId, now, now);
   });
   trx();
 

@@ -9,11 +9,34 @@ import {
   setPersistence,
   type Auth,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+let dbInstance: Firestore;
+try {
+  // Auto-detect long-polling so restrictive proxies, iframes, and mobile carriers
+  // do not stall WebChannel streams for 10s and drop into offline mode.
+  dbInstance = initializeFirestore(
+    app,
+    {
+      experimentalAutoDetectLongPolling: true,
+      experimentalLongPollingOptions: {
+        timeoutSeconds: 20,
+      },
+    },
+    firebaseConfig.firestoreDatabaseId
+  );
+} catch {
+  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+export const db = dbInstance;
 
 let authInstance: Auth;
 try {
@@ -77,6 +100,7 @@ export const authPersistenceReady: Promise<void> = auth.currentUser
 
 async function testConnection() {
   try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     await authPersistenceReady;
     if (!auth.currentUser) return;
     await getDocFromServer(doc(db, 'test', 'connection'));
