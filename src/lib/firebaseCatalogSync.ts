@@ -135,6 +135,9 @@ function docToAppSettings(data: Record<string, any>): Record<string, string> {
   if ('telegram_group_link' in out) {
     out.telegram_group_link = normalizeTelegramUrl(out.telegram_group_link);
   }
+  if (!('telegram_enabled' in out)) {
+    out.telegram_enabled = 'false';
+  }
   return out;
 }
 

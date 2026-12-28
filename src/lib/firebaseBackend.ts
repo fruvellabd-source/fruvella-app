@@ -370,6 +370,7 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   app_announcement: 'FRUVELLA-তে স্বাগতম! নতুন ১০টি প্রিমিয়াম বিদেশি ফল এখন পণ্য পৃষ্ঠায় উপলব্ধ।',
   site_base_url: 'https://fruvella.xyz',
   app_download_link: '',
+  telegram_enabled: 'false',
   telegram_group_link: '',
   login_bonus_enabled: 'true',
   login_bonus_amount: '200',
@@ -4126,8 +4127,15 @@ export async function handleFirebaseApiRequest(
           : raw.createdAt && typeof raw.createdAt.toDate === 'function'
           ? raw.createdAt.toDate().toISOString()
           : new Date().toISOString();
+      const rawSenderName = String(raw.sender_name || '').trim();
+      const sanitizedSenderName =
+        (tktId.startsWith('tkt_guest_') || rawSenderName.startsWith('অতিথি')) &&
+        raw.sender_type === 'member'
+          ? 'অতিথি (লগইন ছাড়া)'
+          : rawSenderName;
       return {
         ...raw,
+        sender_name: sanitizedSenderName,
         id: Number(raw.id || idx + 1),
         doc_id: raw.doc_id || d.id,
         created_at: iso,
@@ -4226,14 +4234,9 @@ export async function handleFirebaseApiRequest(
       checkGuestChatRateLimit(guestId);
     }
     const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
-    const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId, guestPhone } = body || {};
+    const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId } = body || {};
 
-    const cleanGuestPhone = guestPhone ? normalizeBdPhoneClient(String(guestPhone)) : null;
-    const senderName = isGuest
-      ? cleanGuestPhone
-        ? `অতিথি (লগইন ছাড়া · ${cleanGuestPhone})`
-        : 'অতিথি (লগইন ছাড়া)'
-      : 'সদস্য';
+    const senderName = isGuest ? 'অতিথি (লগইন ছাড়া)' : 'সদস্য';
 
     const ticketRef = doc(db, 'support_tickets', ticketId);
     const cachedTicket = _supportTicketCache.get(ticketId);
@@ -4300,7 +4303,6 @@ export async function handleFirebaseApiRequest(
           {
             status: nextStatus,
             ai_paused: nextAiPaused,
-            ...(cleanGuestPhone && !ticketDocData.guest_phone ? { guest_phone: cleanGuestPhone } : {}),
             unread_for_member: 0,
             unread_for_agent: increment(1),
             updated_at: nowIso,
@@ -4315,8 +4317,7 @@ export async function handleFirebaseApiRequest(
         uid: isGuest ? null : cur!.uid,
         is_guest: isGuest,
         guest_session_id: isGuest ? String(guestId) : null,
-        ...(cleanGuestPhone ? { guest_phone: cleanGuestPhone } : {}),
-        member_name: isGuest ? senderName : (memberProfile?.name || senderName),
+        member_name: isGuest ? 'অতিথি (লগইন ছাড়া)' : (memberProfile?.name || senderName),
         member_code: memberProfile?.member_code || (isGuest ? 'GUEST' : 'FRV-200001'),
         problem_summary: sanitizeSecretContent(String(content || 'সাধারণ সহায়তা')).slice(0, 80),
         status: 'ai_active',
@@ -4759,8 +4760,9 @@ export async function handleFirebaseApiRequest(
           targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
           targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
           targetBonusAmount: String(liveSettingsForAi.target_bonus_amount ?? '').trim(),
-          appAnnouncement: String(liveSettingsForAi.app_announcement ?? '').trim(),
+          appAnnouncement: liveAdminInfo.appAnnouncement || '',
           appDownloadLink: liveLinksForAi.appDownloadUrl,
+          telegramEnabled: Boolean(liveAdminInfo.telegramEnabled),
           telegramGroupLink: liveLinksForAi.telegramUrl,
           liveAdminInfo,
           unansweredRepeatCount: Number(ticketDocData.unanswered_repeat_count || 0),
@@ -4772,7 +4774,7 @@ export async function handleFirebaseApiRequest(
           userMessage: content || '',
           aiReferralShareEnabled: false,
           activeAdminReferralCode: null,
-          verifiedGuestPhone: isGuest ? cleanGuestPhone : null,
+          verifiedGuestPhone: null,
           checkRealAccountExistsByPhone:
             !isGuest && cur
               ? async (phone: string) => {
@@ -4896,8 +4898,9 @@ export async function handleFirebaseApiRequest(
               targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
               targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
               targetBonusAmount: String(liveSettingsForAi.target_bonus_amount ?? '').trim(),
-              appAnnouncement: String(liveSettingsForAi.app_announcement ?? '').trim(),
+              appAnnouncement: liveAdminInfo.appAnnouncement || '',
               appDownloadLink: liveLinksForAi.appDownloadUrl,
+              telegramEnabled: Boolean(liveAdminInfo.telegramEnabled),
               telegramGroupLink: liveLinksForAi.telegramUrl,
               liveAdminInfo,
               conversationHistory: priorMsgs.slice(-10).map((m) => ({
@@ -4929,7 +4932,7 @@ export async function handleFirebaseApiRequest(
                 liveAi.suggestedAction === 'app_telegram_cta'
               ? liveAi.suggestedAction
               : null;
-            onAiDelta?.(aiReplyText);
+            if (aiReplyText) onAiDelta?.(aiReplyText);
           } catch {
             // Keep deterministic local fallback if server AI endpoint is unreachable (e.g. offline/static hosting)
             if (aiReplyText) onAiDelta?.(aiReplyText);
@@ -4942,8 +4945,8 @@ export async function handleFirebaseApiRequest(
     }
 
     const textsToSave = aiReplyTexts.length > 0 ? aiReplyTexts : [aiReplyText];
-    // Push non-streamed replies (e.g. recharge flow / vision) immediately as well
-    if (onAiDelta && textsToSave.length > 0 && textsToSave[textsToSave.length - 1]) {
+    // Push non-streamed replies (e.g. recharge flow multi-bubble) immediately without re-emitting text-branch replies
+    if (onAiDelta && textsToSave.length > 1 && textsToSave[textsToSave.length - 1]) {
       onAiDelta(textsToSave[textsToSave.length - 1]);
     }
     const createdAiMsgs: SupportMessage[] = [];
@@ -5017,7 +5020,6 @@ export async function handleFirebaseApiRequest(
     const ticketRef = doc(db, 'support_tickets', ticketId);
     const nowIso = new Date().toISOString();
     const customSummary = body?.problemSummary ? String(body.problemSummary).trim().slice(0, 80) : null;
-    const cleanGuestPhone = body?.guestPhone ? normalizeBdPhoneClient(String(body.guestPhone)) : null;
 
     await setDoc(
       ticketRef,
@@ -5025,7 +5027,6 @@ export async function handleFirebaseApiRequest(
         ticket_number: `SUP-${ticketId.slice(-8).toUpperCase()}`,
         uid: isGuest ? null : cur!.uid,
         guest_session_id: isGuest ? String(guestId) : null,
-        ...(cleanGuestPhone ? { guest_phone: cleanGuestPhone } : {}),
         ...(customSummary ? { problem_summary: customSummary } : {}),
         status: 'agent_requested',
         ai_paused: 1,
@@ -5827,12 +5828,10 @@ export async function handleFirebaseApiRequest(
           ticket_number: String(td.ticket_number || d.id),
           is_guest: isGuestTicket,
           member_name: isGuestTicket
-            ? td.guest_phone
-              ? `অতিথি (লগইন ছাড়া · ${td.guest_phone})`
-              : 'অতিথি (লগইন ছাড়া)'
+            ? 'অতিথি (লগইন ছাড়া)'
             : String(td.member_name || 'সদস্য'),
           member_code: isGuestTicket ? 'GUEST' : String(td.member_code || 'FRV'),
-          guest_phone: td.guest_phone || null,
+          guest_phone: null,
           problem_summary: td.problem_summary || null,
           status: td.status || 'ai_active',
           ai_paused: Number(td.ai_paused || 0),
@@ -6399,6 +6398,13 @@ export async function handleFirebaseApiRequest(
         throw Object.assign(new Error('সঠিক অ্যাপ ডাউনলোড লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।'), { status: 400 });
       }
       mergedSettings.app_download_link = cleanAppUrl.slice(0, 500);
+    }
+    if ('telegram_enabled' in (body || {})) {
+      const rawEnabled = String(mergedSettings.telegram_enabled ?? 'false').trim().toLowerCase();
+      mergedSettings.telegram_enabled =
+        rawEnabled === 'true' || rawEnabled === '1' || rawEnabled === 'on' || rawEnabled === 'yes'
+          ? 'true'
+          : 'false';
     }
     if ('telegram_group_link' in (body || {})) {
       const rawTgUrl = String(mergedSettings.telegram_group_link || '').trim();

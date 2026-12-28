@@ -534,7 +534,13 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                     ) : null}
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    মোবাইল: <span className="font-mono-num">{selectedTicket.member_phone}</span> ·{' '}
+                    {!(selectedTicket.is_guest || selectedTicket.member_code === 'GUEST') &&
+                    selectedTicket.member_phone &&
+                    !/অতিথি/i.test(String(selectedTicket.member_phone)) ? (
+                      <>
+                        মোবাইল: <span className="font-mono-num">{selectedTicket.member_phone}</span> ·{' '}
+                      </>
+                    ) : null}
                     সমস্যার বিবরণ: {selectedTicket.problem_summary || 'সাধারণ সহায়তা'}
                   </p>
                 </div>

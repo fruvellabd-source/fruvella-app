@@ -48,6 +48,27 @@ export function normalizeTelegramUrl(raw: unknown): string {
   }
 }
 
+export function isTelegramFeatureEnabled(enabledRaw?: unknown, linkRaw?: unknown): boolean {
+  const enabled = String(enabledRaw ?? '').trim().toLowerCase() === 'true';
+  if (!enabled) return false;
+  return Boolean(normalizeTelegramUrl(linkRaw));
+}
+
+export function resolveEffectiveTelegramUrl(settingsOrEnabled?: unknown, linkRaw?: unknown): string {
+  if (
+    linkRaw === undefined &&
+    settingsOrEnabled &&
+    typeof settingsOrEnabled === 'object' &&
+    !Array.isArray(settingsOrEnabled)
+  ) {
+    const obj = settingsOrEnabled as Record<string, unknown>;
+    const enabledVal = obj.telegram_enabled !== undefined ? obj.telegram_enabled : obj.telegramEnabled;
+    const linkVal = obj.telegram_group_link !== undefined ? obj.telegram_group_link : obj.telegramGroupLink;
+    return isTelegramFeatureEnabled(enabledVal, linkVal) ? normalizeTelegramUrl(linkVal) : '';
+  }
+  return isTelegramFeatureEnabled(settingsOrEnabled, linkRaw) ? normalizeTelegramUrl(linkRaw) : '';
+}
+
 export function stripTelegramFromTextWhenClosed(text: string, liveTelegramUrl?: string): string {
   const raw = String(text || '').trim();
   if (!raw) return '';
@@ -66,10 +87,10 @@ export function stripTelegramFromTextWhenClosed(text: string, liveTelegramUrl?: 
     .filter((line) => {
       const t = line.trim();
       if (!t) return true;
-      if (/^(?:[•\-*📢🔗👉📣]*\s*)?(?:আমাদের\s*)?(?:অফিশিয়াল\s*|অফিশিয়াল\s*|সরকারি\s*)?টেলিগ্রাম\s*(?:গ্রুপ|চ্যানেল)?\s*(?:লিংক|লিঙ্ক)?\s*[:\-–—]?\s*$/i.test(t)) {
+      if (/^(?:[•\-*📢🔗👉📣]*\s*)?(?:আমাদের\s*)?(?:অফিশিয়াল\s*|অফিশিয়াল\s*|সরকারি\s*)?টেলিগ্রাম(?:\s*(?:গ্রুপ|চ্যানেল)(?:\s*(?:লিংক|লিঙ্ক))?|\s*(?:লিংক|লিঙ্ক)|\s*[:\-–—])\s*[:\-–—]?\s*$/i.test(t)) {
         return false;
       }
-      if (/^(?:[•\-*📢🔗👉📣]*\s*)?telegram\s*(?:group|channel)?\s*(?:link)?\s*[:\-–—]?\s*$/i.test(t)) {
+      if (/^(?:[•\-*📢🔗👉📣]*\s*)?telegram(?:\s*(?:group|channel)(?:\s*link)?|\s*link|\s*[:\-–—])\s*[:\-–—]?\s*$/i.test(t)) {
         return false;
       }
       return true;
@@ -78,6 +99,97 @@ export function stripTelegramFromTextWhenClosed(text: string, liveTelegramUrl?: 
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+export function stripTelegramFromAnnouncement(text: string, liveTelegramUrl?: string): string {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  if (normalizeTelegramUrl(liveTelegramUrl)) {
+    return raw;
+  }
+  const baseCleaned = stripTelegramFromTextWhenClosed(raw, '');
+  const stripped = baseCleaned
+    .replace(
+      /(?:^|[\s।.,\n])[^.\n।]*?(?:টেলিগ্রাম|telegram)[^.\n।]*(?:জয়েন|জয়েন|যুক্ত|গ্রুপ|চ্যানেল|লিংক|লিঙ্ক|join|group|channel|link|@fruvellaofficers)[^.\n।]*[।.]?/gi,
+      ' '
+    )
+    .replace(/(?:^|\s)@fruvellaofficers\b/gi, '');
+  return stripped
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^[\s।.,\-–—]+(?=\S)/, '')
+    .trim();
+}
+
+export interface GreetingParseResult {
+  greetingType: 'salam' | 'hello' | null;
+  greetingPrefix: string;
+  isEnglish: boolean;
+  remainder: string;
+}
+
+const SALAM_LEAD_RE =
+  /^(?:আসসালামু\s*আলাইকুম(?:\s*ও(?:য়া|য়া)\s*রাহমাতুল্লাহি?(?:\s*ও(?:য়া|য়া)\s*বারাকাতুহ)?)?|আস্সালামু\s*আলাইকুম(?:\s*ও(?:য়া|য়া)\s*রাহমাতুল্লাহি?(?:\s*ও(?:য়া|য়া)\s*বারাকাতুহ)?)?|সালাম|as[-\s]?salamu?\s*alaikum(?:\s*wa\s*rahmatullahi?(?:\s*wa\s*barakatuh)?)?|assalamu?\s*alaikum(?:\s*wa\s*rahmatullahi?(?:\s*wa\s*barakatuh)?)?|salam(?:\s*alaikum)?|slm)(?:\s+(?:ভাইয়া|ভাইয়া|ভাই|আপু|স্যার|ম্যাম|বন্ধু|অ্যাডমিন|admin|friend|bro|brother|sister|sir|apu|vai|vaiya|bhai))?(?=$|[\s,।!?;:\-–—.]+)/i;
+
+const HELLO_LEAD_RE =
+  /^(?:হ্যালো|হেলো|হাই|hello+|hi+|hey+|hlw|yo)(?:\s+(?:ভাইয়া|ভাইয়া|ভাই|আপু|স্যার|ম্যাম|বন্ধু|অ্যাডমিন|admin|friend|bro|brother|sister|sir|apu|vai|vaiya|bhai))?(?=$|[\s,।!?;:\-–—.]+)/i;
+
+export function extractGreetingPrefixAndRemainder(raw: string): GreetingParseResult {
+  const clean = String(raw || '').trim();
+  if (!clean) {
+    return { greetingType: null, greetingPrefix: '', isEnglish: false, remainder: '' };
+  }
+
+  const salamMatch = clean.match(SALAM_LEAD_RE);
+  if (salamMatch) {
+    const rest = clean.slice(salamMatch[0].length).replace(/^[\s,।!?;:\-–—.]+/, '').trim();
+    const isEnglish = !/[\u0980-\u09FF]/.test(clean) && /^[a-zA-Z]/.test(clean);
+    return {
+      greetingType: 'salam',
+      greetingPrefix: 'ওয়ালাইকুমুস সালাম! ',
+      isEnglish,
+      remainder: rest,
+    };
+  }
+
+  const helloMatch = clean.match(HELLO_LEAD_RE);
+  if (helloMatch) {
+    const matchedToken = helloMatch[0].trim();
+    const afterToken = clean.slice(helloMatch[0].length);
+    const hasDelim = /^[\s]*[,।!?;:\-–—]+/.test(afterToken) || afterToken.trim() === '';
+    const hasHonorific = /(?:ভাইয়া|ভাইয়া|ভাই|আপু|স্যার|ম্যাম|বন্ধু|অ্যাডমিন|admin|friend|bro|brother|sister|sir|apu|vai|vaiya|bhai)$/i.test(matchedToken);
+    const rest = afterToken.replace(/^[\s,।!?;:\-–—.]+/, '').trim();
+
+    // Prevent false positive on Bengali compound phrases like "হাই রেট" or "হাই প্রাইস"
+    const isBareBnHi = /^হাই$/i.test(matchedToken);
+    const looksLikeHighRateBn = isBareBnHi && !hasDelim && !hasHonorific && /^(?:রেট|রিটার্ন|প্রাইস|দাম|বোনাস|আয়|আয়|ইনকাম|প্যাকেজ|অর্ডার)/i.test(rest);
+    if (!looksLikeHighRateBn) {
+      const isEnglish = !/[\u0980-\u09FF]/.test(clean);
+      return {
+        greetingType: 'hello',
+        greetingPrefix: isEnglish ? 'Hello! ' : 'হ্যালো! ',
+        isEnglish,
+        remainder: rest,
+      };
+    }
+  }
+
+  return {
+    greetingType: null,
+    greetingPrefix: '',
+    isEnglish: !/[\u0980-\u09FF]/.test(clean) && /[a-zA-Z]/.test(clean),
+    remainder: clean,
+  };
+}
+
+export function prependGreetingPrefixIfNeeded(replyText: string, prefix?: string): string {
+  const cleanReply = String(replyText || '').trim();
+  const cleanPrefix = String(prefix || '');
+  if (!cleanPrefix || !cleanReply) return cleanReply;
+  if (/^(?:ওয়ালাইকুমুস\s*সালাম|ওয়ালাইকুমুস\s*সালাম|আসসালামু\s*আলাইকুম|সালাম|হ্যালো|hello|hi\b|walaikum)/i.test(cleanReply)) {
+    return cleanReply;
+  }
+  return `${cleanPrefix}${cleanReply}`;
 }
 
 export const TELEGRAM_CLOSED_MODAL_TITLE_BN = 'আন্তরিকভাবে দুঃখিত 🙏';

@@ -78,6 +78,7 @@ import {
   AGENT_WAIT_MS,
   normalizeTelegramUrl,
   resolveEffectiveHandoffStage,
+  resolveEffectiveTelegramUrl,
 } from './src/lib/agentHandoffShared.ts';
 import {
   buildLiveAdminInfoFromSettings,
@@ -1380,6 +1381,7 @@ function buildServerProductsSummary(): string {
 const FIRESTORE_SETTINGS_SYNC_ALLOWED_KEYS = [
   'app_announcement',
   'app_download_link',
+  'telegram_enabled',
   'telegram_group_link',
   'site_base_url',
   'apk_version',
@@ -1645,6 +1647,7 @@ function computeLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
     missed_window_policy: getSetting('missed_window_policy', ''),
     app_announcement: getSetting('app_announcement', ''),
     app_download_link: getSetting('app_download_link', ''),
+    telegram_enabled: getSetting('telegram_enabled', 'false'),
     telegram_group_link: getSetting('telegram_group_link', ''),
     site_base_url: getSetting('site_base_url', ''),
     apk_version: getSetting('apk_version', ''),
@@ -1684,9 +1687,10 @@ function computeLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
     targetDays: safeSettings.target_days,
     targetRechargeAmount: safeSettings.target_recharge_amount,
     targetBonusAmount: safeSettings.target_bonus_amount,
-    appAnnouncement: safeSettings.app_announcement,
+    appAnnouncement: liveAdminInfo.appAnnouncement || '',
     appDownloadLink: safeSettings.app_download_link,
-    telegramGroupLink: safeSettings.telegram_group_link,
+    telegramEnabled: Boolean(liveAdminInfo.telegramEnabled),
+    telegramGroupLink: liveAdminInfo.telegramGroupLink || '',
     aiCustomInstructions: getSetting('ai_custom_instructions', ''),
     liveAdminInfo,
   };
@@ -3479,7 +3483,10 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
       otpResult = {
         ok: false,
         status: 403,
-        error: getSetting('telegram_group_link', '').trim()
+        error: resolveEffectiveTelegramUrl(
+          getSetting('telegram_enabled', 'false'),
+          getSetting('telegram_group_link', '')
+        )
           ? 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'
           : 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।',
       };
@@ -4643,7 +4650,19 @@ app.post('/api/support/ai-chat', async (req, res) => {
       targetBonusAmount: pickLive(req.body?.targetBonusAmount, chatLiveSettings.targetBonusAmount),
       appAnnouncement: req.body?.appAnnouncement !== undefined ? String(req.body.appAnnouncement).trim() : chatLiveSettings.appAnnouncement,
       appDownloadLink: req.body?.appDownloadLink !== undefined ? String(req.body.appDownloadLink).trim() : chatLiveSettings.appDownloadLink,
-      telegramGroupLink: req.body?.telegramGroupLink !== undefined ? String(req.body.telegramGroupLink).trim() : chatLiveSettings.telegramGroupLink,
+      telegramEnabled:
+        req.body?.telegramEnabled !== undefined
+          ? Boolean(req.body.telegramEnabled)
+          : chatLiveSettings.telegramEnabled,
+      telegramGroupLink:
+        req.body?.telegramGroupLink !== undefined
+          ? resolveEffectiveTelegramUrl(
+              req.body?.telegramEnabled !== undefined
+                ? String(Boolean(req.body.telegramEnabled))
+                : getSetting('telegram_enabled', 'false'),
+              String(req.body.telegramGroupLink).trim()
+            )
+          : chatLiveSettings.telegramGroupLink,
       aiCustomInstructions: chatLiveSettings.aiCustomInstructions,
       liveAdminInfo: chatLiveSettings.liveAdminInfo,
       unansweredRepeatCount: 0,
@@ -5856,7 +5875,10 @@ app.post('/api/support/confirm-resolution', requireAuth, (req: AuthenticatedRequ
     now
   );
 
-  const memberPromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  const memberPromo = buildAppTelegramPromoBn(
+    getSetting('app_download_link', ''),
+    resolveEffectiveTelegramUrl(getSetting('telegram_enabled', 'false'), getSetting('telegram_group_link', ''))
+  );
   if (memberPromo) {
     db.prepare(
       `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
@@ -5927,7 +5949,10 @@ app.post('/api/support/idle-promo', requireAuth, (req: AuthenticatedRequest, res
   ) {
     return res.json({ ok: true, skipped: true });
   }
-  const idlePromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  const idlePromo = buildAppTelegramPromoBn(
+    getSetting('app_download_link', ''),
+    resolveEffectiveTelegramUrl(getSetting('telegram_enabled', 'false'), getSetting('telegram_group_link', ''))
+  );
   if (!idlePromo) {
     return res.json({ ok: true, skipped: true });
   }
@@ -6020,7 +6045,7 @@ app.get('/api/support/guest/ticket', (req, res) => {
 });
 
 app.post('/api/support/guest/message', async (req, res) => {
-  const { content, guestPhone } = req.body || {};
+  const { content } = req.body || {};
   const media = normalizeSupportMediaInput(req.body);
   const rawText = String(content || '').trim();
   if (!rawText && !media.mediaUrl) {
@@ -6037,8 +6062,6 @@ app.post('/api/support/guest/message', async (req, res) => {
     ? '[ভিডিও সংযুক্ত]'
     : '[ছবি সংযুক্ত]';
 
-  const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
-
   let ticket = db
     .prepare(
       `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
@@ -6050,14 +6073,11 @@ app.post('/api/support/guest/message', async (req, res) => {
     const info = db
       .prepare(
         `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
-         VALUES (?, NULL, ?, ?, ?, 'ai_active', 0, 1, ?, ?)`
+         VALUES (?, NULL, ?, NULL, ?, 'ai_active', 0, 1, ?, ?)`
       )
-      .run(generateUniqueCode('SUP'), sid, cleanPhone, displayOrDefaultText.slice(0, 80), now, now);
+      .run(generateUniqueCode('SUP'), sid, displayOrDefaultText.slice(0, 80), now, now);
     ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
   } else {
-    if (cleanPhone && !ticket.guest_phone) {
-      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(cleanPhone, ticket.id);
-    }
     if (ticket.status === 'resolved') {
       db.prepare(
         `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
@@ -6077,7 +6097,7 @@ app.post('/api/support/guest/message', async (req, res) => {
      VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
   ).run(
     ticket.id,
-    cleanPhone ? `অতিথি (${cleanPhone})` : 'অতিথি (লগইন ছাড়া)',
+    'অতিথি (লগইন ছাড়া)',
     rawText ? displayOrDefaultText : '',
     media.mediaUrl,
     media.mediaType,
@@ -6130,14 +6150,7 @@ app.post('/api/support/guest/message', async (req, res) => {
     const primaryAdminCode = null;
 
     const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
-    const candidatePhone =
-      cleanPhone ||
-      (phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null) ||
-      (ticket.guest_phone ? normalizeBdPhone(ticket.guest_phone) : null);
-
-    if (candidatePhone && !ticket.guest_phone) {
-      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(candidatePhone, ticket.id);
-    }
+    const candidatePhone = phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null;
 
     const existingMemberForPhone = candidatePhone
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
@@ -6257,7 +6270,7 @@ app.post('/api/support/guest/message', async (req, res) => {
 });
 
 app.post('/api/support/guest/message/stream', async (req, res) => {
-  const { content, guestPhone } = req.body || {};
+  const { content } = req.body || {};
   const media = normalizeSupportMediaInput(req.body);
   const rawText = String(content || '').trim();
   if (!rawText && !media.mediaUrl) {
@@ -6274,8 +6287,6 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     ? '[ভিডিও সংযুক্ত]'
     : '[ছবি সংযুক্ত]';
 
-  const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
-
   let ticket = db
     .prepare(
       `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
@@ -6287,14 +6298,11 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     const info = db
       .prepare(
         `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
-         VALUES (?, NULL, ?, ?, ?, 'ai_active', 0, 1, ?, ?)`
+         VALUES (?, NULL, ?, NULL, ?, 'ai_active', 0, 1, ?, ?)`
       )
-      .run(generateUniqueCode('SUP'), sid, cleanPhone, displayOrDefaultText.slice(0, 80), now, now);
+      .run(generateUniqueCode('SUP'), sid, displayOrDefaultText.slice(0, 80), now, now);
     ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
   } else {
-    if (cleanPhone && !ticket.guest_phone) {
-      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(cleanPhone, ticket.id);
-    }
     if (ticket.status === 'resolved') {
       db.prepare(
         `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
@@ -6314,7 +6322,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
      VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
   ).run(
     ticket.id,
-    cleanPhone ? `অতিথি (${cleanPhone})` : 'অতিথি (লগইন ছাড়া)',
+    'অতিথি (লগইন ছাড়া)',
     rawText ? displayOrDefaultText : '',
     media.mediaUrl,
     media.mediaType,
@@ -6377,14 +6385,7 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
     const primaryAdminCode = null;
 
     const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
-    const candidatePhone =
-      cleanPhone ||
-      (phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null) ||
-      (ticket.guest_phone ? normalizeBdPhone(ticket.guest_phone) : null);
-
-    if (candidatePhone && !ticket.guest_phone) {
-      db.prepare(`UPDATE support_tickets SET guest_phone = ? WHERE id = ?`).run(candidatePhone, ticket.id);
-    }
+    const candidatePhone = phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null;
 
     const existingMemberForPhone = candidatePhone
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
@@ -6526,8 +6527,7 @@ app.post('/api/support/guest/request-agent', (req, res) => {
     return res.status(403).json({ error: 'বর্তমানে লাইভ এজেন্ট সহায়তা সাময়িকভাবে বন্ধ রয়েছে।' });
   }
   const sid = getOrCreateGuestSupportSessionId(req, res);
-  const { problemSummary, guestPhone } = req.body || {};
-  const cleanPhone = guestPhone ? normalizeBdPhone(String(guestPhone)) : null;
+  const { problemSummary } = req.body || {};
 
   const ticket = db
     .prepare(
@@ -6546,14 +6546,13 @@ app.post('/api/support/guest/request-agent', (req, res) => {
          ai_paused = 1,
          agent_replied = 0,
          agent_handoff_stage = 'transferred',
-         guest_phone = COALESCE(?, guest_phone),
          problem_summary = COALESCE(?, problem_summary),
          unread_for_agent = unread_for_agent + 1,
          agent_requested_at = CASE WHEN status = 'agent_requested' THEN COALESCE(agent_requested_at, ?) ELSE ? END,
          wait_notice_sent = CASE WHEN status = 'agent_requested' THEN wait_notice_sent ELSE 0 END,
          updated_at = ?
      WHERE id = ?`
-  ).run(cleanPhone, customSummary, now, now, now, ticket.id);
+  ).run(customSummary, now, now, now, ticket.id);
 
   db.prepare(
     `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, created_at)
@@ -6604,7 +6603,10 @@ app.post('/api/support/guest/confirm-resolution', (req, res) => {
     now
   );
 
-  const guestResPromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  const guestResPromo = buildAppTelegramPromoBn(
+    getSetting('app_download_link', ''),
+    resolveEffectiveTelegramUrl(getSetting('telegram_enabled', 'false'), getSetting('telegram_group_link', ''))
+  );
   if (guestResPromo) {
     db.prepare(
       `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
@@ -6680,7 +6682,10 @@ app.post('/api/support/guest/idle-promo', (req, res) => {
   ) {
     return res.json({ ok: true, skipped: true });
   }
-  const guestIdlePromo = buildAppTelegramPromoBn(getSetting('app_download_link', ''), getSetting('telegram_group_link', ''));
+  const guestIdlePromo = buildAppTelegramPromoBn(
+    getSetting('app_download_link', ''),
+    resolveEffectiveTelegramUrl(getSetting('telegram_enabled', 'false'), getSetting('telegram_group_link', ''))
+  );
   if (!guestIdlePromo) {
     return res.json({ ok: true, skipped: true });
   }
@@ -6901,6 +6906,7 @@ app.post('/api/admin/login', async (req, res) => {
             'admin_referral_code',
             'site_base_url',
             'app_download_link',
+            'telegram_enabled',
             'telegram_group_link',
             'custom_logo_url',
             'referral_tier_b_percent',
@@ -7328,7 +7334,7 @@ app.get('/api/support-desk/tickets', requireAuth, requireAgentOrAdmin, (req: Aut
     .prepare(
       `SELECT t.*,
               COALESCE(u.name, 'অতিথি (লগইন ছাড়া)') as member_name,
-              COALESCE(u.phone, t.guest_phone, 'অতিথি') as member_phone,
+              COALESCE(u.phone, 'অতিথি (লগইন ছাড়া)') as member_phone,
               COALESCE(u.member_code, 'GUEST') as member_code,
               (CASE WHEN t.user_id IS NULL THEN 1 ELSE 0 END) as is_guest,
               ag.name as assigned_agent_name
@@ -7360,10 +7366,17 @@ app.get('/api/support-desk/tickets', requireAuth, requireAgentOrAdmin, (req: Aut
   const msgStmt = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`);
   const tickets = rows.map((r) => {
     const posIdx = waitingOrderedIds.indexOf(r.id);
+    const msgs = (msgStmt.all(r.id) as Array<any>).map((m) =>
+      (Number(r.is_guest || 0) === 1 || String(m.sender_name || '').startsWith('অতিথি')) &&
+      m.sender_type === 'member'
+        ? { ...m, sender_name: 'অতিথি (লগইন ছাড়া)' }
+        : m
+    );
     return {
       ...r,
+      guest_phone: null,
       queue_position: posIdx >= 0 ? posIdx + 1 : null,
-      messages: msgStmt.all(r.id),
+      messages: msgs,
     };
   });
   const agentShareEnabled = getSetting('agent_referral_code_share_enabled', 'true') === 'true';
@@ -9660,6 +9673,7 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
     'admin_referral_code',
     'site_base_url',
     'app_download_link',
+    'telegram_enabled',
     'telegram_group_link',
     'custom_logo_url',
     'referral_tier_b_percent',
@@ -9689,6 +9703,13 @@ app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermissio
       return res.status(400).json({ error: 'সঠিক অ্যাপ ডাউনলোড লিংক দিন (https:// বা http:// দিয়ে শুরু হতে হবে)।' });
     }
     req.body.app_download_link = cleanUrl.slice(0, 500);
+  }
+  if (req.body.telegram_enabled !== undefined) {
+    const rawEnabled = String(req.body.telegram_enabled ?? 'false').trim().toLowerCase();
+    req.body.telegram_enabled =
+      rawEnabled === 'true' || rawEnabled === '1' || rawEnabled === 'on' || rawEnabled === 'yes'
+        ? 'true'
+        : 'false';
   }
   if (req.body.telegram_group_link !== undefined) {
     const rawUrl = String(req.body.telegram_group_link || '').trim();
@@ -10623,6 +10644,7 @@ async function startServer() {
           'admin_referral_code',
           'site_base_url',
           'app_download_link',
+          'telegram_enabled',
           'telegram_group_link',
           'custom_logo_url',
           'referral_tier_b_percent',

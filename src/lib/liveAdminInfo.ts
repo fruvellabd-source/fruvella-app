@@ -1,4 +1,9 @@
-import { normalizeTelegramUrl, stripTelegramFromTextWhenClosed } from './agentHandoffShared.ts';
+import {
+  normalizeTelegramUrl,
+  resolveEffectiveTelegramUrl,
+  stripTelegramFromAnnouncement,
+  stripTelegramFromTextWhenClosed,
+} from './agentHandoffShared.ts';
 
 export interface LiveGlobalNotice {
   title?: string;
@@ -42,6 +47,7 @@ export interface LiveAdminPublicInfo {
 
   // Links, site & APK status
   appDownloadLink?: string;
+  telegramEnabled?: boolean;
   telegramGroupLink?: string;
   siteBaseUrl?: string;
   apkVersion?: string;
@@ -126,12 +132,14 @@ export function buildLiveAdminInfoFromSettings(
 ): LiveAdminPublicInfo {
   const rawAppLink = String(settings.app_download_link || '').trim();
   const rawTgLink = String(settings.telegram_group_link || '').trim();
+  const telegramEnabled = parseLiveBool(settings.telegram_enabled, false);
+  const effectiveTgLink = resolveEffectiveTelegramUrl(telegramEnabled, rawTgLink);
   const rawSiteUrl = String(settings.site_base_url || '').trim();
   const cleanNotices = Array.isArray(globalNotices)
     ? globalNotices
         .map((n) => ({
-          title: String(n?.title || '').trim().slice(0, 120),
-          message: String(n?.message || '').trim().slice(0, 400),
+          title: stripTelegramFromAnnouncement(String(n?.title || '').trim(), effectiveTgLink).slice(0, 120),
+          message: stripTelegramFromAnnouncement(String(n?.message || '').trim(), effectiveTgLink).slice(0, 400),
           createdAt: n?.createdAt ? String(n.createdAt).trim() : '',
         }))
         .filter((n) => n.title || n.message)
@@ -166,11 +174,15 @@ export function buildLiveAdminInfoFromSettings(
     secondWindowHours: String(settings.second_window_hours ?? '').trim(),
     missedWindowPolicy: String(settings.missed_window_policy ?? '').trim().slice(0, 600),
 
-    appAnnouncement: String(settings.app_announcement ?? '').trim().slice(0, 500),
+    appAnnouncement: stripTelegramFromAnnouncement(
+      String(settings.app_announcement ?? '').trim().slice(0, 500),
+      effectiveTgLink
+    ),
     globalNotices: cleanNotices,
 
     appDownloadLink: isValidLiveHttpUrl(rawAppLink) ? rawAppLink : '',
-    telegramGroupLink: normalizeTelegramUrl(rawTgLink),
+    telegramEnabled,
+    telegramGroupLink: effectiveTgLink,
     siteBaseUrl: isValidLiveHttpUrl(rawSiteUrl) ? rawSiteUrl : '',
     apkVersion: String(settings.apk_version ?? '').trim().slice(0, 32),
     apkVersionCode: String(settings.apk_version_code ?? '').trim().slice(0, 16),
@@ -285,12 +297,12 @@ export function buildAnnouncementAndNoticesReplyBn(
   globalNotices?: LiveGlobalNotice[],
   telegramGroupLink?: string
 ): string {
-  const ann = stripTelegramFromTextWhenClosed(String(appAnnouncement || '').trim(), telegramGroupLink);
+  const ann = stripTelegramFromAnnouncement(String(appAnnouncement || '').trim(), telegramGroupLink);
   const notices = Array.isArray(globalNotices)
     ? globalNotices
         .map((n) => ({
-          title: stripTelegramFromTextWhenClosed(String(n?.title || '').trim(), telegramGroupLink),
-          message: stripTelegramFromTextWhenClosed(String(n?.message || '').trim(), telegramGroupLink),
+          title: stripTelegramFromAnnouncement(String(n?.title || '').trim(), telegramGroupLink),
+          message: stripTelegramFromAnnouncement(String(n?.message || '').trim(), telegramGroupLink),
         }))
         .filter((n) => n.title || n.message)
         .slice(0, 5)
@@ -338,13 +350,14 @@ export function buildApkAndSiteReplyBn(
 
 export function buildLiveAdminPromptBlock(info?: LiveAdminPublicInfo): string {
   if (!info) return '';
+  const effectiveTg = info.telegramEnabled === false ? '' : normalizeTelegramUrl(info.telegramGroupLink);
   const noticesList =
     Array.isArray(info.globalNotices) && info.globalNotices.length > 0
       ? info.globalNotices
           .slice(0, 5)
           .map((n) => {
-            const titleClean = stripTelegramFromTextWhenClosed(String(n.title || '').trim(), info.telegramGroupLink);
-            const msgClean = stripTelegramFromTextWhenClosed(String(n.message || '').trim(), info.telegramGroupLink);
+            const titleClean = stripTelegramFromAnnouncement(String(n.title || '').trim(), effectiveTg);
+            const msgClean = stripTelegramFromAnnouncement(String(n.message || '').trim(), effectiveTg);
             return `${titleClean ? `${titleClean}: ` : ''}${msgClean}`.trim();
           })
           .filter(Boolean)
@@ -370,7 +383,7 @@ export function buildLiveAdminPromptBlock(info?: LiveAdminPublicInfo): string {
     .filter(Boolean)
     .join(', ');
   const visibleQuickTopics = (info.supportQuickTopics || []).filter(
-    (topic) => isValidLiveHttpUrl(info.telegramGroupLink) || !/টেলিগ্রাম|telegram/i.test(topic)
+    (topic) => isValidLiveHttpUrl(effectiveTg) || !/টেলিগ্রাম|telegram/i.test(topic)
   );
 
   return [

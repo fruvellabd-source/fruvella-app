@@ -40,6 +40,8 @@ import {
 } from '../lib/firebaseMaintenance.ts';
 import { OfflineBanner } from './OfflineBanner.tsx';
 import { localizeMessage, useLang } from '../lib/i18n.tsx';
+import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
+import { resolveEffectiveTelegramUrl } from '../lib/agentHandoffShared.ts';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
@@ -212,6 +214,13 @@ export function AuthViews({
     const unsubMaint = subscribeMaintenanceState((st) => {
       setFbMaint(st);
     });
+    const unsubSettings = subscribeAppSettingsFromFirestore((s) => {
+      if (!s) return;
+      setLiveSettings((prev) => ({ ...prev, ...s }));
+      if (s.custom_logo_url !== undefined) {
+        setBrandLogoUrl(s.custom_logo_url || '');
+      }
+    });
     apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
       .then((cfg) => {
         if (cfg.settings) {
@@ -222,10 +231,20 @@ export function AuthViews({
       .catch(() => {});
     return () => {
       unsubMaint();
+      unsubSettings();
     };
   }, []);
 
   useEffect(() => {
+    if (screen === 'support_reset') {
+      apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null)
+        .then((cfg) => {
+          if (cfg.settings) {
+            setLiveSettings(cfg.settings);
+          }
+        })
+        .catch(() => {});
+    }
     if (screen === 'login') {
       loadCaptcha();
       const saved = readSavedMemberCreds();
@@ -657,8 +676,11 @@ export function AuthViews({
             mode="guest"
             initialSubMode={supportInitialTab}
             appDownloadLink={liveSettings.app_download_link}
-            telegramGroupLink={liveSettings.telegram_group_link}
-            defaultPhone={loginPhone}
+            telegramEnabled={
+              String(liveSettings.telegram_enabled ?? 'false').trim().toLowerCase() === 'true'
+            }
+            telegramGroupLink={resolveEffectiveTelegramUrl(liveSettings)}
+            defaultPhone=""
             onBackToLogin={(prefillPhone) => {
               if (prefillPhone) setLoginPhone(prefillPhone);
               setScreen(supportReturnScreen);

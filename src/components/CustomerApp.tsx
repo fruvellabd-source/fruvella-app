@@ -115,7 +115,8 @@ import {
   WithdrawFlowView,
 } from './CustomerSubViews.tsx';
 import {
-  normalizeTelegramUrl,
+  resolveEffectiveTelegramUrl,
+  stripTelegramFromAnnouncement,
   TELEGRAM_CLOSED_MODAL_BODY_BN,
   TELEGRAM_CLOSED_MODAL_TITLE_BN,
 } from '../lib/agentHandoffShared.ts';
@@ -178,6 +179,22 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     fixedAmounts?: { B: number | null; C: number | null; D: number | null };
   }>({ B: [], C: [], D: [], percents: { B: 15, C: 7, D: 4 } });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const isTelegramEnabled =
+    String(settings.telegram_enabled ?? 'false').trim().toLowerCase() === 'true';
+  const effectiveTelegramUrl = resolveEffectiveTelegramUrl(settings);
+  const sanitizedAnnouncement = stripTelegramFromAnnouncement(
+    settings.app_announcement || '',
+    effectiveTelegramUrl
+  );
+  const sanitizedNotifications = useMemo(
+    () =>
+      notifications.map((n) => ({
+        ...n,
+        title_bn: stripTelegramFromAnnouncement(n.title_bn || '', effectiveTelegramUrl),
+        body_bn: stripTelegramFromAnnouncement(n.body_bn || '', effectiveTelegramUrl),
+      })),
+    [notifications, effectiveTelegramUrl]
+  );
   const [todayReceived, setTodayReceived] = useState(0);
   const [yesterdayReceived, setYesterdayReceived] = useState(0);
   const [productPurchaseCounts, setProductPurchaseCounts] = useState<Record<number, number>>({});
@@ -1437,7 +1454,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     e.preventDefault();
     if (busy || inFlightActionRef.current) return;
     if (paymentAccounts.length > 0) {
-      const hasLiveTg = Boolean(normalizeTelegramUrl(settings.telegram_group_link));
+      const hasLiveTg = Boolean(effectiveTelegramUrl);
       const lockedMsg = hasLiveTg
         ? 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য টেলিগ্রামে অথবা অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।'
         : 'আপনার এই পেজটি লক আছে। আপনি যদি বিকাশ অথবা নগদ নম্বর পরিবর্তন করতে চান, তাহলে অ্যাডমিনের সাথে যোগাযোগ করুন। গ্রাহক সেবার জন্য অনলাইন গ্রাহক সেবায় যোগাযোগ করুন, তারা যাচাই করে আপনাকে সাহায্য করবেন। নিজে থেকে নম্বর পরিবর্তন করা যাবে না।';
@@ -1885,7 +1902,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   hidePasswordResetTab={true}
                   quickTopics={quickTopics}
                   appDownloadLink={settings.app_download_link}
-                  telegramGroupLink={normalizeTelegramUrl(settings.telegram_group_link)}
+                  telegramEnabled={isTelegramEnabled}
+                  telegramGroupLink={effectiveTelegramUrl}
                 />
               </div>
             </div>
@@ -2060,7 +2078,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             payOtpCode={payOtpCode}
             setPayOtpCode={setPayOtpCode}
             onNavigateSupport={() => setSubPage('live_chat')}
-            hasTelegramLink={Boolean(normalizeTelegramUrl(settings.telegram_group_link))}
+            hasTelegramLink={Boolean(effectiveTelegramUrl)}
             onRequestAiOtp={(proof) => handleRequestAiOtp('payment_account_change', proof)}
             aiOtpBusy={aiOtpBusy}
             feedback={actionFeedback?.scope === 'payment_account' ? actionFeedback : null}
@@ -2146,7 +2164,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                 {/* Quick Action Bar */}
                 <div className="rounded-2xl bg-[#0A0A0C] text-white px-2 py-4 grid grid-cols-4 gap-1 sm:gap-2 shadow-sm">
                   {(() => {
-                    const liveTgUrl = normalizeTelegramUrl(settings.telegram_group_link);
+                    const liveTgUrl = effectiveTelegramUrl;
                     if (liveTgUrl) {
                       return (
                         <a
@@ -2484,8 +2502,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             {/* 4. NEWS TAB ("সংবাদ") */}
             {tab === 'news' && (
               <NewsFeedView
-                notifications={notifications}
-                announcement={settings.app_announcement}
+                notifications={sanitizedNotifications}
+                announcement={sanitizedAnnouncement}
               />
             )}
 
@@ -3004,12 +3022,12 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               </button>
             </div>
             <div className="overflow-y-auto space-y-3 pr-1">
-              {notifications.length === 0 ? (
+              {sanitizedNotifications.length === 0 ? (
                 <p className="text-xs text-slate-500 py-6 text-center">
                   {isBn ? 'কোনো নতুন বিজ্ঞপ্তি নেই।' : 'No new notices.'}
                 </p>
               ) : (
-                notifications.map((n) => (
+                sanitizedNotifications.map((n) => (
                   <div key={n.id} className="p-4 rounded-2xl bg-[#F4F5F7] border border-slate-200 space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <p className="font-bold text-sm text-[#C8102E]">{n.title_bn}</p>

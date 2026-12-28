@@ -17,9 +17,12 @@ import {
   AGENT_JOINED_NOTICE_BN,
   AGENT_RESOLVED_NOTICE_BN,
   buildNewUserGuideBn,
+  extractGreetingPrefixAndRemainder,
   GUEST_LOGIN_REQUIRED_BN,
   NEW_USER_GUIDE_PATTERN,
   normalizeTelegramUrl,
+  prependGreetingPrefixIfNeeded,
+  resolveEffectiveTelegramUrl,
   stripTelegramFromTextWhenClosed,
   TELEGRAM_CLOSED_REPLY_BN,
   TELEGRAM_QUESTION_PATTERN,
@@ -66,6 +69,7 @@ export interface ClientSupportAiContext {
   targetBonusAmount?: string;
   appAnnouncement?: string;
   appDownloadLink?: string;
+  telegramEnabled?: boolean;
   telegramGroupLink?: string;
   activeProductsCount?: number;
   minProductPrice?: number;
@@ -129,9 +133,14 @@ export function resolveSupportLinks(settings?: Record<string, string> | null): {
 } {
   const rawApp = String(settings?.app_download_link || '').trim();
   const rawTg = String(settings?.telegram_group_link || '').trim();
+  const hasEnabledFlag =
+    settings != null && Object.prototype.hasOwnProperty.call(settings, 'telegram_enabled');
+  const telegramUrl = hasEnabledFlag
+    ? resolveEffectiveTelegramUrl(settings?.telegram_enabled, rawTg)
+    : normalizeTelegramUrl(rawTg);
   return {
     appDownloadUrl: isValidHttpLink(rawApp) ? rawApp : '',
-    telegramUrl: normalizeTelegramUrl(rawTg),
+    telegramUrl,
   };
 }
 
@@ -177,8 +186,18 @@ export function replaceSupportLinksInText(
   } else {
     out = out.split(APP_TELEGRAM_PROMO_BN).join(resolvedApp ? APP_ONLY_PROMO_BN : '');
     out = stripTelegramFromTextWhenClosed(out, '');
-    if (!out && TELEGRAM_QUESTION_PATTERN.test(rawText) && !/(ডাউনলোড|download|app|অ্যাপ)/i.test(rawText)) {
+    const looksLikeTgLinkReply =
+      /(?:গ্রুপ\s*লিংক|চ্যানেল\s*লিংক|t\.me|tg:|https?:\/\/|জয়েন|জয়েন|📢)/i.test(rawText);
+    if (
+      !out &&
+      looksLikeTgLinkReply &&
+      TELEGRAM_QUESTION_PATTERN.test(rawText) &&
+      !/(ডাউনলোড|download|app|অ্যাপ)/i.test(rawText)
+    ) {
       return TELEGRAM_CLOSED_REPLY_BN;
+    }
+    if (!out && rawText.trim() && !looksLikeTgLinkReply) {
+      return rawText.trim();
     }
   }
   return out.trim();
@@ -534,12 +553,90 @@ export async function generateClientSupportReply(
   };
 }
 
+function getEffectiveClientTelegramUrl(ctx: ClientSupportAiContext): string {
+  if (ctx.telegramEnabled === false || ctx.liveAdminInfo?.telegramEnabled === false) {
+    return '';
+  }
+  return normalizeTelegramUrl(ctx.telegramGroupLink);
+}
+
 async function generateClientSupportReplyCore(
+  ctx: ClientSupportAiContext
+): Promise<ClientSupportAiResult> {
+  const parsedGreeting = extractGreetingPrefixAndRemainder(ctx.userMessage);
+  const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
+
+  // Rule 10: If user pressed "না" after the agent handoff question, do NOT send to agent — keep helping normally!
+  if (
+    (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) ||
+      lastAiMsg.includes('এজেন্টের কাছে পাঠিয়ে দেব') ||
+      lastAiMsg.includes('কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব')) &&
+    DECLINE_HANDOFF_PATTERN.test(ctx.userMessage.trim())
+  ) {
+    return {
+      replyBn: AGENT_HANDOFF_DECLINED_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'decline_handoff',
+    };
+  }
+
+  // Handle pure greetings or greeting + "how are you" alone; if a real question follows greeting, evaluate remainder and prepend greeting reply!
+  if (parsedGreeting.greetingType) {
+    if (!parsedGreeting.remainder) {
+      if (parsedGreeting.greetingType === 'salam') {
+        return {
+          replyBn: 'ওয়ালাইকুমুস সালাম! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+          canAnswer: true,
+          needsAgent: false,
+          topicKey: 'greeting_salam',
+        };
+      }
+      return {
+        replyBn: parsedGreeting.isEnglish
+          ? 'Hello! কীভাবে আপনাকে সাহায্য করতে পারি?'
+          : 'হ্যালো! কীভাবে আপনাকে সাহায্য করতে পারি?',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'greeting_hello',
+      };
+    }
+    const withoutHow = parsedGreeting.remainder
+      .replace(HOW_ARE_YOU_PATTERN, '')
+      .replace(/[\s,।!?.]+/g, '');
+    if (!withoutHow && HOW_ARE_YOU_PATTERN.test(parsedGreeting.remainder)) {
+      return {
+        replyBn:
+          parsedGreeting.greetingType === 'salam'
+            ? 'ওয়ালাইকুমুস সালাম! ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?'
+            : prependGreetingPrefixIfNeeded(
+                'ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+                parsedGreeting.greetingPrefix
+              ),
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: parsedGreeting.greetingType === 'salam' ? 'greeting_salam' : 'greeting_hello',
+      };
+    }
+    const bodyResult = await generateClientSupportReplyInner({
+      ...ctx,
+      userMessage: parsedGreeting.remainder,
+    });
+    return {
+      ...bodyResult,
+      replyBn: prependGreetingPrefixIfNeeded(bodyResult.replyBn, parsedGreeting.greetingPrefix),
+    };
+  }
+
+  return generateClientSupportReplyInner(ctx);
+}
+
+async function generateClientSupportReplyInner(
   ctx: ClientSupportAiContext
 ): Promise<ClientSupportAiResult> {
   const rawMsg = ctx.userMessage.trim();
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
-  const isFirstMessage = ctx.conversationHistory.filter((m) => m.sender_type === 'member').length === 0;
+  const effectiveTgUrl = getEffectiveClientTelegramUrl(ctx);
 
   // Rule 2: Admin confidential shield — ALWAYS runs FIRST (even on first message)
   if (ADMIN_SECRET_PATTERN.test(rawMsg)) {
@@ -716,43 +813,8 @@ async function generateClientSupportReplyCore(
     }
   }
 
-  // Rule 10: If user pressed "না" after the agent handoff question, do NOT send to agent — keep helping normally!
-  if (
-    (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) ||
-      lastAiMsg.includes('এজেন্টের কাছে পাঠিয়ে দেব') ||
-      lastAiMsg.includes('কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব')) &&
-    DECLINE_HANDOFF_PATTERN.test(rawMsg)
-  ) {
-    return {
-      replyBn: AGENT_HANDOFF_DECLINED_BN,
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'decline_handoff',
-    };
-  }
-
-  // Rule 1: Warm greetings for Salam / Hi / Hello / How are you (runs even on first message!)
-  const hasSalam = SALAM_PATTERN.test(rawMsg) || /(আসসালামু\s*আলাইকুম|সালাম|assalamu?\s*alaikum|salam)/i.test(rawMsg);
+  // Rule 1: Remaining day/farewell/thanks greetings
   const hasHowAreYou = HOW_ARE_YOU_PATTERN.test(rawMsg);
-  if (hasSalam && rawMsg.length <= 45) {
-    return {
-      replyBn: hasHowAreYou
-        ? 'ওয়ালাইকুমুস সালাম! ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?'
-        : 'ওয়ালাইকুমুস সালাম! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'greeting_salam',
-    };
-  }
-  if (HI_HELLO_PATTERN.test(rawMsg)) {
-    const isEnglishGreeting = /[a-z]/i.test(rawMsg) && !/[\u0980-\u09FF]/.test(rawMsg);
-    return {
-      replyBn: isEnglishGreeting ? 'Hello! কীভাবে আপনাকে সাহায্য করতে পারি?' : 'হ্যালো! কীভাবে আপনাকে সাহায্য করতে পারি?',
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'greeting_hello',
-    };
-  }
   if (GOOD_DAY_GREETING_PATTERN.test(rawMsg)) {
     const lower = rawMsg.toLowerCase();
     const reply = lower.includes('morning') || rawMsg.includes('সকাল')
@@ -770,7 +832,7 @@ async function generateClientSupportReplyCore(
     };
   }
   if (GOODBYE_PATTERN.test(rawMsg)) {
-    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, effectiveTgUrl);
     return {
       replyBn: promo ? `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${promo}` : 'ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।',
       canAnswer: true,
@@ -780,7 +842,7 @@ async function generateClientSupportReplyCore(
     };
   }
   if (THANKS_PATTERN.test(rawMsg)) {
-    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, effectiveTgUrl);
     return {
       replyBn: promo ? `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${promo}` : 'আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।',
       canAnswer: true,
@@ -796,7 +858,7 @@ async function generateClientSupportReplyCore(
     RESOLVED_ISSUE_PATTERN.test(rawMsg) &&
     !RESOLVED_ISSUE_NEGATION_PATTERN.test(rawMsg)
   ) {
-    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, effectiveTgUrl);
     return {
       replyBn: promo ? `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${promo}` : 'দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!',
       canAnswer: true,
@@ -851,8 +913,7 @@ async function generateClientSupportReplyCore(
     !OTP_REQUEST_PATTERN.test(rawMsg) &&
     !FORGOT_PASSWORD_PATTERN.test(rawMsg)
   ) {
-    const tgUrl = normalizeTelegramUrl(ctx.telegramGroupLink);
-    if (!tgUrl) {
+    if (!effectiveTgUrl) {
       return {
         replyBn: TELEGRAM_CLOSED_REPLY_BN,
         canAnswer: true,
@@ -865,7 +926,7 @@ async function generateClientSupportReplyCore(
       !/(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|কবে\s*চালু|কতদিন\s*থাকবে)/i.test(rawMsg);
     if (wantsOnlyTelegram) {
       return {
-        replyBn: `📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`,
+        replyBn: `📢 টেলিগ্রাম গ্রুপ লিংক:\n${effectiveTgUrl}`,
         canAnswer: true,
         needsAgent: false,
         topicKey: 'telegram_link',
@@ -880,10 +941,9 @@ async function generateClientSupportReplyCore(
     !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
     (DOWNLOAD_LINK_PATTERN.test(rawMsg) || APP_LAUNCH_LONGEVITY_PATTERN.test(rawMsg))
   ) {
-    const normalizedTg = normalizeTelegramUrl(ctx.telegramGroupLink);
-    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || Boolean(normalizedTg);
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || Boolean(effectiveTgUrl);
     return {
-      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, normalizedTg),
+      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, effectiveTgUrl),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'app_launch_longevity_download',
@@ -1043,11 +1103,11 @@ async function generateClientSupportReplyCore(
 
   // Live APK Version / Download status / Website Link
   if (APK_SITE_INFO_PATTERN.test(rawMsg)) {
-    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink);
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(effectiveTgUrl);
     return {
       replyBn: buildApkAndSiteReplyBn(
         ctx.liveAdminInfo,
-        buildLiveLinksBlockBn(ctx.appDownloadLink, ctx.telegramGroupLink)
+        buildLiveLinksBlockBn(ctx.appDownloadLink, effectiveTgUrl)
       ),
       canAnswer: true,
       needsAgent: false,
@@ -1062,7 +1122,7 @@ async function generateClientSupportReplyCore(
       replyBn: buildAnnouncementAndNoticesReplyBn(
         ctx.appAnnouncement ?? ctx.liveAdminInfo?.appAnnouncement,
         ctx.liveAdminInfo?.globalNotices,
-        ctx.telegramGroupLink
+        effectiveTgUrl
       ),
       canAnswer: true,
       needsAgent: false,

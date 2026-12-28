@@ -19,9 +19,12 @@ import {
   AGENT_JOINED_NOTICE_BN,
   AGENT_RESOLVED_NOTICE_BN,
   buildNewUserGuideBn,
+  extractGreetingPrefixAndRemainder,
   GUEST_LOGIN_REQUIRED_BN,
   NEW_USER_GUIDE_PATTERN,
   normalizeTelegramUrl,
+  prependGreetingPrefixIfNeeded,
+  stripTelegramFromAnnouncement,
   stripTelegramFromTextWhenClosed,
   TELEGRAM_CLOSED_REPLY_BN,
   TELEGRAM_QUESTION_PATTERN,
@@ -111,6 +114,7 @@ export interface SupportAiContext {
   targetBonusAmount?: string;
   appAnnouncement?: string;
   appDownloadLink?: string;
+  telegramEnabled?: boolean;
   telegramGroupLink?: string;
   activeProductsCount?: number;
   minProductPrice?: number;
@@ -289,6 +293,8 @@ const SALAM_PATTERN =
   /^(?:আসসালামু\s*আলাইকুম|আস্সালামু\s*আলাইকুম|সালাম|assalamu?\s*alaikum|as[-\s]?salamu?\s*alaikum|salam|slm)[\s!.,?।]*$/i;
 const HI_HELLO_PATTERN =
   /^(?:হাই|হ্যালো|হেলো|hi+|hello+|hey+|hlw|yo)[\s!.,?।]*$/i;
+const GOOD_DAY_GREETING_PATTERN =
+  /^(?:good\s*(?:morning|afternoon|evening|night)|শুভ\s*(?:সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত্রি|রাত))[\s!.,?।]*$/i;
 const HOW_ARE_YOU_PATTERN =
   /(?:কেমন\s*আছেন|কেমন\s*আছো|কেমন\s*আছ|kemon\s*(?:achen|acho|aso|asen)|how\s*are\s*you|ki\s*khobor|কি\s*খবর)/i;
 const CONFUSED_OR_REPEAT_PATTERN =
@@ -456,10 +462,86 @@ function buildFirstMessageGuide(ctx: SupportAiContext): string {
 const OTHER_MEMBER_DETAILS_PATTERN =
   /(?:কার\s*নামে|কার\s*অ্যাকাউন্ট|ব্যালেন্স|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|frv|আইডি|তথ্য|বিস্তারিত|trxid|ট্রানজেকশন|নাম(?!্ব|ব)|\bname\b|balance|order|recharge|withdraw|target|bonus|info|details|account\s*holder|(?:^|\s)কার(?:\s|$|\?))/i;
 
+function getEffectiveServerTelegramUrl(ctx: SupportAiContext): string {
+  if (ctx.telegramEnabled === false || ctx.liveAdminInfo?.telegramEnabled === false) {
+    return '';
+  }
+  return normalizeTelegramUrl(ctx.telegramGroupLink);
+}
+
 async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<SupportAiResult | null> {
+  const parsedGreeting = extractGreetingPrefixAndRemainder(ctx.userMessage);
+  const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
+
+  // Rule 10: If user pressed "না" after the agent handoff question, do NOT send to agent — keep helping!
+  if (
+    (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) ||
+      lastAiMsg.includes('এজেন্টের কাছে পাঠিয়ে দেব') ||
+      lastAiMsg.includes('কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব')) &&
+    DECLINE_HANDOFF_PATTERN.test(ctx.userMessage.trim())
+  ) {
+    return {
+      replyBn: AGENT_HANDOFF_DECLINED_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'decline_handoff',
+    };
+  }
+
+  if (parsedGreeting.greetingType) {
+    if (!parsedGreeting.remainder) {
+      if (parsedGreeting.greetingType === 'salam') {
+        return {
+          replyBn: 'ওয়ালাইকুমুস সালাম! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+          canAnswer: true,
+          needsAgent: false,
+          topicKey: 'greeting_salam',
+        };
+      }
+      return {
+        replyBn: parsedGreeting.isEnglish
+          ? 'Hello! কীভাবে আপনাকে সাহায্য করতে পারি?'
+          : 'হ্যালো! কীভাবে আপনাকে সাহায্য করতে পারি?',
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'greeting_hello',
+      };
+    }
+    const withoutHow = parsedGreeting.remainder
+      .replace(HOW_ARE_YOU_PATTERN, '')
+      .replace(/[\s,।!?.]+/g, '');
+    if (!withoutHow && HOW_ARE_YOU_PATTERN.test(parsedGreeting.remainder)) {
+      return {
+        replyBn:
+          parsedGreeting.greetingType === 'salam'
+            ? 'ওয়ালাইকুমুস সালাম! ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?'
+            : prependGreetingPrefixIfNeeded(
+                'ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+                parsedGreeting.greetingPrefix
+              ),
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: parsedGreeting.greetingType === 'salam' ? 'greeting_salam' : 'greeting_hello',
+      };
+    }
+    const bodyResult = await resolveFastPathSupportReplyInner({
+      ...ctx,
+      userMessage: parsedGreeting.remainder,
+    });
+    if (!bodyResult) return null;
+    return {
+      ...bodyResult,
+      replyBn: prependGreetingPrefixIfNeeded(bodyResult.replyBn, parsedGreeting.greetingPrefix),
+    };
+  }
+
+  return resolveFastPathSupportReplyInner(ctx);
+}
+
+async function resolveFastPathSupportReplyInner(ctx: SupportAiContext): Promise<SupportAiResult | null> {
   const rawMsg = ctx.userMessage.trim();
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
-  const isFirstMessage = ctx.conversationHistory.filter((m) => m.sender_type === 'member').length === 0;
+  const effectiveTgUrl = getEffectiveServerTelegramUrl(ctx);
 
   // Rule 2 (<1ms): Admin confidential shield — ALWAYS runs FIRST (even on first message)
   if (isAdminSecretRequest(rawMsg)) {
@@ -629,45 +711,26 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
     }
   }
 
-  // Rule 10: If user pressed "না" after the agent handoff question, do NOT send to agent — keep helping!
-  if (
-    (lastAiMsg.includes(AGENT_HANDOFF_QUESTION_BN) ||
-      lastAiMsg.includes('এজেন্টের কাছে পাঠিয়ে দেব') ||
-      lastAiMsg.includes('কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব')) &&
-    DECLINE_HANDOFF_PATTERN.test(rawMsg)
-  ) {
-    return {
-      replyBn: AGENT_HANDOFF_DECLINED_BN,
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'decline_handoff',
-    };
-  }
-
-  // Rule 1: Warm greetings for Salam / Hi / Hello / How are you (runs even on first message!)
-  const hasSalam = SALAM_PATTERN.test(rawMsg) || /(আসসালামু\s*আলাইকুম|সালাম|assalamu?\s*alaikum|salam)/i.test(rawMsg);
+  // Rule 1: Remaining day/farewell/thanks greetings
   const hasHowAreYou = HOW_ARE_YOU_PATTERN.test(rawMsg);
-  if (hasSalam && rawMsg.length <= 45) {
+  if (GOOD_DAY_GREETING_PATTERN.test(rawMsg)) {
+    const lower = rawMsg.toLowerCase();
+    const reply = lower.includes('morning') || rawMsg.includes('সকাল')
+      ? 'শুভ সকাল! কীভাবে আপনাকে সাহায্য করতে পারি?'
+      : lower.includes('afternoon') || rawMsg.includes('দুপুর')
+      ? 'শুভ দুপুর! কীভাবে আপনাকে সাহায্য করতে পারি?'
+      : lower.includes('evening') || rawMsg.includes('সন্ধ্যা') || rawMsg.includes('বিকেল')
+      ? 'শুভ সন্ধ্যা! কীভাবে আপনাকে সাহায্য করতে পারি?'
+      : 'শুভ রাত্রি! কিছু জানার থাকলে লিখুন।';
     return {
-      replyBn: hasHowAreYou
-        ? 'ওয়ালাইকুমুস সালাম! ধন্যবাদ, আমি আপনার সাহায্যের জন্য প্রস্তুত আছি। আমি আপনাকে কীভাবে সাহায্য করতে পারি?'
-        : 'ওয়ালাইকুমুস সালাম! FRUVELLA গ্রাহক সেবায় স্বাগতম। আমি আপনাকে কীভাবে সাহায্য করতে পারি?',
+      replyBn: reply,
       canAnswer: true,
       needsAgent: false,
-      topicKey: 'greeting_salam',
-    };
-  }
-  if (HI_HELLO_PATTERN.test(rawMsg)) {
-    const isEnglishGreeting = /[a-z]/i.test(rawMsg) && !/[\u0980-\u09FF]/.test(rawMsg);
-    return {
-      replyBn: isEnglishGreeting ? 'Hello! কীভাবে আপনাকে সাহায্য করতে পারি?' : 'হ্যালো! কীভাবে আপনাকে সাহায্য করতে পারি?',
-      canAnswer: true,
-      needsAgent: false,
-      topicKey: 'greeting_hello',
+      topicKey: 'greeting_day',
     };
   }
   if (GOODBYE_PATTERN.test(rawMsg)) {
-    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, effectiveTgUrl);
     return {
       replyBn: promo ? `ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।\n\n${promo}` : 'ভালো থাকবেন! যেকোনো প্রয়োজনে আবার লিখবেন।',
       canAnswer: true,
@@ -677,7 +740,7 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
     };
   }
   if (THANKS_PATTERN.test(rawMsg)) {
-    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, effectiveTgUrl);
     return {
       replyBn: promo ? `আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।\n\n${promo}` : 'আপনাকেও ধন্যবাদ! আর কিছু জানার থাকলে অবশ্যই লিখুন।',
       canAnswer: true,
@@ -693,7 +756,7 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
     RESOLVED_ISSUE_PATTERN.test(rawMsg) &&
     !RESOLVED_ISSUE_NEGATION_PATTERN.test(rawMsg)
   ) {
-    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, ctx.telegramGroupLink);
+    const promo = buildAppTelegramPromoBn(ctx.appDownloadLink, effectiveTgUrl);
     return {
       replyBn: promo ? `দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!\n\n${promo}` : 'দারুণ, আপনার সমস্যার সমাধান হয়েছে শুনে ভালো লাগল!',
       canAnswer: true,
@@ -732,8 +795,7 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
     !OTP_REQUEST_PATTERN.test(rawMsg) &&
     !FORGOT_PASSWORD_PATTERN.test(rawMsg)
   ) {
-    const tgUrl = normalizeTelegramUrl(ctx.telegramGroupLink);
-    if (!tgUrl) {
+    if (!effectiveTgUrl) {
       return {
         replyBn: TELEGRAM_CLOSED_REPLY_BN,
         canAnswer: true,
@@ -746,7 +808,7 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
       !/(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|কবে\s*চালু|কতদিন\s*থাকবে)/i.test(rawMsg);
     if (wantsOnlyTelegram) {
       return {
-        replyBn: `📢 টেলিগ্রাম গ্রুপ লিংক:\n${tgUrl}`,
+        replyBn: `📢 টেলিগ্রাম গ্রুপ লিংক:\n${effectiveTgUrl}`,
         canAnswer: true,
         needsAgent: false,
         topicKey: 'telegram_link',
@@ -761,10 +823,9 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
     !FORGOT_PASSWORD_PATTERN.test(rawMsg) &&
     (DOWNLOAD_LINK_PATTERN.test(rawMsg) || APP_LAUNCH_LONGEVITY_PATTERN.test(rawMsg))
   ) {
-    const normalizedTg = normalizeTelegramUrl(ctx.telegramGroupLink);
-    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || Boolean(normalizedTg);
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || Boolean(effectiveTgUrl);
     return {
-      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, normalizedTg),
+      replyBn: buildFruvellaInfoReplyBn(ctx.appDownloadLink, effectiveTgUrl),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'app_launch_longevity_download',
@@ -925,11 +986,11 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
 
   // Live APK Version / Download status / Website Link
   if (APK_SITE_INFO_PATTERN.test(rawMsg)) {
-    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(ctx.telegramGroupLink);
+    const hasAnyLink = isValidHttpLink(ctx.appDownloadLink) || isValidHttpLink(effectiveTgUrl);
     return {
       replyBn: buildApkAndSiteReplyBn(
         ctx.liveAdminInfo,
-        buildLiveLinksBlockBn(ctx.appDownloadLink, ctx.telegramGroupLink)
+        buildLiveLinksBlockBn(ctx.appDownloadLink, effectiveTgUrl)
       ),
       canAnswer: true,
       needsAgent: false,
@@ -944,7 +1005,7 @@ async function resolveFastPathSupportReply(ctx: SupportAiContext): Promise<Suppo
       replyBn: buildAnnouncementAndNoticesReplyBn(
         ctx.appAnnouncement ?? ctx.liveAdminInfo?.appAnnouncement,
         ctx.liveAdminInfo?.globalNotices,
-        ctx.telegramGroupLink
+        effectiveTgUrl
       ),
       canAnswer: true,
       needsAgent: false,
@@ -1122,13 +1183,13 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
   const liveAppLink = isValidHttpLink(ctx.appDownloadLink)
     ? String(ctx.appDownloadLink).trim()
     : 'এখনো সেট করা হয়নি (কোনো পুরোনো লিংক বলবে না)';
-  const normalizedLiveTg = normalizeTelegramUrl(ctx.telegramGroupLink);
+  const normalizedLiveTg = getEffectiveServerTelegramUrl(ctx);
   const hasLiveTgLink = Boolean(normalizedLiveTg);
   const liveTgLink = hasLiveTgLink
     ? normalizedLiveTg
     : 'বর্তমানে বন্ধ আছে (কখনোই টেলিগ্রামে যেতে বলবে না বা কোনো টেলিগ্রাম লিংক দিবে না)';
   const liveAnnouncement =
-    stripTelegramFromTextWhenClosed(String(ctx.appAnnouncement || '').trim(), normalizedLiveTg) ||
+    stripTelegramFromAnnouncement(String(ctx.appAnnouncement || '').trim(), normalizedLiveTg) ||
     'কোনো ঘোষণা নেই';
   const liveMinTopup = formatMoneyAmount(ctx.minTopupAmount);
   const liveMinWithdraw = formatMoneyAmount(ctx.minWithdrawAmount);
@@ -1143,6 +1204,7 @@ function buildSupportPrompt(ctx: SupportAiContext): { systemInstruction: string;
   const extraLiveBlock = ctx.liveAdminInfo
     ? buildLiveAdminPromptBlock({
         ...ctx.liveAdminInfo,
+        telegramEnabled: hasLiveTgLink,
         telegramGroupLink: normalizedLiveTg,
       })
     : '';
@@ -1357,12 +1419,19 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
   const fast = await resolveFastPathSupportReply(ctx);
   if (fast) return { ...fast, replyBn: withSupportFooter(fast.replyBn) };
 
+  const parsedGreeting = extractGreetingPrefixAndRemainder(ctx.userMessage);
+  const greetingPrefix = parsedGreeting.greetingType && parsedGreeting.remainder ? parsedGreeting.greetingPrefix : '';
+  const effectiveCtx: SupportAiContext = greetingPrefix
+    ? { ...ctx, userMessage: parsedGreeting.remainder }
+    : ctx;
+  const effectiveTgUrl = getEffectiveServerTelegramUrl(effectiveCtx);
+
   if (!process.env.GEMINI_API_KEY) {
-    const fb = await resolveRuleBasedSupportReply(ctx);
-    return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
+    const fb = await resolveRuleBasedSupportReply(effectiveCtx);
+    return { ...fb, replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(fb.replyBn, greetingPrefix)) };
   }
 
-  const { systemInstruction, prompt } = buildSupportPrompt(ctx);
+  const { systemInstruction, prompt } = buildSupportPrompt(effectiveCtx);
 
   let rawText = '';
   const FAST_DEADLINE_MS = 1700;
@@ -1381,13 +1450,13 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
     );
     rawText = extractInteractionText(interaction);
   } catch {
-    const fb = await resolveRuleBasedSupportReply(ctx);
-    return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
+    const fb = await resolveRuleBasedSupportReply(effectiveCtx);
+    return { ...fb, replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(fb.replyBn, greetingPrefix)) };
   }
 
   if (!rawText) {
-    const fb = await resolveRuleBasedSupportReply(ctx);
-    return { ...fb, replyBn: withSupportFooter(fb.replyBn) };
+    const fb = await resolveRuleBasedSupportReply(effectiveCtx);
+    return { ...fb, replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(fb.replyBn, greetingPrefix)) };
   }
 
   const needsAgent = rawText.trim().startsWith('[AGENT]');
@@ -1395,13 +1464,14 @@ export async function generateSupportReply(ctx: SupportAiContext): Promise<Suppo
   const normalized = normalizeCombinedLinksInReply(
     rawText,
     needsAgent,
-    ctx.appDownloadLink,
-    ctx.telegramGroupLink
+    effectiveCtx.appDownloadLink,
+    effectiveTgUrl
   );
+  const withGreeting = prependGreetingPrefixIfNeeded(normalized.text, greetingPrefix);
   const finalText =
-    needsAgent && !normalized.text.includes(AGENT_HANDOFF_QUESTION_BN)
-      ? `${normalized.text}\n\n${AGENT_HANDOFF_QUESTION_BN}`
-      : normalized.text;
+    needsAgent && !withGreeting.includes(AGENT_HANDOFF_QUESTION_BN)
+      ? `${withGreeting}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      : withGreeting;
 
   return {
     replyBn: withSupportFooter(finalText),
@@ -1432,23 +1502,37 @@ export async function generateContextualSupportChatWithGemini(
   if (fast) {
     return { ...fast, replyBn: withSupportFooter(fast.replyBn) };
   }
+
+  const parsedGreeting = extractGreetingPrefixAndRemainder(rawMsg);
+  const greetingPrefix = parsedGreeting.greetingType && parsedGreeting.remainder ? parsedGreeting.greetingPrefix : '';
+  const effectiveCtx: SupportAiContext = greetingPrefix
+    ? { ...ctx, userMessage: parsedGreeting.remainder }
+    : ctx;
+  const effectiveMsg = effectiveCtx.userMessage.trim();
+  const effectiveTgUrl = getEffectiveServerTelegramUrl(effectiveCtx);
+
   if (!process.env.GEMINI_API_KEY) {
     return {
-      replyBn: withSupportFooter('আপনার প্রশ্নটি একটু পরিষ্কার করে লিখুন। রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা আপনার অ্যাকাউন্ট সংক্রান্ত যেকোনো তথ্য জানতে সরাসরি প্রশ্ন করুন।'),
+      replyBn: withSupportFooter(
+        prependGreetingPrefixIfNeeded(
+          'আপনার প্রশ্নটি একটু পরিষ্কার করে লিখুন। রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা আপনার অ্যাকাউন্ট সংক্রান্ত যেকোনো তথ্য জানতে সরাসরি প্রশ্ন করুন।',
+          greetingPrefix
+        )
+      ),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'general_clarify',
     };
   }
 
-  const basePrompt = buildSupportPrompt(ctx);
-  const recentHistory = ctx.conversationHistory
+  const basePrompt = buildSupportPrompt(effectiveCtx);
+  const recentHistory = effectiveCtx.conversationHistory
     .slice(-6)
     .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${String(m.content || '').slice(0, 260)}`)
     .join('\n');
   const systemInstruction = `${basePrompt.systemInstruction}
 সংক্ষিপ্ত নির্দেশনা: সহজ, প্রাকৃতিক বাংলায় ১-৩ বাক্যে সরাসরি উত্তর দাও। ফুটারে লিংক নিজে লিখবে না।`;
-  const prompt = `${recentHistory ? `পূর্ববর্তী কথা:\n${recentHistory}\n\n` : ''}গ্রাহকের বার্তা: ${rawMsg}`;
+  const prompt = `${recentHistory ? `পূর্ববর্তী কথা:\n${recentHistory}\n\n` : ''}গ্রাহকের বার্তা: ${effectiveMsg}`;
 
   let rawText = '';
   const HARD_DEADLINE_MS = 4500;
@@ -1471,13 +1555,16 @@ export async function generateContextualSupportChatWithGemini(
   }
 
   if (!rawText) {
-    const ruleFb = await resolveRuleBasedSupportReply(ctx);
+    const ruleFb = await resolveRuleBasedSupportReply(effectiveCtx);
     if (ruleFb.topicKey && ruleFb.topicKey !== 'general') {
-      return { ...ruleFb, replyBn: withSupportFooter(ruleFb.replyBn) };
+      return { ...ruleFb, replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(ruleFb.replyBn, greetingPrefix)) };
     }
     return {
       replyBn: withSupportFooter(
-        'আপনার প্রশ্নটি একটু ছোট ও পরিষ্কার করে আবার লিখুন, আমি সাথে সাথে উত্তর দেওয়ার চেষ্টা করছি।'
+        prependGreetingPrefixIfNeeded(
+          'আপনার প্রশ্নটি একটু ছোট ও পরিষ্কার করে আবার লিখুন, আমি সাথে সাথে উত্তর দেওয়ার চেষ্টা করছি।',
+          greetingPrefix
+        )
       ),
       canAnswer: true,
       needsAgent: false,
@@ -1490,13 +1577,14 @@ export async function generateContextualSupportChatWithGemini(
   const normalized = normalizeCombinedLinksInReply(
     rawText,
     needsAgent,
-    ctx.appDownloadLink,
-    ctx.telegramGroupLink
+    effectiveCtx.appDownloadLink,
+    effectiveTgUrl
   );
+  const withGreeting = prependGreetingPrefixIfNeeded(normalized.text, greetingPrefix);
   const finalText =
-    needsAgent && !normalized.text.includes(AGENT_HANDOFF_QUESTION_BN)
-      ? `${normalized.text}\n\n${AGENT_HANDOFF_QUESTION_BN}`
-      : normalized.text;
+    needsAgent && !withGreeting.includes(AGENT_HANDOFF_QUESTION_BN)
+      ? `${withGreeting}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      : withGreeting;
 
   return {
     replyBn: withSupportFooter(finalText),
@@ -1532,9 +1620,23 @@ export async function generateContextualSupportChatStreamWithGemini(
     onChunk(finalFast.replyBn);
     return finalFast;
   }
+
+  const parsedGreeting = extractGreetingPrefixAndRemainder(rawMsg);
+  const greetingPrefix = parsedGreeting.greetingType && parsedGreeting.remainder ? parsedGreeting.greetingPrefix : '';
+  const effectiveCtx: SupportAiContext = greetingPrefix
+    ? { ...ctx, userMessage: parsedGreeting.remainder }
+    : ctx;
+  const effectiveMsg = effectiveCtx.userMessage.trim();
+  const effectiveTgUrl = getEffectiveServerTelegramUrl(effectiveCtx);
+
   if (!process.env.GEMINI_API_KEY) {
     const clarifyRes: SupportAiResult = {
-      replyBn: withSupportFooter('আপনার প্রশ্নটি একটু পরিষ্কার করে লিখুন। রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা আপনার অ্যাকাউন্ট সংক্রান্ত যেকোনো তথ্য জানতে সরাসরি প্রশ্ন করুন।'),
+      replyBn: withSupportFooter(
+        prependGreetingPrefixIfNeeded(
+          'আপনার প্রশ্নটি একটু পরিষ্কার করে লিখুন। রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা আপনার অ্যাকাউন্ট সংক্রান্ত যেকোনো তথ্য জানতে সরাসরি প্রশ্ন করুন।',
+          greetingPrefix
+        )
+      ),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'general_clarify',
@@ -1543,14 +1645,14 @@ export async function generateContextualSupportChatStreamWithGemini(
     return clarifyRes;
   }
 
-  const basePrompt = buildSupportPrompt(ctx);
-  const recentHistory = ctx.conversationHistory
+  const basePrompt = buildSupportPrompt(effectiveCtx);
+  const recentHistory = effectiveCtx.conversationHistory
     .slice(-6)
     .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${String(m.content || '').slice(0, 260)}`)
     .join('\n');
   const systemInstruction = `${basePrompt.systemInstruction}
 সংক্ষিপ্ত নির্দেশনা: সহজ, প্রাকৃতিক বাংলায় ১-৩ বাক্যে সরাসরি উত্তর দাও। ফুটারে লিংক নিজে লিখবে না।`;
-  const prompt = `${recentHistory ? `পূর্ববর্তী কথা:\n${recentHistory}\n\n` : ''}গ্রাহকের বার্তা: ${rawMsg}`;
+  const prompt = `${recentHistory ? `পূর্ববর্তী কথা:\n${recentHistory}\n\n` : ''}গ্রাহকের বার্তা: ${effectiveMsg}`;
 
   let rawText = '';
   const HARD_DEADLINE_MS = 4500;
@@ -1573,9 +1675,10 @@ export async function generateContextualSupportChatStreamWithGemini(
       if (event?.event_type === 'step.delta' && event?.delta?.type === 'text' && event.delta.text) {
         rawText += String(event.delta.text);
         const previewBase = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
-        const preview = normalizeTelegramUrl(ctx.telegramGroupLink)
+        const previewCleaned = effectiveTgUrl
           ? previewBase
           : stripTelegramFromTextWhenClosed(previewBase, '');
+        const preview = prependGreetingPrefixIfNeeded(previewCleaned, greetingPrefix);
         if (preview) {
           emitted = true;
           onChunk(preview);
@@ -1585,9 +1688,10 @@ export async function generateContextualSupportChatStreamWithGemini(
         if (!rawText && finalText) {
           rawText = finalText;
           const previewBase = sanitizeSecretContent(rawText.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
-          const preview = normalizeTelegramUrl(ctx.telegramGroupLink)
+          const previewCleaned = effectiveTgUrl
             ? previewBase
             : stripTelegramFromTextWhenClosed(previewBase, '');
+          const preview = prependGreetingPrefixIfNeeded(previewCleaned, greetingPrefix);
           if (preview) {
             emitted = true;
             onChunk(preview);
@@ -1604,15 +1708,21 @@ export async function generateContextualSupportChatStreamWithGemini(
   }
 
   if (!rawText) {
-    const ruleFb = await resolveRuleBasedSupportReply(ctx);
+    const ruleFb = await resolveRuleBasedSupportReply(effectiveCtx);
     if (ruleFb.topicKey && ruleFb.topicKey !== 'general') {
-      const finalFb: SupportAiResult = { ...ruleFb, replyBn: withSupportFooter(ruleFb.replyBn) };
+      const finalFb: SupportAiResult = {
+        ...ruleFb,
+        replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(ruleFb.replyBn, greetingPrefix)),
+      };
       onChunk(finalFb.replyBn);
       return finalFb;
     }
     const timeoutRes: SupportAiResult = {
       replyBn: withSupportFooter(
-        'আপনার প্রশ্নটি একটু ছোট ও পরিষ্কার করে আবার লিখুন, আমি সাথে সাথে উত্তর দেওয়ার চেষ্টা করছি।'
+        prependGreetingPrefixIfNeeded(
+          'আপনার প্রশ্নটি একটু ছোট ও পরিষ্কার করে আবার লিখুন, আমি সাথে সাথে উত্তর দেওয়ার চেষ্টা করছি।',
+          greetingPrefix
+        )
       ),
       canAnswer: true,
       needsAgent: false,
@@ -1627,13 +1737,14 @@ export async function generateContextualSupportChatStreamWithGemini(
   const normalized = normalizeCombinedLinksInReply(
     rawText,
     needsAgent,
-    ctx.appDownloadLink,
-    ctx.telegramGroupLink
+    effectiveCtx.appDownloadLink,
+    effectiveTgUrl
   );
+  const withGreeting = prependGreetingPrefixIfNeeded(normalized.text, greetingPrefix);
   const finalText = withSupportFooter(
-    needsAgent && !normalized.text.includes(AGENT_HANDOFF_QUESTION_BN)
-      ? `${normalized.text}\n\n${AGENT_HANDOFF_QUESTION_BN}`
-      : normalized.text
+    needsAgent && !withGreeting.includes(AGENT_HANDOFF_QUESTION_BN)
+      ? `${withGreeting}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      : withGreeting
   );
   onChunk(finalText);
 
@@ -1760,14 +1871,21 @@ export async function generateSupportReplyStream(
     return finalFast;
   }
 
+  const parsedGreeting = extractGreetingPrefixAndRemainder(ctx.userMessage);
+  const greetingPrefix = parsedGreeting.greetingType && parsedGreeting.remainder ? parsedGreeting.greetingPrefix : '';
+  const effectiveCtx: SupportAiContext = greetingPrefix
+    ? { ...ctx, userMessage: parsedGreeting.remainder }
+    : ctx;
+  const effectiveTgUrl = getEffectiveServerTelegramUrl(effectiveCtx);
+
   if (!process.env.GEMINI_API_KEY) {
-    const res = await resolveRuleBasedSupportReply(ctx);
-    const finalRes = { ...res, replyBn: withSupportFooter(res.replyBn) };
+    const res = await resolveRuleBasedSupportReply(effectiveCtx);
+    const finalRes = { ...res, replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(res.replyBn, greetingPrefix)) };
     onChunk(finalRes.replyBn);
     return finalRes;
   }
 
-  const { systemInstruction, prompt } = buildSupportPrompt(ctx);
+  const { systemInstruction, prompt } = buildSupportPrompt(effectiveCtx);
 
   const runStream = async (
     model: 'gemini-helium' | 'gemini-4-hydrogen',
@@ -1792,18 +1910,20 @@ export async function generateSupportReplyStream(
       if (event?.event_type === 'step.delta' && event?.delta?.type === 'text' && event.delta.text) {
         full += String(event.delta.text);
         const previewBase = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
-        const preview = normalizeTelegramUrl(ctx.telegramGroupLink)
+        const previewCleaned = effectiveTgUrl
           ? previewBase
           : stripTelegramFromTextWhenClosed(previewBase, '');
+        const preview = prependGreetingPrefixIfNeeded(previewCleaned, greetingPrefix);
         if (preview) onChunk(preview);
       } else if (event?.event_type === 'interaction.completed') {
         const finalText = extractInteractionText(event?.interaction);
         if (!full && finalText) {
           full = finalText;
           const previewBase = sanitizeSecretContent(full.replace(/^\[(AGENT|OK)\]\s*/i, '').trim());
-          const preview = normalizeTelegramUrl(ctx.telegramGroupLink)
+          const previewCleaned = effectiveTgUrl
             ? previewBase
             : stripTelegramFromTextWhenClosed(previewBase, '');
+          const preview = prependGreetingPrefixIfNeeded(previewCleaned, greetingPrefix);
           if (preview) onChunk(preview);
         }
       }
@@ -1822,22 +1942,31 @@ export async function generateSupportReplyStream(
       try {
         rawText = (await runStream('gemini-4-hydrogen', 'low', rem)).trim();
       } catch {
-        const fallbackRes = await resolveRuleBasedSupportReply(ctx);
-        const finalFb = { ...fallbackRes, replyBn: withSupportFooter(fallbackRes.replyBn) };
+        const fallbackRes = await resolveRuleBasedSupportReply(effectiveCtx);
+        const finalFb = {
+          ...fallbackRes,
+          replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(fallbackRes.replyBn, greetingPrefix)),
+        };
         onChunk(finalFb.replyBn);
         return finalFb;
       }
     } else {
-      const fallbackRes = await resolveRuleBasedSupportReply(ctx);
-      const finalFb = { ...fallbackRes, replyBn: withSupportFooter(fallbackRes.replyBn) };
+      const fallbackRes = await resolveRuleBasedSupportReply(effectiveCtx);
+      const finalFb = {
+        ...fallbackRes,
+        replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(fallbackRes.replyBn, greetingPrefix)),
+      };
       onChunk(finalFb.replyBn);
       return finalFb;
     }
   }
 
   if (!rawText) {
-    const fallbackRes = await resolveRuleBasedSupportReply(ctx);
-    const finalFb = { ...fallbackRes, replyBn: withSupportFooter(fallbackRes.replyBn) };
+    const fallbackRes = await resolveRuleBasedSupportReply(effectiveCtx);
+    const finalFb = {
+      ...fallbackRes,
+      replyBn: withSupportFooter(prependGreetingPrefixIfNeeded(fallbackRes.replyBn, greetingPrefix)),
+    };
     onChunk(finalFb.replyBn);
     return finalFb;
   }
@@ -1847,13 +1976,14 @@ export async function generateSupportReplyStream(
   const normalized = normalizeCombinedLinksInReply(
     rawText,
     needsAgent,
-    ctx.appDownloadLink,
-    ctx.telegramGroupLink
+    effectiveCtx.appDownloadLink,
+    effectiveTgUrl
   );
+  const withGreeting = prependGreetingPrefixIfNeeded(normalized.text, greetingPrefix);
   const finalText = withSupportFooter(
-    needsAgent && !normalized.text.includes(AGENT_HANDOFF_QUESTION_BN)
-      ? `${normalized.text}\n\n${AGENT_HANDOFF_QUESTION_BN}`
-      : normalized.text
+    needsAgent && !withGreeting.includes(AGENT_HANDOFF_QUESTION_BN)
+      ? `${withGreeting}\n\n${AGENT_HANDOFF_QUESTION_BN}`
+      : withGreeting
   );
   onChunk(finalText);
 

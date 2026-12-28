@@ -1013,6 +1013,7 @@ function seedInitialSettingsAndCatalog() {
     ],
     ['app_announcement', 'FRUVELLA-তে স্বাগতম! নতুন ১০টি প্রিমিয়াম বিদেশি ফল এখন পণ্য পৃষ্ঠায় উপলব্ধ।'],
     ['site_base_url', 'https://fruvella.xyz'],
+    ['telegram_enabled', 'false'],
     ['custom_logo_url', ''],
     ['admin_phone', ''],
     ['referral_tier_b_percent', '15'],

@@ -51,6 +51,7 @@ import {
   AGENT_WAIT_MS,
   isHandoffPromptMessage,
   normalizeTelegramUrl,
+  resolveEffectiveTelegramUrl,
   TELEGRAM_CLOSED_REPLY_BN,
 } from '../lib/agentHandoffShared.ts';
 import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
@@ -61,6 +62,7 @@ interface SupportCenterProps {
   hidePasswordResetTab?: boolean;
   quickTopics?: string[];
   appDownloadLink?: string;
+  telegramEnabled?: boolean;
   telegramGroupLink?: string;
   defaultPhone?: string;
   onBackToLogin?: (prefillPhone?: string) => void;
@@ -101,6 +103,7 @@ export function SupportCenter({
   hidePasswordResetTab = false,
   quickTopics: quickTopicsProp,
   appDownloadLink,
+  telegramEnabled,
   telegramGroupLink,
   defaultPhone = '',
   onBackToLogin,
@@ -138,6 +141,49 @@ export function SupportCenter({
     }
   }
 
+  function dedupeSupportMessages(list: SupportMessage[]): SupportMessage[] {
+    const seenDocIds = new Set<string>();
+    const seenClientIds = new Set<string>();
+    const seenPositiveIds = new Set<number>();
+    const seenRecentContent: { sender: string; content: string; ts: number }[] = [];
+    const out: SupportMessage[] = [];
+
+    for (const item of list) {
+      const docId = item.doc_id ? String(item.doc_id).trim() : '';
+      const clientId = item.client_id ? String(item.client_id).trim() : '';
+      const numId = Number(item.id || 0);
+      if (docId && seenDocIds.has(docId)) continue;
+      if (clientId && seenClientIds.has(clientId)) continue;
+      if (numId > 0 && seenPositiveIds.has(numId)) continue;
+
+      const cleanContent = String(item.content || '').trim();
+      const ts = Date.parse(String(item.created_at || '')) || 0;
+      if (
+        cleanContent &&
+        !item.media_url &&
+        item.id !== -999999 &&
+        item.id !== -999998 &&
+        seenRecentContent.some(
+          (prev) =>
+            prev.sender === item.sender_type &&
+            prev.content === cleanContent &&
+            Math.abs(ts - prev.ts) < 15000
+        )
+      ) {
+        continue;
+      }
+
+      if (docId) seenDocIds.add(docId);
+      if (clientId) seenClientIds.add(clientId);
+      if (numId > 0) seenPositiveIds.add(numId);
+      if (cleanContent && !item.media_url && item.id !== -999999 && item.id !== -999998) {
+        seenRecentContent.push({ sender: item.sender_type, content: cleanContent, ts });
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
   function mergeWithQueued(remoteList: SupportMessage[], currentQueued?: SupportMessage[]): SupportMessage[] {
     const queued = (currentQueued ?? readLocalMessages(outboxStorageKey)).filter(
       (q) =>
@@ -157,7 +203,7 @@ export function SupportCenter({
       if (ta !== tb) return ta - tb;
       return Number(a.id || 0) - Number(b.id || 0);
     });
-    return merged;
+    return dedupeSupportMessages(merged);
   }
 
   // Unified Live Chat state (Single private thread per member/guest across AI & Agent)
@@ -168,12 +214,16 @@ export function SupportCenter({
   const [liveQuickTopics, setLiveQuickTopics] = useState<string[] | null>(null);
   const [liveSupportEnabled, setLiveSupportEnabled] = useState(true);
   const [liveAppDownloadUrl, setLiveAppDownloadUrl] = useState<string>('');
+  const [liveTelegramEnabled, setLiveTelegramEnabled] = useState<boolean>(false);
   const [liveTelegramUrl, setLiveTelegramUrl] = useState<string>('');
-  const { appDownloadUrl: activeAppDownloadUrl, telegramUrl: activeTelegramUrl } = resolveSupportLinks({
+  const resolvedTelegramEnabled =
+    telegramEnabled !== undefined ? telegramEnabled : liveTelegramEnabled;
+  const { appDownloadUrl: activeAppDownloadUrl, telegramUrl: rawActiveTelegramUrl } = resolveSupportLinks({
     app_download_link: appDownloadLink !== undefined ? appDownloadLink : liveAppDownloadUrl,
     telegram_group_link: telegramGroupLink !== undefined ? telegramGroupLink : liveTelegramUrl,
+    telegram_enabled: resolvedTelegramEnabled ? 'true' : 'false',
   });
-  const [guestPhoneInput, setGuestPhoneInput] = useState(defaultPhone);
+  const activeTelegramUrl = resolveEffectiveTelegramUrl(resolvedTelegramEnabled, rawActiveTelegramUrl);
   const [input, setInput] = useState('');
   const [pendingMedia, setPendingMedia] = useState<{
     mediaUrl: string;
@@ -266,6 +316,9 @@ export function SupportCenter({
       const cfg = await apiFetch<{ settings: Record<string, string> }>('/api/config/live', {}, null);
       setLiveSupportEnabled(cfg.settings?.live_support_enabled !== 'false');
       setLiveAppDownloadUrl(String(cfg.settings?.app_download_link || '').trim());
+      setLiveTelegramEnabled(
+        String(cfg.settings?.telegram_enabled ?? 'false').trim().toLowerCase() === 'true'
+      );
       setLiveTelegramUrl(normalizeTelegramUrl(cfg.settings?.telegram_group_link));
       if (quickTopicsProp && quickTopicsProp.length > 0) {
         setLiveQuickTopics(quickTopicsProp);
@@ -307,9 +360,6 @@ export function SupportCenter({
                     ? { mediaDataUrl: mediaDataUrlCacheRef.current.get(item.media_url) }
                     : {}),
                 }
-              : {}),
-            ...(isGuest
-              ? { guestPhone: guestPhoneInput.trim() || resetPhone.trim() || undefined }
               : {}),
           };
           const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
@@ -361,7 +411,13 @@ export function SupportCenter({
 
   // Live settings sync for Telegram/App link visibility when parent didn't pass props (e.g., Guest mode)
   useEffect(() => {
-    if (telegramGroupLink !== undefined && appDownloadLink !== undefined) return;
+    if (
+      telegramGroupLink !== undefined &&
+      telegramEnabled !== undefined &&
+      appDownloadLink !== undefined
+    ) {
+      return;
+    }
     if (!isFirebaseDirectMode()) return;
     const unsub = subscribeAppSettingsFromFirestore((s) => {
       if (!s) return;
@@ -370,6 +426,11 @@ export function SupportCenter({
       if (appDownloadLink === undefined) {
         setLiveAppDownloadUrl(String(s.app_download_link || '').trim());
       }
+      if (telegramEnabled === undefined) {
+        setLiveTelegramEnabled(
+          String(s.telegram_enabled ?? 'false').trim().toLowerCase() === 'true'
+        );
+      }
       if (telegramGroupLink === undefined) {
         setLiveTelegramUrl(normalizeTelegramUrl(s.telegram_group_link));
       }
@@ -377,7 +438,7 @@ export function SupportCenter({
     return () => {
       unsub();
     };
-  }, [telegramGroupLink, appDownloadLink]);
+  }, [telegramGroupLink, telegramEnabled, appDownloadLink]);
 
   useEffect(() => {
     if (viewMode !== 'chat') {
@@ -627,7 +688,13 @@ export function SupportCenter({
       client_id: clientMsgId,
       ticket_id: ticket?.id || 0,
       sender_type: 'member',
-      sender_name: isGuest ? (isBn ? 'Member (অতিথি)' : 'Member (Guest)') : isBn ? 'Member (সদস্য)' : 'Member',
+      sender_name: isGuest
+        ? isBn
+          ? 'অতিথি (লগইন ছাড়া)'
+          : 'Guest (Logged out)'
+        : isBn
+        ? 'Member (সদস্য)'
+        : 'Member',
       content: clean,
       media_url: activeMedia?.mediaUrl || null,
       media_type: activeMedia?.mediaType || null,
@@ -702,9 +769,7 @@ export function SupportCenter({
             }
           : {}),
       };
-      const payload = isGuest
-        ? { ...basePayload, guestPhone: guestPhoneInput.trim() || resetPhone.trim() || undefined }
-        : basePayload;
+      const payload = basePayload;
 
       let res: Response | null = null;
       let streamBusyErr: Error | null = null;
@@ -1054,12 +1119,7 @@ export function SupportCenter({
     setSending(true);
     try {
       const endpoint = isGuest ? '/api/support/guest/request-agent' : '/api/support/request-agent';
-      const payload = isGuest
-        ? {
-            guestPhone: (guestPhoneInput || resetPhone).trim() || undefined,
-            problemSummary: customNote,
-          }
-        : { problemSummary: customNote };
+      const payload = { problemSummary: customNote };
       const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
         endpoint,
         {
@@ -1140,7 +1200,6 @@ export function SupportCenter({
         null
       );
       setResetPhone(res.phone);
-      setGuestPhoneInput(res.phone);
       setMemberCheckInfo(res);
       setResetStep(5);
     } catch (err: any) {
@@ -1266,7 +1325,7 @@ export function SupportCenter({
           {onBackToLogin && (
             <button
               type="button"
-              onClick={() => onBackToLogin(resetPhone || guestPhoneInput)}
+              onClick={() => onBackToLogin(resetPhone || undefined)}
               className="p-2 rounded-xl bg-white/15 hover:bg-white/25 text-white shrink-0"
               title={isBn ? 'ফিরে যান' : 'Go back'}
             >
@@ -1318,22 +1377,6 @@ export function SupportCenter({
       {/* ================================================================ */}
       {viewMode === 'chat' && (
         <>
-          {isGuest && (
-            <div className="px-3.5 py-2.5 bg-emerald-50/70 border-b border-emerald-100 flex flex-col gap-1.5 text-xs">
-              <span className="text-emerald-900 font-medium text-[11px]">
-                {isBn
-                  ? 'যাচাই ও দ্রুত সহায়তার জন্য আপনার মোবাইল নম্বর দিন:'
-                  : 'Enter your mobile number for verification and faster help:'}
-              </span>
-              <input
-                type="tel"
-                value={guestPhoneInput}
-                onChange={(e) => setGuestPhoneInput(e.target.value)}
-                placeholder={isBn ? 'আপনার মোবাইল নম্বর (যেমন: 01XXXXXXXXX)' : 'Your mobile number (e.g. 01XXXXXXXXX)'}
-                className="px-3 py-1.5 rounded-xl border border-emerald-200 bg-white font-mono-num text-xs w-full focus:outline-none focus:border-emerald-600"
-              />
-            </div>
-          )}
 
           {(isAgentAccepted || isAgentRequested) && (
             <div className="px-4 py-2 bg-orange-50/90 border-b border-orange-200 flex items-center gap-2 text-xs text-orange-950 font-medium">
@@ -1419,11 +1462,14 @@ export function SupportCenter({
               const isAgent = m.sender_type === 'agent' || (m as any).migrated_sender_type === 'agent';
               const badgeText = isMember ? 'Member' : isAgent ? 'Agent Support' : 'AI Support';
               const msgContent = String(m.content || '');
-              const displayedContent = replaceSupportLinksInText(
-                msgContent,
-                activeAppDownloadUrl,
-                activeTelegramUrl
-              );
+              const displayedContent =
+                !isMember && !isAgent
+                  ? replaceSupportLinksInText(
+                      msgContent,
+                      activeAppDownloadUrl,
+                      activeTelegramUrl
+                    )
+                  : msgContent;
               const isTelegramClosedMessage =
                 !activeTelegramUrl &&
                 (displayedContent.includes(TELEGRAM_CLOSED_REPLY_BN) ||
@@ -1474,7 +1520,15 @@ export function SupportCenter({
                     >
                       {badgeText}
                     </span>
-                    <span className="font-semibold text-slate-600">{m.sender_name}</span>
+                    <span className="font-semibold text-slate-600">
+                      {isGuest && isMember
+                        ? isBn
+                          ? 'অতিথি (লগইন ছাড়া)'
+                          : 'Guest (Logged out)'
+                        : /^অতিথি\s*\(/i.test(String(m.sender_name || ''))
+                        ? 'অতিথি (লগইন ছাড়া)'
+                        : m.sender_name}
+                    </span>
                     <span>·</span>
                     <span>{formatDateTimeBn(m.created_at, isBn)}</span>
                   </div>

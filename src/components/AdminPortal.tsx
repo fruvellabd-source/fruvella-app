@@ -7670,13 +7670,21 @@ export function AdminPortal({
                       'ai_custom_instructions',
                       'support_quick_topics',
                       'app_download_link',
+                      'telegram_enabled',
                       'telegram_group_link',
                     ];
                     const payload: Record<string, string> = {};
                     for (const k of scopedKeys) {
                       const val = settingsForm[k] ?? overview?.settings?.[k];
                       if (val !== undefined) {
-                        payload[k] = k === 'telegram_group_link' ? normalizeTelegramUrl(val) : val;
+                        payload[k] =
+                          k === 'telegram_group_link'
+                            ? normalizeTelegramUrl(val)
+                            : k === 'telegram_enabled'
+                            ? String(val).trim().toLowerCase() === 'true'
+                              ? 'true'
+                              : 'false'
+                            : val;
                       }
                     }
                     adminAction(
@@ -8490,12 +8498,16 @@ export function AdminPortal({
 
                 {/* App Download Link & Telegram Group Link Settings */}
                 <div className="p-4 rounded-2xl bg-white border border-amber-200 space-y-3">
-                  <h3 className="font-bold text-sm text-slate-900">
-                    গ্রাহক সেবা ও সাপোর্ট লিংক নিয়ন্ত্রণ (অ্যাপ ডাউনলোড ও টেলিগ্রাম)
-                  </h3>
-                  <p className="text-[11px] text-slate-600">
-                    এখানে যে লিংকগুলো দেবেন, গ্রাহক সেবার চ্যাট মেসেজ এবং 'অ্যাপ ডাউনলোড' ও 'টেলিগ্রাম' দুইটা বাটনেই সেই নতুন লিংক কাজ করবে।
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="font-bold text-sm text-slate-900">
+                        গ্রাহক সেবা ও সাপোর্ট লিংক নিয়ন্ত্রণ (অ্যাপ ডাউনলোড ও টেলিগ্রাম)
+                      </h3>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        এখানে যে লিংকগুলো দেবেন, গ্রাহক সেবার চ্যাট মেসেজ এবং 'অ্যাপ ডাউনলোড' ও 'টেলিগ্রাম' দুইটা বাটনেই সেই নতুন লিংক কাজ করবে।
+                      </p>
+                    </div>
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     {(
                       [
@@ -8506,9 +8518,56 @@ export function AdminPortal({
                       const savedLink = String(overview?.settings?.[linkKey] ?? '');
                       const draftLink = String(settingsForm[linkKey] ?? overview?.settings?.[linkKey] ?? '');
                       const linkDirty = draftLink !== savedLink;
+                      const isTgLink = linkKey === 'telegram_group_link';
+                      const isTgEnabled =
+                        String(settingsForm.telegram_enabled ?? overview?.settings?.telegram_enabled ?? 'false')
+                          .trim()
+                          .toLowerCase() === 'true';
                       return (
-                        <div key={linkKey}>
-                          <label className="block font-bold text-slate-700 mb-1">{linkLabel}</label>
+                        <div key={linkKey} className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="block font-bold text-slate-700">{linkLabel}</label>
+                            {isTgLink && (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isTgEnabled}
+                                disabled={busy}
+                                onClick={() => {
+                                  const nextVal = isTgEnabled ? 'false' : 'true';
+                                  setSettingsForm((prev) => ({ ...prev, telegram_enabled: nextVal }));
+                                  adminAction(
+                                    '/api/admin/settings',
+                                    'POST',
+                                    { telegram_enabled: nextVal },
+                                    nextVal === 'true'
+                                      ? 'টেলিগ্রাম চালু হয়েছে — গ্রাহক অ্যাপ ও AI-তে এখন থেকে লিংক দেখাবে'
+                                      : 'টেলিগ্রাম বন্ধ হয়েছে — গ্রাহক অ্যাপ ও AI-তে বন্ধ দেখাবে',
+                                    { savedKeys: ['telegram_enabled'] }
+                                  );
+                                }}
+                                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                                  isTgEnabled
+                                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                                }`}
+                              >
+                                <span>টেলিগ্রাম চালু/বন্ধ:</span>
+                                <span
+                                  className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                                    isTgEnabled ? 'bg-emerald-600' : 'bg-slate-400'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                                      isTgEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </span>
+                                <span>{isTgEnabled ? 'চালু' : 'বন্ধ'}</span>
+                              </button>
+                            )}
+                          </div>
                           <div className="flex gap-1.5">
                             <input
                               type="url"
@@ -8555,6 +8614,13 @@ export function AdminPortal({
                               সেট করুন
                             </button>
                           </div>
+                          {isTgLink && (
+                            <p className="text-[11px] text-slate-500">
+                              {isTgEnabled
+                                ? 'অবস্থা: টেলিগ্রাম চালু আছে — সেভ করা লিংকটি অ্যাপ ও AI-তে কাজ করছে।'
+                                : 'অবস্থা: টেলিগ্রাম বন্ধ (সুইচ OFF) — লিংক সেভ থাকলেও অ্যাপ, চ্যাট ও AI-তে বন্ধ দেখাবে।'}
+                            </p>
+                          )}
                         </div>
                       );
                     })}
