@@ -565,7 +565,7 @@ export function SupportCenter({
       let finalMime = mime || (isVideo ? 'video/mp4' : 'image/jpeg');
       if (isImage && !/gif$/i.test(finalMime)) {
         try {
-          const compressed = await compressImageToDataUrl(file, 1280, 0.78);
+          const compressed = await compressImageToDataUrl(file, 1280, 0.80);
           dataUrl = compressed.dataUrl;
           finalMime = compressed.mimeType;
         } catch {
@@ -587,7 +587,7 @@ export function SupportCenter({
 
       if (isImage && dataUrl.length > 740 * 1024) {
         try {
-          const recompressed = await compressImageToDataUrl(file, 800, 0.55);
+          const recompressed = await compressImageToDataUrl(file, 880, 0.60);
           dataUrl = recompressed.dataUrl;
           finalMime = recompressed.mimeType;
         } catch {

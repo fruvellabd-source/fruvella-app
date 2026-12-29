@@ -630,7 +630,7 @@ export async function callServerSupportVision(payload: {
     const errMsg =
       typeof data?.error === 'string' && data.error.trim()
         ? data.error.trim()
-        : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা এজেন্টের সাথে কথা বলুন।';
+        : 'ছবিটি এই মুহূর্তে স্বয়ংক্রিয়ভাবে পড়া যায়নি। অনুগ্রহ করে ছবির বদলে চ্যাটে টাকার পরিমাণ, লেনদেনের TrxID এবং সমস্যাটি লিখে দিন (কখনোই PIN বা OTP লিখবেন না)।';
     const err = new Error(errMsg) as Error & { status?: number };
     err.status = res.status || 502;
     throw err;

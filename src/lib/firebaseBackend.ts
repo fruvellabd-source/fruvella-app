@@ -2037,10 +2037,11 @@ export async function handleFirebaseApiRequest(
     if (!cleanPhone || !password) {
       throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 400 });
     }
-    if (captchaToken) {
-      const v = await verifyClientCaptcha(captchaAnswer, captchaToken);
-      if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
+    if (!captchaToken || !String(captchaAnswer || '').trim()) {
+      throw Object.assign(new Error('ক্যাপচা কোড দেওয়া বাধ্যতামূলক।'), { status: 400 });
     }
+    const v = await verifyClientCaptcha(captchaAnswer, captchaToken);
+    if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
 
     let uid: string | null = null;
     let token: string | null = null;
@@ -4721,7 +4722,7 @@ export async function handleFirebaseApiRequest(
             const rawErr =
               typeof visErr?.message === 'string' && visErr.message.trim()
                 ? visErr.message.trim()
-                : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে সমস্যাটি সংক্ষেপে লিখে জানান অথবা পরিষ্কার একটি ছবি আবার পাঠান।';
+                : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে ছবির বদলে চ্যাটে টাকার পরিমাণ, লেনদেনের TrxID এবং সমস্যাটি লিখে দিন (কখনোই PIN বা OTP লিখবেন না)।';
             aiReplyText = withSupportFooter(rawErr.replace(AGENT_HANDOFF_QUESTION_BN, '').trim());
             aiTopicKey = 'vision_error';
             aiSuggestedAction = 'confirm_agent_handoff';

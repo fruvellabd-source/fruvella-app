@@ -138,11 +138,65 @@ app.use('/api/support/media', express.json({ limit: '32mb' }));
 app.use(express.json({ limit: '10mb' }));
 
 const captchaStore = new Map<string, { answer: string; exp: number }>();
+const usedClientCaptchaTokens = new Map<string, number>();
+const loginCaptchaFailRate = new Map<string, { count: number; resetAt: number }>();
+const CLIENT_CAPTCHA_SIGNING_SECRET = 'FRUVELLA_CLIENT_CAPTCHA_SECRET_2026';
 
 function pruneCaptchas() {
   const now = Date.now();
   for (const [k, v] of captchaStore.entries()) {
     if (v.exp < now) captchaStore.delete(k);
+  }
+  for (const [k, exp] of usedClientCaptchaTokens.entries()) {
+    if (exp < now) usedClientCaptchaTokens.delete(k);
+  }
+  for (const [k, v] of loginCaptchaFailRate.entries()) {
+    if (v.resetAt < now) loginCaptchaFailRate.delete(k);
+  }
+}
+
+function verifySignedClientCaptcha(
+  answer: string,
+  token: string
+): { valid: boolean; error?: string } {
+  try {
+    pruneCaptchas();
+    const rawToken = String(token || '').trim();
+    if (!rawToken || usedClientCaptchaTokens.has(rawToken)) {
+      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয় বা ইতিমধ্যে ব্যবহার হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।' };
+    }
+    const cleanB64 = rawToken.startsWith('cli_') ? rawToken.slice(4) : rawToken;
+    const decoded = Buffer.from(cleanB64, 'base64').toString('utf8');
+    const parts = decoded.split(':');
+    if (parts.length !== 3 && parts.length !== 4) {
+      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
+    }
+    const storedCode = parts[0];
+    const tsStr = parts[1];
+    const nonce = parts.length === 4 ? parts[2] : '';
+    const sig = parts[parts.length - 1];
+    const tsNum = Number(tsStr);
+    const ageMs = Date.now() - tsNum;
+    if (!storedCode || !tsStr || !sig || !Number.isFinite(ageMs) || ageMs < -30000 || ageMs > 5 * 60 * 1000) {
+      return { valid: false, error: 'ক্যাপচার মেয়াদ শেষ হয়েছে। অনুগ্রহ করে নতুন কোড নিন।' };
+    }
+    const payloadToSign = parts.length === 4 ? `${storedCode}:${tsStr}:${nonce}` : `${storedCode}:${tsStr}`;
+    const expectedHex = crypto
+      .createHash('sha256')
+      .update(`${payloadToSign}:${CLIENT_CAPTCHA_SIGNING_SECRET}`, 'utf8')
+      .digest('hex');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expectedHex, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
+    }
+    usedClientCaptchaTokens.set(rawToken, tsNum + 5 * 60 * 1000);
+    if (String(answer || '').trim() !== storedCode) {
+      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
   }
 }
 
@@ -1959,14 +2013,42 @@ app.post('/api/auth/login', async (req, res) => {
     firestoreOrders,
   } = req.body || {};
 
-  if (!captchaToken || !String(captchaAnswer || '').trim()) {
+  const cleanAnswer = String(captchaAnswer || '').trim();
+  const cleanToken = String(captchaToken || '').trim();
+  const rateIp = String(req.ip || req.socket.remoteAddress || 'anon');
+  pruneCaptchas();
+  const rateEntry = loginCaptchaFailRate.get(rateIp);
+  if (rateEntry && rateEntry.resetAt > Date.now() && rateEntry.count >= 15) {
+    return res.status(429).json({
+      error: 'অতিরিক্ত ভুল ক্যাপচা চেষ্টার কারণে সাময়িকভাবে ব্লক করা হয়েছে। ৫ মিনিট পর আবার চেষ্টা করুন।',
+    });
+  }
+
+  if (!cleanToken || !cleanAnswer) {
     return res.status(400).json({ error: 'ক্যাপচা কোড দেওয়া বাধ্যতামূলক।' });
   }
-  const entry = captchaStore.get(String(captchaToken));
-  captchaStore.delete(String(captchaToken));
-  if (!entry || entry.exp < Date.now() || entry.answer !== String(captchaAnswer || '').trim()) {
-    return res.status(400).json({ error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' });
+
+  let captchaValid = false;
+  let captchaErr = 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  const entry = captchaStore.get(cleanToken);
+  if (entry) {
+    captchaStore.delete(cleanToken);
+    if (entry.exp >= Date.now() && entry.answer === cleanAnswer) {
+      captchaValid = true;
+    }
+  } else {
+    const signedRes = verifySignedClientCaptcha(cleanAnswer, cleanToken);
+    captchaValid = signedRes.valid;
+    if (signedRes.error) captchaErr = signedRes.error;
   }
+
+  if (!captchaValid) {
+    const prev = loginCaptchaFailRate.get(rateIp);
+    const nextCount = prev && prev.resetAt > Date.now() ? prev.count + 1 : 1;
+    loginCaptchaFailRate.set(rateIp, { count: nextCount, resetAt: Date.now() + 5 * 60 * 1000 });
+    return res.status(400).json({ error: captchaErr });
+  }
+  loginCaptchaFailRate.delete(rateIp);
 
   const phone = normalizeBdPhone(rawPhone);
   if (!phone || !password) {
@@ -4578,6 +4660,12 @@ app.post('/api/support/ai-vision', async (req, res) => {
     });
 
     if (!aiRes.canAnswer) {
+      console.error('[POST /api/support/ai-vision] non-answer response', {
+        topicKey: aiRes.topicKey,
+        hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+        mimeType: parsedImg.mimeType,
+        base64Length: parsedImg.base64Data.length,
+      });
       return res.status(502).json({
         ok: false,
         error: aiRes.replyBn,

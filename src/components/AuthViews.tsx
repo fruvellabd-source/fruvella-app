@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Smartphone,
   Lock,
@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { signInWithCustomToken } from 'firebase/auth';
 import { auth } from '../firebase.ts';
-import { apiFetch, setCustomerToken } from '../api.ts';
+import { apiFetch, resolveApiUrl, setCustomerToken } from '../api.ts';
+import { generateClientCaptchaSync } from '../lib/scryptVerifier.ts';
 import {
   beginMemberRegistration,
   cacheMemberAuthEmail,
@@ -114,11 +115,15 @@ export function AuthViews({
   const [loginPassword, setLoginPassword] = useState(savedInit?.remember ? (savedInit?.password || '') : '');
   const [rememberPassword, setRememberPassword] = useState(Boolean(savedInit?.remember && savedInit?.password));
   const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone || savedInit?.password));
-  const [captchaToken, setCaptchaToken] = useState('');
-  const [captchaCode, setCaptchaCode] = useState('');
+  const [initialCaptcha] = useState(() => generateClientCaptchaSync());
+  const [captchaToken, setCaptchaToken] = useState(initialCaptcha.token);
+  const [captchaCode, setCaptchaCode] = useState(initialCaptcha.code);
   const [captchaInput, setCaptchaInput] = useState('');
-  const [captchaLoading, setCaptchaLoading] = useState(true);
+  const [captchaLoading, setCaptchaLoading] = useState(false);
   const [captchaError, setCaptchaError] = useState('');
+  const prefetchedServerCaptchaRef = useRef<{ token: string; code: string; fetchedAt: number } | null>(null);
+  const captchaSyncAbortRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
 
   // Register state (ZERO SMS OTP — Instant Active Login + ৳200 Login Bonus)
   const [regName, setRegName] = useState('');
@@ -183,31 +188,66 @@ export function AuthViews({
     return () => clearTimeout(timer);
   }, [regInvite]);
 
-  async function loadCaptcha() {
-    setCaptchaLoading(true);
-    setCaptchaError('');
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      captchaSyncAbortRef.current?.abort();
+    };
+  }, []);
+
+  async function syncServerCaptchaInBackground() {
+    captchaSyncAbortRef.current?.abort();
+    const controller = new AbortController();
+    captchaSyncAbortRef.current = controller;
+
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (!isMountedRef.current || controller.signal.aborted) return;
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 1200 * attempt));
+        if (!isMountedRef.current || controller.signal.aborted) return;
+      }
+      let attemptTimeout: ReturnType<typeof setTimeout> | null = null;
       try {
-        const data = await apiFetch<{ token?: string; code?: string }>('/api/auth/captcha', {}, null);
-        if (data && data.token && data.code) {
-          setCaptchaToken(data.token);
-          setCaptchaCode(data.code);
-          setCaptchaInput('');
-          setCaptchaError('');
-          setCaptchaLoading(false);
+        const timeoutCtrl = new AbortController();
+        const onOuterAbort = () => timeoutCtrl.abort();
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+        attemptTimeout = setTimeout(() => timeoutCtrl.abort(), 5000);
+        const res = await fetch(resolveApiUrl('/api/auth/captcha'), {
+          method: 'GET',
+          credentials: 'include',
+          signal: timeoutCtrl.signal,
+          headers: { 'X-Requested-With': 'FRUVELLA' },
+        });
+        if (attemptTimeout) clearTimeout(attemptTimeout);
+        controller.signal.removeEventListener('abort', onOuterAbort);
+        if (!res.ok) continue;
+        const data = (await res.json().catch(() => null)) as { token?: string; code?: string } | null;
+        if (data?.token && data?.code && isMountedRef.current && !controller.signal.aborted) {
+          prefetchedServerCaptchaRef.current = {
+            token: data.token,
+            code: data.code,
+            fetchedAt: Date.now(),
+          };
           return;
         }
-      } catch (err: any) {
-        if (attempt === 2) {
-          setCaptchaCode('');
-          setCaptchaToken('');
-          setCaptchaError(err?.message || 'ক্যাপচা লোড করা যায়নি।');
-        } else {
-          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
-        }
+      } catch {
+        if (attemptTimeout) clearTimeout(attemptTimeout);
       }
     }
+  }
+
+  function loadCaptcha() {
+    const prefetched = prefetchedServerCaptchaRef.current;
+    const isPrefetchedFresh = Boolean(prefetched && Date.now() - prefetched.fetchedAt < 3 * 60 * 1000);
+    const next = isPrefetchedFresh && prefetched ? prefetched : generateClientCaptchaSync();
+    prefetchedServerCaptchaRef.current = null;
+    setCaptchaToken(next.token);
+    setCaptchaCode(next.code);
+    setCaptchaInput('');
+    setCaptchaError('');
     setCaptchaLoading(false);
+    void syncServerCaptchaInBackground();
   }
 
   useEffect(() => {
@@ -246,7 +286,11 @@ export function AuthViews({
         .catch(() => {});
     }
     if (screen === 'login') {
-      loadCaptcha();
+      if (!captchaCode || !captchaToken) {
+        loadCaptcha();
+      } else {
+        void syncServerCaptchaInBackground();
+      }
       const saved = readSavedMemberCreds();
       if (saved && !loginPhone && !hasSavedCreds) {
         setLoginPhone(saved.phone);

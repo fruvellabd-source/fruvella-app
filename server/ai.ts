@@ -1374,11 +1374,18 @@ export async function analyzeSupportImageWithGemini(
     };
   }
 
+  const VISION_UNAVAILABLE_GUIDE_BN =
+    'এই মুহূর্তে ছবিটি স্বয়ংক্রিয়ভাবে যাচাই করা যাচ্ছে না। অনুগ্রহ করে ছবির বদলে চ্যাটে নিচের তথ্যগুলো লিখে দিন—আমি এখনই সাহায্য করছি:\n' +
+    '১. কত টাকার লেনদেন বা সমস্যাটি কী\n' +
+    '২. লেনদেনের TrxID এবং কোন মাধ্যমে পাঠিয়েছেন (বিকাশ/নগদ)\n' +
+    '৩. অ্যাপের কোন পেজে কী লেখা বা এরর দেখাচ্ছে\n' +
+    '⚠️ সতর্কতা: কখনোই আপনার বিকাশ/নগদ PIN, পাসওয়ার্ড বা OTP লিখবেন না।\n\n' +
+    AGENT_HANDOFF_QUESTION_BN;
+
   if (!process.env.GEMINI_API_KEY) {
+    console.error('[ai-vision] Missing process.env.GEMINI_API_KEY on server; cannot analyze image.');
     return {
-      replyBn: withSupportFooter(
-        `আমি নিশ্চিত না, এই মুহূর্তে ছবিটি যাচাই করা যাচ্ছে না। ${AGENT_HANDOFF_QUESTION_BN}`
-      ),
+      replyBn: withSupportFooter(VISION_UNAVAILABLE_GUIDE_BN),
       canAnswer: false,
       needsAgent: true,
       topicKey: 'vision_unavailable',
@@ -1391,26 +1398,27 @@ export async function analyzeSupportImageWithGemini(
     .map((m) => `${m.sender_type === 'member' ? 'গ্রাহক' : m.sender_name}: ${m.content}`)
     .join('\n');
 
-  const systemInstruction = `তুমি "Fruvella অ্যাপের গ্রাহক সেবা সহকারী" (ভিশন সহায়ক)। কখনোই নিজেকে মানুষ বলে দাবি করবে না। সদস্যকে সবসময় "আপনি" বলে ভদ্র ও সহজ বাংলায় উত্তর দিবে। সদস্য চ্যাটে একটি ছবি/স্ক্রিনশট পাঠিয়েছে।
+  const systemInstruction = `তুমি "Fruvella অ্যাপের গ্রাহক সেবা সহকারী" (ভিশন সহায়ক)। কখনোই নিজেকে মানুষ বলে দাবি করবে না। সদস্যকে সবসময় "আপনি" বলে ভদ্র, প্রমিত ও সহজ বাংলায় উত্তর দিবে (শুরুতে "আসসালামু আলাইকুম" বা "হ্যালো" ব্যবহার করবে, কখনো ভাঙা বা অচেনা অক্ষর লিখবে না)। সদস্য চ্যাটে একটি ছবি/স্ক্রিনশট পাঠিয়েছে।
 তোমার প্রধান ও বাধ্যতামূলক কাজ:
 ১. প্রথমে চিহ্নিত করো এটি আমাদের Fruvella অ্যাপের স্ক্রিনশট, নাকি বিকাশ/নগদ লেনদেনের স্ক্রিনশট, নাকি অন্য ছবি।
 ২. ছবিটি ভালোভাবে দেখে ভেতরের আসল লেখা, সংখ্যা, TrxID, টাকার পরিমাণ, নম্বর, পেমেন্টের অবস্থা বা এরর মেসেজ পড়ো। কখনোই অনুমান করে ভুয়া TrxID বা সংখ্যা বানাবে না।
-৩. গোপন PIN/OTP সতর্কতা: ছবিতে কোথাও যদি বিকাশ/নগদ PIN, পাসওয়ার্ড বা OTP দেখা যায়, তাহলে শুরুতেই স্পষ্ট সতর্কবার্তা দাও ("⚠️ সতর্কতা: আপনার স্ক্রিনশটে PIN/পাসওয়ার্ড/OTP দেখা যাচ্ছে। অনুগ্রহ করে এমন ছবি শেয়ার করবেন না এবং নিরাপত্তার জন্য PIN পরিবর্তন করুন।")।
+৩. গোপন PIN/OTP সতর্কতা: ছবিতে কোথাও যদি বিকাশ/নগদ PIN, পাসওয়ার্ড বা OTP দেখা যায়, তাহলে শুরুতেই স্পষ্ট সতর্কবার্তা দাও ("⚠️ সতর্কতা: আপনার স্ক্রিনশটে PIN/পাসওয়ার্ড/OTP দেখা যাচ্ছে। অনুগ্রহ করে এমন ছবি শেয়ার করবেন না এবং নিরাপত্তার জন্য PIN পরিবর্তন করুন।") এবং উত্তরের ভেতরে কখনোই সেই গোপন PIN/OTP সংখ্যাটা লিখে পুনরাবৃত্তি করবে না।
 ৪. কখনোই সদস্যের কাছে PIN বা OTP চাইবে না।
 ৫. টাকা পৌঁছানো নিশ্চিত না করার নিয়ম: শুধু স্ক্রিনশট দেখে কখনোই বলবে না যে টাকা Fruvella-তে পৌঁছে গেছে বা ব্যালেন্সে যোগ হয়ে গেছে। পেমেন্ট স্ক্রিনশট হলে অবশ্যই বলবে: "শুধু স্ক্রিনশট দেখে টাকা আমাদের অ্যাকাউন্টে পৌঁছেছে কিনা তা নিশ্চিত করা যায় না। অনুগ্রহ করে রিচার্জ পেজে TrxID ও স্ক্রিনশট জমা দিয়ে অ্যাডমিনের যাচাই ও অনুমোদনের জন্য অপেক্ষা করুন।"
-৬. ছবিতে ঠিক কোন জায়গায় সমস্যা আছে তা সহজ বাংলায় **ধাপে ধাপে** বুঝিয়ে বলো এবং পরবর্তীতে কী করতে হবে জানাও।
-৭. ছবি অস্পষ্ট হলে বা আসলেই বুঝতে না পারলে শুরুতে [AGENT] লিখে বলো "আমি নিশ্চিত না" এবং আমাদের সাপোর্ট ডেস্ক/প্রতিনিধির সাহায্য নিতে বলো।
+৬. ছবিতে ঠিক কোন জায়গায় সমস্যা আছে বা কী দেখা যাচ্ছে তা সহজ বাংলায় **ধাপে ধাপে** বুঝিয়ে বলো এবং পরবর্তীতে কী করতে হবে জানাও।
+৭. ছবি অস্পষ্ট হলে বা আসলেই বুঝতে না পারলে শুরুতে [AGENT] লিখে পরিষ্কারভাবে জানাবে যে ছবিটি পড়া যায়নি, এবং ছবির বদলে টাকার পরিমাণ, লেনদেনের TrxID ও সমস্যাটি চ্যাটে লিখে দিতে বলবে (কখনোই PIN/OTP নয়)।
 ৮. কখনোই অ্যাডমিনের গোপন তথ্য, সিক্রেট কী, অন্য সদস্যের তথ্য বা রেফার কোড দিবে না। রাজনীতি বা বিশ্ব খবর নিয়ে আলোচনা করবে না।`;
 
   const userPromptText = `${historyText ? `আগের কথা:\n${historyText}\n\n` : ''}সদস্যের সমস্যার বর্ণনা: ${
-    rawMsg || 'সদস্য কোনো লেখা ছাড়াই এই ছবিটি পাঠিয়েছেন। ছবিটি Fruvella অ্যাপ নাকি বিকাশ/নগদের স্ক্রিনশট, ছবিতে কী দেখা যাচ্ছে, কোথাও PIN/OTP দেখা যাচ্ছে কি না, কোথায় সমস্যা ও পরবর্তীতে কী করতে হবে তা সহজ বাংলায় ধাপে ধাপে বলুন।'
+    rawMsg || 'সদস্য কোনো লেখা ছাড়াই এই ছবিটি পাঠিয়েছেন। ছবিটি Fruvella অ্যাপ নাকি বিকাশ/নগদের স্ক্রিনশট, ছবিতে কী দেখা যাচ্ছে, কোথাও PIN/OTP দেখা যাচ্ছে কি না (থাকলে শুরুতেই সতর্ক করবেন কিন্তু সংখ্যাটি লিখবেন না), কোথায় সমস্যা ও পরবর্তীতে কী করতে হবে তা সহজ বাংলায় ধাপে ধাপে বলুন।'
   }`;
 
   const runVision = async (
     model: 'gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-hydrogen',
-    thinkingLevel: 'minimal' | 'low'
+    thinkingLevel: 'minimal' | 'low',
+    timeoutMs = 15000
   ) => {
-    const interaction = await runWithHardDeadline(8500, (signal) =>
+    const interaction = await runWithHardDeadline(timeoutMs, (signal) =>
       ai.interactions.create(
         {
           model,
@@ -1428,33 +1436,49 @@ export async function analyzeSupportImageWithGemini(
           },
           store: false,
         },
-        { timeout: 8500, maxRetries: 0, signal } as any
+        { timeout: timeoutMs, maxRetries: 0, signal } as any
       )
     );
     return extractInteractionText(interaction);
   };
 
   let rawText = '';
-  const visionCandidates: Array<['gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-hydrogen', 'minimal' | 'low']> = [
-    ['gemini-3.5-flash-lite', 'minimal'],
-    ['gemini-helium', 'minimal'],
-    ['gemini-4-hydrogen', 'low'],
+  let lastVisionErr = '';
+  const visionCandidates: Array<['gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-hydrogen', 'minimal' | 'low', number]> = [
+    ['gemini-3.5-flash-lite', 'minimal', 15000],
+    ['gemini-3.5-flash-lite', 'minimal', 15000],
+    ['gemini-helium', 'minimal', 10000],
+    ['gemini-4-hydrogen', 'low', 10000],
   ];
-  for (const [m, lvl] of visionCandidates) {
+  for (let i = 0; i < visionCandidates.length; i++) {
+    const [m, lvl, ms] = visionCandidates[i];
+    if (i === 1) {
+      await new Promise((r) => setTimeout(r, 400));
+    }
     try {
-      const txt = (await runVision(m, lvl)).trim();
+      const txt = (await runVision(m, lvl, ms)).trim();
       if (txt) {
         rawText = txt;
         break;
       }
-    } catch {
-      // try next free-tier vision model
+      lastVisionErr = `${m}: empty output`;
+    } catch (err: any) {
+      lastVisionErr = `${m}: ${String(err?.message || err || 'unknown error')}`;
+      console.error('[ai-vision] candidate failed:', lastVisionErr, {
+        mimeType: ctx.image.mimeType,
+        base64Chars: ctx.image.base64Data.length,
+      });
     }
   }
   if (!rawText) {
+    console.error('[ai-vision] All free-tier vision models failed:', lastVisionErr);
     return {
       replyBn: withSupportFooter(
-        `আমি নিশ্চিত না, ছবিটি এই মুহূর্তে পড়া যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`
+        'এই মুহূর্তে ছবিটি স্পষ্টভাবে পড়া যায়নি। অনুগ্রহ করে ছবির বদলে চ্যাটে এই তথ্যগুলো লিখে দিন—আমি এখনই সাহায্য করছি:\n' +
+          '১. কত টাকা পাঠিয়েছেন বা সমস্যাটি কী\n' +
+          '২. লেনদেনের TrxID এবং কোন মাধ্যমে পাঠিয়েছেন (বিকাশ/নগদ)\n' +
+          '⚠️ সতর্কতা: কখনোই আপনার বিকাশ/নগদ PIN, পাসওয়ার্ড বা OTP লিখবেন না।\n\n' +
+          AGENT_HANDOFF_QUESTION_BN
       ),
       canAnswer: false,
       needsAgent: true,
@@ -1468,7 +1492,8 @@ export async function analyzeSupportImageWithGemini(
   if (!rawText) {
     return {
       replyBn: withSupportFooter(
-        `আমি নিশ্চিত না, ছবিটি স্পষ্টভাবে পড়া যায়নি। ${AGENT_HANDOFF_QUESTION_BN}`
+        'ছবিটি স্পষ্টভাবে পড়া যায়নি। অনুগ্রহ করে চ্যাটে টাকার পরিমাণ, লেনদেনের TrxID এবং কী সমস্যা হচ্ছে লিখে দিন (কখনোই PIN বা OTP লিখবেন না)।\n\n' +
+          AGENT_HANDOFF_QUESTION_BN
       ),
       canAnswer: false,
       needsAgent: true,

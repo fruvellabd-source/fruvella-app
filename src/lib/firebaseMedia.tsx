@@ -116,8 +116,8 @@ export async function uploadMediaDataUrlToFirestore(
 
 export async function compressImageToDataUrl(
   file: File,
-  maxDimension = 640,
-  quality = 0.50
+  maxDimension = 1024,
+  quality = 0.72
 ): Promise<{ dataUrl: string; mimeType: string }> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -143,18 +143,20 @@ export async function compressImageToDataUrl(
         const encodeAt = (w: number, h: number, q: number): string => {
           canvas.width = Math.max(1, Math.round(w));
           canvas.height = Math.max(1, Math.round(h));
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
           return canvas.toDataURL('image/jpeg', q);
         };
 
         const mimeType = 'image/jpeg';
         let dataUrl = encodeAt(width, height, quality);
-        const maxLen = 150 * 1024;
+        const maxLen = 380 * 1024;
         const attempts: Array<[number, number]> = [
-          [540, 0.45],
-          [480, 0.40],
-          [360, 0.35],
+          [1024, 0.72],
+          [900, 0.65],
+          [760, 0.58],
+          [640, 0.50],
         ];
         for (const [cap, q] of attempts) {
           if (dataUrl.length <= maxLen) break;
