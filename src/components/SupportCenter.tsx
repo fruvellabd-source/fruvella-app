@@ -528,6 +528,14 @@ export function SupportCenter({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (isGuest) {
+      setError(
+        isBn
+          ? 'ছবি বা ভিডিও পাঠাতে এবং ছবি বিশ্লেষণ করতে অনুগ্রহ করে আগে লগইন করুন। লগইন ছাড়া শুধু লিখে প্রশ্ন করা যাবে।'
+          : 'Please log in to attach photos or videos. Guests can send text messages only.'
+      );
+      return;
+    }
     setError('');
     const mime = String(file.type || '').toLowerCase();
     const lowerName = String(file.name || '').toLowerCase();
@@ -1354,48 +1362,40 @@ export function SupportCenter({
       {/* ================================================================ */}
       {/* UNIFIED CONVERSATION THREAD (AI & AGENT CHAT WITH INLINE ACTIONS) */}
       {/* ================================================================ */}
-      {viewMode === 'chat' && isGuest && (
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-[#F7FAF7] space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center">
-            <ShieldCheck className="w-7 h-7" />
-          </div>
-          <div className="max-w-md space-y-2">
-            <h3 className="text-base sm:text-lg font-bold text-slate-900">
-              {isBn ? 'AI সহায়তা ও ছবি বিশ্লেষণের জন্য লগইন প্রয়োজন' : 'Login Required for AI Support & Photo Analysis'}
-            </h3>
-            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-              {isBn
-                ? 'নিরাপত্তার কারণে লগইন ছাড়া AI চ্যাট এবং ছবি/ভিডিও পাঠানো বন্ধ রাখা হয়েছে। আপনার অ্যাকাউন্টে লগইন করে আবার গ্রাহক সেবায় আসুন। পাসওয়ার্ড ভুলে গেলে নিচের পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।'
-                : 'For security, AI chat and photo/video uploads are disabled without logging in. Please sign in to use support, or use Password Reset below if you forgot your password.'}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-            {!hidePasswordResetTab && (
-              <button
-                type="button"
-                onClick={() => setViewMode('password')}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-bold min-h-[44px]"
-              >
-                <KeyRound className="w-4 h-4" />
-                {isBn ? 'পাসওয়ার্ড রিসেট' : 'Reset Password'}
-              </button>
-            )}
-            {onBackToLogin && (
-              <button
-                type="button"
-                onClick={() => onBackToLogin(resetPhone || undefined)}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold min-h-[44px]"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                {isBn ? 'লগইন পেজে ফিরুন' : 'Back to Login'}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {viewMode === 'chat' && !isGuest && (
+      {viewMode === 'chat' && (
         <>
+          {isGuest && (
+            <div className="px-4 py-2.5 bg-emerald-50 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span className="leading-snug">
+                  {isBn
+                    ? 'অতিথি মোড: শুধু লিখে সাধারণ প্রশ্ন করতে পারবেন। ছবি/ভিডিও পাঠানো ও ব্যক্তিগত তথ্য দেখতে লগইন করুন।'
+                    : 'Guest mode: You can ask general text questions only. Log in for photo/video uploads or account info.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {!hidePasswordResetTab && (
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('password')}
+                    className="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-bold text-[11px]"
+                  >
+                    {isBn ? 'পাসওয়ার্ড রিসেট' : 'Reset Password'}
+                  </button>
+                )}
+                {onBackToLogin && (
+                  <button
+                    type="button"
+                    onClick={() => onBackToLogin(resetPhone || undefined)}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px]"
+                  >
+                    {isBn ? 'লগইন' : 'Log in'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {(isAgentAccepted || isAgentRequested) && (
             <div className="px-4 py-2 bg-orange-50/90 border-b border-orange-200 flex items-center gap-2 text-xs text-orange-950 font-medium">
@@ -1774,36 +1774,43 @@ export function SupportCenter({
 
           <div className="p-3 sm:p-4 bg-white border-t border-slate-100">
             <form onSubmit={handleSend} className="flex items-center gap-2">
-              <label
-                title={isBn ? 'ছবি বা ভিডিও যুক্ত করুন' : 'Attach image or video'}
-                aria-label={isBn ? 'ছবি বা ভিডিও যুক্ত করুন' : 'Attach image or video'}
-                className={`relative px-3 py-3 rounded-2xl bg-slate-100 hover:bg-emerald-50 active:bg-emerald-100 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 min-h-[46px] min-w-[46px] shrink-0 cursor-pointer select-none transition-colors ${
-                  uploadingMedia || sending ? 'opacity-60 pointer-events-none' : ''
-                }`}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*,video/*"
-                  onChange={handleSelectMediaFile}
-                  disabled={uploadingMedia || sending}
-                  className="sr-only"
-                />
-                {uploadingMedia ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
-                ) : (
-                  <ImagePlus className="w-4 h-4 text-emerald-700" />
-                )}
-                <span className="text-[11px] font-bold">
-                  {uploadingMedia ? (isBn ? 'আপলোড...' : 'Uploading...') : isBn ? 'ছবি' : 'Photo'}
-                </span>
-              </label>
+              {!isGuest && (
+                <label
+                  title={isBn ? 'ছবি বা ভিডিও যুক্ত করুন' : 'Attach image or video'}
+                  aria-label={isBn ? 'ছবি বা ভিডিও যুক্ত করুন' : 'Attach image or video'}
+                  className={`relative px-3 py-3 rounded-2xl bg-slate-100 hover:bg-emerald-50 active:bg-emerald-100 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 min-h-[46px] min-w-[46px] shrink-0 cursor-pointer select-none transition-colors ${
+                    uploadingMedia || sending ? 'opacity-60 pointer-events-none' : ''
+                  }`}
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*,video/*"
+                    onChange={handleSelectMediaFile}
+                    disabled={uploadingMedia || sending}
+                    className="sr-only"
+                  />
+                  {uploadingMedia ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+                  ) : (
+                    <ImagePlus className="w-4 h-4 text-emerald-700" />
+                  )}
+                  <span className="text-[11px] font-bold">
+                    {uploadingMedia ? (isBn ? 'আপলোড...' : 'Uploading...') : isBn ? 'ছবি' : 'Photo'}
+                  </span>
+                </label>
+              )}
               <input
                 type="text"
                 value={input}
+                maxLength={isGuest ? 500 : undefined}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={
-                  pendingMedia?.mediaType === 'image'
+                  isGuest
+                    ? isBn
+                      ? 'সাধারণ প্রশ্ন লিখুন (সর্বোচ্চ ৫০০ অক্ষর; ছবি পাঠাতে লগইন করুন)...'
+                      : 'Ask a general question (max 500 chars; log in for photos)...'
+                    : pendingMedia?.mediaType === 'image'
                     ? isBn
                       ? 'ছবির সাথে কিছু লিখুন অথবা সরাসরি পাঠান...'
                       : 'Add a caption or send photo...'

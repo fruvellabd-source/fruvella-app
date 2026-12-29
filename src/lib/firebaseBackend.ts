@@ -710,8 +710,70 @@ function checkSupportActorRateLimit(actorKey: string): void {
   }
 }
 
-function checkGuestChatRateLimit(guestId: string): void {
-  checkSupportActorRateLimit(`guest_${guestId}`);
+const _guestCountedClientIds = new Map<string, number>();
+
+function checkGuestChatRateLimit(guestId: string, clientId?: string): void {
+  const now = Date.now();
+  const HOUR_MS = 60 * 60 * 1000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const BURST_MS = 10_000;
+  const actorKey = `guest_${String(guestId || 'anon').trim() || 'anon'}`;
+  const cleanClientId = String(clientId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  const dedupKey = cleanClientId ? `${actorKey}:${cleanClientId}` : '';
+
+  for (const [k, exp] of _guestCountedClientIds.entries()) {
+    if (exp <= now) _guestCountedClientIds.delete(k);
+  }
+  if (dedupKey && _guestCountedClientIds.has(dedupKey)) {
+    return;
+  }
+
+  const storageKey = `fruvella_support_rate_${actorKey}`;
+  let timestamps = _guestRateBuckets.get(actorKey) || [];
+  try {
+    if (timestamps.length === 0 && typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          timestamps = parsed.filter((n) => typeof n === 'number' && Number.isFinite(n));
+        }
+      }
+    }
+  } catch {
+    // ignore storage read error
+  }
+  timestamps = timestamps.filter((ts) => now - ts < DAY_MS);
+  const burstCount = timestamps.filter((ts) => now - ts < BURST_MS).length;
+  const hourCount = timestamps.filter((ts) => now - ts < HOUR_MS).length;
+
+  if (burstCount >= 3) {
+    throw Object.assign(
+      new Error('খুব দ্রুত বার্তা পাঠানো হচ্ছে (১০ সেকেন্ডে সর্বোচ্চ ৩টি)। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।'),
+      { status: 429 }
+    );
+  }
+  if (hourCount >= 10 || timestamps.length >= 20) {
+    throw Object.assign(
+      new Error(
+        'অতিথি হিসেবে আপনার বার্তার সীমা শেষ হয়েছে (একই ডিভাইসে ঘণ্টায় ১০টি, দিনে ২০টি)। আরও প্রশ্ন করতে বা ছবি পাঠাতে অনুগ্রহ করে লগইন করুন।'
+      ),
+      { status: 429 }
+    );
+  }
+
+  timestamps.push(now);
+  _guestRateBuckets.set(actorKey, timestamps);
+  if (dedupKey) {
+    _guestCountedClientIds.set(dedupKey, now + 10 * 60 * 1000);
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(storageKey, JSON.stringify(timestamps));
+    }
+  } catch {
+    // ignore storage write error
+  }
 }
 
 async function migrateGuestSupportTicketToMember(
@@ -4232,20 +4294,40 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/support/message' || cleanPath === '/api/support/guest/message') {
     const isGuest = cleanPath.includes('/guest');
     const cur = auth.currentUser;
-    if (isGuest || !cur) {
-      throw Object.assign(
-        new Error('AI গ্রাহক সেবা ও ছবি বিশ্লেষণ ব্যবহার করতে অনুগ্রহ করে লগইন করুন। পাসওয়ার্ড ভুলে গেলে পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।'),
-        { status: 401 }
-      );
+    if (!isGuest && !cur) {
+      throw Object.assign(new Error('সদস্য সহায়তা ব্যবহার করতে লগইন প্রয়োজন।'), { status: 401 });
+    }
+    const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId } = body || {};
+    if (isGuest) {
+      if (
+        (typeof mediaUrl === 'string' && mediaUrl.trim()) ||
+        (typeof mediaDataUrl === 'string' && mediaDataUrl.trim()) ||
+        (typeof mediaType === 'string' && mediaType.trim()) ||
+        (typeof body?.pendingImageUrl === 'string' && body.pendingImageUrl.trim())
+      ) {
+        throw Object.assign(
+          new Error('ছবি বা ভিডিও পাঠাতে এবং ছবি বিশ্লেষণ করতে অনুগ্রহ করে আগে লগইন করুন। লগইন ছাড়া শুধু লিখে প্রশ্ন করা যাবে।'),
+          { status: 400 }
+        );
+      }
+      const rawGuestText = String(content || '').trim();
+      if (!rawGuestText) {
+        throw Object.assign(new Error('অনুগ্রহ করে আপনার প্রশ্নটি লিখুন।'), { status: 400 });
+      }
+      if (rawGuestText.length > 500) {
+        throw Object.assign(
+          new Error('অতিথি বার্তা সর্বোচ্চ ৫০০ অক্ষরের হতে পারবে। অনুগ্রহ করে সংক্ষেপে লিখুন বা লগইন করুন।'),
+          { status: 400 }
+        );
+      }
     }
     const guestId = isGuest ? resolveGuestSupportSessionId() : null;
     if (isGuest && guestId) {
-      checkGuestChatRateLimit(guestId);
+      checkGuestChatRateLimit(guestId, typeof clientId === 'string' ? clientId : undefined);
     } else if (!isGuest && cur) {
       checkSupportActorRateLimit(`mem_${cur.uid}`);
     }
     const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
-    const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId } = body || {};
 
     const senderName = isGuest ? 'অতিথি (লগইন ছাড়া)' : 'সদস্য';
 
@@ -4629,7 +4711,7 @@ export async function handleFirebaseApiRequest(
           ? String(body?.pendingImageUrl || pendingImageMsg?.media_url || ticketDocData.pending_image_url)
           : '';
 
-      if (isImageMessage || followUpMediaUrl) {
+      if (!isGuest && (isImageMessage || followUpMediaUrl)) {
         const targetMediaUrl = isImageMessage ? String(mediaUrl || '') : followUpMediaUrl;
         let resolvedImageDataUrl =
           typeof mediaDataUrl === 'string' && mediaDataUrl.startsWith('data:image/')

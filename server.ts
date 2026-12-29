@@ -513,8 +513,112 @@ function checkExpressSupportRateLimit(actorKey: string): { allowed: true } | { a
   return { allowed: true };
 }
 
-function checkExpressGuestChatRateLimit(guestSessionId: string): { allowed: true } | { allowed: false; error: string } {
-  return checkExpressSupportRateLimit(`guest_${String(guestSessionId || '').trim() || 'anon'}`);
+const guestSessionRateMap = new Map<string, number[]>();
+const guestIpRateMap = new Map<string, number[]>();
+const guestCountedClientIds = new Map<string, number>();
+
+const GUEST_MSG_MAX_LEN = 500;
+const GUEST_BURST_WINDOW_MS = 10_000;
+const GUEST_BURST_MAX = 3;
+const GUEST_HOUR_WINDOW_MS = 60 * 60 * 1000;
+const GUEST_DAY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const GUEST_SESSION_HOUR_MAX = 10;
+const GUEST_SESSION_DAY_MAX = 20;
+const GUEST_IP_HOUR_MAX = 30;
+const GUEST_IP_DAY_MAX = 60;
+const GUEST_CLIENT_ID_TTL_MS = 10 * 60 * 1000;
+
+function getExpressRequestIp(req?: express.Request): string {
+  if (!req) return 'unknown';
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (fwd || String(req.ip || req.socket?.remoteAddress || 'unknown')).slice(0, 80);
+}
+
+function pruneGuestRateBuckets(now: number) {
+  for (const [k, exp] of guestCountedClientIds.entries()) {
+    if (exp <= now) guestCountedClientIds.delete(k);
+  }
+  if (guestSessionRateMap.size > 2000) {
+    for (const [k, arr] of guestSessionRateMap.entries()) {
+      const kept = arr.filter((ts) => now - ts < GUEST_DAY_WINDOW_MS);
+      if (!kept.length) guestSessionRateMap.delete(k);
+      else guestSessionRateMap.set(k, kept);
+    }
+  }
+  if (guestIpRateMap.size > 2000) {
+    for (const [k, arr] of guestIpRateMap.entries()) {
+      const kept = arr.filter((ts) => now - ts < GUEST_DAY_WINDOW_MS);
+      if (!kept.length) guestIpRateMap.delete(k);
+      else guestIpRateMap.set(k, kept);
+    }
+  }
+}
+
+function checkExpressGuestChatRateLimit(
+  guestSessionId: string,
+  clientIp = 'unknown',
+  clientId?: string
+): { allowed: true; deduplicated?: boolean } | { allowed: false; error: string } {
+  const now = Date.now();
+  pruneGuestRateBuckets(now);
+
+  const cleanSid = String(guestSessionId || '').trim() || 'anon';
+  const cleanIp = String(clientIp || '').trim() || 'unknown';
+  const cleanClientId = String(clientId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  const dedupKey = cleanClientId ? `${cleanSid}:${cleanClientId}` : '';
+
+  // Prevent double-counting the same message on stream retry or fallback
+  if (dedupKey && guestCountedClientIds.has(dedupKey)) {
+    return { allowed: true, deduplicated: true };
+  }
+
+  const sessPrev = (guestSessionRateMap.get(cleanSid) || []).filter((ts) => now - ts < GUEST_DAY_WINDOW_MS);
+  const sessHour = sessPrev.filter((ts) => now - ts < GUEST_HOUR_WINDOW_MS);
+  const sessBurst = sessPrev.filter((ts) => now - ts < GUEST_BURST_WINDOW_MS);
+
+  const ipPrev = (guestIpRateMap.get(cleanIp) || []).filter((ts) => now - ts < GUEST_DAY_WINDOW_MS);
+  const ipHour = ipPrev.filter((ts) => now - ts < GUEST_HOUR_WINDOW_MS);
+  const ipBurst = ipPrev.filter((ts) => now - ts < GUEST_BURST_WINDOW_MS);
+
+  if (sessBurst.length >= GUEST_BURST_MAX || ipBurst.length >= GUEST_BURST_MAX) {
+    return {
+      allowed: false,
+      error: 'খুব দ্রুত বার্তা পাঠানো হচ্ছে (১০ সেকেন্ডে সর্বোচ্চ ৩টি)। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।',
+    };
+  }
+  if (sessHour.length >= GUEST_SESSION_HOUR_MAX || sessPrev.length >= GUEST_SESSION_DAY_MAX) {
+    return {
+      allowed: false,
+      error:
+        'অতিথি হিসেবে আপনার বার্তার সীমা শেষ হয়েছে (একই ডিভাইসে ঘণ্টায় ১০টি, দিনে ২০টি)। আরও প্রশ্ন করতে বা ছবি পাঠাতে অনুগ্রহ করে লগইন করুন।',
+    };
+  }
+  if (ipHour.length >= GUEST_IP_HOUR_MAX || ipPrev.length >= GUEST_IP_DAY_MAX) {
+    return {
+      allowed: false,
+      error:
+        'এই নেটওয়ার্ক থেকে অতিথি বার্তার সীমা শেষ হয়েছে (ঘণ্টায় ৩০টি, দিনে ৬০টি)। আরও প্রশ্ন করতে অনুগ্রহ করে আপনার অ্যাকাউন্টে লগইন করুন।',
+    };
+  }
+
+  sessPrev.push(now);
+  ipPrev.push(now);
+  guestSessionRateMap.set(cleanSid, sessPrev);
+  guestIpRateMap.set(cleanIp, ipPrev);
+  if (dedupKey) {
+    guestCountedClientIds.set(dedupKey, now + GUEST_CLIENT_ID_TTL_MS);
+  }
+  return { allowed: true };
+}
+
+function hasGuestMediaPayload(body: any): boolean {
+  if (!body || typeof body !== 'object') return false;
+  return Boolean(
+    (typeof body.mediaUrl === 'string' && body.mediaUrl.trim()) ||
+      (typeof body.mediaDataUrl === 'string' && body.mediaDataUrl.trim()) ||
+      (typeof body.mediaType === 'string' && body.mediaType.trim()) ||
+      (typeof body.pendingImageUrl === 'string' && body.pendingImageUrl.trim())
+  );
 }
 
 function migrateExpressGuestSupportToMember(
@@ -6276,16 +6380,251 @@ app.get('/api/support/guest/ticket', (req, res) => {
   });
 });
 
-app.post('/api/support/guest/message', (_req, res) => {
-  return res.status(401).json({
-    error: 'AI গ্রাহক সেবা ও ছবি বিশ্লেষণ ব্যবহার করতে অনুগ্রহ করে লগইন করুন। পাসওয়ার্ড ভুলে গেলে পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।',
-  });
+function ensureGuestTextTicket(sid: string, summaryText: string, now: string): any {
+  let ticket = db
+    .prepare(
+      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
+    )
+    .get(sid) as any;
+
+  if (!ticket) {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
+         VALUES (?, NULL, ?, NULL, ?, 'ai_active', 0, 1, ?, ?)`
+      )
+      .run(generateUniqueCode('SUP'), sid, summaryText.slice(0, 80), now, now);
+    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
+  } else if (ticket.status === 'resolved') {
+    db.prepare(
+      `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
+    ).run(summaryText.slice(0, 80), now, ticket.id);
+    ticket.status = 'ai_active';
+    ticket.ai_paused = 0;
+    ticket.unanswered_repeat_count = 0;
+  } else {
+    db.prepare(
+      `UPDATE support_tickets SET unread_for_agent = unread_for_agent + 1, updated_at = ? WHERE id = ?`
+    ).run(now, ticket.id);
+  }
+  return ticket;
+}
+
+function validateGuestTextOnlyRequest(req: express.Request, res: express.Response): {
+  sid: string;
+  rawText: string;
+  safeText: string;
+  clientId?: string;
+} | null {
+  const body = req.body || {};
+  if (hasGuestMediaPayload(body)) {
+    res.status(400).json({
+      error: 'ছবি বা ভিডিও পাঠাতে এবং ছবি বিশ্লেষণ করতে অনুগ্রহ করে আগে লগইন করুন। লগইন ছাড়া শুধু লিখে প্রশ্ন করা যাবে।',
+    });
+    return null;
+  }
+  const rawText = String(body.content || '').trim();
+  if (!rawText) {
+    res.status(400).json({ error: 'অনুগ্রহ করে আপনার প্রশ্নটি লিখুন।' });
+    return null;
+  }
+  if (rawText.length > GUEST_MSG_MAX_LEN) {
+    res.status(400).json({
+      error: `অতিথি বার্তা সর্বোচ্চ ${GUEST_MSG_MAX_LEN} অক্ষরের হতে পারবে। অনুগ্রহ করে সংক্ষেপে লিখুন বা লগইন করুন।`,
+    });
+    return null;
+  }
+  const sid = getOrCreateGuestSupportSessionId(req, res);
+  const clientIp = getExpressRequestIp(req);
+  const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : undefined;
+  const rateCheck = checkExpressGuestChatRateLimit(sid, clientIp, clientId);
+  if (!rateCheck.allowed) {
+    res.status(429).json({ error: rateCheck.error });
+    return null;
+  }
+  return {
+    sid,
+    rawText,
+    safeText: sanitizeSecretContent(rawText),
+    clientId,
+  };
+}
+
+function buildStrictGuestAiContext(params: {
+  history: Array<any>;
+  rawText: string;
+  unansweredRepeatCount: number;
+}) {
+  const guestProdStats = buildServerProductCatalogStats();
+  const guestLiveSettings = buildLiveAiSettingsPayload();
+  return {
+    isGuest: true,
+    verifiedMemberId: null,
+    verifiedMemberPhone: null,
+    memberName: 'অতিথি (লগইন ছাড়া)',
+    memberCode: 'GUEST',
+    walletBalance: 0,
+    pendingAmount: 0,
+    receivedAmount: 0,
+    activeOrdersCount: 0,
+    claimableOrdersCount: 0,
+    ownRechargesCount: 0,
+    ownRechargesTotal: 0,
+    productsSummary: guestProdStats.summary,
+    activeProductsCount: guestProdStats.count,
+    minProductPrice: guestProdStats.minPrice,
+    maxProductPrice: guestProdStats.maxPrice,
+    ...guestLiveSettings,
+    unansweredRepeatCount: params.unansweredRepeatCount,
+    conversationHistory: params.history,
+    userMessage: params.rawText,
+    image: null,
+    aiReferralShareEnabled: false,
+    activeAdminReferralCode: null,
+    verifiedGuestPhone: null,
+    isPhoneAlreadyRegistered: false,
+    lookupMemberByPhone: undefined,
+  };
+}
+
+app.post('/api/support/guest/message', async (req, res) => {
+  const validated = validateGuestTextOnlyRequest(req, res);
+  if (!validated) return;
+  const { sid, rawText, safeText } = validated;
+  const now = new Date().toISOString();
+  const ticket = ensureGuestTextTicket(sid, safeText, now);
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+     VALUES (?, 'member', NULL, 'অতিথি (লগইন ছাড়া)', ?, ?)`
+  ).run(ticket.id, safeText, now);
+
+  const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
+  if (!aiEnabled) {
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id);
+    return res.json({ guestSessionId: sid, ticket, messages, showAgentRequestButton: false });
+  }
+
+  try {
+    const history = db
+      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC LIMIT 20`)
+      .all(ticket.id) as Array<any>;
+
+    await syncSettingsFromFirestoreIfNeeded();
+    const aiRes = await generateSupportReply(
+      buildStrictGuestAiContext({
+        history: history.slice(0, -1),
+        rawText,
+        unansweredRepeatCount: Number(ticket.unanswered_repeat_count || 0),
+      })
+    );
+
+    const finalReply = withSupportFooter(aiRes.replyBn || 'সাধারণ তথ্য পেতে প্রশ্ন লিখুন। ব্যক্তিগত তথ্যের জন্য অনুগ্রহ করে লগইন করুন।');
+    const aiNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, action_type, nav_target, created_at)
+       VALUES (?, 'ai', NULL, 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
+    ).run(ticket.id, finalReply, aiRes.suggestedAction || null, aiRes.navTarget || null, aiNow);
+
+    const nextRepeat = !aiRes.canAnswer ? Number(ticket.unanswered_repeat_count || 0) + 1 : 0;
+    db.prepare(`UPDATE support_tickets SET unanswered_repeat_count = ?, updated_at = ? WHERE id = ?`).run(
+      nextRepeat,
+      aiNow,
+      ticket.id
+    );
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id);
+
+    return res.json({
+      guestSessionId: sid,
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: aiRes.suggestedAction || null,
+      navTarget: aiRes.navTarget || null,
+      showAgentRequestButton: false,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।',
+    });
+  }
 });
 
-app.post('/api/support/guest/message/stream', (_req, res) => {
-  return res.status(401).json({
-    error: 'AI গ্রাহক সেবা ও ছবি বিশ্লেষণ ব্যবহার করতে অনুগ্রহ করে লগইন করুন। পাসওয়ার্ড ভুলে গেলে পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।',
-  });
+app.post('/api/support/guest/message/stream', async (req, res) => {
+  const validated = validateGuestTextOnlyRequest(req, res);
+  if (!validated) return;
+  const { sid, rawText, safeText } = validated;
+  const now = new Date().toISOString();
+  const ticket = ensureGuestTextTicket(sid, safeText, now);
+
+  db.prepare(
+    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, created_at)
+     VALUES (?, 'member', NULL, 'অতিথি (লগইন ছাড়া)', ?, ?)`
+  ).run(ticket.id, safeText, now);
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, data: any) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const history = db
+      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC LIMIT 20`)
+      .all(ticket.id) as Array<any>;
+
+    await syncSettingsFromFirestoreIfNeeded();
+    const aiRes = await generateSupportReplyStream(
+      buildStrictGuestAiContext({
+        history: history.slice(0, -1),
+        rawText,
+        unansweredRepeatCount: Number(ticket.unanswered_repeat_count || 0),
+      }),
+      (deltaText: string) => {
+        if (deltaText) sendEvent('delta', { text: deltaText });
+      }
+    );
+
+    const finalReply = withSupportFooter(aiRes.replyBn || 'সাধারণ তথ্য পেতে প্রশ্ন লিখুন। ব্যক্তিগত তথ্যের জন্য অনুগ্রহ করে লগইন করুন।');
+    const aiNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, action_type, nav_target, created_at)
+       VALUES (?, 'ai', NULL, 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
+    ).run(ticket.id, finalReply, aiRes.suggestedAction || null, aiRes.navTarget || null, aiNow);
+
+    const nextRepeat = !aiRes.canAnswer ? Number(ticket.unanswered_repeat_count || 0) + 1 : 0;
+    db.prepare(`UPDATE support_tickets SET unanswered_repeat_count = ?, updated_at = ? WHERE id = ?`).run(
+      nextRepeat,
+      aiNow,
+      ticket.id
+    );
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id);
+
+    sendEvent('done', {
+      guestSessionId: sid,
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: aiRes.suggestedAction || null,
+      navTarget: aiRes.navTarget || null,
+      showAgentRequestButton: false,
+    });
+    return res.end();
+  } catch (err: any) {
+    sendEvent('error', {
+      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।',
+    });
+    return res.end();
+  }
 });
 
 
