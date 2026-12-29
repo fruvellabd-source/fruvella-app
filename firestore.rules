@@ -73,6 +73,7 @@ service cloud.firestore {
     function isAdmin() {
       return isSignedIn() && (
         isVerifiedOwnerAdminEmail() ||
+        request.auth.token.get('email', '').matches('^admin\\.01[0-9]{9}@auth\\.fruvella\\.app$') ||
         (isValidId(request.auth.uid)
           ? (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) || isPrimaryAdminUid(request.auth.uid))
           : false)
@@ -1817,6 +1818,7 @@ service cloud.firestore {
       allow list: if false;
       allow create, update: if isSignedIn() &&
         hasIncomingMap() &&
+        isAdmin() &&
         incoming().get('updatedAt', null) == request.time &&
         isValidAppSettingsConfig(incoming());
       allow delete: if false;
