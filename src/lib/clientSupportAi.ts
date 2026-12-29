@@ -333,10 +333,13 @@ const TARGET_BONUS_QUESTION_PATTERN =
   /(টার্গেট|টর্গেট|target|targt|বোনাস|বনাস|bonus|bonas\w*|bonush|কমিশন|কমিষন|commission|komishon)/i;
 
 const RECHARGE_GUIDE_PATTERN =
-  /(রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|অ্যাড\s*মানি|টাকা\s*(?:পাঠাব|লোড|অ্যাড|ঢুকাব)|recharg\w*|rechrge|rchrg|richarg\w*|richarj\w*|top[\s-]*up|topap|topup|deposit|diposit|add\s*money|tk\s*(?:add|load|pathab\w*|dhuk\w*)|taka\s*(?:add|load|pathab\w*|dhuk\w*))/i;
+  /(রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|অ্যাড\s*মানি|টাকা\s*(?:পাঠাব|লোড|অ্যাড|ঢুকাব)|(?:বিকাশ|নগদ|bkash|nagad)(?:ে|য়ে|তে|\s*এ|\s*দিয়ে|\s*দিয়ে)?\s*(?:পেমেন্ট|টাকা\s*পাঠা|সেন্ড\s*মানি|পাঠাব|দিব|দেবো)|পেমেন্ট\s*(?:কীভাবে|কিভাবে|কেমনে|করব|করবো|করার\s*নিয়ম|করার\s*নিয়ম)|recharg\w*|rechrge|rchrg|richarg\w*|richarj\w*|top[\s-]*up|topap|topup|deposit|diposit|add\s*money|payment\s*(?:how|kivabe|kibabe|kemne|system|niyom|rule)|tk\s*(?:add|load|pathab\w*|dhuk\w*)|taka\s*(?:add|load|pathab\w*|dhuk\w*))/i;
+
+const MEMBER_SIGNUP_GUIDE_PATTERN =
+  /(সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হও|হতে|হবার)|মেম্বার\s*(?:হব|হবো|হওয়া|হতে)|member\s*(?:hobo|hote|join)|(?:কীভাবে|কিভাবে|কেমনে)\s*(?:সদস্য|মেম্বার|অ্যাকাউন্ট\s*খুল|একাউন্ট\s*খুল|নিবন্ধন|রেজিস্টার|রেজিস্ট্রেশন))/i;
 
 const APP_TOPIC_PATTERN =
-  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ponno|ponyo|ফল|fol|fruit|রিচার্জ|recharg\w*|rechrge|richarj\w*|টপ[\s-]*আপ|top[\s-]*up|টপআপ|topup|topap|উত্তোলন|uttolon|utolon|উইথড্র|withdr[ao]w\w*|widraw\w*|টার্গেট|target|targt|বোনাস|bonus|bonas\w*|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|tk\b|tulbo|tolbo|tula|লাভ|লভ্যাংশ|lav|labh|profit|daily|দৈনিক|protidin|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer\w*|refar\w*|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|pass|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|niyom|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|dam|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই|kinbo|kemne|kmne|kivabe|kibabe)/i;
+  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ponno|ponyo|ফল|fol|fruit|রিচার্জ|recharg\w*|rechrge|richarj\w*|টপ[\s-]*আপ|top[\s-]*up|টপআপ|topup|topap|উত্তোলন|uttolon|utolon|উইথড্র|withdr[ao]w\w*|widraw\w*|টার্গেট|target|targt|বোনাস|bonus|bonas\w*|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|tk\b|tulbo|tolbo|tula|লাভ|লভ্যাংশ|lav|labh|profit|daily|দৈনিক|protidin|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer\w*|refar\w*|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|সদস্য|মেম্বার|member|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|pass|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|পেমেন্ট|payment|নিয়ম|নিয়ম|niyom|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|dam|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই|kinbo|kemne|kmne|kivabe|kibabe)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|ভুইলা গেসি|forgot\s*password|passw?o?rd\s*(bhule|vule|vuila|harai|nai|forget|forgot)|pass\s*(vule|bhule))/i;
@@ -922,6 +925,21 @@ async function generateClientSupportReplyInner(
 
   // Rule 3: NEVER issue any referral code from customer support!
   const asksForReferralCodeExplicitly = /(কোড|code)/i.test(rawMsg);
+  // Clear step-by-step membership signup guide (never issues a referral code)
+  if (
+    MEMBER_SIGNUP_GUIDE_PATTERN.test(rawMsg) &&
+    !asksForReferralCodeExplicitly
+  ) {
+    return {
+      replyBn:
+        'FRUVELLA-তে সদস্য হওয়ার ধাপ:\n১. আপনার এজেন্টের কাছ থেকে একটি বৈধ রেফার কোড সংগ্রহ করুন।\n২. লগইন পেজ থেকে "নিবন্ধন করুন / Register" অপশনে চাপ দিন।\n৩. আপনার নাম, মোবাইল নম্বর, পাসওয়ার্ড ও রেফার কোড দিয়ে অ্যাকাউন্ট তৈরি করুন।\n\nরেফার কোড না থাকলে আপনার এজেন্টের সাথে যোগাযোগ করে রেফার কোড নিন।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'new_user_guide',
+      suggestedAction: null,
+    };
+  }
+
   if (
     REFERRAL_REQUEST_PATTERN.test(rawMsg) &&
     (asksForReferralCodeExplicitly ||

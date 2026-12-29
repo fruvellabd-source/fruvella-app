@@ -1414,7 +1414,7 @@ export async function analyzeSupportImageWithGemini(
   }`;
 
   const runVision = async (
-    model: 'gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-hydrogen',
+    model: 'gemini-3.5-flash-lite',
     thinkingLevel: 'minimal' | 'low',
     timeoutMs = 15000
   ) => {
@@ -1444,11 +1444,9 @@ export async function analyzeSupportImageWithGemini(
 
   let rawText = '';
   let lastVisionErr = '';
-  const visionCandidates: Array<['gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-hydrogen', 'minimal' | 'low', number]> = [
+  const visionCandidates: Array<['gemini-3.5-flash-lite', 'minimal', number]> = [
     ['gemini-3.5-flash-lite', 'minimal', 15000],
     ['gemini-3.5-flash-lite', 'minimal', 15000],
-    ['gemini-helium', 'minimal', 10000],
-    ['gemini-4-hydrogen', 'low', 10000],
   ];
   for (let i = 0; i < visionCandidates.length; i++) {
     const [m, lvl, ms] = visionCandidates[i];
@@ -1936,7 +1934,7 @@ Be fair to Bengali digits, compressed UI text, and cropped screenshots: only ret
 Return ONLY valid JSON: {"valid": boolean, "reason_bn": string}`;
 
     let txt = '';
-    for (const m of ['gemini-3.5-flash-lite', 'gemini-helium'] as const) {
+    for (const m of ['gemini-3.5-flash-lite'] as const) {
       try {
         const interaction = await ai.interactions.create(
           {
@@ -2015,8 +2013,8 @@ export async function generateSupportReplyStream(
   const { systemInstruction, prompt } = buildSupportPrompt(effectiveCtx);
 
   const runStream = async (
-    model: 'gemini-helium' | 'gemini-4-hydrogen',
-    thinkingLevel: 'minimal' | 'low',
+    model: 'gemini-3.5-flash-lite',
+    thinkingLevel: 'minimal',
     budgetMs: number
   ) => {
     const stream = await runWithHardDeadline(budgetMs, (signal) =>
@@ -2062,12 +2060,12 @@ export async function generateSupportReplyStream(
   const streamDeadlineAt = Date.now() + 8500;
   try {
     const b1 = Math.max(1500, Math.min(4800, streamDeadlineAt - Date.now()));
-    rawText = (await runStream('gemini-helium', 'minimal', b1)).trim();
+    rawText = (await runStream('gemini-3.5-flash-lite', 'minimal', b1)).trim();
   } catch {
     const rem = streamDeadlineAt - Date.now();
     if (rem >= 2000) {
       try {
-        rawText = (await runStream('gemini-4-hydrogen', 'low', rem)).trim();
+        rawText = (await runStream('gemini-3.5-flash-lite', 'minimal', rem)).trim();
       } catch {
         const fallbackRes = await resolveRuleBasedSupportReply(effectiveCtx);
         const finalFb = {

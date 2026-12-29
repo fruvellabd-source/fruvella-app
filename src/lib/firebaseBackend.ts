@@ -69,7 +69,157 @@ import {
   uploadMediaDataUrlToFirestore,
   uploadMediaToFirestore,
 } from './firebaseMedia';
-import { callServerSupportAiChat, callServerSupportAiChatStream, callServerSupportVision } from '../api.ts';
+import {
+  callServerSupportAiChat,
+  callServerSupportAiChatStream,
+  callServerSupportVision,
+  resolveApiUrl,
+  setGuestSupportId,
+} from '../api.ts';
+
+async function callServerGuestSupportChatStream(
+  payload: { content: string; clientId?: string; guestSessionId?: string | null },
+  onDelta?: (partialText: string) => void
+): Promise<{
+  ok: boolean;
+  replyBn: string;
+  topicKey: string;
+  canAnswer: boolean;
+  needsAgent: boolean;
+  suggestedAction?: string | null;
+  navTarget?: string | null;
+}> {
+  const targetUrl = resolveApiUrl('/api/support/guest/message/stream');
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    'X-Requested-With': 'FRUVELLA',
+  };
+  if (payload.guestSessionId) {
+    headers['X-Guest-Support-Id'] = payload.guestSessionId;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        content: payload.content,
+        ...(payload.clientId ? { clientId: payload.clientId } : {}),
+      }),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  if (!res.ok) {
+    const rawErr = await res.text().catch(() => '');
+    let errJson: any = {};
+    try {
+      errJson = rawErr ? JSON.parse(rawErr) : {};
+    } catch {
+      errJson = {};
+    }
+    const err = new Error(
+      typeof errJson?.error === 'string' && errJson.error.trim()
+        ? errJson.error.trim()
+        : 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না।'
+    ) as Error & { status?: number };
+    err.status = res.status || 502;
+    throw err;
+  }
+
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('text/event-stream') || !res.body) {
+    const json = await res.json().catch(() => null);
+    if (json?.guestSessionId) {
+      setGuestSupportId(String(json.guestSessionId));
+    }
+    const aiMsg = Array.isArray(json?.messages)
+      ? [...json.messages].reverse().find((m: any) => m?.sender_type === 'ai' && m?.content)
+      : null;
+    const replyBn = String(json?.replyBn || aiMsg?.content || '').trim();
+    if (!replyBn) {
+      throw Object.assign(new Error('Invalid guest AI response'), { status: 502 });
+    }
+    onDelta?.(replyBn);
+    return {
+      ok: true,
+      replyBn,
+      topicKey: 'ai_guest_server',
+      canAnswer: true,
+      needsAgent: false,
+      suggestedAction: json?.suggestedAction || null,
+      navTarget: json?.navTarget || null,
+    };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let lastText = '';
+  let doneData: any = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() || '';
+    for (const frame of frames) {
+      const lines = frame.split('\n');
+      let eventName = 'message';
+      let dataStr = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+      }
+      if (!dataStr) continue;
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(dataStr);
+      } catch {
+        continue;
+      }
+      if (eventName === 'delta' && typeof parsed?.text === 'string' && parsed.text) {
+        lastText = parsed.text;
+        onDelta?.(parsed.text);
+      } else if (eventName === 'done') {
+        doneData = parsed;
+      } else if (eventName === 'error') {
+        throw Object.assign(
+          new Error(String(parsed?.error || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না।')),
+          { status: 502 }
+        );
+      }
+    }
+  }
+
+  if (doneData?.guestSessionId) {
+    setGuestSupportId(String(doneData.guestSessionId));
+  }
+  const doneAiMsg = Array.isArray(doneData?.messages)
+    ? [...doneData.messages].reverse().find((m: any) => m?.sender_type === 'ai' && m?.content)
+    : null;
+  const replyBn = String(doneData?.replyBn || doneAiMsg?.content || lastText || '').trim();
+  if (!replyBn) {
+    throw Object.assign(new Error('Empty guest AI stream response'), { status: 502 });
+  }
+  return {
+    ok: true,
+    replyBn,
+    topicKey: 'ai_guest_server',
+    canAnswer: true,
+    needsAgent: false,
+    suggestedAction: doneData?.suggestedAction || null,
+    navTarget: doneData?.navTarget || null,
+  };
+}
 import {
   advanceRechargeFlow,
   type RechargeFlowState,
@@ -4966,51 +5116,66 @@ export async function handleFirebaseApiRequest(
         ]);
         if (!deterministicTopicKeys.has(String(aiRes.topicKey || ''))) {
           try {
-            const firebaseIdToken = prefetchedIdToken;
-            const liveAiPayload = {
-              userMessage: content || '',
-              isGuest,
-              firebaseIdToken,
-              memberPhone: isGuest ? null : memberProfile?.phone || null,
-              memberName: isGuest ? 'অতিথি (লগইন ছাড়া)' : memberProfile?.name || senderName,
-              memberCode: isGuest ? 'GUEST' : memberProfile?.member_code || '',
-              walletBalance: isGuest ? 0 : memberProfile?.wallet_balance ?? 0,
-              pendingAmount: isGuest ? 0 : memberProfile?.pending_amount ?? 0,
-              receivedAmount: isGuest ? 0 : memberProfile?.received_amount ?? 0,
-              activeOrdersCount,
-              claimableOrdersCount,
-              ownRechargesCount,
-              ownRechargesTotal,
-              productsSummary: liveProductsSummary,
-              activeProductsCount,
-              minProductPrice,
-              maxProductPrice,
-              referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount ?? '').trim(),
-              productBonusAmount: String(liveSettingsForAi.product_bonus_amount ?? '').trim(),
-              loginBonusAmount: String(liveSettingsForAi.login_bonus_amount ?? '').trim(),
-              withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent ?? '').trim(),
-              withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label ?? '').trim(),
-              minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
-              minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
-              targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
-              targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
-              targetBonusAmount: String(liveSettingsForAi.target_bonus_amount ?? '').trim(),
-              appAnnouncement: liveAdminInfo.appAnnouncement || '',
-              appDownloadLink: liveLinksForAi.appDownloadUrl,
-              telegramEnabled: Boolean(liveAdminInfo.telegramEnabled),
-              telegramGroupLink: liveLinksForAi.telegramUrl,
-              liveAdminInfo,
-              conversationHistory: priorMsgs.slice(-10).map((m) => ({
-                sender_type: m.sender_type,
-                sender_name: m.sender_name,
-                content: m.content,
-              })),
-            };
-            const liveAi = onAiDelta
-              ? await callServerSupportAiChatStream(liveAiPayload, (partial) => {
-                  onAiDelta(partial);
-                })
-              : await callServerSupportAiChat(liveAiPayload);
+            const liveAi = isGuest
+              ? await callServerGuestSupportChatStream(
+                  {
+                    content: String(content || '').trim(),
+                    clientId: typeof clientId === 'string' ? clientId : undefined,
+                    guestSessionId: guestId,
+                  },
+                  onAiDelta
+                    ? (partial) => {
+                        onAiDelta(partial);
+                      }
+                    : undefined
+                )
+              : await (async () => {
+                  const firebaseIdToken = prefetchedIdToken;
+                  const liveAiPayload = {
+                    userMessage: content || '',
+                    isGuest: false,
+                    firebaseIdToken,
+                    memberPhone: memberProfile?.phone || null,
+                    memberName: memberProfile?.name || senderName,
+                    memberCode: memberProfile?.member_code || '',
+                    walletBalance: memberProfile?.wallet_balance ?? 0,
+                    pendingAmount: memberProfile?.pending_amount ?? 0,
+                    receivedAmount: memberProfile?.received_amount ?? 0,
+                    activeOrdersCount,
+                    claimableOrdersCount,
+                    ownRechargesCount,
+                    ownRechargesTotal,
+                    productsSummary: liveProductsSummary,
+                    activeProductsCount,
+                    minProductPrice,
+                    maxProductPrice,
+                    referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount ?? '').trim(),
+                    productBonusAmount: String(liveSettingsForAi.product_bonus_amount ?? '').trim(),
+                    loginBonusAmount: String(liveSettingsForAi.login_bonus_amount ?? '').trim(),
+                    withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent ?? '').trim(),
+                    withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label ?? '').trim(),
+                    minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
+                    minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
+                    targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
+                    targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
+                    targetBonusAmount: String(liveSettingsForAi.target_bonus_amount ?? '').trim(),
+                    appAnnouncement: liveAdminInfo.appAnnouncement || '',
+                    appDownloadLink: liveLinksForAi.appDownloadUrl,
+                    telegramEnabled: Boolean(liveAdminInfo.telegramEnabled),
+                    telegramGroupLink: liveLinksForAi.telegramUrl,
+                    liveAdminInfo,
+                    conversationHistory: priorMsgs.slice(-10).map((m) => ({
+                      sender_type: m.sender_type,
+                      sender_name: m.sender_name,
+                      content: m.content,
+                    })),
+                  };
+                  return onAiDelta
+                    ? callServerSupportAiChatStream(liveAiPayload, (partial) => {
+                        onAiDelta(partial);
+                      })
+                    : callServerSupportAiChat(liveAiPayload);
+                })();
             const shouldPreserveHandoffPrompt =
               aiRes.suggestedAction === 'confirm_agent_handoff' &&
               aiRes.replyBn.includes(AGENT_HANDOFF_QUESTION_BN);
@@ -5033,7 +5198,26 @@ export async function handleFirebaseApiRequest(
             aiUnanswered =
               !liveAi.canAnswer || liveAi.topicKey === 'ai_timeout_fallback' ? 1 : 0;
             if (aiReplyText) onAiDelta?.(aiReplyText);
-          } catch {
+          } catch (err: any) {
+            const errStatus = Number(err?.status || 0);
+            const errName = typeof err?.name === 'string' ? err.name : 'Error';
+            const errMsg =
+              typeof err?.message === 'string' ? err.message.slice(0, 160) : 'unknown_error';
+            console.warn(
+              isGuest
+                ? '[support-ai] guest stream fallback'
+                : '[support-ai] member server AI fallback',
+              {
+                endpoint: isGuest ? '/api/support/guest/message/stream' : '/api/support/ai-chat',
+                status: errStatus || undefined,
+                name: errName,
+                message: errMsg,
+              }
+            );
+            // Keep server-side 429 / 400 validation errors visible for guests
+            if (isGuest && (errStatus === 429 || errStatus === 400)) {
+              throw err;
+            }
             // Keep deterministic local fallback if server AI endpoint is unreachable (e.g. offline/static hosting)
             if (aiReplyText) onAiDelta?.(aiReplyText);
           }
