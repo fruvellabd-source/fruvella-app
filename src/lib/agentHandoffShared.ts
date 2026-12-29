@@ -210,7 +210,10 @@ export const AGENT_HANDOFF_CONFIRM_COMPLETE_BN =
   'আপনার সব তথ্য কি এখানে দেওয়া হয়েছে? দেওয়া হয়ে থাকলে হ্যাঁ চাপ দিন, আরো কিছু যোগ করতে চাইলে না চাপ দিন।';
 
 export const AGENT_HANDOFF_MORE_DETAILS_BN =
-  'ঠিক আছে, বাকি তথ্যগুলো এখানে লিখে পাঠান। সব লেখা শেষ হলে আমি আবার জিজ্ঞেস করব।';
+  'ঠিক আছে, বাকি তথ্যগুলো এখানে লিখে পাঠান। সব লেখা শেষ হলে আমি আবার জিজ্ঞেস করব। এই ধাপটি বন্ধ করতে চাইলে "বাতিল" লিখুন বা নিচের "বাতিল" বাটনে চাপ দিন।';
+
+export const AGENT_HANDOFF_CANCELLED_BN =
+  'ঠিক আছে, টিকিটের ধাপটি বাতিল করা হয়েছে। এখন সাধারণ চ্যাটে যেকোনো প্রশ্ন করতে পারেন।';
 
 export const AGENT_HANDOFF_DONE_BN =
   'ধন্যবাদ। আপনার সমস্যাটি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠানো হয়েছে। খুব শিগগিরই একজন এজেন্ট এখানেই আপনার সাথে যোগাযোগ করবেন। অনুগ্রহ করে অপেক্ষা করুন।';
@@ -257,6 +260,15 @@ export const LEGACY_HANDOFF_PROMPTS = [
   'আপনার সমস্যাটা কি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠিয়ে দেব?',
 ];
 
+export const HANDOFF_CANCEL_PATTERN =
+  /^(?:বাতিল|বাতিল\s*করুন|বাতিল\s*করো|বাদ\s*দিন|বাদ\s*দাও|বন্ধ\s*করুন|বন্ধ\s*করো|থাক|থাক\s*লাগবে\s*না|লাগবে\s*না|দরকার\s*নেই|দরকার\s*নাই|চাই\s*না|কথা\s*বলতে\s*চাই\s*না|এজেন্ট\s*লাগবে\s*না|টিকিট\s*বাতিল|cancel|stop|exit|abort|quit|never\s*mind|nevermind|forget\s*it|no\s*need)[\s!.,?।]*$/i;
+
+const COMPLAINT_OR_PROBLEM_PATTERN =
+  /(?:টাকা\s*(?:কেটেছে|কেটে\s*নিয়েছে|কেটে\s*নিয়েছে|কাটা|আসেনি|আসে\s*নাই|পাইনি|পাই\s*নাই|ঢোকেনি|ঢোকে\s*নাই|যায়নি|যায়নি|যায়\s*নাই|আটকে)|আসেনি|আসে\s*নাই|পাইনি|পাই\s*নাই|হচ্ছে\s*না|হয়\s*না|হয়\s*না|হয়নি|হয়নি|হয়\s*নাই|হয়\s*নাই|কাজ\s*করছে\s*না|খুলছে\s*না|ঢুকছে\s*না|ব্যর্থ|ফেইল|failed|error|এরর|সমস্যা|অভিযোগ|ভুল\s*(?:হয়েছে|হয়েছে|করেছি)|দেরি|পেন্ডিং|pending|রিজেক্ট|reject|ব্লক|block|লক|lock|স্ক্যাম|প্রতারণা|ফেরত|trx|ট্রানজেকশন|অর্ডার\s*নম্বর|টাকা\s*কম|কম\s*পেয়েছি|কম\s*পেয়েছি|বেশি\s*কেটে|missing|not\s*received|not\s*working|didn'?t\s*(?:get|receive|work))/i;
+
+const GENERAL_INFO_QUESTION_PATTERN =
+  /(?:কীভাবে|কিভাবে|কেমনে|নিয়ম|নিয়ম|কী\s*করে|কি\s*করে|কত\s*(?:টাকা|দিন|ঘণ্টা|সময়|সময়|পারসেন্ট|%|ফি)|সর্বনিম্ন|সর্বোচ্চ|কয়টা|কয়টা|কখন\s*(?:খোলে|বন্ধ|পাওয়া|পাওয়া)|বিকাশে?\s*পেমেন্ট|নগদে?\s*পেমেন্ট|পেমেন্ট\s*কীভাবে|সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হতে)|মেম্বার\s*(?:হব|হবো|হতে)|অ্যাকাউন্ট\s*খুল|একাউন্ট\s*খুল|how\s+(?:to|do\s+i|can\s+i)|what\s+is|rules?|minimum|maximum)/i;
+
 export function normalizeHandoffStage(raw?: unknown): AgentHandoffStage {
   const s = String(raw || '').trim();
   if (
@@ -276,6 +288,18 @@ export function isHandoffYes(text: string): boolean {
 
 export function isHandoffNo(text: string): boolean {
   return HANDOFF_NO_PATTERN.test(String(text || '').trim());
+}
+
+export function isHandoffCancel(text: string): boolean {
+  return HANDOFF_CANCEL_PATTERN.test(String(text || '').trim());
+}
+
+export function isGeneralQuestionWithoutComplaint(text: string, hasMedia = false): boolean {
+  if (hasMedia) return false;
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  if (COMPLAINT_OR_PROBLEM_PATTERN.test(clean)) return false;
+  return GENERAL_INFO_QUESTION_PATTERN.test(clean);
 }
 
 export function isHandoffPromptMessage(content: string): boolean {
@@ -338,8 +362,20 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
   const existingDetails = String(input.existingDetails || '').trim();
   const yes = isHandoffYes(raw);
   const no = isHandoffNo(raw);
+  const cancel = isHandoffCancel(raw);
 
   if (input.stage === 'awaiting_confirm_connect') {
+    if (cancel) {
+      return {
+        handled: true,
+        nextStage: 'idle',
+        replyBn: AGENT_HANDOFF_CANCELLED_BN,
+        nextDetails: '',
+        actionType: null,
+        topicKey: 'cancel_handoff',
+        shouldTransfer: false,
+      };
+    }
     if (no) {
       return {
         handled: true,
@@ -386,6 +422,17 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
   }
 
   if (input.stage === 'awaiting_details') {
+    if (cancel) {
+      return {
+        handled: true,
+        nextStage: 'idle',
+        replyBn: AGENT_HANDOFF_CANCELLED_BN,
+        nextDetails: '',
+        actionType: null,
+        topicKey: 'cancel_handoff',
+        shouldTransfer: false,
+      };
+    }
     if (!raw && !hasMedia) {
       return {
         handled: true,
@@ -394,6 +441,17 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         nextDetails: existingDetails,
         actionType: null,
         topicKey: 'agent_handoff_ask_details',
+        shouldTransfer: false,
+      };
+    }
+    if (isGeneralQuestionWithoutComplaint(raw, hasMedia)) {
+      return {
+        handled: false,
+        nextStage: 'idle',
+        replyBn: '',
+        nextDetails: '',
+        actionType: null,
+        topicKey: '',
         shouldTransfer: false,
       };
     }
@@ -411,6 +469,17 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
   }
 
   if (input.stage === 'awaiting_confirm_complete') {
+    if (cancel) {
+      return {
+        handled: true,
+        nextStage: 'idle',
+        replyBn: AGENT_HANDOFF_CANCELLED_BN,
+        nextDetails: '',
+        actionType: null,
+        topicKey: 'cancel_handoff',
+        shouldTransfer: false,
+      };
+    }
     if (no) {
       return {
         handled: true,
@@ -443,6 +512,17 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         topicKey: 'agent_handoff_transferred',
         shouldTransfer: true,
         keepAiPaused: true,
+      };
+    }
+    if (isGeneralQuestionWithoutComplaint(raw, hasMedia)) {
+      return {
+        handled: false,
+        nextStage: 'idle',
+        replyBn: '',
+        nextDetails: '',
+        actionType: null,
+        topicKey: '',
+        shouldTransfer: false,
       };
     }
     // User typed additional info directly instead of clicking Yes/No -> append it & re-ask confirmation!

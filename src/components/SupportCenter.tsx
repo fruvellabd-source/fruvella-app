@@ -1609,7 +1609,7 @@ export function SupportCenter({
                     )}
 
                     {!isMember && actionType === 'confirm_agent_handoff' && isLatestAiPrompt && !isAgentAccepted && !isAgentRequested && liveSupportEnabled && (
-                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center gap-2">
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => sendChatMessage('হ্যাঁ')}
@@ -1625,6 +1625,14 @@ export function SupportCenter({
                           className="inline-flex items-center justify-center min-w-[76px] px-4 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 disabled:opacity-60 text-slate-900 text-xs font-bold shadow-xs"
                         >
                           না
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => sendChatMessage('বাতিল')}
+                          disabled={sending}
+                          className="inline-flex items-center justify-center min-w-[76px] px-4 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:opacity-60 text-rose-700 text-xs font-bold shadow-xs"
+                        >
+                          বাতিল
                         </button>
                       </div>
                     )}
@@ -1768,6 +1776,24 @@ export function SupportCenter({
                 title={isBn ? 'সরান' : 'Remove'}
               >
                 <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {!isGuest && ticket?.agent_handoff_stage === 'awaiting_details' && !isAgentAccepted && !isAgentRequested && (
+            <div className="px-4 py-2 bg-amber-50 border-t border-amber-200 flex items-center justify-between gap-2 text-xs text-amber-950">
+              <span className="font-medium">
+                {isBn
+                  ? 'টিকিটের তথ্য লেখার ধাপ চালু আছে। সাধারণ চ্যাটে ফিরতে বাতিল চাপুন।'
+                  : 'Ticket details step is active. Press Cancel to return to normal chat.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => sendChatMessage('বাতিল')}
+                disabled={sending}
+                className="px-3 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs shrink-0 disabled:opacity-60"
+              >
+                {isBn ? 'বাতিল' : 'Cancel'}
               </button>
             </div>
           )}
