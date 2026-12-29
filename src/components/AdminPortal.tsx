@@ -118,6 +118,9 @@ import {
   checkCurrentAdminRegistrationStatus,
   safelyRegisterCurrentAdminBeforeRollout,
   syncTargetEligibilityByAdmin,
+  recordAdminDiagnosticError,
+  recordAdminDiagnosticSuccess,
+  getAdminDiagnosticDetails,
   type AdminRegistrationStatus,
   type FirestoreSyncResult,
   type OrderRuleAuditResult,
@@ -1225,6 +1228,11 @@ export function AdminPortal({
           fbNeedsEnroll = fbSign.needsEnroll;
           if (fbSign.idToken && fbSign.uid) {
             firebaseIdToken = fbSign.idToken;
+            try {
+              await lockPrimaryAdminInFirestore(fbSign.uid, cleanPhone, toAdminAuthEmail(cleanPhone));
+            } catch (syncErr: any) {
+              console.warn('[Admin Login Firestore Sync]', syncErr);
+            }
             const [primaryDoc, channelsDoc, appSettingsDoc, productsDocs] = await Promise.all([
               fetchAdminPrimaryFromFirestore(fbSign.uid).catch(() => null),
               fetchPaymentChannelsFromFirestore().catch(() => null),
@@ -1542,6 +1550,8 @@ export function AdminPortal({
       if (syncErrors.length > 0) {
         const msg = syncErrors[0];
         console.error('[FRUVELLA Admin Sync Error]', url, msg);
+        recordAdminDiagnosticError(url, msg);
+        void refreshAdminRegStatus();
         setFirestoreSyncError(msg);
         const errMsg = `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}`;
         notify(errMsg, 'err');
@@ -1552,6 +1562,8 @@ export function AdminPortal({
       }
 
       setFirestoreSyncError('');
+      recordAdminDiagnosticSuccess(url);
+      void refreshAdminRegStatus();
       const okMsg = successMsg.startsWith('সফল') ? successMsg : `সফল হয়েছে — ${successMsg}`;
       notify(okMsg, 'ok');
       if (options?.feedbackScope) {
@@ -1563,6 +1575,8 @@ export function AdminPortal({
     } catch (err: any) {
       console.error('[FRUVELLA Admin Action Error]', url, err);
       const msg = String(err?.message || '').trim();
+      recordAdminDiagnosticError(url, err);
+      void refreshAdminRegStatus();
       const errMsg = msg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।';
       notify(errMsg, 'err');
       if (options?.feedbackScope) {
@@ -2207,22 +2221,19 @@ export function AdminPortal({
                   <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
                 )}
                 <span className="font-bold">
-                  নতুন Rules অ্যাডমিন নিবন্ধন:{' '}
+                  Rules অ্যাডমিন স্থিতি:{' '}
                   {adminRegChecking && !adminRegStatus
                     ? 'যাচাই চলছে…'
                     : adminRegStatus?.isRegisteredForNewRules
-                    ? 'নিবন্ধিত (নিরাপদ)'
+                    ? 'অনুমোদিত ও নিবন্ধিত (সক্রিয়)'
                     : adminRegStatus
-                    ? 'নিবন্ধিত নয় — নতুন Rules চালু করলে আটকে যাবে!'
+                    ? 'নিবন্ধিত নয় — সিঙ্ক প্রয়োজন'
                     : 'যাচাই করা যায়নি'}
                 </span>
-                {adminRegStatus?.maskedPhone && (
+                {adminRegStatus?.email && (
                   <span className="font-mono font-semibold opacity-90">
-                    ফোন: {adminRegStatus.maskedPhone}
+                    ইমেইল: {adminRegStatus.email}
                   </span>
-                )}
-                {adminRegStatus?.uidShort && (
-                  <span className="font-mono opacity-80">UID: {adminRegStatus.uidShort}</span>
                 )}
               </div>
               <button
@@ -2239,24 +2250,111 @@ export function AdminPortal({
               </button>
             </div>
 
+            {/* Diagnostic Details Grid */}
             {adminRegStatus && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-semibold">
-                <span>
-                  /admins/&#123;uid&#125;:{' '}
-                  <strong>{adminRegStatus.inAdminsCollection ? 'আছে ✓' : 'নেই ✗'}</strong>
-                </span>
-                <span>
-                  /admin_registry/primary_v2:{' '}
-                  <strong>
-                    {adminRegStatus.matchesPrimaryUid
-                      ? 'UID মিলছে ✓'
-                      : adminRegStatus.primaryExists
-                      ? 'অন্য UID ✗'
-                      : 'নেই ✗'}
-                  </strong>
-                </span>
-                {adminRegStatus.isVerifiedOwnerEmail && (
-                  <span>Owner Gmail: <strong>ভেরিফায়েড ✓</strong></span>
+              <div className="mt-2 p-3 rounded-xl bg-white border border-slate-200 text-[12px] space-y-2.5 shadow-xs">
+                <div className="font-bold text-slate-800 border-b border-slate-100 pb-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-slate-900">
+                    <Shield className="w-3.5 h-3.5 text-blue-600" />
+                    লাইভ অ্যাডমিন ডায়াগনস্টিক ও অনুমতি পরীক্ষা (Diagnostic Info)
+                  </span>
+                  <span className="text-[11px] font-normal text-slate-500">
+                    সেশন: {auth.currentUser ? 'সক্রিয় Firebase Auth' : 'Auth সেশন পাওয়া যায়নি'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                  <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">১. আপনার লগইন UID:</div>
+                    <div className="font-mono font-bold text-blue-700 break-all select-all mt-0.5">
+                      {adminRegStatus.fullUid || auth.currentUser?.uid || 'পাওয়া যায়নি'}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">২. লগইন ইমেইল / নম্বর:</div>
+                    <div className="font-mono font-bold text-slate-800 break-all mt-0.5">
+                      {adminRegStatus.email || auth.currentUser?.email || 'পাওয়া যায়নি'}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">৩. /admins/&#123;uid&#125; ডকুমেন্ট স্থিতি:</div>
+                    <div className="mt-0.5">
+                      {adminRegStatus.inAdminsCollection ? (
+                        <span className="text-emerald-700 font-bold flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" /> বিদ্যমান (আছে ✓)
+                        </span>
+                      ) : (
+                        <span className="text-red-600 font-bold flex items-center gap-1">
+                          <XCircle className="w-3.5 h-3.5" /> নেই (Missing ✗)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">৪. primary_v2 ডকুমেন্টের তথ্য:</div>
+                    <div className="mt-0.5 font-mono text-[11px] space-y-0.5">
+                      <div>ফোন: <strong className="text-slate-900">{adminRegStatus.primaryPhone || 'নেই'}</strong></div>
+                      <div>UID: <strong className="text-blue-700 break-all select-all">{adminRegStatus.primaryUid || 'নেই'}</strong></div>
+                      <div>
+                        মিল: {adminRegStatus.matchesPrimaryUid ? (
+                          <span className="text-emerald-700 font-bold">✓ বর্তমান লগইনের সাথে মিলছে</span>
+                        ) : (
+                          <span className="text-amber-700 font-bold">≠ বর্তমান UID-এর সাথে মিল নেই</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px]">
+                  <div className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">৫. সর্বশেষ সেভ / রাইট চেষ্টা ও পাথ:</div>
+                  {adminRegStatus.lastFailedPath ? (
+                    <div className="text-red-700 font-semibold mt-1">
+                      ✗ ব্যর্থ পাথ: <code className="bg-red-100 text-red-900 px-1 py-0.5 rounded font-mono font-bold">{adminRegStatus.lastFailedPath}</code>
+                      <div className="text-[10px] text-red-800 mt-0.5 font-normal">
+                        এরর: {adminRegStatus.lastFailedError}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-emerald-700 font-semibold mt-1 flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      কোনো লেখার এরর নেই — সেটিংস ও সিঙ্ক সফল হচ্ছে {adminRegStatus.lastSuccessPath ? `(পাথ: ${adminRegStatus.lastSuccessPath})` : ''}
+                    </div>
+                  )}
+                </div>
+
+                {(!adminRegStatus.inAdminsCollection || !adminRegStatus.matchesPrimaryUid) && (
+                  <div className="pt-1 flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] text-slate-700">
+                      আপনার অ্যাকাউন্টের রেকর্ড ফায়ারস্টোরে সিঙ্ক করতে নিচের বাটনে ক্লিক করুন:
+                    </span>
+                    <button
+                      type="button"
+                      disabled={adminRegBusy}
+                      onClick={async () => {
+                        setAdminRegBusy(true);
+                        setAdminRegMsg(null);
+                        try {
+                          const res = await safelyRegisterCurrentAdminBeforeRollout();
+                          if (!res.ok) {
+                            setAdminRegMsg({ kind: 'err', text: res.error || 'নিবন্ধন ব্যর্থ হয়েছে।' });
+                          } else {
+                            setAdminRegMsg({ kind: 'ok', text: 'সফলভাবে /admins/{uid} তৈরি ও primary_v2 সিঙ্ক সম্পন্ন হয়েছে।' });
+                            await refreshAdminRegStatus();
+                          }
+                        } finally {
+                          setAdminRegBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold disabled:opacity-50 inline-flex items-center gap-1.5 shadow-xs"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {adminRegBusy ? 'সিঙ্ক হচ্ছে…' : 'আমার UID দিয়ে /admins/{uid} তৈরি ও primary_v2 সিঙ্ক করুন'}
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -2265,119 +2363,9 @@ export function AdminPortal({
               <p className="text-[11px] text-amber-900 font-medium">{adminRegStatus.checkError}</p>
             )}
 
-            {adminRegStatus?.canSelfRegisterCase === 'add_admin_doc_same_uid' && (
-              <div className="pt-1 flex flex-wrap items-center gap-2">
-                <span className="text-[11px]">
-                  আপনার UID ইতিমধ্যে <code>primary_v2</code>-এর সাথে মিলে গেছে; অতিরিক্ত নিরাপত্তার জন্য <code>/admins/&#123;uid&#125;</code> ডকুমেন্টটিও বসিয়ে রাখতে পারেন।
-                </span>
-                <button
-                  type="button"
-                  disabled={adminRegBusy}
-                  onClick={async () => {
-                    setAdminRegBusy(true);
-                    setAdminRegMsg(null);
-                    try {
-                      const res = await safelyRegisterCurrentAdminBeforeRollout();
-                      if (!res.ok) {
-                        setAdminRegMsg({ kind: 'err', text: res.error || 'নিবন্ধন ব্যর্থ হয়েছে।' });
-                      } else {
-                        setAdminRegMsg({ kind: 'ok', text: '/admins/{uid} সফলভাবে যোগ করা হয়েছে।' });
-                        await refreshAdminRegStatus();
-                      }
-                    } finally {
-                      setAdminRegBusy(false);
-                    }
-                  }}
-                  className="px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold disabled:opacity-50"
-                >
-                  {adminRegBusy ? 'যোগ হচ্ছে…' : '/admins/{uid} এ যোগ করুন'}
-                </button>
-              </div>
-            )}
-
-            {adminRegStatus?.canSelfRegisterCase === 'bootstrap_unlocked' && (
-              <div className="pt-1 space-y-2">
-                {!adminRegFormOpen ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAdminRegMsg(null);
-                      setAdminRegFormOpen(true);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-[11px] font-bold"
-                  >
-                    লাইভে তোলার আগে নিরাপদে প্রধান অ্যাডমিন নিবন্ধন করুন
-                  </button>
-                ) : (
-                  <div className="p-3 rounded-lg bg-white border border-red-200 space-y-2 max-w-md">
-                    <p className="text-[11px] text-slate-700 font-semibold">
-                      নিবন্ধন করলে এই অ্যাকাউন্টটিই প্রধান অ্যাডমিন হিসেবে লক হবে; অন্য কোনো ফোন নম্বরের অ্যাকাউন্ট অ্যাডমিন হতে পারবে না।
-                    </p>
-                    <input
-                      type="tel"
-                      value={adminRegPhone}
-                      onChange={(e) => setAdminRegPhone(e.target.value)}
-                      placeholder="আপনার অ্যাডমিন মোবাইল নম্বর (১১ সংখ্যা)"
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
-                    />
-                    <input
-                      type="password"
-                      value={adminRegPassword}
-                      onChange={(e) => setAdminRegPassword(e.target.value)}
-                      placeholder="বর্তমান অ্যাডমিন পাসওয়ার্ড"
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
-                    />
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={adminRegBusy}
-                        onClick={async () => {
-                          setAdminRegBusy(true);
-                          setAdminRegMsg(null);
-                          try {
-                            const res = await safelyRegisterCurrentAdminBeforeRollout({
-                              phone: adminRegPhone,
-                              password: adminRegPassword,
-                            });
-                            if (!res.ok) {
-                              setAdminRegMsg({ kind: 'err', text: res.error || 'নিবন্ধন ব্যর্থ হয়েছে।' });
-                            } else {
-                              setAdminRegPassword('');
-                              setAdminRegPhone('');
-                              setAdminRegFormOpen(false);
-                              setAdminRegMsg({
-                                kind: 'ok',
-                                text: 'অভিনন্দন! আপনার অ্যাডমিন অ্যাকাউন্ট নিরাপদে নিবন্ধিত ও লক হয়েছে।',
-                              });
-                              await refreshAdminRegStatus();
-                            }
-                          } finally {
-                            setAdminRegBusy(false);
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold disabled:opacity-50"
-                      >
-                        {adminRegBusy ? 'নিবন্ধন হচ্ছে…' : 'নিশ্চিত করে নিবন্ধন ও লক করুন'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAdminRegFormOpen(false);
-                          setAdminRegPassword('');
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 text-[11px] font-bold"
-                      >
-                        বাতিল
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
             {adminRegStatus?.canSelfRegisterCase === 'blocked_other_admin' && (
               <p className="text-[11px] font-bold text-red-900">
-                সতর্কতা: অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে লক করা আছে। নিরাপত্তার কারণে এই অ্যাকাউন্টটিকে এখান থেকে অ্যাডমিন বানানো যাবে না। প্রয়োজনে ভেরিফায়েড owner অ্যাকাউন্ট (fruvella.bd@gmail.com) অথবা Firebase Console থেকে শুধুমাত্র নির্দিষ্ট UID যোগ করুন।
+                সতর্কতা: অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে লক করা আছে। নিরাপত্তার কারণে এই অ্যাকাউন্টটিকে এখান থেকে অ্যাডমিন বানানো যাবে না।
               </p>
             )}
 

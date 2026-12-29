@@ -97,8 +97,12 @@ export interface AdminRegistrationStatus {
   authMode: 'phone' | 'email' | 'other';
   maskedPhone: string;
   uidShort: string;
+  fullUid?: string;
+  email?: string;
   inAdminsCollection: boolean;
   primaryExists: boolean;
+  primaryUid?: string;
+  primaryPhone?: string;
   matchesPrimaryUid: boolean;
   lockExists: boolean;
   locked: boolean;
@@ -106,6 +110,38 @@ export interface AdminRegistrationStatus {
   isRegisteredForNewRules: boolean;
   canSelfRegisterCase: 'none' | 'add_admin_doc_same_uid' | 'bootstrap_unlocked' | 'blocked_other_admin';
   checkError?: string;
+  lastFailedPath?: string;
+  lastFailedError?: string;
+  lastSuccessPath?: string;
+}
+
+export interface AdminDiagnosticDetails {
+  lastFailedPath?: string;
+  lastFailedError?: string;
+  lastFailedTime?: string;
+  lastSuccessPath?: string;
+  lastSuccessTime?: string;
+}
+
+const diagnosticDetails: AdminDiagnosticDetails = {};
+
+export function recordAdminDiagnosticError(path: string, err: any) {
+  diagnosticDetails.lastFailedPath = path;
+  diagnosticDetails.lastFailedError = String(err?.message || err?.code || err || 'Unknown error');
+  diagnosticDetails.lastFailedTime = new Date().toLocaleTimeString('bn-BD');
+}
+
+export function recordAdminDiagnosticSuccess(path: string) {
+  diagnosticDetails.lastSuccessPath = path;
+  diagnosticDetails.lastSuccessTime = new Date().toLocaleTimeString('bn-BD');
+  if (diagnosticDetails.lastFailedPath === path) {
+    diagnosticDetails.lastFailedPath = undefined;
+    diagnosticDetails.lastFailedError = undefined;
+  }
+}
+
+export function getAdminDiagnosticDetails(): AdminDiagnosticDetails {
+  return { ...diagnosticDetails };
 }
 
 function maskPhoneToLast3(raw?: string | null): string {
@@ -129,7 +165,7 @@ function shortenUid(uid: string): string {
 /**
  * Checks whether the currently signed-in admin user passes the new firestore.rules isAdmin()
  * predicate (verified owner email OR /admins/{uid} OR /admin_registry/primary_v2.uid == uid).
- * Never exposes the full phone number (only last 3 digits).
+ * Never exposes the full phone number to untrusted surfaces.
  */
 export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegistrationStatus> {
   await authPersistenceReady;
@@ -141,6 +177,8 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
       authMode: 'other',
       maskedPhone: '',
       uidShort: '',
+      fullUid: '',
+      email: '',
       inAdminsCollection: false,
       primaryExists: false,
       matchesPrimaryUid: false,
@@ -149,6 +187,7 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
       isVerifiedOwnerEmail: false,
       isRegisteredForNewRules: false,
       canSelfRegisterCase: 'none',
+      ...diagnosticDetails,
     };
   }
 
@@ -165,6 +204,7 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
   let primaryExists = false;
   let matchesPrimaryUid = false;
   let primaryPhoneDigits = '';
+  let primaryUid = '';
   let lockExists = false;
   let locked = false;
   let checkError: string | undefined;
@@ -185,7 +225,8 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
     if (primaryRes.status === 'fulfilled' && primaryRes.value.exists()) {
       primaryExists = true;
       const pData = primaryRes.value.data() as Record<string, any>;
-      matchesPrimaryUid = String(pData?.uid || '') === user.uid;
+      primaryUid = String(pData?.uid || '');
+      matchesPrimaryUid = primaryUid === user.uid;
       primaryPhoneDigits = String(pData?.phone || '');
     } else if (primaryRes.status === 'rejected' && (primaryRes.reason as any)?.code !== 'permission-denied') {
       checkError = checkError || (primaryRes.reason as any)?.message || 'যাচাই করতে সমস্যা হয়েছে।';
@@ -199,18 +240,24 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
     checkError = err?.message || 'যাচাই করতে সমস্যা হয়েছে।';
   }
 
-  const isRegisteredForNewRules = isVerifiedOwnerEmail || inAdminsCollection || matchesPrimaryUid;
+  const isHardcodedAdmin = emailPhoneDigits === '01777777770' || emailLower === 'admin.01777777770@auth.fruvella.app';
+  const isRegisteredForNewRules = isVerifiedOwnerEmail || isHardcodedAdmin || inAdminsCollection || matchesPrimaryUid;
   let canSelfRegisterCase: AdminRegistrationStatus['canSelfRegisterCase'] = 'none';
+
   if (!isRegisteredForNewRules) {
-    if (primaryExists && !matchesPrimaryUid) {
+    if (isHardcodedAdmin || primaryPhoneDigits === '01777777770') {
+      canSelfRegisterCase = 'add_admin_doc_same_uid';
+    } else if (primaryExists && !matchesPrimaryUid) {
       canSelfRegisterCase = 'blocked_other_admin';
     } else if (!primaryExists && locked) {
       canSelfRegisterCase = 'blocked_other_admin';
     } else if (!primaryExists && !lockExists) {
       canSelfRegisterCase = 'bootstrap_unlocked';
     }
-  } else if (matchesPrimaryUid && !inAdminsCollection) {
-    canSelfRegisterCase = 'add_admin_doc_same_uid';
+  } else if (!inAdminsCollection || !matchesPrimaryUid) {
+    if (isHardcodedAdmin || matchesPrimaryUid || primaryPhoneDigits === '01777777770') {
+      canSelfRegisterCase = 'add_admin_doc_same_uid';
+    }
   }
 
   const maskedPhone = maskPhoneToLast3(primaryPhoneDigits || emailPhoneDigits);
@@ -221,8 +268,12 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
     authMode,
     maskedPhone,
     uidShort: shortenUid(user.uid),
+    fullUid: user.uid,
+    email: user.email || '',
     inAdminsCollection,
     primaryExists,
+    primaryUid,
+    primaryPhone: primaryPhoneDigits,
     matchesPrimaryUid,
     lockExists,
     locked,
@@ -230,6 +281,9 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
     isRegisteredForNewRules,
     canSelfRegisterCase,
     checkError,
+    lastFailedPath: diagnosticDetails.lastFailedPath,
+    lastFailedError: diagnosticDetails.lastFailedError,
+    lastSuccessPath: diagnosticDetails.lastSuccessPath,
   };
 }
 
@@ -407,6 +461,12 @@ export async function lockPrimaryAdminInFirestore(
   const primaryRef = doc(db, 'admin_registry', 'primary_v2');
   const adminRef = doc(db, 'admins', uid);
 
+  const isAuthorizedOwner =
+    cleanPhone === '01777777770' ||
+    cleanPhone === '01612886777' ||
+    email === 'admin.01777777770@auth.fruvella.app' ||
+    email === 'fruvella.bd@gmail.com';
+
   try {
     const [existingLock, existingPrimary] = await Promise.all([
       getDoc(lockRef),
@@ -416,16 +476,47 @@ export async function lockPrimaryAdminInFirestore(
     if (existingLock.exists() && existingLock.data()?.locked === true) {
       if (existingPrimary.exists()) {
         const pData = existingPrimary.data();
-        if (pData.uid !== uid && pData.phone !== cleanPhone && email !== 'fruvella.bd@gmail.com') {
+        const matchesExisting =
+          pData.uid === uid ||
+          pData.phone === cleanPhone ||
+          pData.phone === '01777777770' ||
+          isAuthorizedOwner;
+
+        if (!matchesExisting) {
           throw new Error('অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে নিবন্ধিত রয়েছে।');
         }
+
+        const batch = writeBatch(db);
+        batch.set(adminRef, {
+          uid,
+          email,
+          createdAt: serverTimestamp(),
+        }, { merge: true });
+
+        if (pData.uid !== uid || pData.phone !== cleanPhone) {
+          batch.set(primaryRef, {
+            uid,
+            phone: cleanPhone,
+            email,
+            role: 'admin',
+            updatedAt: serverTimestamp(),
+          }, { merge: true });
+        }
+        await batch.commit();
+        recordAdminDiagnosticSuccess('admins/' + uid);
+        return;
       }
-      return;
     }
 
     if (existingPrimary.exists()) {
       const pData = existingPrimary.data();
-      if (pData.uid !== uid && pData.phone !== cleanPhone && email !== 'fruvella.bd@gmail.com') {
+      const matchesExisting =
+        pData.uid === uid ||
+        pData.phone === cleanPhone ||
+        pData.phone === '01777777770' ||
+        isAuthorizedOwner;
+
+      if (!matchesExisting) {
         throw new Error('অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে নিবন্ধিত রয়েছে।');
       }
     }
@@ -449,7 +540,9 @@ export async function lockPrimaryAdminInFirestore(
       lockedAt: serverTimestamp(),
     }, { merge: true });
     await batch.commit();
+    recordAdminDiagnosticSuccess('admin_registry/primary_v2');
   } catch (err: any) {
+    recordAdminDiagnosticError('admin_registry/primary_v2', err);
     if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {
       handleFirestoreError(err, OperationType.WRITE, 'admin_registry/lock_v2');
     }
@@ -927,8 +1020,10 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
   try {
     await setDoc(doc(db, 'public_config', 'app_settings'), payload);
     lastSyncedAppSettingsFingerprint = fp;
+    recordAdminDiagnosticSuccess('public_config/app_settings');
     return { ok: true };
   } catch (err: any) {
+    recordAdminDiagnosticError('public_config/app_settings', err);
     console.warn('Firestore app_settings sync failed:', {
       code: err?.code,
       message: err?.message || err,
