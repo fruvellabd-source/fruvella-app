@@ -423,6 +423,8 @@ function tryHandleServerHandoffTransition(opts: {
     hasMedia,
     existingDetails: String(ticket.agent_handoff_details || ''),
     liveSupportEnabled,
+    ticketNumber: String(ticket.ticket_number || ''),
+    isGuest: !ticket.user_id,
   });
 
   if (transition.handled) {

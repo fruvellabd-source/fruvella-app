@@ -218,6 +218,12 @@ export const AGENT_HANDOFF_CANCELLED_BN =
 export const AGENT_HANDOFF_DONE_BN =
   'ধন্যবাদ। আপনার সমস্যাটি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠানো হয়েছে। খুব শিগগিরই একজন এজেন্ট এখানেই আপনার সাথে যোগাযোগ করবেন। অনুগ্রহ করে অপেক্ষা করুন।';
 
+export function buildHandoffDoneMessage(ticketNumber?: string | null): string {
+  const num = String(ticketNumber || '').trim();
+  if (!num) return AGENT_HANDOFF_DONE_BN;
+  return `ধন্যবাদ। আপনার টিকিট তৈরি হয়েছে (টিকিট নম্বর: ${num})। সমস্যাটি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠানো হয়েছে। খুব শিগগিরই একজন এজেন্ট এখানেই আপনার সাথে যোগাযোগ করবেন। অনুগ্রহ করে অপেক্ষা করুন।`;
+}
+
 export const AGENT_HANDOFF_ADDED_BN =
   'আপনার সমস্যাটি আমাদের কাস্টমার প্রতিনিধির কাছে পাঠানো হয়েছে, আপনার নতুন মেসেজটিও যোগ করা হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন, প্রতিনিধি যুক্ত হলেই এখানে উত্তর দেবেন।';
 
@@ -268,6 +274,15 @@ const COMPLAINT_OR_PROBLEM_PATTERN =
 
 const GENERAL_INFO_QUESTION_PATTERN =
   /(?:কীভাবে|কিভাবে|কেমনে|নিয়ম|নিয়ম|কী\s*করে|কি\s*করে|কত\s*(?:টাকা|দিন|ঘণ্টা|সময়|সময়|পারসেন্ট|%|ফি)|সর্বনিম্ন|সর্বোচ্চ|কয়টা|কয়টা|কখন\s*(?:খোলে|বন্ধ|পাওয়া|পাওয়া)|বিকাশে?\s*পেমেন্ট|নগদে?\s*পেমেন্ট|পেমেন্ট\s*কীভাবে|সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হতে)|মেম্বার\s*(?:হব|হবো|হতে)|অ্যাকাউন্ট\s*খুল|একাউন্ট\s*খুল|how\s+(?:to|do\s+i|can\s+i)|what\s+is|rules?|minimum|maximum)/i;
+
+export const RECHARGE_BALANCE_COMPLAINT_PATTERN =
+  /(?:(?:রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|বিকাশ|নগদ|bkash|nagad|recharge|top[\s-]*up|deposit|payment|পেমেন্ট|টাকা).{0,55}(?:কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে|\s*গেছে|\s*ফেলেছে)|কাটা\s*(?:হয়েছে|হয়েছে|গেছে)|ব্যালেন্সে?\s*(?:আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|ঢোকে\s*(?:নি|নাই)|যায়\s*(?:নি|নাই)|যায়\s*(?:নি|নাই))|পাই\s*(?:নি|নাই)|আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|not\s+(?:added|received|credited|updated)|deducted|cut\s+but|missing|didn'?t\s+(?:get|receive|arrive))|(?:টাকা\s*কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে)|balance\s*(?:not\s*updated|missing)).{0,40}(?:রিচার্জ|টপআপ|ব্যালেন্স|recharge|balance|আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই)))?)/i;
+
+export function isRechargeBalanceComplaint(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return RECHARGE_BALANCE_COMPLAINT_PATTERN.test(clean);
+}
 
 export function normalizeHandoffStage(raw?: unknown): AgentHandoffStage {
   const s = String(raw || '').trim();
@@ -339,6 +354,8 @@ export interface AdvanceHandoffInput {
   hasMedia?: boolean;
   existingDetails?: string;
   liveSupportEnabled?: boolean;
+  ticketNumber?: string | null;
+  isGuest?: boolean;
 }
 
 export interface AdvanceHandoffResult {
@@ -363,6 +380,30 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
   const yes = isHandoffYes(raw);
   const no = isHandoffNo(raw);
   const cancel = isHandoffCancel(raw);
+
+  // Direct route for recharge deducted / balance not added complaints (skip AI self-collection & Yes/No)
+  if (input.stage === 'idle' && !input.isGuest && isRechargeBalanceComplaint(raw)) {
+    if (input.liveSupportEnabled === false) {
+      return {
+        handled: true,
+        nextStage: 'idle',
+        replyBn: 'বর্তমানে লাইভ এজেন্ট সহায়তা সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।',
+        nextDetails: '',
+        actionType: null,
+        topicKey: 'live_support_disabled',
+        shouldTransfer: false,
+      };
+    }
+    return {
+      handled: true,
+      nextStage: 'awaiting_details',
+      replyBn: AGENT_HANDOFF_ASK_DETAILS_BN,
+      nextDetails: '',
+      actionType: null,
+      topicKey: 'agent_handoff_ask_details',
+      shouldTransfer: false,
+    };
+  }
 
   if (input.stage === 'awaiting_confirm_connect') {
     if (cancel) {
@@ -444,14 +485,14 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         shouldTransfer: false,
       };
     }
-    if (isGeneralQuestionWithoutComplaint(raw, hasMedia)) {
+    if (input.liveSupportEnabled === false) {
       return {
-        handled: false,
+        handled: true,
         nextStage: 'idle',
-        replyBn: '',
+        replyBn: 'বর্তমানে লাইভ এজেন্ট সহায়তা সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।',
         nextDetails: '',
         actionType: null,
-        topicKey: '',
+        topicKey: 'live_support_disabled',
         shouldTransfer: false,
       };
     }
@@ -459,12 +500,13 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
     const nextDetails = existingDetails ? `${existingDetails}\n${piece}` : piece;
     return {
       handled: true,
-      nextStage: 'awaiting_confirm_complete',
-      replyBn: AGENT_HANDOFF_CONFIRM_COMPLETE_BN,
+      nextStage: 'transferred',
+      replyBn: buildHandoffDoneMessage(input.ticketNumber),
       nextDetails: nextDetails.slice(-2000),
-      actionType: 'confirm_agent_handoff',
-      topicKey: 'agent_handoff_confirm_complete',
-      shouldTransfer: false,
+      actionType: null,
+      topicKey: 'agent_handoff_transferred',
+      shouldTransfer: true,
+      keepAiPaused: true,
     };
   }
 
@@ -506,7 +548,7 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
       return {
         handled: true,
         nextStage: 'transferred',
-        replyBn: AGENT_HANDOFF_DONE_BN,
+        replyBn: buildHandoffDoneMessage(input.ticketNumber),
         nextDetails: existingDetails,
         actionType: null,
         topicKey: 'agent_handoff_transferred',

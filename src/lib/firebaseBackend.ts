@@ -4632,12 +4632,17 @@ export async function handleFirebaseApiRequest(
     const lastAiPriorMsg = [...priorMsgs].reverse().find((m) => m.sender_type === 'ai')?.content || '';
     const effectiveHandoffStage = resolveEffectiveHandoffStage(ticketDocData, lastAiPriorMsg);
     const liveSupportEnabledNow = String(liveSettingsForAi?.live_support_enabled ?? 'true') !== 'false';
+    const currentTicketNumber = String(
+      ticketDocData.ticket_number || `SUP-${ticketId.slice(-8).toUpperCase()}`
+    );
     const handoffTransition = advanceAgentHandoffFlow({
       stage: effectiveHandoffStage,
       userText: String(content || ''),
       hasMedia: Boolean(mediaUrl),
       existingDetails: String(ticketDocData.agent_handoff_details || ''),
       liveSupportEnabled: liveSupportEnabledNow,
+      ticketNumber: currentTicketNumber,
+      isGuest: Boolean(isGuest || !cur),
     });
 
     if (handoffTransition.handled) {
@@ -4647,6 +4652,9 @@ export async function handleFirebaseApiRequest(
         updated_at: nowIso,
         updatedAt: serverTimestamp(),
       };
+      if (ticketDocData.recharge_flow?.stage && ticketDocData.recharge_flow.stage !== 'idle') {
+        stagePatch.recharge_flow = { stage: 'idle', updated_at: nowIso };
+      }
       if (handoffTransition.shouldTransfer) {
         stagePatch.status = 'agent_requested';
         stagePatch.ai_paused = 1;
