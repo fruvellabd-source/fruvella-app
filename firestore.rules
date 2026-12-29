@@ -1650,7 +1650,7 @@ service cloud.firestore {
       return data.keys().hasAll(['config_version', 'updatedByUid', 'updatedAt']) &&
         data.keys().hasOnly([
           'app_announcement', 'admin_referral_code', 'custom_logo_url', 'site_base_url',
-          'app_download_link', 'telegram_group_link',
+          'app_download_link', 'telegram_enabled', 'telegram_group_link',
           'login_bonus_enabled', 'login_bonus_amount',
           'referral_bonus_enabled', 'referral_bonus_amount', 'product_bonus_amount',
           'referral_tier_b_percent', 'referral_tier_c_percent', 'referral_tier_d_percent',
@@ -1665,7 +1665,7 @@ service cloud.firestore {
           'otp_require_admin_approval', 'password_reset_require_admin',
           'support_agent_wait_seconds', 'first_window_hours', 'second_window_hours',
           'missed_window_policy', 'ai_custom_instructions', 'support_quick_topics',
-          'product_group_names',
+          'product_group_names', 'maintenance_mode', 'maintenance_message',
           'apk_version', 'apk_version_code', 'apk_download_enabled',
           'apk_disable_reason', 'apk_disable_logo',
           'config_version', 'updatedByUid', 'updatedAt'
@@ -1691,8 +1691,11 @@ service cloud.firestore {
         appOptStr(d, 'app_announcement', 500) &&
         appOptStr(d, 'app_download_link', 500) &&
         (!('app_download_link' in d) || d.app_download_link == '' || d.app_download_link.matches('^https?://[^\\s]+$')) &&
+        appOptBool(d, 'telegram_enabled') &&
         appOptStr(d, 'telegram_group_link', 500) &&
         (!('telegram_group_link' in d) || d.telegram_group_link == '' || d.telegram_group_link.matches('^https?://[^\\s]+$')) &&
+        appOptBool(d, 'maintenance_mode') &&
+        appOptStr(d, 'maintenance_message', 1000) &&
         appOptStr(d, 'product_group_names', 4000) &&
         (!('referral_bonus_basis' in d) || d.referral_bonus_basis in ['daily_return', 'total_return', 'product_price']) &&
         (!('support_quick_topics' in d) || (d.support_quick_topics is list && d.support_quick_topics.size() <= 20));

@@ -526,6 +526,14 @@ export function requireActiveMember(req: AuthenticatedRequest, res: Response, ne
 
 export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   if (!req.authUser || req.authUser.role !== 'admin') {
+    console.warn('[Server Auth] requireAdmin DENIED:', {
+      path: req.path,
+      method: req.method,
+      hasUser: Boolean(req.authUser),
+      role: req.authUser?.role,
+      phone: req.authUser?.phone,
+      id: req.authUser?.id,
+    });
     return res.status(403).json({ error: 'এই কাজের জন্য অ্যাডমিন অনুমতি প্রয়োজন।' });
   }
   return next();
@@ -558,6 +566,12 @@ export function hasAdminPermission(user: AuthenticatedRequest['authUser'], permi
 export function requireAdminPermission(permission: string) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!hasAdminPermission(req.authUser, permission)) {
+      console.warn('[Server Auth] requireAdminPermission DENIED:', {
+        permission,
+        actor: req.authUser?.name,
+        role: req.authUser?.role,
+        perms: req.authUser?.admin_permissions,
+      });
       return res.status(403).json({ error: `এই কাজের জন্য (${permission}) অ্যাডমিন অনুমতি প্রয়োজন।` });
     }
     return next();

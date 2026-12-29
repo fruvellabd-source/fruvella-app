@@ -1562,7 +1562,8 @@ export function AdminPortal({
       }
 
       setFirestoreSyncError('');
-      recordAdminDiagnosticSuccess(url);
+      const targetDocPath = url === '/api/admin/settings' ? 'public_config/app_settings' : url;
+      recordAdminDiagnosticSuccess(targetDocPath);
       void refreshAdminRegStatus();
       const okMsg = successMsg.startsWith('সফল') ? successMsg : `সফল হয়েছে — ${successMsg}`;
       notify(okMsg, 'ok');
@@ -1575,7 +1576,8 @@ export function AdminPortal({
     } catch (err: any) {
       console.error('[FRUVELLA Admin Action Error]', url, err);
       const msg = String(err?.message || '').trim();
-      recordAdminDiagnosticError(url, err);
+      const targetDocPath = url === '/api/admin/settings' ? 'public_config/app_settings' : url;
+      recordAdminDiagnosticError(targetDocPath, err);
       void refreshAdminRegStatus();
       const errMsg = msg ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন: ${msg}` : 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।';
       notify(errMsg, 'err');

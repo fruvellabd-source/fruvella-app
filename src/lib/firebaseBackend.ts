@@ -6480,6 +6480,12 @@ export async function handleFirebaseApiRequest(
     const products = await loadSortedProducts();
     const syncRes = await syncAppSettingsToFirestore(mergedSettings);
     if (!syncRes.ok) {
+      console.error('[Firebase Settings Sync Failure]', {
+        error: syncRes.error,
+        actorUid: cur.uid,
+        actorEmail: cur.email,
+        keys: Object.keys(mergedSettings),
+      });
       throw Object.assign(
         new Error(syncRes.error || 'Firebase Firestore-এ সেটিংস সংরক্ষণ ব্যর্থ হয়েছে।'),
         { status: 403 }

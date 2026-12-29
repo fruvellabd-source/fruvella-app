@@ -9656,6 +9656,7 @@ app.post(
 );
 
 app.post('/api/admin/settings', requireAuth, requireAdmin, requireAdminPermission('settings'), (req: AuthenticatedRequest, res) => {
+  console.log(`[Express /api/admin/settings] Processing update by ${req.authUser?.name || 'unknown'} (phone: ${req.authUser?.phone})`);
   const allowedKeys = [
     'referral_bonus_amount',
     'product_bonus_amount',
