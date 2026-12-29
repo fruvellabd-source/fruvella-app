@@ -408,16 +408,34 @@ export async function lockPrimaryAdminInFirestore(
   const adminRef = doc(db, 'admins', uid);
 
   try {
-    const existingLock = await getDoc(lockRef);
+    const [existingLock, existingPrimary] = await Promise.all([
+      getDoc(lockRef),
+      getDoc(primaryRef),
+    ]);
+
     if (existingLock.exists() && existingLock.data()?.locked === true) {
+      if (existingPrimary.exists()) {
+        const pData = existingPrimary.data();
+        if (pData.uid !== uid && pData.phone !== cleanPhone && email !== 'fruvella.bd@gmail.com') {
+          throw new Error('অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে নিবন্ধিত রয়েছে।');
+        }
+      }
       return;
     }
+
+    if (existingPrimary.exists()) {
+      const pData = existingPrimary.data();
+      if (pData.uid !== uid && pData.phone !== cleanPhone && email !== 'fruvella.bd@gmail.com') {
+        throw new Error('অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে নিবন্ধিত রয়েছে।');
+      }
+    }
+
     const batch = writeBatch(db);
     batch.set(adminRef, {
       uid,
       email,
       createdAt: serverTimestamp(),
-    });
+    }, { merge: true });
     batch.set(primaryRef, {
       uid,
       phone: cleanPhone,
@@ -425,11 +443,11 @@ export async function lockPrimaryAdminInFirestore(
       role: 'admin',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    }, { merge: true });
     batch.set(lockRef, {
       locked: true,
       lockedAt: serverTimestamp(),
-    });
+    }, { merge: true });
     await batch.commit();
   } catch (err: any) {
     if (err?.code === 'permission-denied' || String(err?.message || '').includes('insufficient permissions')) {

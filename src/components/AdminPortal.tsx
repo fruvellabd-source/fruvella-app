@@ -93,6 +93,7 @@ import {
   fetchPaymentChannelsFromFirestore,
   invalidateAdminMembersCache,
   isFirebaseAdminSessionEmail,
+  toAdminAuthEmail,
   lockPrimaryAdminInFirestore,
   registerFirebaseAdmin,
   rollbackFirebaseAdminRegistration,
