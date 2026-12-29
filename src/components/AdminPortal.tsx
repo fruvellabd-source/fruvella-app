@@ -6315,6 +6315,94 @@ export function AdminPortal({
               <div className="bg-white rounded-2xl border border-slate-200 p-4">
                 {selectedTicketId === null ? (
                   <div className="space-y-4">
+                    {(() => {
+                      const unansweredItems: Array<{
+                        ticketId: number;
+                        ticketNumber: string;
+                        memberName: string;
+                        memberCode: string;
+                        isGuest: boolean;
+                        question: string;
+                        createdAt: string;
+                      }> = [];
+                      for (const t of tickets) {
+                        const msgs = Array.isArray(t.messages) ? t.messages : [];
+                        for (let idx = 0; idx < msgs.length; idx++) {
+                          const msg = msgs[idx];
+                          if (msg.sender_type === 'ai' && Number(msg.is_unanswered_by_ai || 0) === 1) {
+                            let prevMemberText = '';
+                            for (let j = idx - 1; j >= 0; j--) {
+                              if (msgs[j].sender_type === 'member') {
+                                prevMemberText = String(msgs[j].content || '').trim();
+                                break;
+                              }
+                            }
+                            if (prevMemberText) {
+                              unansweredItems.push({
+                                ticketId: t.id,
+                                ticketNumber: String(t.ticket_number || ''),
+                                memberName: String(t.member_name || 'সদস্য'),
+                                memberCode: String(t.member_code || 'FRV'),
+                                isGuest: Boolean(t.is_guest || t.member_code === 'GUEST'),
+                                question: prevMemberText,
+                                createdAt: String(msg.created_at || t.updated_at || ''),
+                              });
+                            }
+                          }
+                        }
+                      }
+                      unansweredItems.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+                      const topUnanswered = unansweredItems.slice(0, 12);
+                      if (topUnanswered.length === 0) return null;
+                      return (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="font-bold text-xs text-amber-900">
+                              AI যেসব প্রশ্নের উত্তর দিতে পারেনি ({unansweredItems.length})
+                            </h3>
+                            <span className="text-[11px] font-medium text-amber-800">
+                              সর্বশেষ {topUnanswered.length}টি প্রশ্ন
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            {topUnanswered.map((item, idx) => (
+                              <div
+                                key={`${item.ticketId}_${idx}`}
+                                className="rounded-lg bg-white border border-amber-200/80 p-2.5 text-xs flex items-start justify-between gap-2"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-1.5 flex-wrap font-bold text-slate-800">
+                                    <span>{item.memberName}</span>
+                                    {item.isGuest ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px]">
+                                        অতিথি
+                                      </span>
+                                    ) : (
+                                      <span className="font-mono-num text-[10px] text-slate-500">
+                                        ({item.memberCode})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-slate-700 break-words line-clamp-2">{item.question}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTicketId(item.ticketId);
+                                    markSupportTicketRead(item.ticketId).then(() => {
+                                      void loadData();
+                                    });
+                                  }}
+                                  className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px]"
+                                >
+                                  দেখুন
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <h3 className="font-bold text-sm">গ্রাহক সাপোর্ট কথোপকথন ({tickets.length})</h3>
                     {tickets.length === 0 ? (
                       <p className="text-sm text-slate-500 py-8 text-center">এখনো কোনো সাপোর্ট কথোপকথন নেই।</p>

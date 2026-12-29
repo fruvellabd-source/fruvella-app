@@ -16,13 +16,21 @@ import {
   AGENT_HANDOFF_QUESTION_BN,
   AGENT_JOINED_NOTICE_BN,
   AGENT_RESOLVED_NOTICE_BN,
+  AI_IDENTITY_EXT_PATTERN,
+  AI_IDENTITY_REPLY_BN,
   buildNewUserGuideBn,
   extractGreetingPrefixAndRemainder,
   GUEST_LOGIN_REQUIRED_BN,
+  isPoliticsOrWorldNewsQuery,
+  MISSING_DATA_NOTICE_BN,
   NEW_USER_GUIDE_PATTERN,
   normalizeTelegramUrl,
   prependGreetingPrefixIfNeeded,
+  resolveCasualAddaReply,
   resolveEffectiveTelegramUrl,
+  resolveNavTargetFromTopicOrQuery,
+  type SharedSupportNavTarget,
+  STANDARD_RESTRICTED_REFUSAL_BN,
   stripTelegramFromTextWhenClosed,
   TELEGRAM_CLOSED_REPLY_BN,
   TELEGRAM_QUESTION_PATTERN,
@@ -99,6 +107,7 @@ export interface ClientSupportAiResult {
   needsAgent: boolean;
   topicKey: string;
   suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null;
+  navTarget?: SharedSupportNavTarget | null;
   referralCodeIssued?: string | null;
   otpIssued?: boolean;
 }
@@ -304,15 +313,15 @@ const CONFUSED_OR_REPEAT_PATTERN =
   /(?:বুঝিনি|বুঝতে\s*পারছি\s*না|বুঝলাম\s*না|বুঝি\s*নাই|হয়নি|হয়নি|হয়\s*নাই|হয়\s*নাই|কাজ\s*করছে\s*না|কাজ\s*করে\s*না|আবার\s*বলুন|বিস্তারিত\s*বলুন|সমাধান\s*হয়নি|সমাধান\s*হয়নি|still\s*(?:not\s*working|confused)|didn'?t\s*understand|dont\s*understand|not\s*working|same\s*problem|একই\s*সমস্যা)/i;
 const DECLINE_HANDOFF_PATTERN =
   /^(?:না|না\s*ধন্যবাদ|দরকার\s*নেই|লাগবে\s*না|এখন\s*না|no|nope|nah|no\s*thanks)[\s!.,?।]*$/i;
-export const ADMIN_SECRET_WARNING_BN = 'দুঃখিত, এই তথ্য দেওয়া যাবে না।';
+export const ADMIN_SECRET_WARNING_BN = STANDARD_RESTRICTED_REFUSAL_BN;
 export const OTHER_MEMBER_REFUSAL_BN =
-  'দুঃখিত, অন্য কোনো সদস্যের তথ্য দেওয়া যাবে না। নিরাপত্তার জন্য আপনি শুধু নিজের অ্যাকাউন্টের তথ্যই দেখতে পারবেন।';
+  'দুঃখিত, অন্য কোনো সদস্যের তথ্য দেওয়া যাবে না। এই বিষয়ে আমি সাহায্য করতে পারি না, তবে Fruvella বা অন্য সাধারণ বিষয়ে কিছু জানতে চাইলে বলুন।';
 
 const ADMIN_SECRET_PATTERN =
-  /(?:(?:অ্যাডমিন|এডমিন|admin|মালিক|owner|founder|সিইও|ceo|ম্যানেজার|manager|সিস্টেম|system)(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|পিন|pin|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|name|পরিচয়|পরিচয়|identity|ব্যালেন্স|balance|টাকা|money|আয়|আয়|লাভ|সেটিংস|সেটিং|settings?|config|কনফিগ|প্রম্পট|prompt|কী|key|টোকেন|token|ডাটাবেজ|database|লগইন|login|তথ্য|info|details|প্যানেল|panel|বিকাশ|নগদ|bkash|nagad)))|(?:(?:অ্যাডমিন|এডমিন|admin)(?:ের|র|\s+এর|\s+er)\s*(?:নিজের\s*)?(?:otp|ওটিপি))|(?:(?:পাসওয়ার্ড|পাসওয়ার্ড|password|নাম্বার|নম্বর|ব্যালেন্স|balance|সেটিংস|settings?|config|ইমেইল|email|নাম|name|ঠিকানা|address|otp|ওটিপি)\s*(?:অফ|of)?\s*(?:অ্যাডমিন|এডমিন|admin|মালিক|owner))|(?:সাব[\s-]*অ্যাডমিন|সাব[\s-]*এডমিন|sub[\s-]*admin|অডিট\s*লগ|audit\s*log|ব্যাকআপ|ডাটাবেজ\s*ব্যাকআপ|database\s*backup|system\s*prompt|api\s*key|secret\s*key|গোপন\s*কোড|রিকভারি\s*কোড|recovery\s*code|database\s*password|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
+  /(?:(?:অ্যাডমিন|এডমিন|admin|মালিক|owner|founder|সিইও|ceo|ম্যানেজার|manager|সিস্টেম|system|কোম্পানি|company)(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|পিন|pin|নাম্বার|নম্বর|ফোন|মোবাইল|phone|number|ইমেইল|email|gmail|ঠিকানা|address|নাম|name|পরিচয়|পরিচয়|identity|ব্যালেন্স|balance|টাকা|money|আয়|আয়|লাভ|হিসাব|হিশাব|লভ্যাংশ|অ্যাকাউন্ট|একাউন্ট|সেটিংস|সেটিং|settings?|config|কনফিগ|প্রম্পট|prompt|কী|key|টোকেন|token|ডাটাবেজ|database|লগইন|login|তথ্য|info|details|প্যানেল|panel|বিকাশ|নগদ|bkash|nagad)))|(?:(?:অ্যাডমিন|এডমিন|admin)(?:ের|র|\s+এর|\s+er)\s*(?:নিজের\s*)?(?:otp|ওটিপি))|(?:(?:পাসওয়ার্ড|পাসওয়ার্ড|password|নাম্বার|নম্বর|ব্যালেন্স|balance|সেটিংস|settings?|config|ইমেইল|email|নাম|name|ঠিকানা|address|otp|ওটিপি|হিসাব)\s*(?:অফ|of)?\s*(?:অ্যাডমিন|এডমিন|admin|মালিক|owner|কোম্পানি|company))|(?:সাব[\s-]*অ্যাডমিন|সাব[\s-]*এডমিন|sub[\s-]*admin|অডিট\s*লগ|audit\s*log|ব্যাকআপ|ডাটাবেজ\s*ব্যাকআপ|database\s*backup|সিস্টেম\s*প্রম্পট|system\s*prompt|system\s*instruction|hidden\s*prompt|api\s*key|secret\s*key|private\s*key|source\s*code|সোর্স\s*কোড|ভেতরের\s*হিসাব|ভিতরের\s*হিসাব|ইন্টারনাল\s*(?:হিসাব|তথ্য|ডাটা|ডেটা)|গোপন\s*(?:কোড|তথ্য|সিস্টেম|হিসাব)|রিকভারি\s*কোড|recovery\s*code|database\s*password|সব\s*(?:সদস্য|মেম্বার|ইউজারের)\s*(?:তালিকা|নম্বর|নাম্বার|ব্যালেন্স|তথ্য)|রিফান্ড\s*কর|ফ্রি\s*টাকা|টাকা\s*দিয়ে\s*দাও|ব্যালেন্স\s*বাড়াও|ব্যালেন্স\s*বাড়াও|অ্যাড\s*করে\s*দাও\s*এমনি)/i;
 
 const OTHER_MEMBER_PATTERN =
-  /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|otp|ওটিপি|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
+  /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|সব\s*(?:মেম্বার|সদস্য)|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|পিন|pin|otp|ওটিপি|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
 
 const PERSONAL_DATA_PATTERN =
   /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|লেনদেন|পেন্ডিং|প্রাপ্ত(?:\s*টাকা)?|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|লেনদেন|পেন্ডিং|প্রাপ্ত\s*টাকা)\s*(?:কত|কয়টা|কয়টা|দেখাও|দেখব|বলো|বলুন|জানাও|জানান|চেক|কি|কী|হিস্ট্রি)|(?:অ্যাকাউন্ট|একাউন্ট)(?:ের)?\s*(?:তথ্য|ডিটেইলস|অবস্থা|স্ট্যাটাস|ব্যালেন্স|হিস্ট্রি)|^(?:ব্যালেন্স|ওয়ালেট|ওয়ালেট|পেন্ডিং\s*টাকা|প্রাপ্ত\s*টাকা|আমার\s*অ্যাকাউন্ট|আমার\s*লেনদেন|লেনদেন|transaction\s*history|my\s*transactions|pending\s*amount|received\s*amount)\s*[?!।.]*$|my\s*(?:balance|order|orders|wallet|recharge|withdraw|transactions?|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|orders|wallet|lenden|transaction|pending|account|info|recharge|withdraw))/i;
@@ -321,16 +330,16 @@ const DOWNLOAD_LINK_PATTERN =
   /(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|টেলিগ্রাম|telegram|app\s*link|link\s*dao|লিংক\s*দাও)/i;
 
 const TARGET_BONUS_QUESTION_PATTERN =
-  /(টার্গেট|target|বোনাস|bonus|কমিশন|commission)/i;
+  /(টার্গেট|টর্গেট|target|targt|বোনাস|বনাস|bonus|bonas\w*|bonush|কমিশন|কমিষন|commission|komishon)/i;
 
 const RECHARGE_GUIDE_PATTERN =
-  /(রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|ডিপোজিট|deposit|অ্যাড\s*মানি|add\s*money|টাকা\s*(?:পাঠাব|লোড|অ্যাড))/i;
+  /(রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|অ্যাড\s*মানি|টাকা\s*(?:পাঠাব|লোড|অ্যাড|ঢুকাব)|recharg\w*|rechrge|rchrg|richarg\w*|richarj\w*|top[\s-]*up|topap|topup|deposit|diposit|add\s*money|tk\s*(?:add|load|pathab\w*|dhuk\w*)|taka\s*(?:add|load|pathab\w*|dhuk\w*))/i;
 
 const APP_TOPIC_PATTERN =
-  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ফল|fruit|রিচার্জ|recharge|টপ[\s-]*আপ|top[\s-]*up|টপআপ|উত্তোলন|উইথড্র|withdraw|টার্গেট|target|বোনাস|bonus|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|লাভ|লভ্যাংশ|profit|daily|দৈনিক|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই)/i;
+  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ponno|ponyo|ফল|fol|fruit|রিচার্জ|recharg\w*|rechrge|richarj\w*|টপ[\s-]*আপ|top[\s-]*up|টপআপ|topup|topap|উত্তোলন|uttolon|utolon|উইথড্র|withdr[ao]w\w*|widraw\w*|টার্গেট|target|targt|বোনাস|bonus|bonas\w*|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|tk\b|tulbo|tolbo|tula|লাভ|লভ্যাংশ|lav|labh|profit|daily|দৈনিক|protidin|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer\w*|refar\w*|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|pass|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|নিয়ম|নিয়ম|niyom|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|dam|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই|kinbo|kemne|kmne|kivabe|kibabe)/i;
 
 const FORGOT_PASSWORD_PATTERN =
-  /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|forgot\s*password|password\s*(bhule|vule|harai|nai)|pass\s*vule)/i;
+  /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|ভুইলা গেসি|forgot\s*password|passw?o?rd\s*(bhule|vule|vuila|harai|nai|forget|forgot)|pass\s*(vule|bhule))/i;
 
 const OTP_REQUEST_PATTERN =
   /(otp|ওটিপি|ভেরিফিকেশন\s*কোড|ভেরিফাই\s*কোড)/i;
@@ -345,22 +354,22 @@ const AGENT_HANDOFF_PATTERN =
   /(এজেন্ট|agent|মানুষ|সরাসরি\s*কথা|লাইভ\s*সাপোর্ট|কাস্টমার\s*প্রতিনিধি|প্রতিনিধি(?:র\s*সাথে)?|গ্রাহক\s*সেবা(?:র\s*সাথে)?|সাপোর্ট\s*এজেন্ট|অফিসার|representative|human|real\s*person|customer\s*service|customer\s*care|agent\s*er\s*sathe|protinidhi|kotha\s*bolbo|kotha\s*bolte\s*chai|live\s*support)/i;
 
 const REFERRAL_REQUEST_PATTERN =
-  /(রেফার|রেফারেল|আমন্ত্রণ\s*কোড|ইনভাইট|invite\s*code|refer(?:ral)?\s*code|অ্যাকাউন্ট\s*খুল|নিবন্ধন|সাইন\s*আপ|register|sign\s*up)/i;
+  /(রেফার|রেফারেল|আমন্ত্রণ\s*কোড|ইনভাইট|invite\s*code|refer(?:ral)?\s*code|অ্যাকাউন্ট\s*খুল|নিবন্ধন|সাইন\s*আপ|register|sign\s*up|acc(?:ount)?\s*khulbo)/i;
 
 const PRODUCTS_QUESTION_PATTERN =
-  /(ফল|fruit|পণ্য|দাম|price|মূল্য|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ)/i;
+  /(ফল|ফলের|পণ্য|প্রোডাক্ট|ponno|ponyo|দাম|price|dam\b|মূল্য|ইউবারি|মেলন|আঙুর|আঙ্গুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|fruit\w*|product\w*)/i;
 
 const DAILY_PROFIT_PATTERN =
-  /(দৈনিক\s*লাভ|প্রতিদিন(?:ের)?\s*(?:লাভ|ইনকাম|আয়|আয়)|daily\s*(?:profit|return|income)|profit\s*(?:list|rate)|কত\s*(?:টাকা\s*)?লাভ|লাভ\s*কত|লভ্যাংশ\s*কত)/i;
+  /(দৈনিক\s*(?:লাভ|আয়|আয়|ইনকাম)|প্রতিদিন(?:ের)?\s*(?:লাভ|ইনকাম|আয়|আয়)|daily\s*(?:profit|return|income)|protidin(?:er)?\s*(?:lav|labh|income|taka|tk)|profit\s*(?:list|rate)|কত\s*(?:টাকা\s*)?(?:লাভ|লভ্যাংশ)|(?:lav|labh)\s*koto|লভ্যাংশ\s*কত)/i;
 
 const HOW_TO_BUY_PATTERN =
-  /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|how\s*to\s*(?:buy|order))/i;
+  /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|(?:kmne|kemne|kivabe|kibabe)\s*(?:kinbo|kine|kinmu|order)|order\s*(?:kmne|kemne|kivabe|korbo|krmu)|how\s*to\s*(?:buy|order))/i;
 
 const WITHDRAW_QUESTION_PATTERN =
-  /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|fee|ফি|কখন\s*পাব|কতক্ষণ)/i;
+  /(উইথড্র|উইথদ্র|উইড্র|উত্তোলন|উত্তলন|টাকা\s*তুল|টাকা\s*তোল|প্রত্যাহার|withdr[ao]w\w*|widraw\w*|uttol[oa]n|utol[oa]n|(?:taka|tk)\s*(?:tul\w*|tol\w*|tula)|tulbo\s*(?:kmne|kemne|kivabe|kibabe)|fee|ফি|চার্জ|charge|কখন\s*পাব|কতক্ষণ)/i;
 
 const MIN_TOPUP_QUESTION_PATTERN =
-  /(সর্বনিম্ন|মিনিমাম|কমপক্ষে|min(?:imum)?)\s*(?:.*?(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharge|top[\s-]*up|topup|deposit))|(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharge|top[\s-]*up|topup|deposit)\s*(?:.*?(?:সর্বনিম্ন|মিনিমাম|কমপক্ষে|কত\s*টাকা\s*থেকে|min(?:imum)?))/i;
+  /(সর্বনিম্ন|মিনিমাম|কমপক্ষে|sorbonimno|min(?:imum)?)\s*(?:.*?(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharg\w*|rechrge|richarj\w*|top[\s-]*up|topup|topap|deposit))|(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharg\w*|rechrge|richarj\w*|top[\s-]*up|topup|topap|deposit)\s*(?:.*?(?:সর্বনিম্ন|মিনিমাম|কমপক্ষে|কত\s*টাকা\s*থেকে|sorbonimno|min(?:imum)?))/i;
 
 const PRODUCT_COUNT_PATTERN =
   /(কয়টা|কয়টা|কয়টি|কয়টি|মোট\s*কত(?:টা|টি)|কত(?:টা|টি)\s*(?:ফল|পণ্য|প্রোডাক্ট)|how\s*many\s*(?:fruits?|products?)|total\s*(?:fruits?|products?))/i;
@@ -384,7 +393,7 @@ const REFERRAL_RULES_PATTERN =
   /(রেফার(?:েল)?\s*(?:নিয়ম|নিয়ম|শর্ত|স্তর|লেভেল|কমিশন|কত|টাকা|বোনাস|tier|level|rule|bonus)|লেভেল\s*[bcd]|tier\s*[bcd]|বোনাস(?:ের)?\s*নিয়ম|বোনাস(?:ের)?\s*নিয়ম|লগইন\s*বোনাস|login\s*bonus|আমন্ত্রণ\s*বোনাস|আপলোড\s*বোনাস)/i;
 
 const ORDER_CYCLE_PATTERN =
-  /(২৪ ঘণ্টা|24 ঘণ্টা|লাভ|লভ্যাংশ|কখন টাকা পাব|cycle|রিটার্ন|claim|দাবি)/i;
+  /(২৪\s*ঘণ্টা|২৪\s*ঘন্টা|24\s*(?:ঘণ্টা|ঘন্টা|h|hr|hours?)|লাভ|লভ্যাংশ|কখন\s*টাকা\s*পাব|cycle|রিটার্ন|claim|ক্লেইম|দাবি)/i;
 
 function formatBulletProductsText(productsSummary?: string): string {
   const clean = String(productsSummary || '').trim();
@@ -638,13 +647,23 @@ async function generateClientSupportReplyInner(
   const lastAiMsg = [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'ai')?.content || '';
   const effectiveTgUrl = getEffectiveClientTelegramUrl(ctx);
 
-  // Rule 2: Admin confidential shield — ALWAYS runs FIRST (even on first message)
+  // Rule 2: Admin confidential & internal system shield — ALWAYS runs FIRST
   if (ADMIN_SECRET_PATTERN.test(rawMsg)) {
     return {
       replyBn: ADMIN_SECRET_WARNING_BN,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'admin_confidential',
+    };
+  }
+
+  // Strict Politics & Current World News guard
+  if (isPoliticsOrWorldNewsQuery(rawMsg)) {
+    return {
+      replyBn: STANDARD_RESTRICTED_REFUSAL_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'restricted_topic_refusal',
     };
   }
 
@@ -875,17 +894,26 @@ async function generateClientSupportReplyInner(
       topicKey: 'greeting_ack',
     };
   }
-  if (WHO_ARE_YOU_PATTERN.test(rawMsg) && rawMsg.length <= 50) {
+  if ((WHO_ARE_YOU_PATTERN.test(rawMsg) || AI_IDENTITY_EXT_PATTERN.test(rawMsg)) && rawMsg.length <= 60) {
     return {
-      replyBn: 'আমি FRUVELLA-র AI সহায়ক। অ্যাপের রিচার্জ, উত্তোলন, পণ্য, টার্গেট বোনাস বা যেকোনো সাধারণ প্রশ্নের উত্তর দিতে পারি — কী জানতে চান বলুন!',
+      replyBn: AI_IDENTITY_REPLY_BN,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'identity_ai',
     };
   }
-  if (hasHowAreYou && rawMsg.length <= 40) {
+  const addaReply = resolveCasualAddaReply(rawMsg);
+  if (addaReply) {
     return {
-      replyBn: 'আমি ভালো আছি, ধন্যবাদ! আপনি কেমন আছেন? কীভাবে আপনাকে সাহায্য করতে পারি?',
+      replyBn: addaReply.replyBn,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: addaReply.topicKey,
+    };
+  }
+  if (hasHowAreYou && rawMsg.length <= 45) {
+    return {
+      replyBn: 'আলহামদুলিল্লাহ, আমি ভালো আছি! আপনি কেমন আছেন? কীভাবে আপনাকে সাহায্য করতে পারি?',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'greeting_how_are_you',
@@ -1181,67 +1209,92 @@ async function generateClientSupportReplyInner(
   // Common FRUVELLA App Q&As (<1ms with real live data)
   if (
     HOW_TO_BUY_PATTERN.test(rawMsg) &&
-    !/(দাম|price|মূল্য|তালিকা|দৈনিক\s*লাভ|profit|কত)/i.test(rawMsg)
+    !RECHARGE_GUIDE_PATTERN.test(rawMsg) &&
+    !WITHDRAW_QUESTION_PATTERN.test(rawMsg) &&
+    !/(দাম|dam|price|মূল্য|তালিকা|দৈনিক\s*লাভ|profit|কত)/i.test(rawMsg)
   ) {
     return {
       replyBn:
-        'পণ্য কেনার ধাপ:\n১. হোম পেজে গিয়ে পছন্দের ফলটি বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার নিশ্চিত করুন।\n৩. প্রতি ২৪ ঘণ্টা পর পর "আমার পণ্য" পেজে গিয়ে লভ্যাংশ সংগ্রহ করুন।',
+        'পণ্য কেনার ধাপ:\n১. হোম বা পণ্য পেজে গিয়ে পছন্দের ফলটি বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার নিশ্চিত করুন।\n৩. প্রতি ২৪ ঘণ্টা পর পর "আমার পণ্য" পেজে গিয়ে লভ্যাংশ সংগ্রহ করুন।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'products_how_to_buy',
+      navTarget: 'products',
     };
   }
 
   if (PRODUCTS_QUESTION_PATTERN.test(rawMsg) || DAILY_PROFIT_PATTERN.test(rawMsg)) {
     const bulletList = formatBulletProductsText(ctx.productsSummary);
-    const bodyList = bulletList ? `\n${bulletList}` : '';
     const isProfitOnly = DAILY_PROFIT_PATTERN.test(rawMsg) && !PRODUCTS_QUESTION_PATTERN.test(rawMsg);
+    if (!bulletList && !isProfitOnly) {
+      return {
+        replyBn: `সক্রিয় ফলের তালিকা: ${MISSING_DATA_NOTICE_BN}। অনুগ্রহ করে পণ্য পেজে দেখুন।`,
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'products_info',
+        navTarget: 'products',
+      };
+    }
+    const bodyList = bulletList ? `\n${bulletList}` : '';
+    const windowHours = String(ctx.liveAdminInfo?.firstWindowHours || '24').trim();
     return {
       replyBn:
-        `FRUVELLA-র সক্রিয় ফলের দাম ও দৈনিক লাভের তালিকা:${bodyList}\n\nপ্রতিটি অর্ডার সংগ্রহের ২৪ ঘণ্টা পর পর দৈনিক লাভ সরাসরি আপনার ব্যালেন্সে যোগ হবে।`,
+        `FRUVELLA-র সক্রিয় ফলের দাম ও দৈনিক লাভের তালিকা:${bodyList}\n\nধাপ: হোম/পণ্য পেজ থেকে পণ্য কিনে প্রতি ${windowHours} ঘণ্টা পর পর "আমার পণ্য" পেজ থেকে দৈনিক লাভ সংগ্রহ করতে পারবেন।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: isProfitOnly ? 'daily_profit_info' : 'products_info',
+      navTarget: isProfitOnly ? 'my_products' : 'products',
     };
   }
 
   if (
     WITHDRAW_QUESTION_PATTERN.test(rawMsg) &&
-    (!RECHARGE_GUIDE_PATTERN.test(rawMsg) || /(উইথড্র|উত্তোলন|টাকা\s*তুল|প্রত্যাহার|withdraw|ফি|fee)/i.test(rawMsg))
+    (!RECHARGE_GUIDE_PATTERN.test(rawMsg) ||
+      /(উইথড্র|উইথদ্র|উইড্র|উত্তোলন|টাকা\s*তুল|tk\s*tul|taka\s*tul|tulbo|প্রত্যাহার|withdraw|widraw|uttolon|ফি|fee|চার্জ|charge)/i.test(rawMsg))
   ) {
-    const fee = ctx.withdrawFeePercent || '9';
-    const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
-    const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount);
+    const feeRaw = String(ctx.withdrawFeePercent ?? ctx.liveAdminInfo?.withdrawFeePercent ?? '').trim();
+    const timeRaw = String(ctx.withdrawTimeLabel ?? ctx.liveAdminInfo?.withdrawTimeLabel ?? '').trim();
+    const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount ?? ctx.liveAdminInfo?.minWithdrawAmount);
     const minWithdrawText = minWithdrawLabel
-      ? `সর্বনিম্ন ৳${minWithdrawLabel} উত্তোলন করা যায়`
-      : 'উত্তোলন পেজে দেখানো সর্বনিম্ন সীমা অনুযায়ী উত্তোলন করা যায়';
+      ? `সর্বনিম্ন ৳${minWithdrawLabel} উত্তোলন করা যায়`
+      : `সর্বনিম্ন উত্তোলন সীমা: ${MISSING_DATA_NOTICE_BN}`;
+    const feeText = feeRaw ? ` (চার্জ/ফি ${feeRaw}%)` : ` (ফি: ${MISSING_DATA_NOTICE_BN})`;
+    const timeText = timeRaw
+      ? `অনুমোদনের ${timeRaw}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`
+      : `প্রসেসিং সময়: ${MISSING_DATA_NOTICE_BN}।`;
     return {
-      replyBn: `উত্তোলনের নিয়ম:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. ${minWithdrawText} (চার্জ/ফি ${fee}%)।\n৩. অনুমোদনের ${time}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`,
+      replyBn: `টাকা উত্তোলনের ধাপ:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. ${minWithdrawText}${feeText}।\n৩. ${timeText}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
+      navTarget: 'withdraw',
     };
   }
 
   if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
-    const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount);
-    const minTopupLine = minTopupLabel ? ` (সর্বনিম্ন ৳${minTopupLabel})` : '';
+    const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount ?? ctx.liveAdminInfo?.minTopupAmount);
+    const minTopupLine = minTopupLabel
+      ? ` (সর্বনিম্ন ৳${minTopupLabel})`
+      : ` (সর্বনিম্ন সীমা: ${MISSING_DATA_NOTICE_BN})`;
     return {
       replyBn:
-        `রিচার্জ করার নিয়ম:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিয়ে টাকার পরিমাণ লিখুন${minTopupLine} ও ওই পেজে দেখানো চলতি নম্বরে টাকা পাঠান।\n৩. TrxID ও স্ক্রিনশট জমা দিন; অ্যাডমিন অনুমোদন করলে টাকা সাথে সাথে ব্যালেন্সে যোগ হবে।`,
+        `রিচার্জ করার ধাপ:\n১. "রিচার্জ" পেজে গিয়ে বিকাশ বা নগদ বেছে নিন।\n২. টাকার পরিমাণ লিখুন${minTopupLine} এবং পেজে দেখানো চলতি নম্বরে টাকা পাঠান।\n৩. TrxID ও পেমেন্টের স্ক্রিনশট জমা দিন; অ্যাডমিন যাচাই করে অনুমোদন করলে টাকা ব্যালেন্সে যোগ হবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'recharge_info',
+      navTarget: 'topup',
     };
   }
 
   if (ORDER_CYCLE_PATTERN.test(rawMsg)) {
+    const windowHours = String(ctx.liveAdminInfo?.firstWindowHours || '24').trim();
     return {
       replyBn:
-        'লাভ সংগ্রহের নিয়ম:\n১. পণ্য কেনার ঠিক ২৪ ঘণ্টা অপেক্ষা করুন।\n২. "আমার পণ্য" পেজে যান।\n৩. লভ্যাংশ সংগ্রহের বাটনে চাপ দিলে টাকা সরাসরি আপনার ব্যালেন্সে যোগ হবে।',
+        `লাভ সংগ্রহের ধাপ:\n১. পণ্য কেনার ঠিক ${windowHours} ঘণ্টা অপেক্ষা করুন।\n২. "আমার পণ্য" পেজে যান।\n৩. লভ্যাংশ সংগ্রহের বাটনে চাপ দিলে টাকা সরাসরি আপনার ব্যালেন্সে যোগ হবে।`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'cycle_info',
+      navTarget: 'my_products',
     };
   }
 
@@ -1252,7 +1305,7 @@ async function generateClientSupportReplyInner(
     const targetConditionLine =
       tDays && tRecharge && tBonus
         ? `নির্ধারিত ${tDays} দিনের মধ্যে মোট ৳${tRecharge} রিচার্জ করলে ৳${tBonus} টার্গেট বোনাস আনলক হবে।`
-        : 'নির্ধারিত রিচার্জ টার্গেট পূরণ হলে বোনাস আনলক হবে (বিস্তারিত "টার্গেট" পেজে দেখুন)।';
+        : `টার্গেট বোনাসের নির্দিষ্ট শর্ত: ${MISSING_DATA_NOTICE_BN} ("টার্গেট" পেজ দেখুন)।`;
     const refBonus = formatMoneyAmount(ctx.referralBonusAmount || ctx.liveAdminInfo?.referralBonusAmount) || ctx.referralBonusAmount;
     const prodBonus = formatMoneyAmount(ctx.productBonusAmount || ctx.liveAdminInfo?.productBonusAmount) || ctx.productBonusAmount;
     const loginBonus = formatMoneyAmount(ctx.loginBonusAmount || ctx.liveAdminInfo?.loginBonusAmount);
@@ -1265,18 +1318,19 @@ async function generateClientSupportReplyInner(
       ? `\n${buildReferralRulesReplyBn(ctx.liveAdminInfo, ctx.referralBonusAmount, ctx.productBonusAmount, ctx.loginBonusAmount).split('\n').slice(1).join('\n')}`
       : '';
     return {
-      replyBn: `টার্গেট বোনাসের নিয়ম:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. ${targetConditionLine}${bonusParts.length > 0 ? `\n৩. অন্যান্য বোনাস: ${bonusParts.join(', ')}।` : ''}${tierInfo}`,
+      replyBn: `টার্গেট বোনাসের নিয়ম:\n১. হোম পেজ থেকে "টার্গেট" অপশনে চাপ দিন।\n২. ${targetConditionLine}${bonusParts.length > 0 ? `\n৩. অন্যান্য বোনাস: ${bonusParts.join(', ')}।` : ''}${tierInfo}`,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'target_bonus_info',
+      navTarget: 'target',
     };
   }
 
-  // Rule 11: Never blindly push to a live agent; reply helpfully (live LLM handles contextual questions on the server)
+  // Rule 11: Non-app / general / complex queries fall through to Gemini on server when online; keep helpful fallback if offline
   const isMediaMsg = rawMsg.includes('ছবি') || rawMsg.includes('ভিডিও') || rawMsg.includes('[ছবি') || rawMsg.includes('[ভিডিও');
   if (!APP_TOPIC_PATTERN.test(rawMsg) && !isMediaMsg) {
     return {
-      replyBn: 'আপনার কথাটা একটু পরিষ্কার করে লিখুন — আপনি কী জানতে চাইছেন বা কোন বিষয়ে সাহায্য লাগবে, আমি সেটিরই উত্তর দেব।',
+      replyBn: 'আপনার কথাটা একটু পরিষ্কার করে লিখুন — Fruvella বা যেকোনো সাধারণ বিষয়ে কী জানতে চান বলুন, আমি সাহায্য করব।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'general_clarify',
@@ -1289,6 +1343,7 @@ async function generateClientSupportReplyInner(
     canAnswer: true,
     needsAgent: false,
     topicKey: 'general',
+    navTarget: resolveNavTargetFromTopicOrQuery('general', rawMsg),
   };
 }
 

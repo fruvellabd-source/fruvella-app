@@ -262,6 +262,16 @@ export interface SupportTicket {
   messages?: SupportMessage[];
 }
 
+export type SupportNavTarget =
+  | 'topup'
+  | 'withdraw'
+  | 'products'
+  | 'my_products'
+  | 'target'
+  | 'invite'
+  | 'link_payment'
+  | 'transactions';
+
 export interface SupportMessage {
   id: number;
   ticket_id: number;
@@ -274,6 +284,7 @@ export interface SupportMessage {
   media_name?: string | null;
   is_unanswered_by_ai: number;
   action_type?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null;
+  nav_target?: SupportNavTarget | null;
   is_archived?: number;
   is_hidden?: number;
   archived_at?: string | null;

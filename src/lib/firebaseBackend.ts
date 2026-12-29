@@ -27,7 +27,7 @@ import {
 } from 'firebase/firestore';
 import { auth, authPersistenceReady, db, withAuthPersistenceRetry } from '../firebase.ts';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { MerchantAccountType, MerchantEntry, OrderRecord, Product, SupportMessage, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
+import type { MerchantAccountType, MerchantEntry, OrderRecord, Product, SupportMessage, SupportNavTarget, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
   generateClientCaptcha,
   sha256Hex,
@@ -674,10 +674,10 @@ export function invalidateFirebaseReadCaches(options?: {
 
 const _guestRateBuckets = new Map<string, number[]>();
 
-function checkGuestChatRateLimit(guestId: string): void {
+function checkSupportActorRateLimit(actorKey: string): void {
   const now = Date.now();
-  const storageKey = `fruvella_guest_rate_${guestId}`;
-  let timestamps = _guestRateBuckets.get(guestId) || [];
+  const storageKey = `fruvella_support_rate_${actorKey}`;
+  let timestamps = _guestRateBuckets.get(actorKey) || [];
   try {
     if (timestamps.length === 0 && typeof window !== 'undefined' && window.localStorage) {
       const raw = window.localStorage.getItem(storageKey);
@@ -693,14 +693,14 @@ function checkGuestChatRateLimit(guestId: string): void {
   }
   timestamps = timestamps.filter((ts) => now - ts < 60_000);
   const recent5sCount = timestamps.filter((ts) => now - ts < 5_000).length;
-  if (recent5sCount >= 5 || timestamps.length >= 18) {
+  if (recent5sCount >= 5 || timestamps.length >= 20) {
     throw Object.assign(
       new Error('অনেক দ্রুত মেসেজ পাঠানো হচ্ছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।'),
       { status: 429 }
     );
   }
   timestamps.push(now);
-  _guestRateBuckets.set(guestId, timestamps);
+  _guestRateBuckets.set(actorKey, timestamps);
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(storageKey, JSON.stringify(timestamps));
@@ -708,6 +708,10 @@ function checkGuestChatRateLimit(guestId: string): void {
   } catch {
     // ignore storage write error
   }
+}
+
+function checkGuestChatRateLimit(guestId: string): void {
+  checkSupportActorRateLimit(`guest_${guestId}`);
 }
 
 async function migrateGuestSupportTicketToMember(
@@ -4237,6 +4241,8 @@ export async function handleFirebaseApiRequest(
     const guestId = isGuest ? resolveGuestSupportSessionId() : null;
     if (isGuest && guestId) {
       checkGuestChatRateLimit(guestId);
+    } else if (!isGuest && cur) {
+      checkSupportActorRateLimit(`mem_${cur.uid}`);
     }
     const ticketId = isGuest ? `tkt_guest_${guestId}` : `tkt_mem_${cur!.uid}`;
     const { content, mediaUrl, mediaType, mediaName, mediaDataUrl, clientId } = body || {};
@@ -4529,6 +4535,7 @@ export async function handleFirebaseApiRequest(
     let aiReplyTexts: string[] = [];
     let aiTopicKey = 'general';
     let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null = null;
+    let aiNavTarget: SupportNavTarget | null = null;
     let aiUnanswered = 0;
 
     if (rechargeFlowOut.handled) {
@@ -4607,7 +4614,6 @@ export async function handleFirebaseApiRequest(
       const { activeOrdersCount, claimableOrdersCount, ownRechargesCount, ownRechargesTotal } = memberStats;
 
       const trimmedContent = String(content || '').trim();
-      const isBriefCaption = !trimmedContent || trimmedContent === '[ছবি সংযুক্ত]' || trimmedContent.length < 8;
       const lastAiPrior = [...priorMsgs].reverse().find((m) => m.sender_type === 'ai');
       const isAwaitingImageDescription = Boolean(
         !isImageMessage &&
@@ -4623,20 +4629,7 @@ export async function handleFirebaseApiRequest(
           ? String(body?.pendingImageUrl || pendingImageMsg?.media_url || ticketDocData.pending_image_url)
           : '';
 
-      if (isImageMessage && isBriefCaption) {
-        aiReplyTexts = [withSupportFooter(IMAGE_ACK_1_BN), withSupportFooter(IMAGE_ACK_2_BN)];
-        aiReplyText = aiReplyTexts[1];
-        aiTopicKey = 'image_received_ask_details';
-        await setDoc(
-          ticketRef,
-          {
-            pending_image_url: mediaUrl || null,
-            pending_image_at: new Date().toISOString(),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        ).catch(() => {});
-      } else if (isImageMessage || followUpMediaUrl) {
+      if (isImageMessage || followUpMediaUrl) {
         const targetMediaUrl = isImageMessage ? String(mediaUrl || '') : followUpMediaUrl;
         let resolvedImageDataUrl =
           typeof mediaDataUrl === 'string' && mediaDataUrl.startsWith('data:image/')
@@ -4681,7 +4674,7 @@ export async function handleFirebaseApiRequest(
           );
           aiTopicKey = 'vision_image_missing';
           aiSuggestedAction = null;
-          aiUnanswered = 0;
+          aiUnanswered = 1;
         } else {
           try {
             const firebaseIdToken = cur ? await cur.getIdToken().catch(() => null) : null;
@@ -4715,6 +4708,15 @@ export async function handleFirebaseApiRequest(
               visionRes.suggestedAction === 'app_telegram_cta'
                 ? visionRes.suggestedAction
                 : null;
+            aiNavTarget = (visionRes.navTarget as SupportNavTarget | null) || null;
+            aiUnanswered =
+              !visionRes.canAnswer ||
+              visionRes.topicKey === 'vision_failed' ||
+              visionRes.topicKey === 'vision_error' ||
+              visionRes.topicKey === 'vision_needs_agent'
+                ? 1
+                : 0;
+            onAiDelta?.(aiReplyText);
           } catch (visErr: any) {
             const rawErr =
               typeof visErr?.message === 'string' && visErr.message.trim()
@@ -4722,8 +4724,9 @@ export async function handleFirebaseApiRequest(
                 : 'ছবিটি এই মুহূর্তে বিশ্লেষণ করা যায়নি। অনুগ্রহ করে সমস্যাটি সংক্ষেপে লিখে জানান অথবা পরিষ্কার একটি ছবি আবার পাঠান।';
             aiReplyText = withSupportFooter(rawErr.replace(AGENT_HANDOFF_QUESTION_BN, '').trim());
             aiTopicKey = 'vision_error';
-            aiSuggestedAction = null;
-            aiUnanswered = 0;
+            aiSuggestedAction = 'confirm_agent_handoff';
+            aiUnanswered = 1;
+            onAiDelta?.(aiReplyText);
           }
         }
       } else {
@@ -4755,11 +4758,11 @@ export async function handleFirebaseApiRequest(
           activeProductsCount,
           minProductPrice,
           maxProductPrice,
-          referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount || '120'),
-          productBonusAmount: String(liveSettingsForAi.product_bonus_amount || '80'),
-          loginBonusAmount: String(liveSettingsForAi.login_bonus_amount || '200'),
-          withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent || '9'),
-          withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা'),
+          referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount ?? '').trim(),
+          productBonusAmount: String(liveSettingsForAi.product_bonus_amount ?? '').trim(),
+          loginBonusAmount: String(liveSettingsForAi.login_bonus_amount ?? '').trim(),
+          withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent ?? '').trim(),
+          withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label ?? '').trim(),
           minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
           minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
           targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
@@ -4824,9 +4827,12 @@ export async function handleFirebaseApiRequest(
         aiReplyText = withSupportFooter(aiRes.replyBn);
         aiTopicKey = aiRes.topicKey;
         aiSuggestedAction = aiRes.suggestedAction || null;
+        aiNavTarget = (aiRes.navTarget as SupportNavTarget | null) || null;
+        aiUnanswered = !aiRes.canAnswer ? 1 : 0;
 
         const deterministicTopicKeys = new Set([
           'admin_confidential',
+          'restricted_topic_refusal',
           'other_member_denied',
           'guest_restricted',
           'member_phone_existence_check',
@@ -4852,7 +4858,11 @@ export async function handleFirebaseApiRequest(
           'issue_resolved',
           'greeting_ack',
           'identity_ai',
+          'adda_alhamdulillah_fine',
+          'adda_what_doing',
+          'adda_eaten',
           'greeting_how_are_you',
+          'new_user_guide',
           'app_launch_longevity_download',
           'telegram_closed',
           'telegram_link',
@@ -4893,11 +4903,11 @@ export async function handleFirebaseApiRequest(
               activeProductsCount,
               minProductPrice,
               maxProductPrice,
-              referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount || '120'),
-              productBonusAmount: String(liveSettingsForAi.product_bonus_amount || '80'),
-              loginBonusAmount: String(liveSettingsForAi.login_bonus_amount || '200'),
-              withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent || '9'),
-              withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা'),
+              referralBonusAmount: String(liveSettingsForAi.referral_bonus_amount ?? '').trim(),
+              productBonusAmount: String(liveSettingsForAi.product_bonus_amount ?? '').trim(),
+              loginBonusAmount: String(liveSettingsForAi.login_bonus_amount ?? '').trim(),
+              withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent ?? '').trim(),
+              withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label ?? '').trim(),
               minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
               minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
               targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
@@ -4937,6 +4947,9 @@ export async function handleFirebaseApiRequest(
                 liveAi.suggestedAction === 'app_telegram_cta'
               ? liveAi.suggestedAction
               : null;
+            aiNavTarget = (liveAi.navTarget as SupportNavTarget | null) || aiNavTarget || null;
+            aiUnanswered =
+              !liveAi.canAnswer || liveAi.topicKey === 'ai_timeout_fallback' ? 1 : 0;
             if (aiReplyText) onAiDelta?.(aiReplyText);
           } catch {
             // Keep deterministic local fallback if server AI endpoint is unreachable (e.g. offline/static hosting)
@@ -4968,6 +4981,7 @@ export async function handleFirebaseApiRequest(
         content: textsToSave[i],
         is_unanswered_by_ai: aiUnanswered,
         ...(i === textsToSave.length - 1 && aiSuggestedAction ? { action_type: aiSuggestedAction } : {}),
+        ...(i === textsToSave.length - 1 && aiNavTarget ? { nav_target: aiNavTarget } : {}),
         is_archived: 0,
         is_hidden: 0,
         created_at: aiIso,
@@ -5008,7 +5022,13 @@ export async function handleFirebaseApiRequest(
       userMessage: userMsg,
       replyMessage: lastAiMsg,
       replyMessages: createdAiMsgs,
-      aiResult: { replyBn: aiReplyText, canAnswer: true, needsAgent: false, topicKey: aiTopicKey },
+      aiResult: {
+        replyBn: aiReplyText,
+        canAnswer: aiUnanswered === 0,
+        needsAgent: aiSuggestedAction === 'escalate_agent' || aiSuggestedAction === 'confirm_agent_handoff',
+        topicKey: aiTopicKey,
+        navTarget: aiNavTarget,
+      },
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
   }

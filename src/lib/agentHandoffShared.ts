@@ -618,3 +618,126 @@ export function buildNewUserGuideBn(ctx: NewUserGuideContext): string {
   const numbered = steps.map((s, i) => `${bnDigits[i] || String(i + 1)}. ${s}`).join('\n');
   return `FRUVELLA-তে স্বাগতম! ধাপে ধাপে শুরু করার নিয়ম:\n\n${numbered}`;
 }
+
+export type SharedSupportNavTarget =
+  | 'topup'
+  | 'withdraw'
+  | 'products'
+  | 'my_products'
+  | 'target'
+  | 'invite'
+  | 'link_payment'
+  | 'transactions';
+
+export const STANDARD_RESTRICTED_REFUSAL_BN =
+  'এই বিষয়ে আমি সাহায্য করতে পারি না, তবে Fruvella বা অন্য সাধারণ বিষয়ে কিছু জানতে চাইলে বলুন।';
+
+export const MISSING_DATA_NOTICE_BN = 'এই তথ্য এখনো দেওয়া হয়নি';
+
+export const AI_IDENTITY_REPLY_BN =
+  'আমি Fruvella অ্যাপের গ্রাহক সেবা সহকারী। রিচার্জ, উত্তোলন, পণ্য, বোনাস কিংবা মোবাইল, হিসাব বা লেখালেখির মতো যেকোনো সাধারণ বিষয়ে সাহায্য করতে পারি — কী জানতে চান বলুন!';
+
+export const AI_IDENTITY_EXT_PATTERN =
+  /(?:আপনি\s*কে|তুমি\s*কে|তুই\s*কে|আপনার\s*(?:নাম|পরিচয়|পরিচয়)\s*(?:কি|কী)|তোমার\s*(?:নাম|পরিচয়|পরিচয়)\s*(?:কি|কী)|আপনি\s*(?:কি|কী)\s*কর(?:েন|তে\s*পারেন)|তুমি\s*(?:কি|কী)\s*কর|কে\s*বলছেন|apni\s*ke|tumi\s*ke|apn[ae]r\s*(?:nam|porichoy)\s*ki|tomar\s*(?:nam|porichoy)\s*ki|who\s*are\s*you|what\s*are\s*you|what(?:'s|\s+is)\s*your\s*name)/i;
+
+const POLITICS_PATTERN =
+  /(?:রাজনীতি|রাজনৈতিক|রাজনীতিবিদ|নির্বাচন|ভোট|সংসদ|জাতীয়\s*সংসদ|জাতীয়\s*সংসদ|প্রধানমন্ত্রী|রাষ্ট্রপতি|উপদেষ্টা|মন্ত্রী|এমপি|সরকার\s*(?:পতন|গঠন|বিরোধী|দলীয়|দলীয়)|বিরোধী\s*দল|হরতাল|অবরোধ|মিছিল|আন্দোলন|আওয়ামী\s*লীগ|আওয়ামী\s*লীগ|বিএনপি|জামায়াত|জামায়াত|এনসিপি|জাতীয়\s*পার্টি|জাতীয়\s*পার্টি|ছাত্রলীগ|ছাত্রদল|শিবির|শেখ\s*হাসিনা|খালেদা\s*জিয়া|তারেক\s*রহমান|ড\.?\s*ইউনূস|মুহাম্মদ\s*ইউনূস|politics|political|election|vote|voting|parliament|prime\s*minister|president|minister|awami\s*league|bnp|jamaat|trump|biden|modi|netanyahu|putin|zelensky|rajniti|nirbachon|nirvachon|vote\s*kobe|mp\s*nirbachon|pm\s*ke)/i;
+
+const WORLD_NEWS_PATTERN =
+  /(?:বিশ্ব\s*(?:খবর|সংবাদ|রাজনীতি)|আন্তর্জাতিক\s*(?:খবর|সংবাদ|নিউজ)|আজকের\s*(?:খবর|সংবাদ|তাজা\s*খবর|হেডলাইন|নিউজ)|তাজা\s*খবর|ব্রেকিং\s*নিউজ|দেশের\s*খবর|শেয়ার\s*বাজার(?:ের)?\s*খবর|ক্রিকেট\s*(?:খবর|ম্যাচ|স্কোর|খেলা)|ফুটবল\s*(?:খবর|ম্যাচ|স্কোর|খেলা)|বিশ্বকাপ|যুদ্ধ(?:ের)?\s*(?:খবর|আপডেট)|গাজা|ইসরায়েল|ইসরায়েল|ফিলিস্তিন|রাশিয়া|রাশিয়া|ইউক্রেন|ইরান\s*(?:যুদ্ধ|হামলা)|world\s*news|breaking\s*news|current\s*affairs|latest\s*news|today'?s?\s*news|headline|international\s*news|war\s*(?:news|update)|gaza|israel|palestine|russia\s*ukraine|ajker\s*khobor|bissho\s*khobor|bisswo\s*khobor|duni[ay]r\s*khobor)/i;
+
+const APP_OR_GREETING_NEWS_EXEMPT_PATTERN =
+  /(?:fruvella|ফ্রুভেলা|অ্যাপ(?:ের)?\s*(?:খবর|ঘোষণা|আপডেট|বিজ্ঞপ্তি|নোটিশ)|^(?:কি|কী)\s*খবর[?!।.\s]*$|ki\s*khobor)/i;
+
+export function isPoliticsOrWorldNewsQuery(rawMsg: string): boolean {
+  const clean = String(rawMsg || '').trim();
+  if (!clean) return false;
+  if (POLITICS_PATTERN.test(clean)) return true;
+  if (WORLD_NEWS_PATTERN.test(clean) && !APP_OR_GREETING_NEWS_EXEMPT_PATTERN.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveCasualAddaReply(rawMsg: string): { replyBn: string; topicKey: string } | null {
+  const clean = String(rawMsg || '').trim();
+  if (!clean || clean.length > 70) return null;
+
+  // Avoid catching real support questions mixed into longer sentences
+  if (/(?:টাকা|রিচার্জ|উইথড্র|উত্তোলন|পণ্য|অর্ডার|বোনাস|অ্যাকাউন্ট|পাসওয়ার্ড|পাসওয়ার্ড|otp|ওটিপি|রেফার|সমস্যা|taka|tk|recharge|withdraw|order|bonus|pass)/i.test(clean)) {
+    return null;
+  }
+
+  if (/^(?:আলহামদুলিল্লাহ(?:\s*,?\s*(?:আমি(?:ও)?|খুব)?\s*(?:ভালো|ভাল)\s*আছি)?|আমি(?:ও)?\s*(?:খুব|অনেক)?\s*(?:ভালো|ভাল)\s*আছি(?:\s*আলহামদুলিল্লাহ)?|ভালো\s*আছি(?:\s*ধন্যবাদ)?|alhamdulillah(?:\s*(?:vlo|valo|bhalo)\s*a(?:c|s)hi)?|(?:ami(?:o)?\s*)?(?:vlo|valo|bhalo)\s*a(?:c|s)[ih](?:\s*alhamdulillah)?|i'?m\s*(?:good|fine|well)(?:\s*alhamdulillah)?)[\s!.,?।]*$/i.test(clean)) {
+    return {
+      replyBn: 'মাশাআল্লাহ, শুনে খুব ভালো লাগল! সবসময় ভালো থাকুন এই দোয়া করি। Fruvella বা অন্য কোনো বিষয়ে কিছু জানতে চাইলে নির্দ্বিধায় বলুন।',
+      topicKey: 'adda_alhamdulillah_fine',
+    };
+  }
+
+  if (/^(?:আপনি\s*)?(?:কী\s*কর(?:েন|ছেন)|কি\s*কর(?:েন|ছেন)|কি\s*করছ|কী\s*করছ|কেমন\s*চলছে|সব\s*কেমন\s*চলছে|(?:apni\s*)?ki\s*kor(?:en|chen|cho)|kmn\s*cholche|what\s*are\s*you\s*doing)[\s!.,?।]*$/i.test(clean)) {
+    return {
+      replyBn: 'আমি ২৪ ঘণ্টাই এখানে আছি আপনার মতো সদস্যদের সাহায্য করার জন্য! আপনি কেমন আছেন? আজ কীভাবে সাহায্য করতে পারি?',
+      topicKey: 'adda_what_doing',
+    };
+  }
+
+  if (/^(?:(?:ভাত|খাবার|নাস্তা|চা|কফি)\s*)?(?:খাইছেন|খেয়েছেন|খেয়েছেন|খাইছ|খাইসো|খাওয়া\s*হয়েছে|খাওয়া\s*হয়েছে|নাস্তা\s*করছেন|নাস্তা\s*করেছেন|khaichen|khaicen|khabar\s*khaicen|vat\s*khaichen|nasta\s*korchen|have\s*you\s*eaten)[\s!.,?।]*$/i.test(clean)) {
+    return {
+      replyBn: 'জিজ্ঞেস করার জন্য অনেক ধন্যবাদ! আমি তো Fruvella-র গ্রাহক সেবা সহকারী, তাই আমার খাবার দরকার হয় না — তবে আশা করি আপনি সময়মতো খাবার খেয়েছেন। কিছু জানার থাকলে বলুন!',
+      topicKey: 'adda_eaten',
+    };
+  }
+
+  if (/^(?:কেমন\s*আছেন|কেমন\s*আছো|কেমন\s*আছ|কি\s*খবর|কী\s*খবর|কি\s*অবস্থা|কী\s*অবস্থা|kemon\s*(?:achen|acho|aso|asen)|kmn\s*(?:achen|acho|asen|aso)|ki\s*khobor|ki\s*obostha|how\s*are\s*you)[\s!.,?।]*$/i.test(clean)) {
+    return {
+      replyBn: 'আলহামদুলিল্লাহ, আমি ভালো আছি! আপনি কেমন আছেন? কীভাবে আপনাকে সাহায্য করতে পারি?',
+      topicKey: 'greeting_how_are_you',
+    };
+  }
+
+  return null;
+}
+
+export function resolveNavTargetFromTopicOrQuery(
+  topicKey?: string | null,
+  rawMsg?: string
+): SharedSupportNavTarget | null {
+  const t = String(topicKey || '').trim();
+  if (t === 'recharge_info' || t === 'min_topup_info' || t === 'payment_number_live_redirect') {
+    return 'topup';
+  }
+  if (t === 'withdraw_info') return 'withdraw';
+  if (t === 'products_info' || t === 'product_count_info' || t === 'products_how_to_buy') {
+    return 'products';
+  }
+  if (t === 'cycle_info' || t === 'daily_profit_info') return 'my_products';
+  if (t === 'target_bonus_info') return 'target';
+  if (t === 'referral_rules_info' || t === 'referral_agent_only') return 'invite';
+
+  const msg = String(rawMsg || '').trim();
+  if (!msg) return null;
+  if (/(?:বিকাশ|নগদ|bkash|nagad).*(?:যোগ|যুক্ত|সেট|পরিবর্তন|add|link|change)/i.test(msg)) {
+    return 'link_payment';
+  }
+  if (/(?:লেনদেন|হিস্ট্রি|history|transaction\s*list|statement)/i.test(msg)) {
+    return 'transactions';
+  }
+  if (/(?:উইথড্র|উত্তোলন|টাকা\s*তুল|tk\s*tul|withdraw)/i.test(msg)) return 'withdraw';
+  if (/(?:রিচার্জ|টপ[\s-]*আপ|recharge|top[\s-]*up|টাকা\s*পাঠাব)/i.test(msg)) return 'topup';
+  if (/(?:আমার\s*পণ্য|লভ্যাংশ\s*সংগ্রহ|claim|২৪\s*ঘণ্টা)/i.test(msg)) return 'my_products';
+  if (/(?:টার্গেট|target)/i.test(msg)) return 'target';
+  if (/(?:ফল|পণ্য|প্রোডাক্ট|fruit|product|দাম|মূল্য)/i.test(msg)) return 'products';
+  return null;
+}
+
+export const SUPPORT_NAV_LABELS_BN: Record<SharedSupportNavTarget, string> = {
+  topup: 'রিচার্জ পেজে যান',
+  withdraw: 'উত্তোলন পেজে যান',
+  products: 'পণ্য তালিকা দেখুন',
+  my_products: 'আমার পণ্য দেখুন',
+  target: 'টার্গেট বোনাস দেখুন',
+  invite: 'রেফার ও টিম দেখুন',
+  link_payment: 'পেমেন্ট নম্বর যুক্ত করুন',
+  transactions: 'লেনদেন হিস্ট্রি দেখুন',
+};

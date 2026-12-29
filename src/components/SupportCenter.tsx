@@ -15,6 +15,7 @@ import {
   Loader2,
   X,
   Download,
+  ArrowUpRight,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -26,7 +27,7 @@ import {
   SERVER_BUSY_BN,
   setGuestSupportId,
 } from '../api.ts';
-import { SupportMessage, SupportTicket } from '../types.ts';
+import { SupportMessage, SupportNavTarget, SupportTicket } from '../types.ts';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
 import { invalidateFirebaseReadCaches, warmSupportAiCaches } from '../lib/firebaseBackend.ts';
@@ -52,6 +53,7 @@ import {
   isHandoffPromptMessage,
   normalizeTelegramUrl,
   resolveEffectiveTelegramUrl,
+  SUPPORT_NAV_LABELS_BN,
   TELEGRAM_CLOSED_REPLY_BN,
 } from '../lib/agentHandoffShared.ts';
 import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
@@ -66,6 +68,7 @@ interface SupportCenterProps {
   telegramGroupLink?: string;
   defaultPhone?: string;
   onBackToLogin?: (prefillPhone?: string) => void;
+  onNavigateSection?: (target: SupportNavTarget) => void;
 }
 
 type SupportViewMode = 'chat' | 'password';
@@ -107,6 +110,7 @@ export function SupportCenter({
   telegramGroupLink,
   defaultPhone = '',
   onBackToLogin,
+  onNavigateSection,
 }: SupportCenterProps) {
   const { isBn } = useLang();
   const isGuest = mode !== 'customer';
@@ -703,7 +707,6 @@ export function SupportCenter({
       delivery_status: 'sent',
       created_at: new Date().toISOString(),
     };
-    const isBriefImageSend = activeMedia?.mediaType === 'image' && (!clean || clean.length < 8);
     const lastAiBeforeSend = [...messages].reverse().find((m) => m.sender_type === 'ai');
     const isFollowUpAfterImage = Boolean(
       !activeMedia &&
@@ -714,30 +717,6 @@ export function SupportCenter({
           lastAiBeforeSend?.content?.includes(IMAGE_ACK_1_BN))
     );
     setMessages((prev) => [...prev, optimisticMsg]);
-    if (isBriefImageSend) {
-      const ackNow = new Date().toISOString();
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: -999998,
-          ticket_id: ticket?.id || 0,
-          sender_type: 'ai',
-          sender_name: isBn ? 'FRUVELLA AI সহায়ক' : 'FRUVELLA AI Support',
-          content: withSupportFooter(IMAGE_ACK_1_BN),
-          is_unanswered_by_ai: 0,
-          created_at: ackNow,
-        },
-        {
-          id: -999999,
-          ticket_id: ticket?.id || 0,
-          sender_type: 'ai',
-          sender_name: isBn ? 'FRUVELLA AI সহায়ক' : 'FRUVELLA AI Support',
-          content: withSupportFooter(IMAGE_ACK_2_BN),
-          is_unanswered_by_ai: 0,
-          created_at: ackNow,
-        },
-      ]);
-    }
     if (!mediaOverride) setPendingMedia(null);
     setSending(true);
     streamingRef.current = true;
@@ -1635,6 +1614,19 @@ export function SupportCenter({
                             টেলিগ্রাম গ্রুপে জয়েন করুন
                           </a>
                         )}
+                      </div>
+                    )}
+
+                    {!isMember && !isGuest && onNavigateSection && m.nav_target && SUPPORT_NAV_LABELS_BN[m.nav_target] && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onNavigateSection(m.nav_target!)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
+                        >
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                          {SUPPORT_NAV_LABELS_BN[m.nav_target]}
+                        </button>
                       </div>
                     )}
 

@@ -601,6 +601,7 @@ export async function callServerSupportVision(payload: {
   canAnswer: boolean;
   needsAgent: boolean;
   suggestedAction?: string | null;
+  navTarget?: string | null;
 }> {
   const headers = buildApiHeaders(
     { method: 'POST' },
@@ -677,6 +678,7 @@ export async function callServerSupportAiChat(payload: {
   canAnswer: boolean;
   needsAgent: boolean;
   suggestedAction?: string | null;
+  navTarget?: string | null;
 }> {
   const headers = buildApiHeaders(
     { method: 'POST' },
@@ -731,6 +733,7 @@ export async function callServerSupportAiChatStream(
   canAnswer: boolean;
   needsAgent: boolean;
   suggestedAction?: string | null;
+  navTarget?: string | null;
 }> {
   const headers = {
     ...buildApiHeaders({ method: 'POST' }, payload.isGuest ? null : undefined),
@@ -753,7 +756,10 @@ export async function callServerSupportAiChatStream(
     );
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (!res.ok) {
-      throw new Error(SERVER_BUSY_BN);
+      const errJson = await res.json().catch(() => null);
+      const err = new Error(errJson?.error || SERVER_BUSY_BN) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
     }
     if (!ct.includes('text/event-stream') || !res.body) {
       const json = await res.json().catch(() => null);
@@ -810,6 +816,7 @@ export async function callServerSupportAiChatStream(
         canAnswer: true,
         needsAgent: false,
         suggestedAction: null,
+        navTarget: null,
       };
     }
     throw new Error(SERVER_BUSY_BN);

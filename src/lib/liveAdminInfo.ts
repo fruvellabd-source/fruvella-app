@@ -343,7 +343,7 @@ export function buildApkAndSiteReplyBn(
   }
   if (linksBlock) lines.push(`\n${linksBlock}`);
   if (lines.length === 1) {
-    return 'অ্যাপ ও ডাউনলোড লিংকের তথ্য এখনো অ্যাডমিন সেটিংসে সেট করা হয়নি।';
+    return 'অ্যাপ ও ডাউনলোড লিংকের তথ্য এখনো দেওয়া হয়নি।';
   }
   return lines.join('\n');
 }
@@ -388,9 +388,9 @@ export function buildLiveAdminPromptBlock(info?: LiveAdminPublicInfo): string {
 
   return [
     `- প্রকাশিত বিজ্ঞপ্তিসমূহ: ${noticesText}`,
-    `- ওয়েবসাইট লিংক: ${info.siteBaseUrl || 'সেট করা নেই'}`,
-    `- APK ভার্সন ও অবস্থা: ভার্সন ${info.apkVersion || 'অনির্ধারিত'}${info.apkVersionCode ? ` (কোড ${info.apkVersionCode})` : ''}, ডাউনলোড ${onOffBn(info.apkDownloadEnabled)}${info.apkDownloadEnabled === false && info.apkDisableReason ? ` — কারণ: ${info.apkDisableReason}` : ''}`,
-    `- অর্ডার উইন্ডো ও নীতিমালা: প্রথম উইন্ডো ${info.firstWindowHours || '24'} ঘণ্টা, দ্বিতীয় উইন্ডো ${info.secondWindowHours || '24'} ঘণ্টা${info.missedWindowPolicy ? `। মিস করলে নীতি: ${info.missedWindowPolicy}` : ''}`,
+    `- ওয়েবসাইট লিংক: ${info.siteBaseUrl || 'এই তথ্য এখনো দেওয়া হয়নি'}`,
+    `- APK ভার্সন ও অবস্থা: ভার্সন ${info.apkVersion || 'এই তথ্য এখনো দেওয়া হয়নি'}${info.apkVersionCode ? ` (কোড ${info.apkVersionCode})` : ''}, ডাউনলোড ${onOffBn(info.apkDownloadEnabled)}${info.apkDownloadEnabled === false && info.apkDisableReason ? ` — কারণ: ${info.apkDisableReason}` : ''}`,
+    `- অর্ডার উইন্ডো ও নীতিমালা: প্রথম উইন্ডো ${info.firstWindowHours || 'এই তথ্য এখনো দেওয়া হয়নি'} ঘণ্টা, দ্বিতীয় উইন্ডো ${info.secondWindowHours || 'এই তথ্য এখনো দেওয়া হয়নি'} ঘণ্টা${info.missedWindowPolicy ? `। মিস করলে নীতি: ${info.missedWindowPolicy}` : ''}`,
     `- রেফারেল বিস্তারিত: চালু=${onOffBn(info.referralBonusEnabled)}, ভিত্তি=${basisLabel}${tiers ? `, স্তর=${tiers}` : ''}${info.referralMinProductPrice && Number(info.referralMinProductPrice) > 0 ? `, ন্যূনতম পণ্যের দাম ৳${formatLiveMoney(info.referralMinProductPrice)}` : ''}${info.referralRequireReferrerProduct ? `, রেফারকারীর নিজস্ব পণ্য আবশ্যক${info.referralReferrerMinProductPrice && Number(info.referralReferrerMinProductPrice) > 0 ? ` (ন্যূনতম ৳${formatLiveMoney(info.referralReferrerMinProductPrice)})` : ''}` : ''}`,
     `- লগইন বোনাস অবস্থা: ${onOffBn(info.loginBonusEnabled)}`,
     `- ফিচার চালু/বন্ধ: টপ-আপ=${onOffBn(info.topupEnabled)}, উইথড্র=${onOffBn(info.withdrawEnabled)}, পণ্য ক্রয়=${onOffBn(info.ordersEnabled)}, নিবন্ধন=${onOffBn(info.registrationEnabled)}, AI সাপোর্ট=${onOffBn(info.aiEnabled)}, লাইভ এজেন্ট=${onOffBn(info.liveSupportEnabled)}, সাপ্তাহিক বেতন বোনাস=${onOffBn(info.weeklySalaryEnabled)}`,

@@ -556,6 +556,7 @@ function ensureMigrations() {
   ).run();
 
   ensureColumn('support_messages', 'action_type', 'TEXT');
+  ensureColumn('support_messages', 'nav_target', 'TEXT');
   ensureColumn('support_messages', 'media_url', 'TEXT');
   ensureColumn('support_messages', 'media_type', 'TEXT');
   ensureColumn('support_messages', 'media_name', 'TEXT');

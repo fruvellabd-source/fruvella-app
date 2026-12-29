@@ -1904,6 +1904,26 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   appDownloadLink={settings.app_download_link}
                   telegramEnabled={isTelegramEnabled}
                   telegramGroupLink={effectiveTelegramUrl}
+                  onNavigateSection={(target) => {
+                    if (target === 'products') {
+                      setSubPage(null);
+                      setTab('products');
+                    } else if (target === 'topup') {
+                      setSubPage('topup');
+                    } else if (target === 'withdraw') {
+                      setSubPage('withdraw');
+                    } else if (target === 'my_products') {
+                      setSubPage('my_products');
+                    } else if (target === 'target') {
+                      setSubPage('target');
+                    } else if (target === 'invite') {
+                      setSubPage('invite');
+                    } else if (target === 'link_payment') {
+                      setSubPage('link_payment');
+                    } else if (target === 'transactions') {
+                      setSubPage('transactions');
+                    }
+                  }}
                 />
               </div>
             </div>

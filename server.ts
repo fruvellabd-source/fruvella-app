@@ -481,30 +481,34 @@ function tryHandleServerHandoffTransition(opts: {
   return { handled: false as const };
 }
 
-const expressGuestChatRateMap = new Map<string, number[]>();
+const expressSupportRateMap = new Map<string, number[]>();
 
-function checkExpressGuestChatRateLimit(guestSessionId: string): { allowed: true } | { allowed: false; error: string } {
-  const key = String(guestSessionId || '').trim() || 'anon';
+function checkExpressSupportRateLimit(actorKey: string): { allowed: true } | { allowed: false; error: string } {
+  const key = String(actorKey || '').trim() || 'anon';
   const now = Date.now();
-  const prev = (expressGuestChatRateMap.get(key) || []).filter((ts) => now - ts < 60_000);
+  const prev = (expressSupportRateMap.get(key) || []).filter((ts) => now - ts < 60_000);
   const recent5s = prev.filter((ts) => now - ts < 5_000);
   if (recent5s.length >= 5) {
-    expressGuestChatRateMap.set(key, prev);
+    expressSupportRateMap.set(key, prev);
     return {
       allowed: false,
-      error: 'অতিরিক্ত দ্রুত মেসেজ পাঠানো হয়েছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।',
+      error: 'অতিরিক্ত দ্রুত মেসেজ পাঠানো হচ্ছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।',
     };
   }
-  if (prev.length >= 18) {
-    expressGuestChatRateMap.set(key, prev);
+  if (prev.length >= 20) {
+    expressSupportRateMap.set(key, prev);
     return {
       allowed: false,
       error: 'খুব বেশি মেসেজ পাঠানো হয়েছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।',
     };
   }
   prev.push(now);
-  expressGuestChatRateMap.set(key, prev);
+  expressSupportRateMap.set(key, prev);
   return { allowed: true };
+}
+
+function checkExpressGuestChatRateLimit(guestSessionId: string): { allowed: true } | { allowed: false; error: string } {
+  return checkExpressSupportRateLimit(`guest_${String(guestSessionId || '').trim() || 'anon'}`);
 }
 
 function migrateExpressGuestSupportToMember(
@@ -4524,6 +4528,15 @@ app.post('/api/support/ai-vision', async (req, res) => {
     if (!sessionOk && !fbDecoded && !isGuestAllowed) {
       return res.status(401).json({ error: 'ছবি বিশ্লেষণের জন্য অনুগ্রহ করে লগইন করুন।' });
     }
+    const visionActorKey = fbDecoded?.uid
+      ? `mem_${fbDecoded.uid}`
+      : sessionOk
+      ? `mem_tok_${bearer.slice(0, 16)}`
+      : `guest_${guestHeader || req.ip || 'anon'}`;
+    const visionRate = checkExpressSupportRateLimit(visionActorKey);
+    if (!visionRate.allowed) {
+      return res.status(429).json({ error: visionRate.error });
+    }
 
     const parsedImg = parseImageDataUrl(req.body?.imageDataUrl);
     if (!parsedImg) {
@@ -4570,6 +4583,7 @@ app.post('/api/support/ai-vision', async (req, res) => {
         error: aiRes.replyBn,
         needsAgent: true,
         suggestedAction: aiRes.suggestedAction || 'escalate_agent',
+        navTarget: aiRes.navTarget || null,
       });
     }
 
@@ -4580,6 +4594,7 @@ app.post('/api/support/ai-vision', async (req, res) => {
       canAnswer: aiRes.canAnswer,
       needsAgent: aiRes.needsAgent,
       suggestedAction: aiRes.suggestedAction || null,
+      navTarget: aiRes.navTarget || null,
     });
   } catch (err: any) {
     return res.status(502).json({
@@ -4603,6 +4618,15 @@ app.post('/api/support/ai-chat', async (req, res) => {
 
     if (!sessionOk && !fbDecoded && !isGuestAllowed) {
       return res.status(401).json({ error: 'চ্যাট সহায়তার জন্য অনুগ্রহ করে লগইন করুন।' });
+    }
+    const chatActorKey = fbDecoded?.uid
+      ? `mem_${fbDecoded.uid}`
+      : sessionOk
+      ? `mem_tok_${bearer.slice(0, 16)}`
+      : `guest_${guestHeader || req.ip || 'anon'}`;
+    const chatRate = checkExpressSupportRateLimit(chatActorKey);
+    if (!chatRate.allowed) {
+      return res.status(429).json({ error: chatRate.error });
     }
 
     const userMessage = String(req.body?.userMessage || '').trim();
@@ -4710,6 +4734,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
         canAnswer: aiRes.canAnswer,
         needsAgent: aiRes.needsAgent,
         suggestedAction: aiRes.suggestedAction || null,
+        navTarget: aiRes.navTarget || null,
       });
       if (!res.writableEnded) res.end();
       return;
@@ -4723,6 +4748,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
         error: aiRes.replyBn,
         needsAgent: true,
         suggestedAction: aiRes.suggestedAction || 'confirm_agent_handoff',
+        navTarget: aiRes.navTarget || null,
       });
     }
 
@@ -4733,6 +4759,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
       canAnswer: aiRes.canAnswer,
       needsAgent: aiRes.needsAgent,
       suggestedAction: aiRes.suggestedAction || null,
+      navTarget: aiRes.navTarget || null,
     });
   } catch {
     if (res.headersSent) {
@@ -4741,12 +4768,13 @@ app.post('/api/support/ai-chat', async (req, res) => {
           `event: done\ndata: ${JSON.stringify({
             ok: true,
             replyBn: withSupportFooter(
-              'আপনার প্রশ্নটি একটু সংক্ষেপে ও পরিষ্কার করে আবার লিখুন — আমি সরাসরি উত্তর দেওয়ার চেষ্টা করছি।'
+              'এই মুহূর্তে আপনার প্রশ্নটির সম্পূর্ণ উত্তর নিশ্চিত করা যাচ্ছে না। আপনি চাইলে লাইভ এজেন্টের সাথে কথা বলতে পারেন।'
             ),
             topicKey: 'ai_timeout_fallback',
-            canAnswer: true,
-            needsAgent: false,
-            suggestedAction: null,
+            canAnswer: false,
+            needsAgent: true,
+            suggestedAction: 'confirm_agent_handoff',
+            navTarget: null,
           })}\n\n`
         );
         res.end();
@@ -4756,12 +4784,13 @@ app.post('/api/support/ai-chat', async (req, res) => {
     return res.json({
       ok: true,
       replyBn: withSupportFooter(
-        'আপনার প্রশ্নটি একটু সংক্ষেপে ও পরিষ্কার করে আবার লিখুন — আমি সরাসরি উত্তর দেওয়ার চেষ্টা করছি।'
+        'এই মুহূর্তে আপনার প্রশ্নটির সম্পূর্ণ উত্তর নিশ্চিত করা যাচ্ছে না। আপনি চাইলে লাইভ এজেন্টের সাথে কথা বলতে পারেন।'
       ),
       topicKey: 'ai_timeout_fallback',
-      canAnswer: true,
-      needsAgent: false,
-      suggestedAction: null,
+      canAnswer: false,
+      needsAgent: true,
+      suggestedAction: 'confirm_agent_handoff',
+      navTarget: null,
     });
   }
 });
@@ -5198,6 +5227,10 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
   if (!rawText && !media.mediaUrl) {
     return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
   }
+  const memRate = checkExpressSupportRateLimit(`mem_${req.authUser!.id}`);
+  if (!memRate.allowed) {
+    return res.status(429).json({ error: memRate.error });
+  }
   const displayOrDefaultText = rawText
     ? sanitizeSecretContent(rawText)
     : media.mediaType === 'video'
@@ -5301,24 +5334,6 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
       .get(user.id) as { cnt?: number; total?: number } | undefined;
 
-    if (!rechargeStep.handled && media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
-      const ackNow1 = new Date().toISOString();
-      const ackNow2 = new Date(Date.now() + 2).toISOString();
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
-      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-      const messages = db
-        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-        .all(ticket.id);
-      return res.json({ ticket: updatedTicket, messages, showAgentRequestButton: false });
-    }
-
     const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
     const isFollowUpImg =
       !media.mediaUrl &&
@@ -5360,7 +5375,8 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
           canAnswer: rechargeStep.canAnswer ?? true,
           needsAgent: rechargeStep.needsAgent ?? false,
           topicKey: rechargeStep.topicKey || 'recharge_flow',
-          suggestedAction: null as 'forgot_password' | 'escalate_agent' | null,
+          suggestedAction: null as 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null,
+          navTarget: null as string | null,
         }
       : await generateSupportReply({
           verifiedMemberId: user.id,
@@ -5453,10 +5469,18 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
       : Math.max(0, ticket.unanswered_repeat_count);
 
     const replyNow = new Date().toISOString();
+    const isUnansweredFlag =
+      !aiRes.canAnswer ||
+      aiRes.topicKey === 'ai_timeout_fallback' ||
+      aiRes.topicKey === 'vision_error' ||
+      aiRes.topicKey === 'vision_failed' ||
+      aiRes.topicKey === 'vision_needs_agent'
+        ? 1
+        : 0;
     db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
-       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
-    ).run(ticket.id, aiRes.replyBn, aiRes.canAnswer ? 0 : 1, aiRes.suggestedAction || null, replyNow);
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, nav_target, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, isUnansweredFlag, aiRes.suggestedAction || null, aiRes.navTarget || null, replyNow);
 
     db.prepare(
       `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
@@ -5495,6 +5519,10 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
   const rawText = String(content || '').trim();
   if (!rawText && !media.mediaUrl) {
     return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
+  }
+  const memStreamRate = checkExpressSupportRateLimit(`mem_${req.authUser!.id}`);
+  if (!memStreamRate.allowed) {
+    return res.status(429).json({ error: memStreamRate.error });
   }
   const displayOrDefaultText = rawText
     ? sanitizeSecretContent(rawText)
@@ -5605,25 +5633,6 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM topup_requests WHERE user_id = ? AND status = 'approved'`)
       .get(user.id) as { cnt?: number; total?: number } | undefined;
 
-    if (!rechargeStep.handled && media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
-      const ackNow1 = new Date().toISOString();
-      const ackNow2 = new Date(Date.now() + 2).toISOString();
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
-      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-      const messages = db
-        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-        .all(ticket.id);
-      sendEvent('done', { ticket: updatedTicket, messages, showAgentRequestButton: false });
-      return res.end();
-    }
-
     const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
     const isFollowUpImg =
       !media.mediaUrl &&
@@ -5660,6 +5669,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       needsAgent: boolean;
       topicKey: string;
       suggestedAction?: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null;
+      navTarget?: string | null;
     };
     if (rechargeStep.handled) {
       const replyText = rechargeStep.replyBn || '';
@@ -5670,6 +5680,7 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
         needsAgent: rechargeStep.needsAgent ?? false,
         topicKey: rechargeStep.topicKey || 'recharge_flow',
         suggestedAction: null,
+        navTarget: null,
       };
     } else {
       await syncSettingsFromFirestoreIfNeeded();
@@ -5768,10 +5779,18 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
       : Math.max(0, ticket.unanswered_repeat_count);
 
     const replyNow = new Date().toISOString();
+    const isUnansweredFlag =
+      !aiRes.canAnswer ||
+      aiRes.topicKey === 'ai_timeout_fallback' ||
+      aiRes.topicKey === 'vision_error' ||
+      aiRes.topicKey === 'vision_failed' ||
+      aiRes.topicKey === 'vision_needs_agent'
+        ? 1
+        : 0;
     db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
-       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
-    ).run(ticket.id, aiRes.replyBn, aiRes.canAnswer ? 0 : 1, aiRes.suggestedAction || null, replyNow);
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, nav_target, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, isUnansweredFlag, aiRes.suggestedAction || null, aiRes.navTarget || null, replyNow);
 
     db.prepare(
       `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
@@ -6169,24 +6188,6 @@ app.post('/api/support/guest/message', async (req, res) => {
         ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
         : null);
 
-    if (media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
-      const ackNow1 = new Date().toISOString();
-      const ackNow2 = new Date(Date.now() + 2).toISOString();
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
-      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-      const messages = db
-        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-        .all(ticket.id);
-      return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
-    }
-
     const aiUserPrompt = rawText
       ? media.mediaUrl && !supportImage
         ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
@@ -6239,10 +6240,18 @@ app.post('/api/support/guest/message', async (req, res) => {
       : ticket.unanswered_repeat_count;
 
     const replyNow = new Date().toISOString();
+    const isUnansweredGuest =
+      needsAgentNow ||
+      aiRes.topicKey === 'ai_timeout_fallback' ||
+      aiRes.topicKey === 'vision_error' ||
+      aiRes.topicKey === 'vision_failed' ||
+      aiRes.topicKey === 'vision_needs_agent'
+        ? 1
+        : 0;
     db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
-       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
-    ).run(ticket.id, aiRes.replyBn, needsAgentNow ? 1 : 0, aiRes.suggestedAction || null, replyNow);
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, nav_target, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, isUnansweredGuest, aiRes.suggestedAction || null, aiRes.navTarget || null, replyNow);
 
     db.prepare(
       `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
@@ -6398,25 +6407,6 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
       : null;
 
-    if (media.mediaType === 'image' && (!rawText || rawText.length < 8)) {
-      const ackNow1 = new Date().toISOString();
-      const ackNow2 = new Date(Date.now() + 2).toISOString();
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_1_BN), ackNow1);
-      db.prepare(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
-         VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 0, ?)`
-      ).run(ticket.id, withSupportFooter(IMAGE_ACK_2_BN), ackNow2);
-      const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-      const messages = db
-        .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-        .all(ticket.id);
-      sendEvent('done', { guestSessionId: sid, ticket: updatedTicket, messages, showAgentRequestButton: false });
-      return res.end();
-    }
-
     const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
     const isFollowUpImg =
       !media.mediaUrl &&
@@ -6494,10 +6484,18 @@ app.post('/api/support/guest/message/stream', async (req, res) => {
       : ticket.unanswered_repeat_count;
 
     const replyNow = new Date().toISOString();
+    const isUnansweredGuestStream =
+      needsAgentNow ||
+      aiRes.topicKey === 'ai_timeout_fallback' ||
+      aiRes.topicKey === 'vision_error' ||
+      aiRes.topicKey === 'vision_failed' ||
+      aiRes.topicKey === 'vision_needs_agent'
+        ? 1
+        : 0;
     db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, created_at)
-       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?)`
-    ).run(ticket.id, aiRes.replyBn, needsAgentNow ? 1 : 0, aiRes.suggestedAction || null, replyNow);
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, nav_target, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?, ?)`
+    ).run(ticket.id, aiRes.replyBn, isUnansweredGuestStream, aiRes.suggestedAction || null, aiRes.navTarget || null, replyNow);
 
     db.prepare(
       `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
