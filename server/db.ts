@@ -575,6 +575,8 @@ function ensureMigrations() {
   ensureColumn('products', 'logo_badge', 'TEXT');
 
   ensureColumn('support_recharge_sessions', 'state_json', 'TEXT');
+  ensureColumn('support_media_hashes', 'owner_user_id', 'INTEGER');
+  ensureColumn('support_media_hashes', 'ticket_id', 'INTEGER');
 
   ensureColumn('users', 'firebase_auth_email', 'TEXT');
   ensureColumn('deleted_members', 'firebase_uid', 'TEXT');

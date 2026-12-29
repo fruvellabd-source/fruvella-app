@@ -4,6 +4,8 @@ import fs from 'fs';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getFirestore as getAdminFirestore, FieldValue } from 'firebase-admin/firestore';
 import {
   db,
   initDatabase,
@@ -138,65 +140,15 @@ app.use('/api/support/media', express.json({ limit: '32mb' }));
 app.use(express.json({ limit: '10mb' }));
 
 const captchaStore = new Map<string, { answer: string; exp: number }>();
-const usedClientCaptchaTokens = new Map<string, number>();
 const loginCaptchaFailRate = new Map<string, { count: number; resetAt: number }>();
-const CLIENT_CAPTCHA_SIGNING_SECRET = 'FRUVELLA_CLIENT_CAPTCHA_SECRET_2026';
 
 function pruneCaptchas() {
   const now = Date.now();
   for (const [k, v] of captchaStore.entries()) {
     if (v.exp < now) captchaStore.delete(k);
   }
-  for (const [k, exp] of usedClientCaptchaTokens.entries()) {
-    if (exp < now) usedClientCaptchaTokens.delete(k);
-  }
   for (const [k, v] of loginCaptchaFailRate.entries()) {
     if (v.resetAt < now) loginCaptchaFailRate.delete(k);
-  }
-}
-
-function verifySignedClientCaptcha(
-  answer: string,
-  token: string
-): { valid: boolean; error?: string } {
-  try {
-    pruneCaptchas();
-    const rawToken = String(token || '').trim();
-    if (!rawToken || usedClientCaptchaTokens.has(rawToken)) {
-      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয় বা ইতিমধ্যে ব্যবহার হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।' };
-    }
-    const cleanB64 = rawToken.startsWith('cli_') ? rawToken.slice(4) : rawToken;
-    const decoded = Buffer.from(cleanB64, 'base64').toString('utf8');
-    const parts = decoded.split(':');
-    if (parts.length !== 3 && parts.length !== 4) {
-      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
-    }
-    const storedCode = parts[0];
-    const tsStr = parts[1];
-    const nonce = parts.length === 4 ? parts[2] : '';
-    const sig = parts[parts.length - 1];
-    const tsNum = Number(tsStr);
-    const ageMs = Date.now() - tsNum;
-    if (!storedCode || !tsStr || !sig || !Number.isFinite(ageMs) || ageMs < -30000 || ageMs > 5 * 60 * 1000) {
-      return { valid: false, error: 'ক্যাপচার মেয়াদ শেষ হয়েছে। অনুগ্রহ করে নতুন কোড নিন।' };
-    }
-    const payloadToSign = parts.length === 4 ? `${storedCode}:${tsStr}:${nonce}` : `${storedCode}:${tsStr}`;
-    const expectedHex = crypto
-      .createHash('sha256')
-      .update(`${payloadToSign}:${CLIENT_CAPTCHA_SIGNING_SECRET}`, 'utf8')
-      .digest('hex');
-    const sigBuf = Buffer.from(sig, 'utf8');
-    const expBuf = Buffer.from(expectedHex, 'utf8');
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
-    }
-    usedClientCaptchaTokens.set(rawToken, tsNum + 5 * 60 * 1000);
-    if (String(answer || '').trim() !== storedCode) {
-      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
-    }
-    return { valid: true };
-  } catch {
-    return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।' };
   }
 }
 
@@ -2029,17 +1981,13 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   let captchaValid = false;
-  let captchaErr = 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  const captchaErr = 'ক্যাপচা কোড সঠিক নয় বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে নতুন ক্যাপচা নিয়ে আবার চেষ্টা করুন।';
   const entry = captchaStore.get(cleanToken);
   if (entry) {
     captchaStore.delete(cleanToken);
     if (entry.exp >= Date.now() && entry.answer === cleanAnswer) {
       captchaValid = true;
     }
-  } else {
-    const signedRes = verifySignedClientCaptcha(cleanAnswer, cleanToken);
-    captchaValid = signedRes.valid;
-    if (signedRes.error) captchaErr = signedRes.error;
   }
 
   if (!captchaValid) {
@@ -3532,7 +3480,63 @@ app.post(
   }
 );
 
-app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+async function syncApprovedPaymentAccountToFirestoreAdmin(opts: {
+  firebaseUid?: string | null;
+  method: string;
+  accountHolder: string;
+  accountNumber: string;
+  autoCode: string;
+  nowIso: string;
+}): Promise<boolean> {
+  const uid = String(opts.firebaseUid || '').trim();
+  if (!uid) return false;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return false;
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const projectId = String(parsed?.projectId || '').trim();
+    const databaseId = String(parsed?.firestoreDatabaseId || '').trim();
+    if (!projectId || projectId === 'remixed-project-id' || databaseId === 'remixed-firestore-database-id') {
+      return false;
+    }
+    const fbApp = getApps().length ? getApp() : initializeApp({ projectId });
+    const admDb =
+      databaseId && databaseId !== '(default)'
+        ? getAdminFirestore(fbApp, databaseId)
+        : getAdminFirestore(fbApp);
+
+    const existingSnap = await admDb
+      .collection('payment_accounts')
+      .where('uid', '==', uid)
+      .limit(1)
+      .get();
+    if (!existingSnap.empty) {
+      return false;
+    }
+
+    const docId = `pa_${uid}_${opts.accountNumber}`;
+    await admDb.collection('payment_accounts').doc(docId).set({
+      docId,
+      uid,
+      method: opts.method === 'nagad' ? 'nagad' : 'bkash',
+      account_number: opts.accountNumber,
+      account_holder: opts.accountHolder,
+      approval_status: 'approved',
+      is_primary: true,
+      auto_code: opts.autoCode,
+      created_at: opts.nowIso,
+      updated_at: opts.nowIso,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return true;
+  } catch (err: any) {
+    console.warn('[payment-accounts] Admin Firestore sync failed:', err?.message || err);
+    return false;
+  }
+}
+
+app.post('/api/payment-accounts', requireAuth, requireActiveMember, async (req: AuthenticatedRequest, res) => {
   const { method, accountHolder, accountNumber, otpCode } = req.body || {};
   if (!['bkash', 'nagad'].includes(method)) {
     return res.status(400).json({ error: 'শুধুমাত্র বিকাশ অথবা নগদ মাধ্যম নির্বাচন করুন।' });
@@ -3560,12 +3564,6 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
       .get(user.id) as { id: number; approval_status?: string } | undefined;
 
     if (existingAny) {
-      if (existingAny.approval_status && existingAny.approval_status !== 'approved') {
-        db.prepare(`UPDATE payment_accounts SET approval_status = 'approved', is_primary = 1, updated_at = ? WHERE id = ?`).run(
-          now,
-          existingAny.id
-        );
-      }
       otpResult = {
         ok: false,
         status: 403,
@@ -3593,13 +3591,24 @@ app.post('/api/payment-accounts', requireAuth, requireActiveMember, (req: Authen
   }
 
   const autoCode = generateUniqueCode('ACC');
+  const firestoreSynced = await syncApprovedPaymentAccountToFirestoreAdmin({
+    firebaseUid: user?.firebase_uid || null,
+    method,
+    accountHolder: cleanHolder,
+    accountNumber: normalizedNum,
+    autoCode,
+    nowIso: now,
+  });
+
   res.json({
     ok: true,
     autoCode,
+    firestoreSynced,
     paymentAccount: {
       method,
       account_holder: cleanHolder,
       account_number: normalizedNum,
+      approval_status: 'approved',
       is_primary: 1,
       updated_at: now,
     },
@@ -4577,21 +4586,69 @@ function normalizeSupportMediaInput(body: any): {
   };
 }
 
-function hasValidSupportUploadCaller(req: express.Request): boolean {
+type SupportMediaCaller = {
+  id: number | null;
+  role: 'admin' | 'agent' | 'member';
+  firebaseUid?: string | null;
+};
+
+async function resolveSupportMediaCaller(req: express.Request): Promise<SupportMediaCaller | null> {
   const authHeader = String(req.headers.authorization || '');
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const sessionCookie = parseCookie(req, 'fruvella_session');
   const adminCookie = parseCookie(req, 'fruvella_admin_session');
   const agentCookie = parseCookie(req, 'fruvella_agent_session');
+  const sessionCookie = parseCookie(req, 'fruvella_session');
 
-  for (const tok of [bearer, sessionCookie, adminCookie, agentCookie]) {
-    if (tok && verifySessionToken(tok)) return true;
+  for (const tok of [bearer, adminCookie, agentCookie, sessionCookie]) {
+    if (!tok) continue;
+    const payload = verifySessionToken(tok);
+    if (!payload || !payload.userId) continue;
+    const uRow = db
+      .prepare(`SELECT id, role, status, firebase_uid FROM users WHERE id = ?`)
+      .get(payload.userId) as { id: number; role: string; status?: string; firebase_uid?: string | null } | undefined;
+    if (!uRow || uRow.status === 'deleted') continue;
+    const role: 'admin' | 'agent' | 'member' =
+      uRow.role === 'admin' ? 'admin' : uRow.role === 'agent' ? 'agent' : 'member';
+    return { id: uRow.id, role, firebaseUid: uRow.firebase_uid || null };
   }
 
-  const guestCookie = parseCookie(req, 'fruvella_guest_support');
-  const guestHeader = String(req.headers['x-guest-support-id'] || '').trim();
-  const guestSid = guestCookie || guestHeader;
-  return Boolean(guestSid && /^[a-zA-Z0-9_-]{12,64}$/.test(guestSid));
+  if (bearer && bearer.includes('.') && !bearer.startsWith('fb_direct_')) {
+    const fbDecoded = await verifyFirebaseIdToken(bearer);
+    if (fbDecoded?.uid) {
+      const fbEmail = String(fbDecoded.email || '').trim().toLowerCase();
+      const isKnownAdminEmail =
+        fbEmail === 'admin.01777777770@auth.fruvella.app' ||
+        (fbEmail === 'fruvella.bd@gmail.com' && fbDecoded.email_verified === true);
+      if (isKnownAdminEmail) {
+        const admRow = db
+          .prepare(`SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
+          .get() as { id: number } | undefined;
+        return { id: admRow?.id ?? null, role: 'admin', firebaseUid: fbDecoded.uid };
+      }
+      const uByUid = db
+        .prepare(`SELECT id, role, status FROM users WHERE firebase_uid = ? LIMIT 1`)
+        .get(fbDecoded.uid) as { id: number; role: string; status?: string } | undefined;
+      if (uByUid && uByUid.status !== 'deleted') {
+        const role: 'admin' | 'agent' | 'member' =
+          uByUid.role === 'admin' ? 'admin' : uByUid.role === 'agent' ? 'agent' : 'member';
+        return { id: uByUid.id, role, firebaseUid: fbDecoded.uid };
+      }
+      const emailPhoneMatch = fbEmail.match(/^member\.(01[3-9]\d{8})@auth\.fruvella\.app$/);
+      if (emailPhoneMatch) {
+        const uByPhone = db
+          .prepare(`SELECT id, role, status FROM users WHERE phone = ? LIMIT 1`)
+          .get(emailPhoneMatch[1]) as { id: number; role: string; status?: string } | undefined;
+        if (uByPhone && uByPhone.status !== 'deleted') {
+          const role: 'admin' | 'agent' | 'member' =
+            uByPhone.role === 'admin' ? 'admin' : uByPhone.role === 'agent' ? 'agent' : 'member';
+          return { id: uByPhone.id, role, firebaseUid: fbDecoded.uid };
+        }
+      }
+      return { id: null, role: 'member', firebaseUid: fbDecoded.uid };
+    }
+  }
+
+  return null;
 }
 
 app.post('/api/support/ai-vision', async (req, res) => {
@@ -4602,19 +4659,13 @@ app.post('/api/support/ai-vision', async (req, res) => {
     const bodyFbToken = typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
     const fbToken = bodyFbToken || (!sessionOk && bearer && bearer.includes('.') && !bearer.startsWith('fb_direct_') ? bearer : '');
     const fbDecoded = fbToken ? await verifyFirebaseIdToken(fbToken) : null;
-    const guestHeader = String(req.headers['x-guest-support-id'] || '').trim();
-    const isGuestAllowed =
-      Boolean(req.body?.isGuest) &&
-      (req.headers['x-requested-with'] === 'FRUVELLA' || /^[a-zA-Z0-9_-]{8,64}$/.test(guestHeader));
 
-    if (!sessionOk && !fbDecoded && !isGuestAllowed) {
+    if (!sessionOk && !fbDecoded) {
       return res.status(401).json({ error: 'ছবি বিশ্লেষণের জন্য অনুগ্রহ করে লগইন করুন।' });
     }
     const visionActorKey = fbDecoded?.uid
       ? `mem_${fbDecoded.uid}`
-      : sessionOk
-      ? `mem_tok_${bearer.slice(0, 16)}`
-      : `guest_${guestHeader || req.ip || 'anon'}`;
+      : `mem_tok_${bearer.slice(0, 16)}`;
     const visionRate = checkExpressSupportRateLimit(visionActorKey);
     if (!visionRate.allowed) {
       return res.status(429).json({ error: visionRate.error });
@@ -4636,8 +4687,8 @@ app.post('/api/support/ai-vision', async (req, res) => {
     const visionProdStats = buildServerProductCatalogStats();
     const visionLiveSettings = buildLiveAiSettingsPayload();
     const aiRes = await analyzeSupportImageWithGemini({
-      isGuest: Boolean(req.body?.isGuest),
-      verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
+      isGuest: false,
+      verifiedMemberId: 1,
       verifiedMemberPhone: typeof req.body?.memberPhone === 'string' ? req.body.memberPhone : null,
       memberName: String(req.body?.memberName || 'সদস্য'),
       memberCode: String(req.body?.memberCode || 'MEMBER'),
@@ -4699,19 +4750,13 @@ app.post('/api/support/ai-chat', async (req, res) => {
     const bodyFbToken = typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
     const fbToken = bodyFbToken || (!sessionOk && bearer && bearer.includes('.') && !bearer.startsWith('fb_direct_') ? bearer : '');
     const fbDecoded = fbToken ? await verifyFirebaseIdToken(fbToken) : null;
-    const guestHeader = String(req.headers['x-guest-support-id'] || '').trim();
-    const isGuestAllowed =
-      Boolean(req.body?.isGuest) &&
-      (req.headers['x-requested-with'] === 'FRUVELLA' || /^[a-zA-Z0-9_-]{8,64}$/.test(guestHeader));
 
-    if (!sessionOk && !fbDecoded && !isGuestAllowed) {
+    if (!sessionOk && !fbDecoded) {
       return res.status(401).json({ error: 'চ্যাট সহায়তার জন্য অনুগ্রহ করে লগইন করুন।' });
     }
     const chatActorKey = fbDecoded?.uid
       ? `mem_${fbDecoded.uid}`
-      : sessionOk
-      ? `mem_tok_${bearer.slice(0, 16)}`
-      : `guest_${guestHeader || req.ip || 'anon'}`;
+      : `mem_tok_${bearer.slice(0, 16)}`;
     const chatRate = checkExpressSupportRateLimit(chatActorKey);
     if (!chatRate.allowed) {
       return res.status(429).json({ error: chatRate.error });
@@ -4732,7 +4777,7 @@ app.post('/api/support/ai-chat', async (req, res) => {
     await syncSettingsFromFirestoreIfNeeded();
     const chatProdStats = buildServerProductCatalogStats();
     const incomingNotices =
-      !req.body?.isGuest && (fbDecoded || sessionOk)
+      fbDecoded || sessionOk
         ? sanitizeIncomingGlobalNotices(req.body?.liveAdminInfo?.globalNotices)
         : [];
     const chatLiveSettings = buildLiveAiSettingsPayload(incomingNotices);
@@ -4741,8 +4786,8 @@ app.post('/api/support/ai-chat', async (req, res) => {
         ? String(incoming).trim()
         : fallback;
     const aiCtx = {
-      isGuest: Boolean(req.body?.isGuest),
-      verifiedMemberId: fbDecoded ? 1 : sessionOk ? 1 : null,
+      isGuest: false,
+      verifiedMemberId: 1,
       verifiedMemberPhone: typeof req.body?.memberPhone === 'string' ? req.body.memberPhone : null,
       memberName: String(req.body?.memberName || 'সদস্য'),
       memberCode: String(req.body?.memberCode || 'MEMBER'),
@@ -4883,11 +4928,12 @@ app.post('/api/support/ai-chat', async (req, res) => {
   }
 });
 
-app.post('/api/support/media', (req, res) => {
-  if (!hasValidSupportUploadCaller(req)) {
-    return res.status(401).json({ error: 'মিডিয়া আপলোডের অনুমতি পাওয়া যায়নি।' });
+app.post('/api/support/media', async (req, res) => {
+  const caller = await resolveSupportMediaCaller(req);
+  if (!caller) {
+    return res.status(401).json({ error: 'মিডিয়া আপলোডের জন্য অনুগ্রহ করে লগইন করুন।' });
   }
-  const { dataUrl, fileName, mimeType } = req.body || {};
+  const { dataUrl, fileName, mimeType, ticketId } = req.body || {};
   const rawDataUrl = String(dataUrl || '').trim();
   const match = rawDataUrl.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
   if (!match) {
@@ -4908,6 +4954,25 @@ app.post('/api/support/media', (req, res) => {
     });
   }
 
+  let validatedTicketId: number | null = null;
+  if (ticketId !== undefined && ticketId !== null && ticketId !== '') {
+    const numTkt = Number(ticketId);
+    if (Number.isInteger(numTkt) && numTkt > 0) {
+      const tRow = db
+        .prepare(`SELECT id, user_id, assigned_agent_id FROM support_tickets WHERE id = ?`)
+        .get(numTkt) as { id: number; user_id: number | null; assigned_agent_id: number | null } | undefined;
+      if (tRow) {
+        if (caller.role === 'admin') {
+          validatedTicketId = tRow.id;
+        } else if (caller.role === 'agent' && caller.id !== null && tRow.assigned_agent_id === caller.id) {
+          validatedTicketId = tRow.id;
+        } else if (caller.role === 'member' && caller.id !== null && tRow.user_id === caller.id) {
+          validatedTicketId = tRow.id;
+        }
+      }
+    }
+  }
+
   const randomName = `${crypto.randomBytes(12).toString('hex')}.${spec.ext}`;
   const fullPath = path.join(SUPPORT_MEDIA_DIR, randomName);
   fs.writeFileSync(fullPath, buffer);
@@ -4915,8 +4980,8 @@ app.post('/api/support/media', (req, res) => {
   const mediaUrl = `/api/support/media/${randomName}`;
   const fileSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
   db.prepare(
-    `INSERT OR REPLACE INTO support_media_hashes (media_url, sha256, created_at) VALUES (?, ?, ?)`
-  ).run(mediaUrl, fileSha256, new Date().toISOString());
+    `INSERT OR REPLACE INTO support_media_hashes (media_url, sha256, created_at, owner_user_id, ticket_id) VALUES (?, ?, ?, ?, ?)`
+  ).run(mediaUrl, fileSha256, new Date().toISOString(), caller.id, validatedTicketId);
 
   const safeDisplayName = String(fileName || randomName)
     .replace(/[^\w.\-\u0980-\u09FF ]/g, '')
@@ -4955,7 +5020,7 @@ function resolveSupportMediaFileAndHash(mediaUrl?: string | null): {
       const buf = fs.readFileSync(fullPath);
       sha256 = crypto.createHash('sha256').update(buf).digest('hex');
       db.prepare(
-        `INSERT OR REPLACE INTO support_media_hashes (media_url, sha256, created_at) VALUES (?, ?, ?)`
+        `INSERT OR IGNORE INTO support_media_hashes (media_url, sha256, created_at) VALUES (?, ?, ?)`
       ).run(cleanUrl, sha256, new Date().toISOString());
     } catch {
       sha256 = null;
@@ -5226,20 +5291,73 @@ async function handleMemberSupportRechargeStep(params: {
   };
 }
 
-app.get('/api/support/media/:filename', (req, res) => {
+app.get('/api/support/media/:filename', async (req, res) => {
+  const caller = await resolveSupportMediaCaller(req);
+  if (!caller) {
+    return res.status(401).json({ error: 'মিডিয়া ফাইল দেখতে অনুগ্রহ করে লগইন করুন।' });
+  }
   const filename = String(req.params.filename || '').trim();
   if (!/^[a-f0-9]{24}\.(jpg|jpeg|png|webp|gif|mp4|webm|mov)$/.test(filename)) {
     return res.status(400).json({ error: 'অবৈধ মিডিয়া ফাইল নাম।' });
   }
-  const fullPath = path.join(SUPPORT_MEDIA_DIR, filename);
-  if (!fs.existsSync(fullPath)) {
+  const fullPath = path.resolve(SUPPORT_MEDIA_DIR, filename);
+  if (!fullPath.startsWith(SUPPORT_MEDIA_DIR + path.sep) || !fs.existsSync(fullPath)) {
     return res.status(404).json({ error: 'মিডিয়া ফাইল পাওয়া যায়নি।' });
   }
+
+  const mediaUrl = `/api/support/media/${filename}`;
+  let authorized = caller.role === 'admin';
+
+  if (!authorized) {
+    const hashMeta = db
+      .prepare(`SELECT owner_user_id, ticket_id FROM support_media_hashes WHERE media_url = ?`)
+      .get(mediaUrl) as { owner_user_id?: number | null; ticket_id?: number | null } | undefined;
+
+    if (caller.role === 'agent' && caller.id !== null) {
+      if (hashMeta?.ticket_id) {
+        const directTkt = db
+          .prepare(`SELECT id FROM support_tickets WHERE id = ? AND assigned_agent_id = ? LIMIT 1`)
+          .get(hashMeta.ticket_id, caller.id);
+        if (directTkt) authorized = true;
+      }
+      if (!authorized) {
+        const linkedAgentTkt = db
+          .prepare(
+            `SELECT t.id FROM support_messages m
+             JOIN support_tickets t ON m.ticket_id = t.id
+             WHERE m.media_url = ? AND t.assigned_agent_id = ?
+             LIMIT 1`
+          )
+          .get(mediaUrl, caller.id);
+        if (linkedAgentTkt) authorized = true;
+      }
+    } else if (caller.role === 'member' && caller.id !== null) {
+      if (hashMeta?.owner_user_id && Number(hashMeta.owner_user_id) === Number(caller.id)) {
+        authorized = true;
+      }
+      if (!authorized) {
+        const linkedMemberTkt = db
+          .prepare(
+            `SELECT t.id FROM support_messages m
+             JOIN support_tickets t ON m.ticket_id = t.id
+             WHERE m.media_url = ? AND t.user_id = ?
+             LIMIT 1`
+          )
+          .get(mediaUrl, caller.id);
+        if (linkedMemberTkt) authorized = true;
+      }
+    }
+  }
+
+  if (!authorized) {
+    return res.status(403).json({ error: 'এই মিডিয়া ফাইলটি দেখার অনুমতি আপনার নেই।' });
+  }
+
   const ext = filename.split('.').pop()?.toLowerCase() || '';
   const contentType = SUPPORT_MEDIA_CONTENT_TYPES[ext] || 'application/octet-stream';
   res.setHeader('Content-Type', contentType);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'public, max-age=604800');
+  res.setHeader('Cache-Control', 'private, no-store');
   return res.sendFile(fullPath);
 });
 
@@ -6158,462 +6276,18 @@ app.get('/api/support/guest/ticket', (req, res) => {
   });
 });
 
-app.post('/api/support/guest/message', async (req, res) => {
-  const { content } = req.body || {};
-  const media = normalizeSupportMediaInput(req.body);
-  const rawText = String(content || '').trim();
-  if (!rawText && !media.mediaUrl) {
-    return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
-  }
-  const sid = getOrCreateGuestSupportSessionId(req, res);
-  const rateCheck = checkExpressGuestChatRateLimit(sid);
-  if (!rateCheck.allowed) {
-    return res.status(429).json({ error: rateCheck.error });
-  }
-  const displayOrDefaultText = rawText
-    ? sanitizeSecretContent(rawText)
-    : media.mediaType === 'video'
-    ? '[ভিডিও সংযুক্ত]'
-    : '[ছবি সংযুক্ত]';
-
-  let ticket = db
-    .prepare(
-      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
-    )
-    .get(sid) as any;
-
-  const now = new Date().toISOString();
-  if (!ticket) {
-    const info = db
-      .prepare(
-        `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
-         VALUES (?, NULL, ?, NULL, ?, 'ai_active', 0, 1, ?, ?)`
-      )
-      .run(generateUniqueCode('SUP'), sid, displayOrDefaultText.slice(0, 80), now, now);
-    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
-  } else {
-    if (ticket.status === 'resolved') {
-      db.prepare(
-        `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
-      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
-      ticket.status = 'ai_active';
-      ticket.ai_paused = 0;
-      ticket.unanswered_repeat_count = 0;
-    } else {
-      db.prepare(
-        `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'লগইন-পূর্ব সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
-      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
-    }
-  }
-
-  db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
-     VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    ticket.id,
-    'অতিথি (লগইন ছাড়া)',
-    rawText ? displayOrDefaultText : '',
-    media.mediaUrl,
-    media.mediaType,
-    media.mediaName,
-    now
-  );
-
-  const handoffResult = tryHandleServerHandoffTransition({
-    ticket,
-    rawText,
-    hasMedia: Boolean(media.mediaUrl),
-    nowIso: now,
+app.post('/api/support/guest/message', (_req, res) => {
+  return res.status(401).json({
+    error: 'AI গ্রাহক সেবা ও ছবি বিশ্লেষণ ব্যবহার করতে অনুগ্রহ করে লগইন করুন। পাসওয়ার্ড ভুলে গেলে পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।',
   });
-  if (handoffResult.handled) {
-    return res.json({
-      guestSessionId: sid,
-      ticket: handoffResult.updatedTicket,
-      messages: handoffResult.messages,
-      suggestedAction: handoffResult.transition.actionType,
-      showAgentRequestButton: false,
-    });
-  }
-
-  if (ticket.ai_paused === 1 || ticket.status === 'agent_active') {
-    db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
-    const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-      .all(ticket.id);
-    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
-    return res.json({ guestSessionId: sid, ticket: updatedTicket, messages, aiSilent: true, showAgentRequestButton: false });
-  }
-
-  const aiEnabled = getSetting('ai_enabled', 'true') === 'true';
-  if (!aiEnabled) {
-    const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-      .all(ticket.id);
-    return res.json({ guestSessionId: sid, ticket, messages, showAgentRequestButton: true });
-  }
-
-  try {
-    const history = db
-      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
-      .all(ticket.id) as Array<any>;
-    const products = db
-      .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
-      .all() as Array<any>;
-
-    const aiShareEnabled = false;
-    const primaryAdminCode = null;
-
-    const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
-    const candidatePhone = phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null;
-
-    const existingMemberForPhone = candidatePhone
-      ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
-      : null;
-
-    const supportImage =
-      parseImageDataUrl(req.body?.mediaDataUrl) ||
-      (media.mediaType === 'image' && media.mediaUrl
-        ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
-        : null);
-
-    const aiUserPrompt = rawText
-      ? media.mediaUrl && !supportImage
-        ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
-        : rawText
-      : supportImage
-      ? ''
-      : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
-
-    await syncSettingsFromFirestoreIfNeeded();
-    const guestProdStats = buildServerProductCatalogStats();
-    const guestLiveSettings = buildLiveAiSettingsPayload();
-    const aiRes = await generateSupportReply({
-      isGuest: true,
-      memberName: 'অতিথি (লগইন ছাড়া)',
-      memberCode: 'GUEST',
-      walletBalance: 0,
-      pendingAmount: 0,
-      receivedAmount: 0,
-      activeOrdersCount: 0,
-      claimableOrdersCount: 0,
-      productsSummary: guestProdStats.summary,
-      activeProductsCount: guestProdStats.count,
-      minProductPrice: guestProdStats.minPrice,
-      maxProductPrice: guestProdStats.maxPrice,
-      ...guestLiveSettings,
-      unansweredRepeatCount: ticket.unanswered_repeat_count,
-      conversationHistory: history.slice(0, -1),
-      userMessage: aiUserPrompt,
-      image: supportImage,
-      aiReferralShareEnabled: aiShareEnabled,
-      activeAdminReferralCode: primaryAdminCode,
-      verifiedGuestPhone: candidatePhone,
-      isPhoneAlreadyRegistered: Boolean(existingMemberForPhone),
-      lookupMemberByPhone: (p) =>
-        (db
-          .prepare(`SELECT id, phone, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
-          .get(p) as { id: number; phone: string; name: string; member_code: string } | undefined) || null,
-    });
-
-    if (aiRes.referralCodeIssued) {
-      logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_REFERRAL_CODE_ISSUED', 'referral_code', aiRes.referralCodeIssued, {
-        guestPhone: candidatePhone || 'unknown',
-        ticketNumber: ticket.ticket_number,
-      });
-    }
-
-    const needsAgentNow = aiRes.needsAgent || !aiRes.canAnswer;
-    const newRepeatCount = needsAgentNow
-      ? ticket.unanswered_repeat_count + 1
-      : ticket.unanswered_repeat_count;
-
-    const replyNow = new Date().toISOString();
-    const isUnansweredGuest =
-      needsAgentNow ||
-      aiRes.topicKey === 'ai_timeout_fallback' ||
-      aiRes.topicKey === 'vision_error' ||
-      aiRes.topicKey === 'vision_failed' ||
-      aiRes.topicKey === 'vision_needs_agent'
-        ? 1
-        : 0;
-    db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, nav_target, created_at)
-       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?, ?)`
-    ).run(ticket.id, aiRes.replyBn, isUnansweredGuest, aiRes.suggestedAction || null, aiRes.navTarget || null, replyNow);
-
-    db.prepare(
-      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
-    ).run(
-      newRepeatCount,
-      aiRes.topicKey,
-      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
-      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
-      replyNow,
-      ticket.id
-    );
-
-    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-    const messages = db
-      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
-      .all(ticket.id);
-
-    return res.json({
-      guestSessionId: sid,
-      ticket: updatedTicket,
-      messages,
-      suggestedAction: aiRes.suggestedAction || null,
-      showAgentRequestButton:
-        updatedTicket.status === 'ai_active' &&
-        updatedTicket.ai_paused === 0,
-    });
-  } catch (err: any) {
-    return res.status(502).json({
-      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
-    });
-  }
 });
 
-app.post('/api/support/guest/message/stream', async (req, res) => {
-  const { content } = req.body || {};
-  const media = normalizeSupportMediaInput(req.body);
-  const rawText = String(content || '').trim();
-  if (!rawText && !media.mediaUrl) {
-    return res.status(400).json({ error: 'অনুগ্রহ করে বার্তা লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।' });
-  }
-  const sid = getOrCreateGuestSupportSessionId(req, res);
-  const rateCheck = checkExpressGuestChatRateLimit(sid);
-  if (!rateCheck.allowed) {
-    return res.status(429).json({ error: rateCheck.error });
-  }
-  const displayOrDefaultText = rawText
-    ? sanitizeSecretContent(rawText)
-    : media.mediaType === 'video'
-    ? '[ভিডিও সংযুক্ত]'
-    : '[ছবি সংযুক্ত]';
-
-  let ticket = db
-    .prepare(
-      `SELECT * FROM support_tickets WHERE guest_session_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1`
-    )
-    .get(sid) as any;
-
-  const now = new Date().toISOString();
-  if (!ticket) {
-    const info = db
-      .prepare(
-        `INSERT INTO support_tickets (ticket_number, user_id, guest_session_id, guest_phone, problem_summary, status, ai_paused, unread_for_agent, created_at, updated_at)
-         VALUES (?, NULL, ?, NULL, ?, 'ai_active', 0, 1, ?, ?)`
-      )
-      .run(generateUniqueCode('SUP'), sid, displayOrDefaultText.slice(0, 80), now, now);
-    ticket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(info.lastInsertRowid);
-  } else {
-    if (ticket.status === 'resolved') {
-      db.prepare(
-        `UPDATE support_tickets SET status = 'ai_active', ai_paused = 0, unanswered_repeat_count = 0, agent_replied = 0, unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = ?, updated_at = ? WHERE id = ?`
-      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
-      ticket.status = 'ai_active';
-      ticket.ai_paused = 0;
-      ticket.unanswered_repeat_count = 0;
-    } else {
-      db.prepare(
-        `UPDATE support_tickets SET unread_for_member = 0, unread_for_agent = unread_for_agent + 1, problem_summary = CASE WHEN problem_summary IS NULL OR problem_summary = 'লগইন-পূর্ব সাধারণ সহায়তা' THEN ? ELSE problem_summary END, updated_at = ? WHERE id = ?`
-      ).run(displayOrDefaultText.slice(0, 80), now, ticket.id);
-    }
-  }
-
-  db.prepare(
-    `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, content, media_url, media_type, media_name, created_at)
-     VALUES (?, 'member', NULL, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    ticket.id,
-    'অতিথি (লগইন ছাড়া)',
-    rawText ? displayOrDefaultText : '',
-    media.mediaUrl,
-    media.mediaType,
-    media.mediaName,
-    now
-  );
-
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  const sendEvent = (event: string, data: any) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  const handoffResult = tryHandleServerHandoffTransition({
-    ticket,
-    rawText,
-    hasMedia: Boolean(media.mediaUrl),
-    nowIso: now,
+app.post('/api/support/guest/message/stream', (_req, res) => {
+  return res.status(401).json({
+    error: 'AI গ্রাহক সেবা ও ছবি বিশ্লেষণ ব্যবহার করতে অনুগ্রহ করে লগইন করুন। পাসওয়ার্ড ভুলে গেলে পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।',
   });
-  if (handoffResult.handled) {
-    sendEvent('delta', { text: handoffResult.aiReplyText });
-    sendEvent('done', {
-      guestSessionId: sid,
-      ticket: handoffResult.updatedTicket,
-      messages: handoffResult.messages,
-      suggestedAction: handoffResult.transition.actionType,
-      showAgentRequestButton: false,
-    });
-    return res.end();
-  }
-
-  if (ticket.ai_paused === 1 || ticket.status === 'agent_active' || getSetting('ai_enabled', 'true') !== 'true') {
-    const isAgentSilent = ticket.ai_paused === 1 || ticket.status === 'agent_active';
-    db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticket.id);
-    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
-    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id);
-    sendEvent('done', {
-      guestSessionId: sid,
-      ticket: updatedTicket,
-      messages,
-      aiSilent: isAgentSilent,
-      showAgentRequestButton: !isAgentSilent,
-    });
-    return res.end();
-  }
-
-  try {
-    const history = db
-      .prepare(`SELECT sender_type, sender_name, content FROM support_messages WHERE ticket_id = ? ORDER BY id ASC`)
-      .all(ticket.id) as Array<any>;
-    const products = db
-      .prepare(`SELECT name_bn, price FROM products WHERE is_active = 1 ORDER BY sort_order ASC`)
-      .all() as Array<any>;
-
-    const aiShareEnabled = false;
-    const primaryAdminCode = null;
-
-    const phoneInTextMatch = rawText.replace(/[\s\-+]/g, '').match(/(?:88)?(01[3-9]\d{8})/);
-    const candidatePhone = phoneInTextMatch ? normalizeBdPhone(phoneInTextMatch[1]) : null;
-
-    const existingMemberForPhone = candidatePhone
-      ? db.prepare(`SELECT id FROM users WHERE phone = ?`).get(candidatePhone)
-      : null;
-
-    const lastAiRow = [...history].reverse().find((m) => m.sender_type === 'ai');
-    const isFollowUpImg =
-      !media.mediaUrl &&
-      Boolean(rawText) &&
-      !['হ্যাঁ', 'না'].includes(rawText) &&
-      Boolean(lastAiRow?.content?.includes(IMAGE_ACK_2_BN) || lastAiRow?.content?.includes(IMAGE_ACK_1_BN));
-    const pendingImgRow = isFollowUpImg
-      ? (db
-          .prepare(
-            `SELECT media_url FROM support_messages WHERE ticket_id = ? AND sender_type = 'member' AND media_type = 'image' AND media_url IS NOT NULL ORDER BY id DESC LIMIT 1`
-          )
-          .get(ticket.id) as { media_url?: string } | undefined)
-      : undefined;
-
-    const supportImage =
-      parseImageDataUrl(req.body?.mediaDataUrl) ||
-      (media.mediaType === 'image' && media.mediaUrl
-        ? resolveSupportMediaFileAndHash(media.mediaUrl).readBase64AndMime()
-        : pendingImgRow?.media_url
-        ? resolveSupportMediaFileAndHash(pendingImgRow.media_url).readBase64AndMime()
-        : null);
-
-    const aiUserPrompt = rawText
-      ? media.mediaUrl && !supportImage
-        ? `${rawText} (গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন)`
-        : rawText
-      : supportImage
-      ? ''
-      : `গ্রাহক একটি ${media.mediaType === 'video' ? 'ভিডিও' : 'ছবি'} পাঠিয়েছেন। সংক্ষিপ্ত সহায়তা দিন।`;
-
-    await syncSettingsFromFirestoreIfNeeded();
-    const guestStreamProdStats = buildServerProductCatalogStats();
-    const guestStreamLiveSettings = buildLiveAiSettingsPayload();
-    const aiRes = await generateSupportReplyStream(
-      {
-        isGuest: true,
-        memberName: 'অতিথি (লগইন ছাড়া)',
-        memberCode: 'GUEST',
-        walletBalance: 0,
-        pendingAmount: 0,
-        receivedAmount: 0,
-        activeOrdersCount: 0,
-        claimableOrdersCount: 0,
-        productsSummary: guestStreamProdStats.summary,
-        activeProductsCount: guestStreamProdStats.count,
-        minProductPrice: guestStreamProdStats.minPrice,
-        maxProductPrice: guestStreamProdStats.maxPrice,
-        ...guestStreamLiveSettings,
-        unansweredRepeatCount: ticket.unanswered_repeat_count,
-        conversationHistory: history.slice(0, -1),
-        userMessage: aiUserPrompt,
-        image: supportImage,
-        aiReferralShareEnabled: aiShareEnabled,
-        activeAdminReferralCode: primaryAdminCode,
-        verifiedGuestPhone: candidatePhone,
-        isPhoneAlreadyRegistered: Boolean(existingMemberForPhone),
-        lookupMemberByPhone: (p) =>
-          (db
-            .prepare(`SELECT id, phone, name, member_code FROM users WHERE phone = ? AND role = 'member'`)
-            .get(p) as { id: number; phone: string; name: string; member_code: string } | undefined) || null,
-      },
-      (accumulated) => sendEvent('delta', { text: accumulated })
-    );
-
-    if (aiRes.referralCodeIssued) {
-      logAdminAudit(0, 'FRUVELLA AI সহায়ক', 'AI_REFERRAL_CODE_ISSUED', 'referral_code', aiRes.referralCodeIssued, {
-        guestPhone: candidatePhone || 'unknown',
-        ticketNumber: ticket.ticket_number,
-      });
-    }
-
-    const needsAgentNow = aiRes.needsAgent || !aiRes.canAnswer;
-    const newRepeatCount = needsAgentNow
-      ? ticket.unanswered_repeat_count + 1
-      : ticket.unanswered_repeat_count;
-
-    const replyNow = new Date().toISOString();
-    const isUnansweredGuestStream =
-      needsAgentNow ||
-      aiRes.topicKey === 'ai_timeout_fallback' ||
-      aiRes.topicKey === 'vision_error' ||
-      aiRes.topicKey === 'vision_failed' ||
-      aiRes.topicKey === 'vision_needs_agent'
-        ? 1
-        : 0;
-    db.prepare(
-      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, action_type, nav_target, created_at)
-       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, ?, ?, ?, ?)`
-    ).run(ticket.id, aiRes.replyBn, isUnansweredGuestStream, aiRes.suggestedAction || null, aiRes.navTarget || null, replyNow);
-
-    db.prepare(
-      `UPDATE support_tickets SET unanswered_repeat_count = ?, last_topic_key = ?, agent_handoff_stage = ?, agent_handoff_details = CASE WHEN ? = 'awaiting_confirm_connect' THEN '' ELSE agent_handoff_details END, updated_at = ? WHERE id = ?`
-    ).run(
-      newRepeatCount,
-      aiRes.topicKey,
-      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
-      aiRes.suggestedAction === 'confirm_agent_handoff' ? 'awaiting_confirm_connect' : 'idle',
-      replyNow,
-      ticket.id
-    );
-
-    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
-    const messages = db.prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`).all(ticket.id);
-
-    sendEvent('done', {
-      guestSessionId: sid,
-      ticket: updatedTicket,
-      messages,
-      suggestedAction: aiRes.suggestedAction || null,
-      showAgentRequestButton: updatedTicket.status === 'ai_active' && updatedTicket.ai_paused === 0,
-    });
-    return res.end();
-  } catch (err: any) {
-    sendEvent('error', {
-      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
-    });
-    return res.end();
-  }
 });
+
 
 app.post('/api/support/guest/request-agent', (req, res) => {
   if (getSetting('live_support_enabled', 'true') !== 'true') {

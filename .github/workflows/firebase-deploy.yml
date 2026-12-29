@@ -8,7 +8,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-deploy:
+  verify:
+    name: Verify Rules, Tests, Lint & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -42,6 +43,34 @@ jobs:
           VITE_APP_VERSION: ${{ github.sha }}
         run: npm run build
 
+      - name: Upload built dist artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist
+          retention-days: 1
+
+  deploy:
+    name: Deploy Hosting & Firestore Rules (Manual Only)
+    needs: verify
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Deploy Hosting and Firestore Rules
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
@@ -54,3 +83,4 @@ jobs:
           export GOOGLE_APPLICATION_CREDENTIALS=/tmp/firebase-sa.json
           npx --yes firebase-tools@15 deploy --only hosting,firestore:rules --project gen-lang-client-0446430662 --non-interactive
           rm -f /tmp/firebase-sa.json
+

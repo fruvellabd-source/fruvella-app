@@ -229,6 +229,13 @@ export function AuthViews({
             code: data.code,
             fetchedAt: Date.now(),
           };
+          setCaptchaToken((prev) => {
+            if (!prev || prev.startsWith('loc_')) {
+              setCaptchaCode(data.code!);
+              return data.token!;
+            }
+            return prev;
+          });
           return;
         }
       } catch {
@@ -237,16 +244,53 @@ export function AuthViews({
     }
   }
 
-  function loadCaptcha() {
+  async function loadCaptcha() {
     const prefetched = prefetchedServerCaptchaRef.current;
     const isPrefetchedFresh = Boolean(prefetched && Date.now() - prefetched.fetchedAt < 3 * 60 * 1000);
-    const next = isPrefetchedFresh && prefetched ? prefetched : generateClientCaptchaSync();
     prefetchedServerCaptchaRef.current = null;
-    setCaptchaToken(next.token);
-    setCaptchaCode(next.code);
-    setCaptchaInput('');
+    if (isPrefetchedFresh && prefetched) {
+      setCaptchaToken(prefetched.token);
+      setCaptchaCode(prefetched.code);
+      setCaptchaInput('');
+      setCaptchaError('');
+      setCaptchaLoading(false);
+      void syncServerCaptchaInBackground();
+      return;
+    }
+
+    setCaptchaLoading(true);
     setCaptchaError('');
-    setCaptchaLoading(false);
+    try {
+      const timeoutCtrl = new AbortController();
+      const timer = setTimeout(() => timeoutCtrl.abort(), 3500);
+      const res = await fetch(resolveApiUrl('/api/auth/captcha'), {
+        method: 'GET',
+        credentials: 'include',
+        signal: timeoutCtrl.signal,
+        headers: { 'X-Requested-With': 'FRUVELLA' },
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as { token?: string; code?: string } | null;
+        if (data?.token && data?.code && isMountedRef.current) {
+          setCaptchaToken(data.token);
+          setCaptchaCode(data.code);
+          setCaptchaInput('');
+          setCaptchaLoading(false);
+          return;
+        }
+      }
+    } catch {
+      // Express server offline or sleeping — fall back to secret-free local visual captcha
+    }
+
+    const fallback = generateClientCaptchaSync();
+    if (isMountedRef.current) {
+      setCaptchaToken(fallback.token);
+      setCaptchaCode(fallback.code);
+      setCaptchaInput('');
+      setCaptchaLoading(false);
+    }
     void syncServerCaptchaInBackground();
   }
 

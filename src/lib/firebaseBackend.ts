@@ -1508,23 +1508,16 @@ async function resolveLockedPaymentAccountDocs(
 
   if (pendingDocs.length > 0) {
     const firstPending = pendingDocs[0];
-    const nowIso = new Date().toISOString();
-    if (autoPromoteFirstPending) {
-      await updateDoc(firstPending.ref, {
-        approval_status: 'approved',
-        is_primary: true,
-        updated_at: nowIso,
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
-    }
+    const pData = firstPending.data() as Record<string, any>;
+    const realStatus = String(pData.approval_status || 'pending_admin');
     return {
       selectedDoc: firstPending,
       selectedData: {
-        ...(firstPending.data() as Record<string, any>),
-        approval_status: 'approved',
-        is_primary: true,
+        ...pData,
+        approval_status: realStatus,
+        is_primary: Boolean(pData.is_primary),
       },
-      promotedLegacyPending: true,
+      promotedLegacyPending: false,
     };
   }
 
@@ -3332,7 +3325,7 @@ export async function handleFirebaseApiRequest(
       method: cleanMethod,
       account_number: cleanNum,
       account_holder: cleanHolder,
-      approval_status: 'approved',
+      approval_status: 'pending_admin',
       verified_via_otp_id: verifiedOtp.otpId,
       is_primary: true,
       auto_code: autoCode,
@@ -3346,19 +3339,19 @@ export async function handleFirebaseApiRequest(
 
     return {
       ok: true,
-      pendingAdmin: false,
+      pendingAdmin: true,
       autoCode,
       paymentAccount: {
         docId,
         method: cleanMethod,
         account_number: cleanNum,
         account_holder: cleanHolder,
-        approval_status: 'approved',
+        approval_status: 'pending_admin',
         is_primary: 1,
         auto_code: autoCode,
         updated_at: nowIso,
       },
-      message: `বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে এবং লক করা হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`,
+      message: `বিকাশ/নগদ অ্যাকাউন্ট সংরক্ষিত হয়েছে এবং অ্যাডমিন অনুমোদনের অপেক্ষায় আছে। অ্যাকাউন্ট কোড: ${autoCode}`,
     };
   }
 
@@ -4062,8 +4055,11 @@ export async function handleFirebaseApiRequest(
 
   }
 
-  // 20. Support Media Upload
+  // 20. Support Media Upload (Authenticated members/admins only)
   if (cleanPath === '/api/support/media' && method === 'POST') {
+    if (!auth.currentUser) {
+      throw Object.assign(new Error('মিডিয়া আপলোডের জন্য অনুগ্রহ করে লগইন করুন।'), { status: 401 });
+    }
     const targetTicketId = typeof body?.ticketId === 'string' ? body.ticketId.trim() : undefined;
     if (body?.dataUrl) {
       const uploaded = await uploadMediaDataUrlToFirestore(body.dataUrl, body.fileName, body.mimeType, targetTicketId);
@@ -4236,8 +4232,11 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/support/message' || cleanPath === '/api/support/guest/message') {
     const isGuest = cleanPath.includes('/guest');
     const cur = auth.currentUser;
-    if (!isGuest && !cur) {
-      throw Object.assign(new Error('সদস্য সহায়তা ব্যবহার করতে লগইন প্রয়োজন।'), { status: 401 });
+    if (isGuest || !cur) {
+      throw Object.assign(
+        new Error('AI গ্রাহক সেবা ও ছবি বিশ্লেষণ ব্যবহার করতে অনুগ্রহ করে লগইন করুন। পাসওয়ার্ড ভুলে গেলে পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।'),
+        { status: 401 }
+      );
     }
     const guestId = isGuest ? resolveGuestSupportSessionId() : null;
     if (isGuest && guestId) {

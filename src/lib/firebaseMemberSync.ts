@@ -1506,25 +1506,6 @@ export async function syncMemberPaymentAccountToFirestore(
     );
     // Once a member has any payment account set, members cannot overwrite or delete it.
     if (!existingSnap.empty) {
-      const hasApproved = existingSnap.docs.some((d) => {
-        const st = String((d.data() as Record<string, any>).approval_status || 'approved');
-        return st === 'approved';
-      });
-      if (!hasApproved) {
-        const sortedPending = [...existingSnap.docs].sort((a, b) => {
-          const ad = a.data() as Record<string, any>;
-          const bd = b.data() as Record<string, any>;
-          return String(ad.created_at || ad.updated_at || '').localeCompare(
-            String(bd.created_at || bd.updated_at || '')
-          );
-        });
-        await updateDoc(sortedPending[0].ref, {
-          approval_status: 'approved',
-          is_primary: true,
-          updated_at: nowIso,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-      }
       return {
         ok: false,
         error:
@@ -1539,7 +1520,7 @@ export async function syncMemberPaymentAccountToFirestore(
       method,
       account_number: cleanNum,
       account_holder: cleanHolder,
-      approval_status: 'approved',
+      approval_status: 'pending_admin',
       is_primary: true,
       updated_at: nowIso,
       createdAt: serverTimestamp(),
@@ -1602,7 +1583,7 @@ export async function fetchMemberPaymentAccountsFromFirestore(uid: string): Prom
             .sort((a, b) => a._createdIso.localeCompare(b._createdIso))[0];
     if (!chosen) return [];
     const { _createdIso: _ignore, ...clean } = chosen;
-    return [{ ...clean, approval_status: 'approved', is_primary: 1 }];
+    return [clean];
   } catch {
     return [];
   }

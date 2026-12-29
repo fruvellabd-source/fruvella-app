@@ -10,46 +10,31 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase.ts';
-import { resolveApiUrl, getGuestSupportId, setGuestSupportId } from '../api.ts';
+import {
+  resolveApiUrl,
+  getAdminToken,
+  getAgentToken,
+  getCustomerToken,
+} from '../api.ts';
 import { sha256Hex } from './scryptVerifier.ts';
 
 const blobUrlCache = new Map<string, string>();
 const mediaHashCache = new Map<string, string>();
 
-function getOrCreateGuestSupportId(): string {
-  const existing = getGuestSupportId();
-  if (existing && /^gst_[a-zA-Z0-9_-]{20,64}$/.test(existing)) {
-    return existing;
-  }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  const generated = `gst_${hex}`;
-  setGuestSupportId(generated);
-  return generated;
-}
-
-function resolveUploadIdentity(ticketIdOverride?: string): { uid: string | null; ticketId: string } {
+function resolveUploadIdentity(ticketIdOverride?: string): { uid: string; ticketId: string } {
   const currentUid = auth.currentUser?.uid || null;
+  if (!currentUid) {
+    throw Object.assign(new Error('মিডিয়া আপলোডের জন্য অনুগ্রহ করে লগইন করুন।'), { status: 401 });
+  }
   const cleanOverride = String(ticketIdOverride || '').trim();
-  if (currentUid) {
-    if (
-      cleanOverride &&
-      (/^tkt_mem_[a-zA-Z0-9_-]+$/.test(cleanOverride) ||
-        /^tkt_guest_[a-zA-Z0-9_-]{20,64}$/.test(cleanOverride))
-    ) {
-      return { uid: currentUid, ticketId: cleanOverride };
-    }
-    return { uid: currentUid, ticketId: `tkt_mem_${currentUid}` };
+  if (
+    cleanOverride &&
+    (/^tkt_mem_[a-zA-Z0-9_-]+$/.test(cleanOverride) ||
+      /^tkt_guest_[a-zA-Z0-9_-]{20,64}$/.test(cleanOverride))
+  ) {
+    return { uid: currentUid, ticketId: cleanOverride };
   }
-  if (cleanOverride && /^tkt_guest_[a-zA-Z0-9_-]{20,64}$/.test(cleanOverride)) {
-    return { uid: null, ticketId: cleanOverride };
-  }
-  return { uid: null, ticketId: `tkt_guest_${getOrCreateGuestSupportId()}` };
+  return { uid: currentUid, ticketId: `tkt_mem_${currentUid}` };
 }
 
 export async function getMediaHashFromUrl(rawUrl?: string | null): Promise<string> {
@@ -276,9 +261,57 @@ export async function uploadMediaToFirestore(
   };
 }
 
+function isProtectedServerMediaUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith('/api/support/media/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.pathname.startsWith('/api/support/media/');
+  } catch {
+    return false;
+  }
+}
+
+async function getBestAuthBearerToken(): Promise<string | null> {
+  const tok = getAdminToken() || getAgentToken() || getCustomerToken();
+  if (tok && !tok.startsWith('fb_direct_')) return tok;
+  if (auth.currentUser) {
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) return idToken;
+    } catch {
+      // ignore and fall back to cookies
+    }
+  }
+  return null;
+}
+
 export async function resolveMediaUrl(rawUrl?: string | null): Promise<string> {
   if (!rawUrl) return '';
   const trimmed = rawUrl.trim();
+
+  if (isProtectedServerMediaUrl(trimmed)) {
+    const cached = blobUrlCache.get(trimmed);
+    if (cached) return cached;
+    try {
+      const token = await getBestAuthBearerToken();
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const resp = await fetch(resolveApiUrl(trimmed), {
+        method: 'GET',
+        credentials: 'include',
+        headers,
+      });
+      if (!resp.ok) return '';
+      const blob = await resp.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      blobUrlCache.set(trimmed, objectUrl);
+      return objectUrl;
+    } catch {
+      return '';
+    }
+  }
+
   if (!trimmed.startsWith('fbmedia://')) {
     return resolveApiUrl(trimmed);
   }
@@ -331,8 +364,11 @@ export async function resolveMediaUrl(rawUrl?: string | null): Promise<string> {
 export function useResolvedMediaUrl(rawUrl?: string | null): string {
   const [url, setUrl] = useState(() => {
     if (!rawUrl) return '';
-    if (!rawUrl.startsWith('fbmedia://')) return resolveApiUrl(rawUrl);
-    return blobUrlCache.get(rawUrl) || '';
+    const trimmed = rawUrl.trim();
+    if (trimmed.startsWith('fbmedia://') || isProtectedServerMediaUrl(trimmed)) {
+      return blobUrlCache.get(trimmed) || '';
+    }
+    return resolveApiUrl(trimmed);
   });
 
   useEffect(() => {
@@ -341,16 +377,17 @@ export function useResolvedMediaUrl(rawUrl?: string | null): string {
       setUrl('');
       return;
     }
-    if (!rawUrl.startsWith('fbmedia://')) {
-      setUrl(resolveApiUrl(rawUrl));
+    const trimmed = rawUrl.trim();
+    if (!trimmed.startsWith('fbmedia://') && !isProtectedServerMediaUrl(trimmed)) {
+      setUrl(resolveApiUrl(trimmed));
       return;
     }
-    const cached = blobUrlCache.get(rawUrl);
+    const cached = blobUrlCache.get(trimmed);
     if (cached) {
       setUrl(cached);
       return;
     }
-    resolveMediaUrl(rawUrl).then((res) => {
+    resolveMediaUrl(trimmed).then((res) => {
       if (active) setUrl(res);
     });
     return () => {

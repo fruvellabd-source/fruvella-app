@@ -1354,7 +1354,47 @@ export function SupportCenter({
       {/* ================================================================ */}
       {/* UNIFIED CONVERSATION THREAD (AI & AGENT CHAT WITH INLINE ACTIONS) */}
       {/* ================================================================ */}
-      {viewMode === 'chat' && (
+      {viewMode === 'chat' && isGuest && (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-[#F7FAF7] space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center">
+            <ShieldCheck className="w-7 h-7" />
+          </div>
+          <div className="max-w-md space-y-2">
+            <h3 className="text-base sm:text-lg font-bold text-slate-900">
+              {isBn ? 'AI সহায়তা ও ছবি বিশ্লেষণের জন্য লগইন প্রয়োজন' : 'Login Required for AI Support & Photo Analysis'}
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              {isBn
+                ? 'নিরাপত্তার কারণে লগইন ছাড়া AI চ্যাট এবং ছবি/ভিডিও পাঠানো বন্ধ রাখা হয়েছে। আপনার অ্যাকাউন্টে লগইন করে আবার গ্রাহক সেবায় আসুন। পাসওয়ার্ড ভুলে গেলে নিচের পাসওয়ার্ড রিসেট অপশনটি ব্যবহার করুন।'
+                : 'For security, AI chat and photo/video uploads are disabled without logging in. Please sign in to use support, or use Password Reset below if you forgot your password.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+            {!hidePasswordResetTab && (
+              <button
+                type="button"
+                onClick={() => setViewMode('password')}
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-bold min-h-[44px]"
+              >
+                <KeyRound className="w-4 h-4" />
+                {isBn ? 'পাসওয়ার্ড রিসেট' : 'Reset Password'}
+              </button>
+            )}
+            {onBackToLogin && (
+              <button
+                type="button"
+                onClick={() => onBackToLogin(resetPhone || undefined)}
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold min-h-[44px]"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                {isBn ? 'লগইন পেজে ফিরুন' : 'Back to Login'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'chat' && !isGuest && (
         <>
 
           {(isAgentAccepted || isAgentRequested) && (

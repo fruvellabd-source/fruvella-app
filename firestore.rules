@@ -1781,7 +1781,7 @@ service cloud.firestore {
         (
           isAdmin() ||
           isHardcodedRealAdminEmail() ||
-          (isOwner(request.resource.data.get('uid', '')) && resource.data.get('phone', '') == '01777777770')
+          isVerifiedOwnerAdminEmail()
         ) &&
         isValidAdminPrimary(request.resource.data) &&
         request.resource.data.get('role', null) == resource.data.get('role', null) &&
@@ -2456,20 +2456,9 @@ service cloud.firestore {
         docHasUid(incoming(), request.auth.uid) &&
         incoming().get('method', '') in ['bkash', 'nagad'] &&
         isValidPhone(incoming().get('account_number', '')) &&
-        incoming().get('approval_status', 'approved') == 'approved'
+        incoming().get('approval_status', '') in ['pending', 'pending_admin']
       );
-      allow update: if resource != null && request.auth != null && request.resource != null && resource.data is map && request.resource.data is map && (
-        isAdmin() ||
-        (
-          docHasUid(existing(), request.auth.uid) &&
-          docHasUid(incoming(), request.auth.uid) &&
-          existing().get('approval_status', 'approved') in ['pending', 'pending_admin'] &&
-          incoming().get('approval_status', '') == 'approved' &&
-          incoming().get('method', '') == existing().get('method', '') &&
-          incoming().get('account_number', '') == existing().get('account_number', '') &&
-          incoming().get('account_holder', '') == existing().get('account_holder', '')
-        )
-      );
+      allow update: if resource != null && request.auth != null && request.resource != null && resource.data is map && request.resource.data is map && isAdmin();
       allow delete: if isAdmin();
     }
 
@@ -2716,7 +2705,7 @@ service cloud.firestore {
       }
     }
 
-    // --- Collection: /support_media/{mediaId} (Ticket-scoped: Guest own chat, Member own chat + Admin replies, Admin all; List/Update/Delete Admin only) ---
+    // --- Collection: /support_media/{mediaId} (Authenticated ticket-scoped: Member own chat + Admin replies, Admin all; List/Update/Delete Admin only) ---
     match /support_media/{mediaId} {
       function canCreateSupportMediaMap(d, mediaId) {
         let ks = d.keys();
@@ -2738,9 +2727,6 @@ service cloud.firestore {
               d.uid == request.auth.uid &&
               d.ticketId == ('tkt_mem_' + request.auth.uid) &&
               !isUidDeleted(request.auth.uid)) ||
-            (!isSignedIn() &&
-              d.uid == null &&
-              d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')) ||
             (isAdmin() &&
               d.uid == request.auth.uid &&
               (d.ticketId.matches('^tkt_mem_[a-zA-Z0-9_-]+$') ||
@@ -2757,11 +2743,7 @@ service cloud.firestore {
         (isSignedIn() && resource != null && (
           ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
           ('ticketId' in resource.data && resource.data.ticketId == ('tkt_mem_' + request.auth.uid))
-        )) ||
-        (!isSignedIn() && resource != null &&
-          resource.data is map &&
-          resource.data.get('ticketId', null) is string &&
-          resource.data.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$'))
+        ))
       );
       allow list: if isAdmin();
       allow create: if request.resource != null &&
@@ -2772,15 +2754,9 @@ service cloud.firestore {
       // Subcollection: /support_media/{mediaId}/chunks/{chunkIdx} (Master Gate matching parent ticket)
       match /chunks/{chunkIdx} {
         function canReadSupportMediaParent(parent) {
-          return parent is map && (
-            (isSignedIn() && (
-              parent.get('uid', null) == request.auth.uid ||
-              parent.get('ticketId', '') == ('tkt_mem_' + request.auth.uid)
-            )) || (
-              !isSignedIn() &&
-              parent.get('ticketId', null) is string &&
-              parent.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')
-            )
+          return parent is map && isSignedIn() && (
+            parent.get('uid', null) == request.auth.uid ||
+            parent.get('ticketId', '') == ('tkt_mem_' + request.auth.uid)
           );
         }
         function canReadSupportMediaParentRef(mId) {
@@ -2788,18 +2764,11 @@ service cloud.firestore {
             canReadSupportMediaParent(get(/databases/$(database)/documents/support_media/$(mId)).data);
         }
         function canCreateSupportMediaChunk(parent, inc) {
-          return parent is map && inc is map && (
-            (isSignedIn() &&
-              !isUidDeleted(request.auth.uid) &&
-              inc.get('uid', null) == request.auth.uid &&
-              parent.get('uid', null) == request.auth.uid) || (
-              !isSignedIn() &&
-              inc.get('uid', 'invalid') == null &&
-              parent.get('uid', 'invalid') == null &&
-              parent.get('ticketId', null) is string &&
-              parent.get('ticketId', '').matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')
-            )
-          );
+          return parent is map && inc is map &&
+            isSignedIn() &&
+            !isUidDeleted(request.auth.uid) &&
+            inc.get('uid', null) == request.auth.uid &&
+            parent.get('uid', null) == request.auth.uid;
         }
         function canCreateSupportMediaChunkRef(mId) {
           return exists(/databases/$(database)/documents/support_media/$(mId)) &&

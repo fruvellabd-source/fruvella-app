@@ -134,39 +134,61 @@ export async function sha256Hex(text: string): Promise<string> {
   return sha256HexSync(text);
 }
 
-// Client-side Captcha Generator (challenge + single-use SHA-256 signed token)
-const CAPTCHA_SECRET = 'FRUVELLA_CLIENT_CAPTCHA_SECRET_2026';
-const usedClientCaptchas = new Map<string, number>();
+// Secret-free local visual captcha fallback (used ONLY when Express server is unreachable/sleeping)
+const LOCAL_CAPTCHA_TTL_MS = 5 * 60 * 1000;
+const localCaptchaStore = new Map<string, { code: string; exp: number }>();
+const localLoginFailState = { count: 0, blockedUntil: 0 };
 
-function pruneUsedClientCaptchas() {
+function pruneLocalCaptchas() {
   const now = Date.now();
-  for (const [k, exp] of usedClientCaptchas.entries()) {
-    if (exp < now) usedClientCaptchas.delete(k);
+  for (const [k, v] of localCaptchaStore.entries()) {
+    if (v.exp < now) localCaptchaStore.delete(k);
   }
 }
 
+export function getLocalLoginCooldownMs(): number {
+  const remaining = localLoginFailState.blockedUntil - Date.now();
+  return remaining > 0 ? remaining : 0;
+}
+
+export function recordLocalLoginFailure(): number {
+  if (Date.now() > localLoginFailState.blockedUntil && localLoginFailState.count >= 5) {
+    localLoginFailState.count = 0;
+  }
+  localLoginFailState.count += 1;
+  if (localLoginFailState.count >= 5) {
+    localLoginFailState.blockedUntil = Date.now() + 60 * 1000;
+    return 60 * 1000;
+  }
+  return 0;
+}
+
+export function clearLocalLoginFailures(): void {
+  localLoginFailState.count = 0;
+  localLoginFailState.blockedUntil = 0;
+}
+
 export function generateClientCaptchaSync(): { code: string; token: string } {
+  pruneLocalCaptchas();
   let randNum = 0;
   let nonce = '';
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-      const arr = new Uint32Array(2);
+      const arr = new Uint32Array(3);
       crypto.getRandomValues(arr);
       randNum = 1000 + (arr[0] % 9000);
-      nonce = arr[1].toString(36);
+      nonce = `${arr[1].toString(36)}${arr[2].toString(36)}`;
     }
   } catch {
     // fallback below
   }
   if (!randNum || !nonce) {
     randNum = Math.floor(1000 + Math.random() * 9000);
-    nonce = Math.random().toString(36).slice(2, 8);
+    nonce = `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
   }
   const code = String(randNum);
-  const ts = Date.now();
-  const rawPayload = `${code}:${ts}:${nonce}`;
-  const sig = sha256HexSync(`${rawPayload}:${CAPTCHA_SECRET}`);
-  const token = `cli_${btoa(`${rawPayload}:${sig}`)}`;
+  const token = `loc_${nonce}`;
+  localCaptchaStore.set(token, { code, exp: Date.now() + LOCAL_CAPTCHA_TTL_MS });
   return { code, token };
 }
 
@@ -179,43 +201,40 @@ export async function verifyClientCaptcha(
   token: string
 ): Promise<{ valid: boolean; error?: string }> {
   try {
-    pruneUsedClientCaptchas();
+    pruneLocalCaptchas();
+    const cooldown = getLocalLoginCooldownMs();
+    if (cooldown > 0) {
+      return {
+        valid: false,
+        error: `অতিরিক্ত ভুল চেষ্টার কারণে সাময়িকভাবে ব্লক করা হয়েছে। ${Math.ceil(cooldown / 1000)} সেকেন্ড পর আবার চেষ্টা করুন।`,
+      };
+    }
     const rawToken = String(token || '').trim();
-    if (!rawToken) {
-      return { valid: false, error: 'ক্যাপচা টোকেন অবৈধ।' };
+    if (!rawToken || !rawToken.startsWith('loc_')) {
+      return { valid: false, error: 'ক্যাপচা টোকেন অবৈধ বা সার্ভার সংযোগ বিচ্ছিন্ন। অনুগ্রহ করে ক্যাপচা রিফ্রেশ করুন।' };
     }
-    if (usedClientCaptchas.has(rawToken)) {
-      return { valid: false, error: 'এই ক্যাপচা কোড ইতিমধ্যে ব্যবহার হয়েছে। অনুগ্রহ করে নতুন কোড নিন।' };
+    const entry = localCaptchaStore.get(rawToken);
+    if (!entry) {
+      return { valid: false, error: 'এই ক্যাপচা কোড ইতিমধ্যে ব্যবহার হয়েছে বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে নতুন কোড নিন।' };
     }
-    const cleanB64 = rawToken.startsWith('cli_') ? rawToken.slice(4) : rawToken;
-    const decoded = atob(cleanB64);
-    const parts = decoded.split(':');
-    if (parts.length !== 3 && parts.length !== 4) {
-      return { valid: false, error: 'ক্যাপচা টোকেন অবৈধ।' };
-    }
-    const storedCode = parts[0];
-    const tsStr = parts[1];
-    const nonce = parts.length === 4 ? parts[2] : '';
-    const sig = parts[parts.length - 1];
-    if (!storedCode || !tsStr || !sig) {
-      return { valid: false, error: 'ক্যাপচা টোকেন অবৈধ।' };
-    }
-    const tsNum = Number(tsStr);
-    const ageMs = Date.now() - tsNum;
-    if (!Number.isFinite(ageMs) || ageMs < -30000 || ageMs > 5 * 60 * 1000) {
+    localCaptchaStore.delete(rawToken);
+    if (entry.exp < Date.now()) {
       return { valid: false, error: 'ক্যাপচার মেয়াদ শেষ হয়েছে। অনুগ্রহ করে রিফ্রেশ করুন।' };
     }
-    const payloadToSign = parts.length === 4 ? `${storedCode}:${tsStr}:${nonce}` : `${storedCode}:${tsStr}`;
-    const expectedSig = sha256HexSync(`${payloadToSign}:${CAPTCHA_SECRET}`);
-    if (expectedSig !== sig) {
-      return { valid: false, error: 'ক্যাপচা স্বাক্ষর অবৈধ।' };
-    }
-    usedClientCaptchas.set(rawToken, tsNum + 5 * 60 * 1000);
-    if (String(answer || '').trim() !== storedCode) {
+    if (String(answer || '').trim() !== entry.code) {
+      const blockedMs = recordLocalLoginFailure();
+      if (blockedMs > 0) {
+        return {
+          valid: false,
+          error: 'বারবার ভুল ক্যাপচা দেওয়ার কারণে ৬০ সেকেন্ড অপেক্ষা করুন।',
+        };
+      }
       return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়।' };
     }
+    clearLocalLoginFailures();
     return { valid: true };
   } catch {
     return { valid: false, error: 'ক্যাপচা যাচাই ব্যর্থ হয়েছে।' };
   }
 }
+

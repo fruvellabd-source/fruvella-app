@@ -2973,6 +2973,227 @@ async function run() {
       await assertSucceeds(ibcBatch.commit());
     });
 
+    await check('SEC_STEP1_PRIMARY_ADMIN', 'Current primary admin (01777777770 & fruvella.bd@gmail.com) keeps full access while member cannot hijack primary_v2', async () => {
+      const primaryAdminUid = 'real_primary_01777777770';
+      const ownerEmailUid = 'real_owner_fruvella_bd';
+      const attackerUid = 'u_attacker_hijack';
+
+      await seedExistingMember(testEnv, attackerUid, '01799998888', 'FRV-ATTK1');
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'admins', primaryAdminUid), {
+          uid: primaryAdminUid,
+          email: 'admin.01777777770@auth.fruvella.app',
+          createdAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'admin_registry', 'primary_v2'), {
+          uid: primaryAdminUid,
+          phone: '01777777770',
+          email: 'admin.01777777770@auth.fruvella.app',
+          role: 'admin',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      const primaryAdminDb = testEnv
+        .authenticatedContext(primaryAdminUid, {
+          email: 'admin.01777777770@auth.fruvella.app',
+          email_verified: false,
+        })
+        .firestore();
+      const ownerDb = testEnv
+        .authenticatedContext(ownerEmailUid, {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+      const attackerDb = testEnv
+        .authenticatedContext(attackerUid, {
+          email: 'member.01799998888@auth.fruvella.app',
+          email_verified: true,
+        })
+        .firestore();
+
+      // Member MUST be blocked from hijacking admin_registry/primary_v2
+      await assertFails(
+        updateDoc(doc(attackerDb, 'admin_registry', 'primary_v2'), {
+          uid: attackerUid,
+          phone: '01777777770',
+          email: 'member.01799998888@auth.fruvella.app',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Current primary admin MUST still read/update primary_v2 and app_settings
+      await assertSucceeds(getDoc(doc(primaryAdminDb, 'admins', primaryAdminUid)));
+      await assertSucceeds(
+        updateDoc(doc(primaryAdminDb, 'admin_registry', 'primary_v2'), {
+          uid: primaryAdminUid,
+          phone: '01777777770',
+          email: 'admin.01777777770@auth.fruvella.app',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(primaryAdminDb, 'public_config', 'app_settings'), {
+          config_version: 'step1-check',
+          updatedByUid: primaryAdminUid,
+          updatedAt: serverTimestamp(),
+        }, { merge: true })
+      );
+
+      // Verified owner email MUST also keep access
+      await assertSucceeds(
+        updateDoc(doc(ownerDb, 'admin_registry', 'primary_v2'), {
+          uid: primaryAdminUid,
+          phone: '01777777770',
+          email: 'admin.01777777770@auth.fruvella.app',
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    await check('SEC_STEP1_PAYMENT_ACCOUNTS', 'Member cannot create approved or self-approve payment_accounts; admin can approve', async () => {
+      const memberUid = 'u_pa_sec_mem';
+      const adminUid = 'real_primary_01777777770';
+      const paDocId = `pa_${memberUid}_01755556666`;
+
+      await seedExistingMember(testEnv, memberUid, '01755556666', 'FRV-PASEC1');
+
+      const memberDb = testEnv
+        .authenticatedContext(memberUid, { email: 'member.01755556666@auth.fruvella.app' })
+        .firestore();
+      const adminDb = testEnv
+        .authenticatedContext(adminUid, { email: 'admin.01777777770@auth.fruvella.app' })
+        .firestore();
+
+      // Member creating directly as approved MUST fail
+      await assertFails(
+        setDoc(doc(memberDb, 'payment_accounts', paDocId), {
+          docId: paDocId,
+          uid: memberUid,
+          method: 'bkash',
+          account_number: '01755556666',
+          account_holder: 'Test Member',
+          approval_status: 'approved',
+          is_primary: true,
+        })
+      );
+
+      // Member creating as pending_admin MUST succeed
+      await assertSucceeds(
+        setDoc(doc(memberDb, 'payment_accounts', paDocId), {
+          docId: paDocId,
+          uid: memberUid,
+          method: 'bkash',
+          account_number: '01755556666',
+          account_holder: 'Test Member',
+          approval_status: 'pending_admin',
+          is_primary: true,
+        })
+      );
+
+      // Member trying to self-approve pending_admin -> approved MUST fail
+      await assertFails(
+        updateDoc(doc(memberDb, 'payment_accounts', paDocId), {
+          approval_status: 'approved',
+          method: 'bkash',
+          account_number: '01755556666',
+          account_holder: 'Test Member',
+        })
+      );
+
+      // Admin approving pending_admin -> approved MUST succeed
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'payment_accounts', paDocId), {
+          approval_status: 'approved',
+          is_primary: true,
+        })
+      );
+    });
+
+    await check('SEC_STEP1_SUPPORT_MEDIA', 'Unauthenticated guests are blocked from reading/writing support_media and chunks; owner & admin work', async () => {
+      const memberUid = 'u_media_sec_mem';
+      const otherUid = 'u_media_sec_other';
+      const adminUid = 'real_primary_01777777770';
+      const guestMediaId = 'med_guest_sec_1';
+      const memMediaId = 'med_mem_sec_1';
+
+      await seedExistingMember(testEnv, memberUid, '01766667777', 'FRV-MEDSEC1');
+      await seedExistingMember(testEnv, otherUid, '01766668888', 'FRV-MEDSEC2');
+
+      const guestDb = testEnv.unauthenticatedContext().firestore();
+      const memberDb = testEnv
+        .authenticatedContext(memberUid, { email: 'member.01766667777@auth.fruvella.app' })
+        .firestore();
+      const otherDb = testEnv
+        .authenticatedContext(otherUid, { email: 'member.01766668888@auth.fruvella.app' })
+        .firestore();
+      const adminDb = testEnv
+        .authenticatedContext(adminUid, { email: 'admin.01777777770@auth.fruvella.app' })
+        .firestore();
+
+      // Guest create/read on support_media MUST fail
+      await assertFails(
+        setDoc(doc(guestDb, 'support_media', guestMediaId), {
+          mediaId: guestMediaId,
+          uid: null,
+          ticketId: 'tkt_guest_abcdef1234567890',
+          mediaType: 'image',
+          mimeType: 'image/jpeg',
+          fileName: 'guest.jpg',
+          createdAt: serverTimestamp(),
+        })
+      );
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), 'support_media', guestMediaId), {
+          mediaId: guestMediaId,
+          uid: null,
+          ticketId: 'tkt_guest_abcdef1234567890',
+          mediaType: 'image',
+          mimeType: 'image/jpeg',
+          fileName: 'legacy_guest.jpg',
+          createdAt: serverTimestamp(),
+        });
+        await setDoc(doc(ctx.firestore(), 'support_media', guestMediaId, 'chunks', '0'), {
+          uid: null,
+          chunkIdx: 0,
+          chunkData: 'AAAA',
+        });
+      });
+      await assertFails(getDoc(doc(guestDb, 'support_media', guestMediaId)));
+      await assertFails(getDoc(doc(guestDb, 'support_media', guestMediaId, 'chunks', '0')));
+      await assertFails(
+        setDoc(doc(guestDb, 'support_media', guestMediaId, 'chunks', '1'), {
+          uid: null,
+          chunkIdx: 1,
+          chunkData: 'BBBB',
+        })
+      );
+
+      // Admin CAN read legacy media missing owner uid
+      await assertSucceeds(getDoc(doc(adminDb, 'support_media', guestMediaId)));
+      await assertSucceeds(getDoc(doc(adminDb, 'support_media', guestMediaId, 'chunks', '0')));
+
+      // Member CAN create/read own media; another member CANNOT read it
+      await assertSucceeds(
+        setDoc(doc(memberDb, 'support_media', memMediaId), {
+          mediaId: memMediaId,
+          uid: memberUid,
+          ticketId: `tkt_mem_${memberUid}`,
+          mediaType: 'image',
+          mimeType: 'image/jpeg',
+          fileName: 'own.jpg',
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(getDoc(doc(memberDb, 'support_media', memMediaId)));
+      await assertFails(getDoc(doc(otherDb, 'support_media', memMediaId)));
+      await assertSucceeds(getDoc(doc(adminDb, 'support_media', memMediaId)));
+    });
+
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);
   } finally {
     await testEnv.cleanup();
