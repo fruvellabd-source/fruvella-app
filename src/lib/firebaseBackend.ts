@@ -265,6 +265,7 @@ import {
 } from './firebaseAdminSync.ts';
 import { normalizeProductActiveFlag } from './firebaseCatalogSync.ts';
 import { syncMaintenanceModeToFirestore } from './firebaseMaintenance.ts';
+import { nowPerfMs, recordMeHydrationTiming } from './loginTimings.ts';
 
 // 10 Static Exotic Fruit Products
 const STATIC_PRODUCTS: Product[] = [
@@ -592,36 +593,45 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
 
 let _serverClockOffsetMs = 0;
 let _serverClockSyncedAt = 0;
+let _inFlightClockSync: Promise<number> | null = null;
 
 async function syncServerClockOffset(force = false): Promise<number> {
   if (typeof window === 'undefined' || typeof fetch !== 'function') return 0;
-  if (!force && _serverClockSyncedAt > 0 && Date.now() - _serverClockSyncedAt < 60_000) {
+  if (!force && _serverClockSyncedAt > 0 && Date.now() - _serverClockSyncedAt < 300_000) {
     return _serverClockOffsetMs;
   }
-  try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
-    const reqStarted = Date.now();
-    const res = await fetch(`${window.location.origin}/?clock_sync=${reqStarted}`, {
-      method: 'HEAD',
-      cache: 'no-store',
-      signal: controller?.signal,
-    });
-    const reqEnded = Date.now();
-    if (timer) clearTimeout(timer);
-    const dateHdr = res.headers.get('date');
-    if (dateHdr) {
-      const srvMs = Date.parse(dateHdr);
-      if (Number.isFinite(srvMs)) {
-        const midpointMs = Math.round((reqStarted + reqEnded) / 2);
-        _serverClockOffsetMs = srvMs - midpointMs;
-        _serverClockSyncedAt = reqEnded;
-      }
-    }
-  } catch {
-    // Keep last known offset (0 if never synced)
+  if (_inFlightClockSync && !force) {
+    return _inFlightClockSync;
   }
-  return _serverClockOffsetMs;
+  _inFlightClockSync = (async () => {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 800) : null;
+      const reqStarted = Date.now();
+      const res = await fetch(`${window.location.origin}/?clock_sync=${reqStarted}`, {
+        method: 'HEAD',
+        cache: 'no-store',
+        signal: controller?.signal,
+      });
+      const reqEnded = Date.now();
+      if (timer) clearTimeout(timer);
+      const dateHdr = res.headers.get('date');
+      if (dateHdr) {
+        const srvMs = Date.parse(dateHdr);
+        if (Number.isFinite(srvMs)) {
+          const midpointMs = Math.round((reqStarted + reqEnded) / 2);
+          _serverClockOffsetMs = srvMs - midpointMs;
+          _serverClockSyncedAt = reqEnded;
+        }
+      }
+    } catch {
+      // Keep last known offset (0 if never synced)
+    } finally {
+      _inFlightClockSync = null;
+    }
+    return _serverClockOffsetMs;
+  })();
+  return _inFlightClockSync;
 }
 
 function generateUniqueId(prefix = 'FRV'): string {
@@ -1115,7 +1125,7 @@ function checkGuestChatRateLimit(guestId: string, clientId?: string): void {
   }
 }
 
-async function migrateGuestSupportTicketToMember(
+export async function migrateGuestSupportTicketToMember(
   uid: string,
   memberProfile?: Partial<UserProfile> | null
 ): Promise<void> {
@@ -2404,7 +2414,7 @@ export async function handleFirebaseApiRequest(
 
   // 7. Member Login (protected by per-phone 5-attempt / 10-minute lockout)
   if (cleanPath === '/api/auth/login' && method === 'POST') {
-    const { phone, password } = body;
+    const { phone, password, skipFirebaseSignIn } = body;
     const cleanPhone = normalizeBdPhoneClient(phone);
     if (!cleanPhone || !password) {
       throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 400 });
@@ -2420,42 +2430,44 @@ export async function handleFirebaseApiRequest(
     let uid: string | null = null;
     let token: string | null = null;
 
-    try {
-      const fbRes = await signInFirebaseMember(cleanPhone, password);
-      if (fbRes.deleted) {
-        throw Object.assign(
-          new Error(fbRes.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'),
-          { status: 401 }
-        );
-      }
-      uid = fbRes.uid;
-      token = fbRes.idToken;
-    } catch (authErr: any) {
-      const code = String(authErr?.code || '');
-      if (
-        code === 'auth/wrong-password' ||
-        code === 'auth/invalid-credential' ||
-        code === 'auth/user-not-found'
-      ) {
-        const rec = recordPhoneAuthFailure('login', cleanPhone);
-        if (rec.blockedMs > 0) {
+    if (!skipFirebaseSignIn) {
+      try {
+        const fbRes = await signInFirebaseMember(cleanPhone, password);
+        if (fbRes.deleted) {
           throw Object.assign(
-            new Error(`পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`),
-            { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+            new Error(fbRes.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'),
+            { status: 401 }
           );
         }
-        throw Object.assign(
-          new Error(`মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়। (আরও ${rec.remainingAttempts} বার চেষ্টা বাকি)`),
-          { status: 401, remainingAttempts: rec.remainingAttempts, rateLimited: true }
-        );
+        uid = fbRes.uid;
+        token = fbRes.idToken;
+      } catch (authErr: any) {
+        const code = String(authErr?.code || '');
+        if (
+          code === 'auth/wrong-password' ||
+          code === 'auth/invalid-credential' ||
+          code === 'auth/user-not-found'
+        ) {
+          const rec = recordPhoneAuthFailure('login', cleanPhone);
+          if (rec.blockedMs > 0) {
+            throw Object.assign(
+              new Error(`পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`),
+              { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+            );
+          }
+          throw Object.assign(
+            new Error(`মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়। (আরও ${rec.remainingAttempts} বার চেষ্টা বাকি)`),
+            { status: 401, remainingAttempts: rec.remainingAttempts, rateLimited: true }
+          );
+        }
+        if (authErr?.status === 401 || code.startsWith('auth/')) {
+          throw Object.assign(
+            new Error(normalizeFirebaseAuthErrorMessage(authErr, 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।')),
+            { status: authErr?.status || 401 }
+          );
+        }
+        throw authErr;
       }
-      if (authErr?.status === 401 || code.startsWith('auth/')) {
-        throw Object.assign(
-          new Error(normalizeFirebaseAuthErrorMessage(authErr, 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।')),
-          { status: authErr?.status || 401 }
-        );
-      }
-      throw authErr;
     }
 
     if (!uid || !token) {
@@ -2607,7 +2619,7 @@ export async function handleFirebaseApiRequest(
               console.warn('[FRUVELLA Legacy Migration Login Bonus Skipped]', bonusErr);
             }
 
-            await migrateGuestSupportTicketToMember(uid, userProfile).catch(() => {});
+            void migrateGuestSupportTicketToMember(uid, userProfile).catch(() => {});
             return { ok: true, user: userProfile, token };
           }
         } else {
@@ -2667,7 +2679,7 @@ export async function handleFirebaseApiRequest(
 
     clearPhoneAuthFailures('login', cleanPhone);
     void ensureMemberReferralTreeInFirestore(uid, loadedProfile).catch(() => {});
-    await migrateGuestSupportTicketToMember(uid, loadedProfile).catch(() => {});
+    void migrateGuestSupportTicketToMember(uid, loadedProfile).catch(() => {});
 
     return {
       ok: true,
@@ -2906,8 +2918,9 @@ export async function handleFirebaseApiRequest(
   }
 
 
-  // 12. /api/me
+  // 12. /api/me (Single parallel batch of all needed member queries — no sequential waterfall)
   if (cleanPath === '/api/me') {
+    const tMeStart = nowPerfMs();
     await authPersistenceReady;
     const cur = auth.currentUser;
     if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
@@ -2919,45 +2932,119 @@ export async function handleFirebaseApiRequest(
     const forceMeRefresh = queryParams.get('fresh') === '1';
     const cachedMe = _meCache.get(cur.uid);
     if (!forceMeRefresh && cachedMe && Date.now() - cachedMe.ts < ME_CACHE_TTL_MS) {
+      recordMeHydrationTiming(nowPerfMs() - tMeStart, { cache_hit: 0 });
       return cachedMe.data;
     }
 
-    let memSnap: import('firebase/firestore').DocumentSnapshot | null = null;
-    let lastReadErr: any = null;
-    const retryDelays = [250, 600];
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        memSnap =
-          attempt === 0
-            ? await getDoc(doc(db, 'members', cur.uid))
-            : await getDocFromServer(doc(db, 'members', cur.uid));
-        if (!memSnap.exists() && attempt === 0) {
-          // Confirm directly from Firestore server before assuming account is missing
-          try {
-            const srvSnap = await getDocFromServer(doc(db, 'members', cur.uid));
-            memSnap = srvSnap;
-          } catch (srvErr: any) {
-            lastReadErr = srvErr;
-            memSnap = null;
-            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+    const meSubqueries: Record<string, number> = {};
+    const timed = <T,>(key: string, promiseFn: () => Promise<T>): Promise<T> => {
+      const t0 = nowPerfMs();
+      return promiseFn().finally(() => {
+        meSubqueries[key] = nowPerfMs() - t0;
+      });
+    };
+
+    const readMemberDocWithRetry = async () => {
+      let memSnap: import('firebase/firestore').DocumentSnapshot | null = null;
+      let lastReadErr: any = null;
+      const retryDelays = [250, 600];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          memSnap =
+            attempt === 0
+              ? await getDoc(doc(db, 'members', cur.uid))
+              : await getDocFromServer(doc(db, 'members', cur.uid));
+          if (!memSnap.exists() && attempt === 0) {
+            try {
+              const srvSnap = await getDocFromServer(doc(db, 'members', cur.uid));
+              memSnap = srvSnap;
+            } catch (srvErr: any) {
+              lastReadErr = srvErr;
+              memSnap = null;
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+              continue;
+            }
+          }
+          lastReadErr = null;
+          break;
+        } catch (readErr: any) {
+          lastReadErr = readErr;
+          const code = String(readErr?.code || '');
+          if (attempt < 2) {
+            if (code === 'permission-denied' || code === 'unauthenticated') {
+              await cur.getIdToken(true).catch(() => {});
+            }
+            await new Promise((r) => setTimeout(r, retryDelays[attempt] || 400));
             continue;
           }
         }
-        lastReadErr = null;
-        break;
-      } catch (readErr: any) {
-        lastReadErr = readErr;
-        const code = String(readErr?.code || '');
-        if (attempt < 2) {
-          if (code === 'permission-denied' || code === 'unauthenticated') {
-            await cur.getIdToken(true).catch(() => {});
-          }
-          await new Promise((r) => setTimeout(r, retryDelays[attempt] || 400));
-          continue;
-        }
       }
-    }
+      return { memSnap, lastReadErr };
+    };
 
+    const [
+      memReadRes,
+      isDel,
+      clockOffsetMs,
+      liveSettings,
+      txSnap,
+      subRes,
+      topRes,
+      paSnap,
+      topSnap,
+      wSnap,
+      notifSnaps,
+      wcSnap,
+      teamData,
+    ] = await Promise.all([
+      timed('member_doc', readMemberDocWithRetry),
+      timed('deleted_check', () => isDeletedMemberInFirestore(cur.uid, null).catch(() => false)),
+      timed('clock_sync', () => syncServerClockOffset().catch(() => 0)),
+      timed('app_settings', () => loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS }))),
+      timed('transactions', () =>
+        getDocs(query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(150))).catch(() => null)
+      ),
+      timed('orders_sub', () =>
+        getDocs(query(collection(db, 'members', cur.uid, 'orders'), limit(100)))
+          .then((snap) => ({ ok: true as const, snap }))
+          .catch(() => ({ ok: false as const, snap: null }))
+      ),
+      timed('orders_top', () =>
+        getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid), limit(100)))
+          .then((snap) => ({ ok: true as const, snap }))
+          .catch(() => ({ ok: false as const, snap: null }))
+      ),
+      timed('payment_accounts', () =>
+        getDocs(query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))).catch(() => null)
+      ),
+      timed('topup_requests', () =>
+        getDocs(query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(40))).catch(() => null)
+      ),
+      timed('withdraw_requests', () =>
+        getDocs(query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(40))).catch(() => null)
+      ),
+      timed('notifications', () =>
+        Promise.all([
+          getDocs(query(collection(db, 'notifications'), where('uid', '==', null), limit(15))).catch(() => null),
+          getDocs(query(collection(db, 'notifications'), where('uid', '==', cur.uid), limit(20))).catch(() => null),
+        ])
+      ),
+      timed('weekly_salary_claims', () =>
+        getDocs(query(collection(db, 'weekly_salary_claims'), where('uid', '==', cur.uid), limit(20))).catch(() => null)
+      ),
+      timed('team_members', () =>
+        fetchMemberTeamTiersFromFirestore(cur.uid).catch(() => ({
+          referrals: [],
+          B: [],
+          C: [],
+          D: [],
+          weeklyInviteCount: 0,
+          weekKey: '',
+        }))
+      ),
+    ]);
+
+    const { memSnap, lastReadErr } = memReadRes;
     if (!memSnap) {
       const errCode = String(lastReadErr?.code || '').trim();
       const errMsg = String(lastReadErr?.message || 'প্রোফাইল লোড করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।').trim();
@@ -2967,7 +3054,6 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    const isDel = await isDeletedMemberInFirestore(cur.uid, null).catch(() => false);
     if (isDel) {
       _meCache.delete(cur.uid);
       if (!isMemberAuthTransitionInProgress() && !isMemberRegistrationInProgress()) {
@@ -3004,14 +3090,10 @@ export async function handleFirebaseApiRequest(
     let todayReceived = 0;
     let yesterdayReceived = 0;
     const dailyPayoutLatestMsByOrder = new Map<string, number>();
-    const clockForTxMs = await syncServerClockOffset().catch(() => 0);
-    const effectiveTxNowMs = Date.now() + clockForTxMs;
+    const effectiveTxNowMs = Date.now() + clockOffsetMs;
     const todayBdDay = toBangladeshDateKey(effectiveTxNowMs);
     const yestBdDay = toBangladeshDateKey(effectiveTxNowMs - 86400 * 1000);
-    try {
-      const txSnap = await getDocs(
-        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(150))
-      );
+    if (txSnap) {
       transactions = txSnap.docs
         .map((d, i) => {
           const td = d.data();
@@ -3048,8 +3130,6 @@ export async function handleFirebaseApiRequest(
           };
         })
         .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-    } catch {
-      // ignore
     }
 
     // Orders (merge members/{uid}/orders + top-level /orders; never silently cache empty on read error)
@@ -3057,19 +3137,9 @@ export async function handleFirebaseApiRequest(
     let ordersFetchFailed = false;
     try {
       const terminalOrderStatuses = new Set(['completed', 'cancelled', 'refunded', 'missed_window']);
-      const [subRes, topRes, liveSettingsForMe, clockOffsetMs] = await Promise.all([
-        getDocs(collection(db, 'members', cur.uid, 'orders'))
-          .then((snap) => ({ ok: true as const, snap }))
-          .catch(() => ({ ok: false as const, snap: null })),
-        getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid)))
-          .then((snap) => ({ ok: true as const, snap }))
-          .catch(() => ({ ok: false as const, snap: null })),
-        loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
-        syncServerClockOffset().catch(() => 0),
-      ]);
-      const rawWinH = Number(liveSettingsForMe?.first_window_hours || '24');
+      const rawWinH = Number(liveSettings?.first_window_hours || '24');
       const liveFirstHours = Number.isFinite(rawWinH) && rawWinH >= 1 && rawWinH <= 168 ? Math.floor(rawWinH) : 24;
-      const liveSecondHours = Number(liveSettingsForMe?.second_window_hours || '24') || 24;
+      const liveSecondHours = Number(liveSettings?.second_window_hours || '24') || 24;
       if (!subRes.ok) {
         ordersFetchFailed = true;
       }
@@ -3195,35 +3265,34 @@ export async function handleFirebaseApiRequest(
 
     // Payment Accounts (Rule 5: strictly return the single locked approved account, auto-promoting legacy first-time pending if no approved exists)
     let paymentAccounts: any[] = [];
-    try {
-      const paSnap = await getDocs(
-        query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
-      );
-      const resolved = await resolveLockedPaymentAccountDocs(paSnap.docs, true);
-      if (resolved.selectedDoc && resolved.selectedData) {
-        const pd = resolved.selectedData;
-        const updatedIso =
-          typeof pd.updatedAt?.toDate === 'function'
-            ? pd.updatedAt.toDate().toISOString()
-            : typeof pd.createdAt?.toDate === 'function'
-              ? pd.createdAt.toDate().toISOString()
-              : String(pd.updated_at || pd.created_at || new Date().toISOString());
-        paymentAccounts = [
-          {
-            id: 1,
-            docId: resolved.selectedDoc.id,
-            user_id: user.id,
-            method: pd.method === 'nagad' ? 'nagad' : 'bkash',
-            account_holder: String(pd.account_holder || ''),
-            account_number: String(pd.account_number || ''),
-            approval_status: 'approved',
-            is_primary: 1,
-            updated_at: updatedIso,
-          },
-        ];
+    if (paSnap) {
+      try {
+        const resolved = await resolveLockedPaymentAccountDocs(paSnap.docs, true);
+        if (resolved.selectedDoc && resolved.selectedData) {
+          const pd = resolved.selectedData;
+          const updatedIso =
+            typeof pd.updatedAt?.toDate === 'function'
+              ? pd.updatedAt.toDate().toISOString()
+              : typeof pd.createdAt?.toDate === 'function'
+                ? pd.createdAt.toDate().toISOString()
+                : String(pd.updated_at || pd.created_at || new Date().toISOString());
+          paymentAccounts = [
+            {
+              id: 1,
+              docId: resolved.selectedDoc.id,
+              user_id: user.id,
+              method: pd.method === 'nagad' ? 'nagad' : 'bkash',
+              account_holder: String(pd.account_holder || ''),
+              account_number: String(pd.account_number || ''),
+              approval_status: 'approved',
+              is_primary: 1,
+              updated_at: updatedIso,
+            },
+          ];
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
 
     // Payment Change Requests are no longer active for members under locked-account policy
@@ -3231,10 +3300,7 @@ export async function handleFirebaseApiRequest(
 
     // Topups
     let topups: TopupRequest[] = [];
-    try {
-      const topSnap = await getDocs(
-        query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(40))
-      );
+    if (topSnap) {
       topups = topSnap.docs
         .map((d, i) => {
           const td = d.data() as Record<string, any>;
@@ -3257,16 +3323,11 @@ export async function handleFirebaseApiRequest(
           } as TopupRequest;
         })
         .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-    } catch {
-      // ignore
     }
 
     // Withdrawals
     let withdrawals: WithdrawRequest[] = [];
-    try {
-      const wSnap = await getDocs(
-        query(collection(db, 'withdraw_requests'), where('uid', '==', cur.uid), limit(40))
-      );
+    if (wSnap) {
       withdrawals = wSnap.docs
         .map((d, i) => {
           const wd = d.data() as Record<string, any>;
@@ -3277,17 +3338,12 @@ export async function handleFirebaseApiRequest(
           return { id: i + 1, request_number: d.id, ...wd, created_at: createdIso } as WithdrawRequest;
         })
         .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-    } catch {
-      // ignore
     }
 
     // Notifications (Split query: global uid == null + personal uid == cur.uid to satisfy hardened rules!)
     let notifications: any[] = [];
-    try {
-      const [globalNotifs, myNotifs] = await Promise.all([
-        getDocs(query(collection(db, 'notifications'), where('uid', '==', null), limit(15))).catch(() => null),
-        getDocs(query(collection(db, 'notifications'), where('uid', '==', cur.uid), limit(20))).catch(() => null),
-      ]);
+    if (notifSnaps) {
+      const [globalNotifs, myNotifs] = notifSnaps;
       const seenIds = new Set<string>();
       const merged: any[] = [];
       for (const snap of [myNotifs, globalNotifs]) {
@@ -3311,25 +3367,12 @@ export async function handleFirebaseApiRequest(
         }
       }
       notifications = merged.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-    } catch {
-      // ignore
     }
 
     // Weekly salary claims from weekly_salary_claims
-    let claimedTiers: number[] = [];
-    try {
-      const wcSnap = await getDocs(
-        query(collection(db, 'weekly_salary_claims'), where('uid', '==', cur.uid), limit(20))
-      );
-      claimedTiers = wcSnap.docs.map((d) => Number(d.data().tierCount || d.data().tier_count || 0)).filter((n) => n > 0);
-    } catch {
-      // ignore
-    }
-
-    const [liveSettings, teamData] = await Promise.all([
-      loadMergedAppSettings(),
-      fetchMemberTeamTiersFromFirestore(cur.uid),
-    ]);
+    const claimedTiers: number[] = wcSnap
+      ? wcSnap.docs.map((d) => Number(d.data().tierCount || d.data().tier_count || 0)).filter((n) => n > 0)
+      : [];
 
     const mePayload = {
       user,
@@ -3388,6 +3431,7 @@ export async function handleFirebaseApiRequest(
     if (!ordersFetchFailed) {
       _meCache.set(cur.uid, { ts: Date.now(), data: mePayload });
     }
+    recordMeHydrationTiming(nowPerfMs() - tMeStart, meSubqueries);
     return mePayload;
   }
 

@@ -190,41 +190,43 @@ export async function isDeletedMemberInFirestore(
 ): Promise<boolean> {
   try {
     const cleanUid = typeof uid === 'string' ? uid.trim() : '';
-    if (cleanUid && VALID_ID_RE.test(cleanUid)) {
-      const uidDelSnap = await getDoc(doc(db, 'deleted_members', `del_uid_${cleanUid}`)).catch(() => null);
-      if (uidDelSnap?.exists()) return true;
-    }
-
     const cleanPhone = phone ? normalizeBdPhoneClient(phone) : null;
-    if (cleanPhone && VALID_PHONE_RE.test(cleanPhone)) {
-      const phoneDelSnap = await getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null);
-      if (phoneDelSnap?.exists()) {
-        if (!cleanUid) return true;
-        const delData = phoneDelSnap.data() || {};
-        const delUid = String(delData.uid || '').trim();
-        if (delUid && delUid === cleanUid) return true;
+    const hasUid = Boolean(cleanUid && VALID_ID_RE.test(cleanUid));
+    const hasPhone = Boolean(cleanPhone && VALID_PHONE_RE.test(cleanPhone));
 
-        // Block any pre-deletion snapshot timestamp even if uid wasn't previously recorded
-        const delMs = delData.deleted_at ? Date.parse(String(delData.deleted_at)) : NaN;
-        const createdMs = createdAtIso ? Date.parse(String(createdAtIso)) : NaN;
-        if (Number.isFinite(delMs) && Number.isFinite(createdMs) && createdMs < delMs) {
-          return true;
-        }
+    const [uidDelSnap, phoneDelSnap] = await Promise.all([
+      hasUid ? getDoc(doc(db, 'deleted_members', `del_uid_${cleanUid}`)).catch(() => null) : Promise.resolve(null),
+      hasPhone ? getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null) : Promise.resolve(null),
+    ]);
 
-        // If a brand-new UID re-registered this phone AFTER deletion (delUid !== cleanUid), allow it cleanly!
-        if (delUid && delUid !== cleanUid) {
-          return false;
-        }
-        // Fallback when legacy tombstone had no uid: allow if createdAtIso is strictly after deletion or phone_index matches cleanUid
-        if (!delUid && Number.isFinite(delMs) && Number.isFinite(createdMs) && createdMs >= delMs) {
-          return false;
-        }
-        const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
-        if (pIdxSnap?.exists() && String(pIdxSnap.data()?.uid || '') === cleanUid) {
-          return false;
-        }
-        return !createdAtIso;
+    if (uidDelSnap?.exists()) return true;
+
+    if (cleanPhone && phoneDelSnap?.exists()) {
+      if (!cleanUid) return true;
+      const delData = phoneDelSnap.data() || {};
+      const delUid = String(delData.uid || '').trim();
+      if (delUid && delUid === cleanUid) return true;
+
+      // Block any pre-deletion snapshot timestamp even if uid wasn't previously recorded
+      const delMs = delData.deleted_at ? Date.parse(String(delData.deleted_at)) : NaN;
+      const createdMs = createdAtIso ? Date.parse(String(createdAtIso)) : NaN;
+      if (Number.isFinite(delMs) && Number.isFinite(createdMs) && createdMs < delMs) {
+        return true;
       }
+
+      // If a brand-new UID re-registered this phone AFTER deletion (delUid !== cleanUid), allow it cleanly!
+      if (delUid && delUid !== cleanUid) {
+        return false;
+      }
+      // Fallback when legacy tombstone had no uid: allow if createdAtIso is strictly after deletion or phone_index matches cleanUid
+      if (!delUid && Number.isFinite(delMs) && Number.isFinite(createdMs) && createdMs >= delMs) {
+        return false;
+      }
+      const pIdxSnap = await getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null);
+      if (pIdxSnap?.exists() && String(pIdxSnap.data()?.uid || '') === cleanUid) {
+        return false;
+      }
+      return !createdAtIso;
     }
   } catch {
     // ignore transient lookup failures
@@ -413,8 +415,20 @@ export async function signInFirebaseMember(
   deleted?: boolean;
   error?: string;
   authEmail?: string;
+  timings?: {
+    persistenceMs: number;
+    signInMs: number;
+    deletedAndTokenMs: number;
+    attempts: number;
+  };
 }> {
+  const perfNow = () =>
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const tPersist0 = perfNow();
   await authPersistenceReady;
+  const persistenceMs = Math.max(0, Math.round((perfNow() - tPersist0) * 100) / 100);
   const cleanPhone = normalizeBdPhoneClient(phone) || String(phone || '').replace(/\D/g, '');
 
   const candidates: string[] = [];
@@ -435,10 +449,22 @@ export async function signInFirebaseMember(
   pushCandidate(getCachedMemberAuthEmail(cleanPhone));
   pushCandidate(toMemberAuthEmail(cleanPhone));
 
+  let totalSignInMs = 0;
+  let attempts = 0;
   for (const email of candidates) {
+    attempts += 1;
+    const tSign0 = perfNow();
     try {
       const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password));
-      const isDeleted = await isDeletedMemberInFirestore(cred.user.uid, cleanPhone);
+      totalSignInMs += perfNow() - tSign0;
+
+      const tPost0 = perfNow();
+      const [isDeleted, idToken] = await Promise.all([
+        isDeletedMemberInFirestore(cred.user.uid, cleanPhone),
+        cred.user.getIdToken(),
+      ]);
+      const deletedAndTokenMs = Math.max(0, Math.round((perfNow() - tPost0) * 100) / 100);
+
       if (isDeleted) {
         await signOut(auth).catch(() => {});
         return {
@@ -447,12 +473,29 @@ export async function signInFirebaseMember(
           needsEnroll: false,
           deleted: true,
           error: 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।',
+          timings: {
+            persistenceMs,
+            signInMs: Math.max(0, Math.round(totalSignInMs * 100) / 100),
+            deletedAndTokenMs,
+            attempts,
+          },
         };
       }
       cacheMemberAuthEmail(cleanPhone, email);
-      const idToken = await cred.user.getIdToken();
-      return { uid: cred.user.uid, idToken, needsEnroll: false, authEmail: email };
+      return {
+        uid: cred.user.uid,
+        idToken,
+        needsEnroll: false,
+        authEmail: email,
+        timings: {
+          persistenceMs,
+          signInMs: Math.max(0, Math.round(totalSignInMs * 100) / 100),
+          deletedAndTokenMs,
+          attempts,
+        },
+      };
     } catch (err: any) {
+      totalSignInMs += perfNow() - tSign0;
       const code = String(err?.code || '');
       if (
         code === 'auth/user-not-found' ||
@@ -467,7 +510,17 @@ export async function signInFirebaseMember(
     }
   }
 
-  return { uid: null, idToken: null, needsEnroll: true };
+  return {
+    uid: null,
+    idToken: null,
+    needsEnroll: true,
+    timings: {
+      persistenceMs,
+      signInMs: Math.max(0, Math.round(totalSignInMs * 100) / 100),
+      deletedAndTokenMs: 0,
+      attempts,
+    },
+  };
 }
 
 export async function enrollLegacyFirebaseMember(
@@ -737,13 +790,38 @@ export function subscribeMemberLiveCollections(
   const unsubs: Array<() => void> = [];
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let targetDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let sawFirstOrders = false;
-  let sawFirstTopups = false;
-  let sawFirstWithdraws = false;
-  let sawFirstTarget = false;
-  let sawFirstNotifs = false;
-  let sawFirstTeam = false;
-  let sawFirstPayAccounts = false;
+  const startedAt = Date.now();
+  const makeInitialGuard = () => {
+    let sawInitialLocal = false;
+    let sawInitialServer = false;
+    return (snap: any): boolean => {
+      if (snap?.metadata?.fromCache) {
+        if (!sawInitialLocal) {
+          sawInitialLocal = true;
+          return false;
+        }
+      } else {
+        if (!sawInitialServer) {
+          sawInitialServer = true;
+          if (!sawInitialLocal || Date.now() - startedAt < 2500) {
+            sawInitialLocal = true;
+            return false;
+          }
+        }
+      }
+      if (typeof snap?.docChanges === 'function' && snap.docChanges().length === 0) {
+        return false;
+      }
+      return true;
+    };
+  };
+  const shouldEmitOrders = makeInitialGuard();
+  const shouldEmitTopups = makeInitialGuard();
+  const shouldEmitWithdraws = makeInitialGuard();
+  const shouldEmitTarget = makeInitialGuard();
+  const shouldEmitNotifs = makeInitialGuard();
+  const shouldEmitTeam = makeInitialGuard();
+  const shouldEmitPayAccounts = makeInitialGuard();
 
   const scheduleData = () => {
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -763,11 +841,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'members', uid, 'orders'), limit(50)),
-        () => {
-          if (!sawFirstOrders) {
-            sawFirstOrders = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitOrders(snap)) return;
           scheduleData();
         },
         () => {}
@@ -776,11 +851,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(50)),
-        () => {
-          if (!sawFirstTopups) {
-            sawFirstTopups = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitTopups(snap)) return;
           scheduleData();
           scheduleTarget();
         },
@@ -790,11 +862,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'withdraw_requests'), where('uid', '==', uid), limit(50)),
-        () => {
-          if (!sawFirstWithdraws) {
-            sawFirstWithdraws = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitWithdraws(snap)) return;
           scheduleData();
         },
         () => {}
@@ -803,11 +872,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'members', uid, 'team_target_recharges'), limit(200)),
-        () => {
-          if (!sawFirstTarget) {
-            sawFirstTarget = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitTarget(snap)) return;
           scheduleTarget();
         },
         () => {}
@@ -816,11 +882,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'notifications'), where('uid', '==', uid), limit(30)),
-        () => {
-          if (!sawFirstNotifs) {
-            sawFirstNotifs = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitNotifs(snap)) return;
           scheduleData();
         },
         () => {}
@@ -829,11 +892,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'members', uid, 'team_members'), limit(100)),
-        () => {
-          if (!sawFirstTeam) {
-            sawFirstTeam = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitTeam(snap)) return;
           scheduleData();
         },
         () => {}
@@ -842,11 +902,8 @@ export function subscribeMemberLiveCollections(
     unsubs.push(
       onSnapshot(
         query(collection(db, 'payment_accounts'), where('uid', '==', uid), limit(10)),
-        () => {
-          if (!sawFirstPayAccounts) {
-            sawFirstPayAccounts = true;
-            return;
-          }
+        (snap) => {
+          if (!shouldEmitPayAccounts(snap)) return;
           scheduleData();
         },
         () => {}

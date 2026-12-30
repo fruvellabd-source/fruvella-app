@@ -12,7 +12,15 @@ import {
 } from 'lucide-react';
 import { signInWithCustomToken } from 'firebase/auth';
 import { auth } from '../firebase.ts';
-import { apiFetch, setCustomerToken } from '../api.ts';
+import { apiFetch, getGuestSupportId, setCustomerToken } from '../api.ts';
+import { migrateGuestSupportTicketToMember } from '../lib/firebaseBackend.ts';
+import {
+  abortLoginTimingSession,
+  finishLoginAuthScreenTiming,
+  nowPerfMs,
+  recordLoginTimingStep,
+  startLoginTimingSession,
+} from '../lib/loginTimings.ts';
 import {
   clearPhoneAuthFailures,
   formatAuthCooldownBn,
@@ -30,9 +38,7 @@ import {
   endMemberRegistration,
   enrollLegacyFirebaseMember,
   ensureMemberReferralTreeInFirestore,
-  fetchMemberFromFirestore,
   fetchMemberFromFirestoreDetailed,
-  fetchOrdersFromFirestore,
   isDeletedMemberInFirestore,
   normalizeBdPhoneClient,
   normalizeFirebaseAuthErrorMessage,
@@ -201,6 +207,10 @@ export function AuthViews({
   const loginSubmittingRef = useRef(false);
   const registerSubmittingRef = useRef(false);
   const isMountedRef = useRef(true);
+  const loginPhoneInputRef = useRef<HTMLInputElement | null>(null);
+  const loginPasswordInputRef = useRef<HTMLInputElement | null>(null);
+  const loginCaptchaInputRef = useRef<HTMLInputElement | null>(null);
+  const regCaptchaInputRef = useRef<HTMLInputElement | null>(null);
 
   // Register state (ZERO SMS OTP — Instant Active Login + ৳200 Login Bonus)
   const [regName, setRegName] = useState('');
@@ -334,18 +344,30 @@ export function AuthViews({
     setError('');
     setSuccessMsg('');
     setLoading(true);
+    const timingId = startLoginTimingSession();
+    let finishedTiming = false;
     let authGuardActive = false;
     let attemptPhone = '';
     try {
-      const normPhone = normalizeBdPhoneClient(loginPhone);
-      if (!normPhone || !loginPassword) {
+      const tPre0 = nowPerfMs();
+      const rawPhoneValue = loginPhoneInputRef.current?.value ?? loginPhone;
+      const rawPasswordValue = loginPasswordInputRef.current?.value ?? loginPassword;
+      const rawCaptchaValue = loginCaptchaInputRef.current?.value ?? loginCaptchaInput;
+      if (rawPhoneValue !== loginPhone) setLoginPhone(rawPhoneValue);
+      if (rawPasswordValue !== loginPassword) setLoginPassword(rawPasswordValue);
+      if (rawCaptchaValue !== loginCaptchaInput) setLoginCaptchaInput(rawCaptchaValue);
+
+      const normPhone = normalizeBdPhoneClient(rawPhoneValue);
+      if (!normPhone || !rawPasswordValue) {
         throw new Error('মোবাইল নম্বর এবং পাসওয়ার্ড দিন।');
       }
       attemptPhone = normPhone;
 
-      const capCheck = verifyDeviceCaptcha(loginCaptchaInput, loginCaptchaCode);
+      const capCheck = verifyDeviceCaptcha(rawCaptchaValue, loginCaptchaCode);
       if (!capCheck.valid) {
-        refreshLoginCaptcha();
+        if (!capCheck.isEmpty) {
+          refreshLoginCaptcha();
+        }
         throw new Error(capCheck.error || 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।');
       }
 
@@ -356,11 +378,12 @@ export function AuthViews({
           `পরপর ৫ বার ভুল পাসওয়ার্ড দেওয়ার কারণে এই নম্বরের লগইন বন্ধ আছে। ${formatAuthCooldownBn(cooldownMs)} পর আবার চেষ্টা করুন।`
         );
       }
+      recordLoginTimingStep(timingId, 'precheck_validation', 'ফোন ও ক্যাপচা যাচাই', nowPerfMs() - tPre0);
 
       authGuardActive = true;
       beginMemberAuthTransition();
 
-      // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
+      // Step 1: Firebase Auth sign-in + parallel deleted check & token
       let fbRes: {
         uid: string | null;
         idToken: string | null;
@@ -368,35 +391,142 @@ export function AuthViews({
         deleted?: boolean;
         error?: string;
         authEmail?: string;
+        timings?: {
+          persistenceMs: number;
+          signInMs: number;
+          deletedAndTokenMs: number;
+          attempts: number;
+        };
       } = {
         uid: null,
         idToken: null,
         needsEnroll: false,
       };
       let fbPreLoginErr: any = null;
-      let firestoreProfile = null;
-      let firestoreOrders: any[] = [];
+      let preFetchRes: Awaited<ReturnType<typeof fetchMemberFromFirestoreDetailed>> | null = null;
       try {
-        fbRes = await signInFirebaseMember(normPhone, loginPassword);
+        fbRes = await signInFirebaseMember(normPhone, rawPasswordValue);
+        if (fbRes.timings) {
+          recordLoginTimingStep(
+            timingId,
+            'auth_persistence_ready',
+            'Firebase সেশন প্রস্তুতি',
+            fbRes.timings.persistenceMs
+          );
+          recordLoginTimingStep(
+            timingId,
+            'firebase_auth_signin',
+            'Firebase পাসওয়ার্ড যাচাই',
+            fbRes.timings.signInMs,
+            { detail: `${fbRes.timings.attempts} attempt` }
+          );
+          recordLoginTimingStep(
+            timingId,
+            'deleted_check_and_token',
+            'ডিলিট চেক ও টোকেন (প্যারালাল)',
+            fbRes.timings.deletedAndTokenMs
+          );
+        }
         if (fbRes.deleted) {
           throw new Error(
             fbRes.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'
           );
         }
         if (fbRes.uid) {
-          [firestoreProfile, firestoreOrders] = await Promise.all([
-            fetchMemberFromFirestore(fbRes.uid).catch(() => null),
-            fetchOrdersFromFirestore(fbRes.uid).catch(() => []),
-          ]);
+          const tProf0 = nowPerfMs();
+          preFetchRes = await fetchMemberFromFirestoreDetailed(fbRes.uid);
+          recordLoginTimingStep(
+            timingId,
+            'firestore_member_profile',
+            'সদস্য প্রোফাইল (members/{uid}) পড়া',
+            nowPerfMs() - tProf0
+          );
         }
       } catch (fbErr: any) {
         if (fbRes.deleted) {
           throw fbErr;
         }
         fbPreLoginErr = fbErr;
-        // Proceed cleanly to server verification; preserve fbPreLoginErr if Firebase session cannot establish
       }
 
+      // Fast Path: Firebase Auth + authoritative Firestore member doc both succeeded -> enter immediately!
+      if (fbRes.uid && preFetchRes?.snapshot && auth.currentUser?.uid === fbRes.uid) {
+        const snap = preFetchRes.snapshot;
+        if (auth.currentUser.email) {
+          cacheMemberAuthEmail(snap.phone || normPhone, auth.currentUser.email);
+        }
+        const fastUser: UserProfile = {
+          id: 1,
+          firebase_uid: fbRes.uid,
+          member_code: snap.member_code || 'FRV-200001',
+          name: snap.name || 'সদস্য',
+          phone: snap.phone || normPhone,
+          role: 'member',
+          status: snap.status,
+          suspension_reason: snap.suspension_reason ?? null,
+          referral_code: snap.referral_code || '100001',
+          referred_by_admin: snap.referred_by_admin ? 1 : 0,
+          referred_by_code: snap.referred_by_code ?? null,
+          wallet_balance: Math.max(0, Number(snap.wallet_balance || 0)),
+          topup_wallet_balance: Math.max(0, Number(snap.topup_wallet_balance || 0)),
+          pending_amount: Math.max(0, Number(snap.pending_amount || 0)),
+          received_amount: Math.max(0, Number(snap.received_amount || 0)),
+          referral_bonus_total: Math.max(0, Number(snap.referral_bonus_total || 0)),
+          product_bonus_total: Math.max(0, Number(snap.product_bonus_total || 0)),
+          login_bonus_awarded: snap.login_bonus_awarded ? 1 : 0,
+          is_migrated: snap.is_migrated ? 1 : 0,
+          legacy_member_id: snap.legacy_member_id ?? null,
+          migration_verified: snap.migration_verified ? 1 : 0,
+          created_at: snap.created_at || new Date().toISOString(),
+        };
+        const fastToken = fbRes.idToken || `fb_direct_${fbRes.uid}`;
+
+        recordLoginTimingStep(
+          timingId,
+          'legacy_server_fallback',
+          'সার্ভার ফলের ব্যাকআপ (/api/auth/login)',
+          0,
+          { skipped: true, detail: 'fast_firestore' }
+        );
+
+        void ensureMemberReferralTreeInFirestore(fbRes.uid, snap).catch(() => {});
+        if (getGuestSupportId()) {
+          void migrateGuestSupportTicketToMember(fbRes.uid, fastUser).catch(() => {});
+        }
+
+        clearPhoneAuthFailures('login', normPhone);
+        if (rememberPassword) {
+          saveMemberCreds(fastUser.phone || rawPhoneValue, true);
+          setHasSavedCreds(true);
+        } else {
+          clearSavedMemberCreds();
+          setHasSavedCreds(false);
+        }
+        setCustomerToken(fastToken);
+        finishLoginAuthScreenTiming(timingId, 'fast_firestore');
+        finishedTiming = true;
+        onAuthenticated(fastUser, fastToken);
+        return;
+      }
+
+      // If Firebase Auth signed in but Firestore read hit an explicit error (offline / permission-denied), surface immediately
+      if (fbRes.uid && preFetchRes && !preFetchRes.snapshot && preFetchRes.errorCode) {
+        const isDel = await isDeletedMemberInFirestore(fbRes.uid, normPhone).catch(() => false);
+        if (isDel) {
+          throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+        }
+        if (preFetchRes.errorCode === 'permission-denied') {
+          throw new Error(
+            `সদস্য প্রোফাইল (members/${fbRes.uid}) পড়ার অনুমতি পাওয়া যায়নি (${preFetchRes.errorCode})। অনুগ্রহ করে আবার লগইন করুন অথবা সাপোর্টে যোগাযোগ করুন।`
+          );
+        }
+        throw new Error(
+          `সদস্য প্রোফাইল লোড করা যায়নি (${preFetchRes.errorCode})। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।`
+        );
+      }
+
+      // Fallback Path ONLY for legacy unmigrated / password-synced accounts or missing member profile recovery
+      const tFallback0 = nowPerfMs();
       const res = await apiFetch<{
         token: string;
         user: UserProfile;
@@ -408,13 +538,19 @@ export function AuthViews({
           method: 'POST',
           body: JSON.stringify({
             phone: normPhone,
-            password: loginPassword,
+            password: rawPasswordValue,
             firebaseIdToken: fbRes.idToken || undefined,
-            firestoreProfile: firestoreProfile || undefined,
-            firestoreOrders: firestoreOrders.length > 0 ? firestoreOrders : undefined,
+            firestoreProfile: preFetchRes?.snapshot || undefined,
+            skipFirebaseSignIn: Boolean(fbRes.needsEnroll),
           }),
         },
         null
+      );
+      recordLoginTimingStep(
+        timingId,
+        'legacy_server_fallback',
+        'সার্ভার ফলের ব্যাকআপ (/api/auth/login)',
+        nowPerfMs() - tFallback0
       );
 
       if (res.user.role === 'member') {
@@ -423,15 +559,13 @@ export function AuthViews({
         let fbPostLoginErr: any = null;
         let enrolledCreatedUser: import('firebase/auth').User | null = null;
 
-        // If pre-login sign-in matched a stale/legacy Auth account whose UID or email differs
-        // from the authoritative server account, sign it out and re-authenticate with the authoritative account.
         const serverAuthEmail = String(res.firebaseAuthEmail || '').trim().toLowerCase();
         const uidMismatchesServer = Boolean(
           activeUid && res.user.firebase_uid && activeUid !== res.user.firebase_uid
         );
         const emailMismatchesMissingDoc = Boolean(
           activeUid &&
-            !firestoreProfile &&
+            !preFetchRes?.snapshot &&
             serverAuthEmail &&
             String(fbRes.authEmail || '').trim().toLowerCase() !== serverAuthEmail
         );
@@ -457,7 +591,7 @@ export function AuthViews({
 
         if (!activeUid && serverAuthEmail) {
           try {
-            const retryFb = await signInFirebaseMember(targetPhone, loginPassword, serverAuthEmail);
+            const retryFb = await signInFirebaseMember(targetPhone, rawPasswordValue, serverAuthEmail);
             if (retryFb.deleted) {
               throw new Error(
                 retryFb.error || 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'
@@ -475,7 +609,7 @@ export function AuthViews({
         }
 
         if (!activeUid && !fbPreLoginErr && !res.user.firebase_uid) {
-          const enrolled = await enrollLegacyFirebaseMember(targetPhone, loginPassword);
+          const enrolled = await enrollLegacyFirebaseMember(targetPhone, rawPasswordValue);
           if (enrolled) {
             activeUid = enrolled.uid;
             enrolledCreatedUser = enrolled.user;
@@ -491,8 +625,6 @@ export function AuthViews({
         }
 
         if (!activeUid || !auth.currentUser) {
-          // Single source of truth (Firestore-only): never open dashboard without an active Firebase Auth session,
-          // otherwise /api/me immediately returns 401 and bounces the member back to login.
           const authErr = fbPostLoginErr || fbPreLoginErr;
           throw new Error(
             authErr
@@ -504,8 +636,10 @@ export function AuthViews({
             cacheMemberAuthEmail(targetPhone, auth.currentUser.email);
           }
 
-          // First read Firestore authoritatively — NEVER overwrite or recreate an existing/errored member doc with stale SQLite balances!
-          let fetchRes = await fetchMemberFromFirestoreDetailed(activeUid);
+          let fetchRes =
+            preFetchRes && activeUid === fbRes.uid
+              ? preFetchRes
+              : await fetchMemberFromFirestoreDetailed(activeUid);
           let syncRes: {
             ok: boolean;
             reason?: string;
@@ -518,8 +652,6 @@ export function AuthViews({
             if (isDelBeforeCreate) {
               throw new Error('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
             }
-            // Safe recovery for stuck accounts created under older flows: syncMemberSnapshotToFirestoreDetailed
-            // strictly sets all 6 balances to 0 on create and never overwrites existing docs.
             syncRes = await syncMemberSnapshotToFirestoreDetailed(activeUid, res.user, undefined, {
               signOutIfDeleted: false,
               forceVerifyDoc: true,
@@ -569,7 +701,6 @@ export function AuthViews({
             );
           }
 
-          // Always adopt authoritative Firestore financial fields over potentially stale Express SQLite values
           res.user = {
             ...res.user,
             firebase_uid: activeUid,
@@ -585,20 +716,28 @@ export function AuthViews({
             login_bonus_awarded: fetchRes.snapshot.login_bonus_awarded ? 1 : 0,
           };
           void ensureMemberReferralTreeInFirestore(activeUid, fetchRes.snapshot).catch(() => {});
+          if (getGuestSupportId()) {
+            void migrateGuestSupportTicketToMember(activeUid, res.user).catch(() => {});
+          }
         }
       }
 
       clearPhoneAuthFailures('login', normPhone);
       if (rememberPassword) {
-        saveMemberCreds(res.user.phone || loginPhone, true);
+        saveMemberCreds(res.user.phone || rawPhoneValue, true);
         setHasSavedCreds(true);
       } else {
         clearSavedMemberCreds();
         setHasSavedCreds(false);
       }
       setCustomerToken(res.token);
+      finishLoginAuthScreenTiming(timingId, 'server_fallback');
+      finishedTiming = true;
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
+      if (!finishedTiming) {
+        abortLoginTimingSession(timingId);
+      }
       if (authGuardActive) {
         await signOutFirebaseMember().catch(() => {});
       }
@@ -672,9 +811,13 @@ export function AuthViews({
         throw new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।');
       }
       regAttemptPhone = cleanPhone;
-      const capCheck = verifyDeviceCaptcha(regCaptchaInput, regCaptchaCode);
+      const rawRegCaptcha = regCaptchaInputRef.current?.value ?? regCaptchaInput;
+      if (rawRegCaptcha !== regCaptchaInput) setRegCaptchaInput(rawRegCaptcha);
+      const capCheck = verifyDeviceCaptcha(rawRegCaptcha, regCaptchaCode);
       if (!capCheck.valid) {
-        refreshRegCaptcha();
+        if (!capCheck.isEmpty) {
+          refreshRegCaptcha();
+        }
         throw new Error(capCheck.error || 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।');
       }
       const regCooldownMs = getPhoneAuthCooldownMs('register', cleanPhone);
@@ -933,12 +1076,12 @@ export function AuthViews({
                 <Smartphone className="w-5 h-5 text-slate-800 shrink-0" />
                 <span className="text-sm font-bold text-slate-800 shrink-0">+ 880</span>
                 <input
+                  ref={loginPhoneInputRef}
                   id="fruvella-login-phone"
                   name="username"
                   type="tel"
                   inputMode="tel"
                   autoComplete="username"
-                  required
                   value={loginPhone}
                   onChange={(e) => setLoginPhone(e.target.value)}
                   placeholder={isBn ? '01XXXXXXXXX' : '1XXXXXXXXX'}
@@ -950,11 +1093,11 @@ export function AuthViews({
               <div className="flex items-center gap-2.5 bg-white rounded-full px-4 py-3 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
                 <Lock className="w-5 h-5 text-slate-800 shrink-0" />
                 <input
+                  ref={loginPasswordInputRef}
                   id="fruvella-login-password"
                   name="password"
                   type="password"
                   autoComplete="current-password"
-                  required
                   value={loginPassword}
                   onChange={(e) => setLoginPassword(e.target.value)}
                   placeholder={isBn ? 'পাসওয়ার্ড দিন' : 'Password'}
@@ -966,14 +1109,18 @@ export function AuthViews({
               <div className="flex items-center gap-2 bg-white rounded-full pl-4 pr-2 py-2 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
                 <ShieldCheck className="w-5 h-5 text-slate-800 shrink-0" />
                 <input
+                  ref={loginCaptchaInputRef}
                   id="fruvella-login-captcha"
+                  name="captcha_code"
                   type="text"
+                  inputMode="text"
                   autoComplete="off"
+                  autoCorrect="off"
                   autoCapitalize="characters"
                   spellCheck={false}
-                  required
                   value={loginCaptchaInput}
                   onChange={(e) => setLoginCaptchaInput(e.target.value)}
+                  onCompositionEnd={(e) => setLoginCaptchaInput(e.currentTarget.value)}
                   placeholder={isBn ? 'ছবির কোড লিখুন' : 'Verification code'}
                   className="w-full bg-transparent text-sm font-mono-num text-slate-900 focus:outline-none"
                 />
@@ -1208,14 +1355,18 @@ export function AuthViews({
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl pl-3 pr-2 py-1.5 focus-within:border-emerald-600">
                   <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
                   <input
+                    ref={regCaptchaInputRef}
                     id="fruvella-register-captcha"
+                    name="reg_captcha_code"
                     type="text"
+                    inputMode="text"
                     autoComplete="off"
+                    autoCorrect="off"
                     autoCapitalize="characters"
                     spellCheck={false}
-                    required
                     value={regCaptchaInput}
                     onChange={(e) => setRegCaptchaInput(e.target.value)}
+                    onCompositionEnd={(e) => setRegCaptchaInput(e.currentTarget.value)}
                     placeholder={isBn ? 'ছবির কোড লিখুন' : 'Enter code shown'}
                     className="w-full text-sm font-mono-num focus:outline-none"
                   />

@@ -315,9 +315,9 @@ export function generateDeviceCaptchaCode(previousCode?: string): string {
 
 export function normalizeDeviceCaptchaInput(raw: string): string {
   const bnDigits = '০১২৩৪৫৬৭৮৯';
-  return String(raw || '')
-    .trim()
-    .replace(/\s+/g, '')
+  const normalizedUnicode = String(raw || '').normalize('NFKC');
+  return normalizedUnicode
+    .replace(/[\s\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3000\uFEFF]+/g, '')
     .replace(/[০-৯]/g, (ch) => String(bnDigits.indexOf(ch)))
     .toUpperCase();
 }
@@ -325,15 +325,16 @@ export function normalizeDeviceCaptchaInput(raw: string): string {
 export function verifyDeviceCaptcha(
   input: string,
   displayedCode: string
-): { valid: boolean; error?: string } {
+): { valid: boolean; isEmpty?: boolean; error?: string } {
   const normalizedInput = normalizeDeviceCaptchaInput(input);
   const normalizedExpected = normalizeDeviceCaptchaInput(displayedCode);
   if (!normalizedInput) {
-    return { valid: false, error: 'ক্যাপচা কোডটি সঠিকভাবে লিখুন।' };
+    return { valid: false, isEmpty: true, error: 'ছবির ক্যাপচা কোডটি লিখুন।' };
   }
   if (!normalizedExpected || normalizedInput !== normalizedExpected) {
     return {
       valid: false,
+      isEmpty: false,
       error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।',
     };
   }

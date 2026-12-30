@@ -189,7 +189,7 @@ export function localizeMessage(raw: string | undefined | null, isBn: boolean): 
     [/অ্যাডমিনের নির্দেশনায়/g, 'By admin notice,'],
     [/২৪ থেকে ৪৮ ঘণ্টা/g, '24 to 48 hours'],
     [/মোবাইল নম্বর এবং পাসওয়ার্ড দিন।?/g, 'Please enter your phone number and password.'],
-    [/ক্যাপচা কোডটি সঠিকভাবে লিখুন।?/g, 'Please enter the verification code.'],
+    [/(?:ছবির ক্যাপচা কোডটি লিখুন|ক্যাপচা কোডটি সঠিকভাবে লিখুন)।?/g, 'Please enter the verification code shown.'],
     [/ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।?/g, 'Incorrect verification code. Please enter the new code shown.'],
     [/ভুল মোবাইল নম্বর বা পাসওয়ার্ড।?/g, 'Invalid phone number or password.'],
     [/মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়।?/g, 'Invalid phone number or password.'],
