@@ -296,11 +296,10 @@ export function SupportCenter({
     const reqThreadKey = threadKey;
     const reqCacheKey = cacheStorageKey;
     const reqSeq = ++loadSeqRef.current;
-    const useServerStore = !isGuest && isMemberSupportUsingServer();
-    if (!isGuest && !useServerStore) {
+    if (!isGuest) {
       await authPersistenceReady;
       if (reqSeq !== loadSeqRef.current || activeThreadKeyRef.current !== reqThreadKey) return;
-      if (!auth.currentUser && (isFirebaseDirectMode() || isFirestoreAuthoritativePath('/api/support/ticket'))) {
+      if (!auth.currentUser) {
         return;
       }
     }
@@ -320,7 +319,7 @@ export function SupportCenter({
       }
       if (data.ticket) {
         setTicket(data.ticket);
-        if (isGuest || useServerStore || !auth.currentUser) {
+        if (isGuest || !auth.currentUser) {
           const td = data.ticket as Record<string, any>;
           const typingFlag = Boolean(td.admin_typing);
           const typingAtMs = td.admin_typing_at ? Date.parse(String(td.admin_typing_at)) : 0;
@@ -349,7 +348,6 @@ export function SupportCenter({
         );
         const isStaleUnhydratedFallback =
           !isGuest &&
-          !useServerStore &&
           !auth.currentUser &&
           sameThread &&
           latestCachedTs > 0 &&

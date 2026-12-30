@@ -139,17 +139,72 @@ app.use('/api', (req, res, next) => {
 app.use('/api/support/media', express.json({ limit: '32mb' }));
 app.use(express.json({ limit: '10mb' }));
 
-const captchaStore = new Map<string, { answer: string; exp: number }>();
-const loginCaptchaFailRate = new Map<string, { count: number; resetAt: number }>();
+const AUTH_LOCK_MAX_ATTEMPTS = 5;
+const AUTH_LOCK_DURATION_MS = 10 * 60 * 1000;
+type AuthRateEntry = { count: number; blockedUntil: number; updatedAt: number };
+const loginPhoneFailRate = new Map<string, AuthRateEntry>();
+const registerPhoneRate = new Map<string, AuthRateEntry>();
 
-function pruneCaptchas() {
+function toBnDigitsServer(num: number): string {
+  const bn = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+  return String(Math.max(0, Math.floor(num))).replace(/\d/g, (d) => bn[Number(d)]);
+}
+
+function formatServerCooldownBn(remainingMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins > 0 && secs > 0) {
+    return `${toBnDigitsServer(mins)} মিনিট ${toBnDigitsServer(secs)} সেকেন্ড`;
+  }
+  if (mins > 0) {
+    return `${toBnDigitsServer(mins)} মিনিট`;
+  }
+  return `${toBnDigitsServer(secs)} সেকেন্ড`;
+}
+
+function pruneAuthRates() {
   const now = Date.now();
-  for (const [k, v] of captchaStore.entries()) {
-    if (v.exp < now) captchaStore.delete(k);
+  for (const map of [loginPhoneFailRate, registerPhoneRate]) {
+    for (const [k, v] of map.entries()) {
+      if (v.blockedUntil <= now && now - v.updatedAt >= AUTH_LOCK_DURATION_MS) {
+        map.delete(k);
+      }
+    }
   }
-  for (const [k, v] of loginCaptchaFailRate.entries()) {
-    if (v.resetAt < now) loginCaptchaFailRate.delete(k);
+}
+
+function getServerAuthCooldownMs(map: Map<string, AuthRateEntry>, phone: string): number {
+  pruneAuthRates();
+  const entry = map.get(phone);
+  if (!entry) return 0;
+  const remaining = entry.blockedUntil - Date.now();
+  if (remaining > 0) return remaining;
+  if (entry.blockedUntil > 0) {
+    map.delete(phone);
   }
+  return 0;
+}
+
+function recordServerAuthFailure(
+  map: Map<string, AuthRateEntry>,
+  phone: string
+): { count: number; remainingAttempts: number; blockedMs: number } {
+  const now = Date.now();
+  pruneAuthRates();
+  const prev = map.get(phone);
+  const baseCount =
+    prev && prev.blockedUntil <= now && now - prev.updatedAt < AUTH_LOCK_DURATION_MS
+      ? prev.count
+      : 0;
+  const nextCount = baseCount + 1;
+  if (nextCount >= AUTH_LOCK_MAX_ATTEMPTS) {
+    const blockedUntil = now + AUTH_LOCK_DURATION_MS;
+    map.set(phone, { count: nextCount, blockedUntil, updatedAt: now });
+    return { count: nextCount, remainingAttempts: 0, blockedMs: AUTH_LOCK_DURATION_MS };
+  }
+  map.set(phone, { count: nextCount, blockedUntil: 0, updatedAt: now });
+  return { count: nextCount, remainingAttempts: AUTH_LOCK_MAX_ATTEMPTS - nextCount, blockedMs: 0 };
 }
 
 function logAdminAudit(
@@ -866,13 +921,6 @@ app.get('/api/config/live', (_req, res) => {
   res.json(payload);
 });
 
-app.get('/api/auth/captcha', (_req, res) => {
-  pruneCaptchas();
-  const code = String(crypto.randomInt(1000, 9999));
-  const token = crypto.randomBytes(12).toString('hex');
-  captchaStore.set(token, { answer: code, exp: Date.now() + 5 * 60 * 1000 });
-  res.json({ token, code });
-});
 
 function resolveValidReferralCode(rawCode: string): {
   valid: boolean;
@@ -1826,11 +1874,8 @@ function buildLiveAiSettingsPayload(overrideNotices?: LiveGlobalNotice[]) {
 
 app.get('/api/auth/check-phone/:phone', (req, res) => {
   const phone = normalizeBdPhone(req.params.phone);
-  if (!phone) {
-    return res.json({ valid: false, exists: false, available: false });
-  }
-  const existing = db.prepare(`SELECT id FROM users WHERE phone = ? AND phone IS NOT NULL`).get(phone);
-  return res.json({ valid: true, exists: Boolean(existing), available: !existing });
+  // Security: do not expose whether a phone number is registered to unauthenticated callers
+  return res.json({ valid: Boolean(phone) });
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -1852,12 +1897,36 @@ app.post('/api/auth/register', async (req, res) => {
   if (!phone) {
     return res.status(400).json({ error: 'সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।' });
   }
+  const regCooldownMs = getServerAuthCooldownMs(registerPhoneRate, phone);
+  if (regCooldownMs > 0) {
+    return res.status(429).json({
+      error: `এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatServerCooldownBn(regCooldownMs)} পর আবার চেষ্টা করুন।`,
+      remainingMs: regCooldownMs,
+      retryAfterSec: Math.ceil(regCooldownMs / 1000),
+    });
+  }
   if (!password || String(password).length < 6) {
+    const rec = recordServerAuthFailure(registerPhoneRate, phone);
+    if (rec.blockedMs > 0) {
+      return res.status(429).json({
+        error: `এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatServerCooldownBn(rec.blockedMs)} পর আবার চেষ্টা করুন।`,
+        remainingMs: rec.blockedMs,
+        retryAfterSec: Math.ceil(rec.blockedMs / 1000),
+      });
+    }
     return res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
   }
 
   const existing = db.prepare(`SELECT id FROM users WHERE phone = ? AND phone IS NOT NULL`).get(phone);
   if (existing) {
+    const rec = recordServerAuthFailure(registerPhoneRate, phone);
+    if (rec.blockedMs > 0) {
+      return res.status(429).json({
+        error: `এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatServerCooldownBn(rec.blockedMs)} পর আবার চেষ্টা করুন।`,
+        remainingMs: rec.blockedMs,
+        retryAfterSec: Math.ceil(rec.blockedMs / 1000),
+      });
+    }
     return res
       .status(409)
       .json({ error: 'এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।' });
@@ -2053,6 +2122,7 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: err?.message || 'নিবন্ধন সম্পন্ন করা যায়নি।' });
   }
   const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(newUserId) as any;
+  registerPhoneRate.delete(phone);
   migrateExpressGuestSupportToMember(req, res, newUserId, String(user?.name || name).trim());
   const token = signSessionToken({ userId: newUserId, role: 'member', memberCode });
   setSessionCookie(res, 'fruvella_session', token);
@@ -2064,49 +2134,23 @@ app.post('/api/auth/login', async (req, res) => {
   const {
     phone: rawPhone,
     password,
-    captchaToken,
-    captchaAnswer,
     firebaseIdToken,
     firestoreProfile,
     firestoreOrders,
   } = req.body || {};
 
-  const cleanAnswer = String(captchaAnswer || '').trim();
-  const cleanToken = String(captchaToken || '').trim();
-  const rateIp = String(req.ip || req.socket.remoteAddress || 'anon');
-  pruneCaptchas();
-  const rateEntry = loginCaptchaFailRate.get(rateIp);
-  if (rateEntry && rateEntry.resetAt > Date.now() && rateEntry.count >= 15) {
-    return res.status(429).json({
-      error: 'অতিরিক্ত ভুল ক্যাপচা চেষ্টার কারণে সাময়িকভাবে ব্লক করা হয়েছে। ৫ মিনিট পর আবার চেষ্টা করুন।',
-    });
-  }
-
-  if (!cleanToken || !cleanAnswer) {
-    return res.status(400).json({ error: 'ক্যাপচা কোড দেওয়া বাধ্যতামূলক।' });
-  }
-
-  let captchaValid = false;
-  const captchaErr = 'ক্যাপচা কোড সঠিক নয় বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে নতুন ক্যাপচা নিয়ে আবার চেষ্টা করুন।';
-  const entry = captchaStore.get(cleanToken);
-  if (entry) {
-    captchaStore.delete(cleanToken);
-    if (entry.exp >= Date.now() && entry.answer === cleanAnswer) {
-      captchaValid = true;
-    }
-  }
-
-  if (!captchaValid) {
-    const prev = loginCaptchaFailRate.get(rateIp);
-    const nextCount = prev && prev.resetAt > Date.now() ? prev.count + 1 : 1;
-    loginCaptchaFailRate.set(rateIp, { count: nextCount, resetAt: Date.now() + 5 * 60 * 1000 });
-    return res.status(400).json({ error: captchaErr });
-  }
-  loginCaptchaFailRate.delete(rateIp);
-
   const phone = normalizeBdPhone(rawPhone);
   if (!phone || !password) {
     return res.status(400).json({ error: 'মোবাইল নম্বর এবং পাসওয়ার্ড দিন।' });
+  }
+
+  const loginCooldownMs = getServerAuthCooldownMs(loginPhoneFailRate, phone);
+  if (loginCooldownMs > 0) {
+    return res.status(429).json({
+      error: `পরপর ৫ বার ভুল পাসওয়ার্ড দেওয়ার কারণে এই নম্বরের লগইন বন্ধ আছে। ${formatServerCooldownBn(loginCooldownMs)} পর আবার চেষ্টা করুন।`,
+      remainingMs: loginCooldownMs,
+      retryAfterSec: Math.ceil(loginCooldownMs / 1000),
+    });
   }
 
   let decodedFirebase: { uid: string; email?: string; email_verified?: boolean } | null = null;
@@ -2131,17 +2175,38 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   if (!user) {
-    return res.status(401).json({ error: 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।' });
+    const rec = recordServerAuthFailure(loginPhoneFailRate, phone);
+    if (rec.blockedMs > 0) {
+      return res.status(429).json({
+        error: `পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatServerCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`,
+        remainingMs: rec.blockedMs,
+        retryAfterSec: Math.ceil(rec.blockedMs / 1000),
+      });
+    }
+    return res.status(401).json({
+      error: `মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়। (আরও ${toBnDigitsServer(rec.remainingAttempts)} বার চেষ্টা বাকি)`,
+      remainingAttempts: rec.remainingAttempts,
+    });
   }
 
   const okPermanent = verifyPassword(String(password), user.password_hash);
   if (!okPermanent) {
-    // NEVER lock out or delete member account on wrong password!
+    const rec = recordServerAuthFailure(loginPhoneFailRate, phone);
+    if (rec.blockedMs > 0) {
+      return res.status(429).json({
+        error: `পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatServerCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`,
+        remainingMs: rec.blockedMs,
+        retryAfterSec: Math.ceil(rec.blockedMs / 1000),
+      });
+    }
     return res.status(401).json({
-      error:
-        'ভুল পাসওয়ার্ড দিয়েছেন। আপনার অ্যাকাউন্ট নিরাপদ আছে—পাসওয়ার্ড ভুলে গেলে নিচের পাসওয়ার্ড রিসেট বা সাপোর্ট অপশন ব্যবহার করুন।',
+      error: `ভুল পাসওয়ার্ড দিয়েছেন। আপনার অ্যাকাউন্ট নিরাপদ আছে—আরও ${toBnDigitsServer(rec.remainingAttempts)} বার চেষ্টা বাকি।`,
+      remainingAttempts: rec.remainingAttempts,
     });
   }
+
+  // Successful password verification resets consecutive failure counter for this phone
+  loginPhoneFailRate.delete(phone);
 
   if (decodedFirebase && !user.firebase_uid && !isMemberMarkedDeleted(decodedFirebase.uid, null)) {
     const tokenPhone = parsePhoneFromFirebaseEmail(decodedFirebase.email);
@@ -3949,6 +4014,17 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
     });
   }
 
+  // Prevent Duplicate / Reused payment screenshot across all previous topup submissions
+  const screenshotSha256 = crypto.createHash('sha256').update(cleanScreenshot).digest('hex');
+  const reusedScreenshot = db
+    .prepare(`SELECT sha256 FROM used_screenshot_hashes WHERE sha256 = ? LIMIT 1`)
+    .get(screenshotSha256);
+  if (reusedScreenshot) {
+    return res.status(409).json({
+      error: 'এই পেমেন্ট স্ক্রিনশটটি ইতিমধ্যে ব্যবহৃত হয়েছে। একই স্ক্রিনশট দিয়ে পুনরায় টপ-আপ জমা দেওয়া যাবে না।',
+    });
+  }
+
   const ch = channel as 'bkash' | 'nagad';
   if (getSetting(`${ch}_enabled`, 'true') !== 'true') {
     return res.status(400).json({
@@ -3981,16 +4057,51 @@ app.post('/api/topups', requireAuth, requireActiveMember, (req: AuthenticatedReq
   const now = new Date().toISOString();
   const reqNumber = generateUniqueFruvellaRequestNumber();
 
-  const info = db
-    .prepare(
-      `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, sender_number, trx_id, screenshot_url, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-    )
-    .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, cleanScreenshot, now);
+  let insertedId = 0;
+  try {
+    const createTopupTrx = db.transaction(() => {
+      const dupTrxInside = db
+        .prepare(`SELECT id FROM topup_requests WHERE LOWER(trx_id) = LOWER(?) AND status != 'rejected'`)
+        .get(cleanTrx);
+      if (dupTrxInside) {
+        throw new Error('DUP_TRX');
+      }
+      const dupHashInside = db
+        .prepare(`SELECT sha256 FROM used_screenshot_hashes WHERE sha256 = ? LIMIT 1`)
+        .get(screenshotSha256);
+      if (dupHashInside) {
+        throw new Error('DUP_SCREENSHOT');
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO topup_requests (request_number, user_id, amount, channel, wallet_number, sender_number, trx_id, screenshot_url, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(reqNumber, req.authUser!.id, numericAmount, channel, walletNumber, cleanSender, cleanTrx, cleanScreenshot, now);
+      db.prepare(
+        `INSERT INTO used_screenshot_hashes (sha256, user_id, trx_id, created_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(screenshotSha256, req.authUser!.id, cleanTrx, now);
+      insertedId = Number(info.lastInsertRowid);
+    });
+    createTopupTrx();
+  } catch (err: any) {
+    if (err?.message === 'DUP_TRX') {
+      return res.status(409).json({
+        error: 'এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে ব্যবহৃত হয়েছে। একই TrxID পুনরায় জমা দেওয়া যাবে না।',
+      });
+    }
+    if (err?.message === 'DUP_SCREENSHOT' || String(err?.code || '').includes('CONSTRAINT')) {
+      return res.status(409).json({
+        error: 'এই পেমেন্ট স্ক্রিনশটটি ইতিমধ্যে ব্যবহৃত হয়েছে। একই স্ক্রিনশট দিয়ে পুনরায় টপ-আপ জমা দেওয়া যাবে না।',
+      });
+    }
+    throw err;
+  }
 
   const payload = {
     ok: true,
-    topup: db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(info.lastInsertRowid),
+    topup: db.prepare(`SELECT * FROM topup_requests WHERE id = ?`).get(insertedId),
   };
   saveIdempotencyResponse('topup_create', req.authUser!.id, idemKey, 200, payload);
   res.json(payload);
@@ -4252,9 +4363,41 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
   const txOrder = generateUniqueCode('TXP');
 
   const trx = db.transaction(() => {
+    // Re-read fresh buyer, product stock, and per-user purchase limit INSIDE the transaction to prevent race conditions
+    const freshProduct = db.prepare(`SELECT * FROM products WHERE id = ?`).get(product.id) as any;
+    if (!freshProduct || freshProduct.availability_status === 'out_of_stock' || Number(freshProduct.stock_qty) < qty) {
+      throw new Error(`OUT_OF_STOCK:${product.name_bn}`);
+    }
+
+    const freshMaxPerUser = Math.max(1, Number(freshProduct.max_per_user || 1));
+    const freshAlreadyBoughtQty = (
+      db
+        .prepare(
+          `SELECT COALESCE(SUM(quantity), 0) as c
+           FROM orders
+           WHERE user_id = ? AND product_id = ? AND status NOT IN ('cancelled', 'refunded')`
+        )
+        .get(user.id, product.id) as { c: number }
+    ).c;
+    if (freshAlreadyBoughtQty + qty > freshMaxPerUser) {
+      const remainingAllowed = Math.max(0, freshMaxPerUser - freshAlreadyBoughtQty);
+      throw new Error(
+        remainingAllowed > 0
+          ? `MAX_LIMIT:এই পণ্যটি সর্বোচ্চ ${freshMaxPerUser}টি করে কেনা যাবে (আপনি আর ${remainingAllowed}টি কিনতে পারবেন)।`
+          : 'MAX_LIMIT:আপনার এই পণ্য কেনার সীমা শেষ, তাই এটি আর কেনা যাবে না'
+      );
+    }
+
     const freshBuyer = db
       .prepare(`SELECT id, name, referred_by_user_id, referral_bonus_awarded, topup_wallet_balance, wallet_balance, pending_amount, product_bonus_total FROM users WHERE id = ?`)
       .get(user.id) as any;
+    const freshCombinedSpendable =
+      Math.round((Number(freshBuyer.topup_wallet_balance) + Number(freshBuyer.wallet_balance)) * 100) / 100;
+    if (freshCombinedSpendable < totalCost) {
+      throw new Error(
+        `INSUFFICIENT_BALANCE:পণ্য সংগ্রহের জন্য ৳${totalCost} প্রয়োজন। আপনার মোট উপলব্ধ ব্যালেন্স ৳${freshCombinedSpendable.toFixed(2)}। অনুগ্রহ করে টপ-আপ করুন।`
+      );
+    }
 
     const priorUnitsRow = db
       .prepare(
@@ -4292,16 +4435,30 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
       newProductBonusTotal = Math.round((newProductBonusTotal + productBonusAmount) * 100) / 100;
     }
 
-    db.prepare(
-      `UPDATE users
-       SET topup_wallet_balance = ?, wallet_balance = ?, pending_amount = ?, product_bonus_total = ?
-       WHERE id = ?`
-    ).run(newTopup, finalWallet, newPending, newProductBonusTotal, user.id);
+    const stockUpd = db
+      .prepare(
+        `UPDATE products
+         SET stock_qty = stock_qty - ?,
+             availability_status = CASE WHEN stock_qty - ? <= 0 THEN 'out_of_stock' ELSE availability_status END
+         WHERE id = ? AND stock_qty >= ?`
+      )
+      .run(qty, qty, product.id, qty);
+    if (stockUpd.changes === 0) {
+      throw new Error(`OUT_OF_STOCK:${product.name_bn}`);
+    }
 
-    const newStock = Math.max(0, Number(product.stock_qty) - qty);
-    db.prepare(
-      `UPDATE products SET stock_qty = ?, availability_status = CASE WHEN ? = 0 THEN 'out_of_stock' ELSE availability_status END WHERE id = ?`
-    ).run(newStock, newStock, product.id);
+    const balUpd = db
+      .prepare(
+        `UPDATE users
+         SET topup_wallet_balance = ?, wallet_balance = ?, pending_amount = ?, product_bonus_total = ?
+         WHERE id = ? AND ROUND(topup_wallet_balance + wallet_balance, 2) >= ?`
+      )
+      .run(newTopup, finalWallet, newPending, newProductBonusTotal, user.id, totalCost);
+    if (balUpd.changes === 0) {
+      throw new Error(
+        `INSUFFICIENT_BALANCE:পণ্য সংগ্রহের জন্য ৳${totalCost} প্রয়োজন। অনুগ্রহ করে টপ-আপ করুন।`
+      );
+    }
 
     const ordInfo = db
       .prepare(
@@ -4462,13 +4619,24 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
   try {
     orderId = trx();
   } catch (err: any) {
+    const rawMsg = String(err?.message || '');
+    if (rawMsg.startsWith('OUT_OF_STOCK:')) {
+      const pName = rawMsg.slice('OUT_OF_STOCK:'.length);
+      return res.status(400).json({ error: `দুঃখিত, ${pName} পণ্যটি বর্তমানে Sold Out / স্টক শেষ।` });
+    }
+    if (rawMsg.startsWith('MAX_LIMIT:')) {
+      return res.status(400).json({ error: rawMsg.slice('MAX_LIMIT:'.length) });
+    }
+    if (rawMsg.startsWith('INSUFFICIENT_BALANCE:')) {
+      return res.status(400).json({ error: rawMsg.slice('INSUFFICIENT_BALANCE:'.length) });
+    }
     logSystemError('server', 'order_create', {
       userId: req.authUser?.id,
-      message: err?.message || 'Order transaction failed',
+      message: rawMsg || 'Order transaction failed',
       severity: 'critical',
       extra: { productId: product.id, qty, totalCost },
     });
-    return res.status(500).json({ error: err?.message || 'অর্ডার প্রক্রিয়া সম্পন্ন করা যায়নি।' });
+    return res.status(500).json({ error: rawMsg || 'অর্ডার প্রক্রিয়া সম্পন্ন করা যায়নি।' });
   }
 
   const createdOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as any;
@@ -4543,6 +4711,56 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     if (!lockedOrd) {
       throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
     }
+    const bdDateKey = (ms: number) => new Date(ms + 6 * 3600 * 1000).toISOString().slice(0, 10);
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const nowMs = now.getTime();
+    const todayBdKey = bdDateKey(nowMs);
+    const firstHours = Math.max(1, Number(getSetting('first_window_hours', '24')) || 24);
+    const secondHours = Math.max(1, Number(getSetting('second_window_hours', '24')) || 24);
+    const firstIntervalMs = firstHours * 3600 * 1000;
+
+    // Same-day Bangladesh calendar date lock across orders, daily_ledgers, and transactions
+    const candidateClaimMs: number[] = [];
+    if (lockedOrd.claimed_at) {
+      const ms = Date.parse(String(lockedOrd.claimed_at));
+      if (Number.isFinite(ms)) candidateClaimMs.push(ms);
+    }
+    const recentTxRows = db
+      .prepare(
+        `SELECT created_at FROM transactions
+         WHERE user_id = ? AND type = 'daily_payout' AND status = 'completed' AND reference_id = ?`
+      )
+      .all(req.authUser!.id, lockedOrd.order_number) as Array<{ created_at?: string }>;
+    for (const r of recentTxRows) {
+      const ms = r.created_at ? Date.parse(String(r.created_at)) : NaN;
+      if (Number.isFinite(ms)) candidateClaimMs.push(ms);
+    }
+    const receivedLedgerRows = db
+      .prepare(
+        `SELECT claimed_at FROM daily_ledgers
+         WHERE order_id = ? AND payment_status = 'received' AND claimed_at IS NOT NULL`
+      )
+      .all(lockedOrd.id) as Array<{ claimed_at?: string }>;
+    for (const r of receivedLedgerRows) {
+      const ms = r.claimed_at ? Date.parse(String(r.claimed_at)) : NaN;
+      if (Number.isFinite(ms)) candidateClaimMs.push(ms);
+    }
+    for (const ms of candidateClaimMs) {
+      if (bdDateKey(ms) === todayBdKey) {
+        throw Object.assign(
+          new Error('আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।'),
+          { status: 409 }
+        );
+      }
+      if (nowMs < ms + firstIntervalMs) {
+        throw Object.assign(
+          new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে। পরবর্তী টাকা ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।'),
+          { status: 409 }
+        );
+      }
+    }
+
     const claimableLedger = db
       .prepare(`SELECT * FROM daily_ledgers WHERE order_id = ? AND payment_status = 'claimable'`)
       .get(lockedOrd.id) as any;
@@ -4553,8 +4771,6 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     ) {
       throw Object.assign(new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 400 });
     }
-    const now = new Date();
-    const nowIso = now.toISOString();
     if (nowIso < lockedOrd.first_24h_ends_at || lockedOrd.status === 'waiting_24h') {
       throw Object.assign(
         new Error('২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না। সময় শেষ হওয়া পর্যন্ত অপেক্ষা করুন।'),
@@ -4579,8 +4795,6 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     nextDaysClaimed = Math.min(totalDays, curDays + 1);
     isFinalDay = nextDaysClaimed >= totalDays;
     payoutTx = generateUniqueCode('PAY');
-    const firstHours = Number(getSetting('first_window_hours', '24')) || 24;
-    const secondHours = Number(getSetting('second_window_hours', '24')) || 24;
 
     // Atomic state transition prevents double-claim even under concurrent requests
     let orderUpdateRes: { changes: number };
@@ -4593,8 +4807,16 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
         )
         .run(nextDaysClaimed, nowIso, nowIso, payoutTx, lockedOrd.id, req.authUser!.id, curDays);
     } else {
-      const nextFirstEnds = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
-      const nextSecondEnds = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
+      const prevEndsMs = lockedOrd.first_24h_ends_at ? Date.parse(String(lockedOrd.first_24h_ends_at)) : NaN;
+      let nextEndsMs = Math.max(
+        nowMs + firstIntervalMs,
+        Number.isFinite(prevEndsMs) ? prevEndsMs + firstIntervalMs : nowMs + firstIntervalMs
+      );
+      while (nextEndsMs <= nowMs + 60_000) {
+        nextEndsMs += firstIntervalMs;
+      }
+      const nextFirstEnds = new Date(nextEndsMs).toISOString();
+      const nextSecondEnds = new Date(nextEndsMs + secondHours * 3600 * 1000).toISOString();
       orderUpdateRes = db
         .prepare(
           `UPDATE orders
@@ -9492,32 +9714,48 @@ app.post('/api/admin/orders/:id/cancel-refund', requireAuth, requireAdmin, requi
   }
 
   const now = new Date().toISOString();
+  let alreadyRefunded = false;
   const trx = db.transaction(() => {
-    const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ord.user_id) as any;
-    const bonusToAdjust = Number(ord.product_bonus_amount || 0);
-    const refundAmount = Number(ord.total_amount);
+    // Atomic single-winner lock: prevents double-refund on concurrent admin clicks
+    const updOrd = db
+      .prepare(
+        `UPDATE orders
+         SET status = 'refunded', notes = ?
+         WHERE id = ? AND status NOT IN ('cancelled', 'refunded')`
+      )
+      .run(reason || 'অ্যাডমিন কর্তৃক বাতিল ও সমন্বয়', ordId);
+    if (updOrd.changes === 0) {
+      alreadyRefunded = true;
+      return;
+    }
 
-    const newWallet = Math.max(
-      0,
-      Math.round((Number(user.wallet_balance) + refundAmount - bonusToAdjust) * 100) / 100
-    );
-    const newPending = Math.max(
-      0,
-      Math.round((Number(user.pending_amount) - Number(ord.daily_payout_amount)) * 100) / 100
-    );
+    const freshOrd = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ordId) as any;
+    const existingAdj = db
+      .prepare(`SELECT id FROM transactions WHERE reference_id = ? AND type = 'bonus_adjustment' LIMIT 1`)
+      .get(freshOrd.order_number);
+    if (existingAdj) {
+      alreadyRefunded = true;
+      return;
+    }
+
+    const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(freshOrd.user_id) as any;
+    const bonusToAdjust = Number(freshOrd.product_bonus_amount || 0);
+    const refundAmount = Number(freshOrd.total_amount);
+    const remainingDays = Math.max(0, Number(freshOrd.total_days || 1) - Number(freshOrd.days_claimed || 0));
+    const remainingPending = Math.round(Number(freshOrd.daily_payout_amount || 0) * remainingDays * 100) / 100;
+    const netRefundToTopupWallet = Math.max(0, Math.round((refundAmount - bonusToAdjust) * 100) / 100);
+
+    // Refund order principal to topup_wallet_balance (purchase wallet) so bonus/principal cannot bypass withdrawal rules
+    const newTopupWallet = Math.round((Number(user.topup_wallet_balance) + netRefundToTopupWallet) * 100) / 100;
+    const newPending = Math.max(0, Math.round((Number(user.pending_amount) - remainingPending) * 100) / 100);
     const newProdBonusTotal = Math.max(
       0,
       Math.round((Number(user.product_bonus_total) - bonusToAdjust) * 100) / 100
     );
 
     db.prepare(
-      `UPDATE users SET wallet_balance = ?, pending_amount = ?, product_bonus_total = ? WHERE id = ?`
-    ).run(newWallet, newPending, newProdBonusTotal, user.id);
-
-    db.prepare(`UPDATE orders SET status = 'refunded', notes = ? WHERE id = ?`).run(
-      reason || 'অ্যাডমিন কর্তৃক বাতিল ও সমন্বয়',
-      ord.id
-    );
+      `UPDATE users SET topup_wallet_balance = ?, pending_amount = ?, product_bonus_total = ? WHERE id = ?`
+    ).run(newTopupWallet, newPending, newProdBonusTotal, user.id);
 
     db.prepare(
       `INSERT INTO transactions (tx_number, user_id, type, amount, balance_after, status, reference_id, description_bn, created_at)
@@ -9525,15 +9763,18 @@ app.post('/api/admin/orders/:id/cancel-refund', requireAuth, requireAdmin, requi
     ).run(
       generateUniqueCode('ADJ'),
       user.id,
-      refundAmount - bonusToAdjust,
-      newWallet,
-      ord.order_number,
-      `অর্ডার #${ord.order_number} ফেরত ও পণ্য বোনাস (৳${bonusToAdjust}) সমন্বয়`,
+      netRefundToTopupWallet,
+      newTopupWallet,
+      freshOrd.order_number,
+      `অর্ডার #${freshOrd.order_number} ফেরত (টপ-আপ ওয়ালেটে ৳${netRefundToTopupWallet}, বাকি ${remainingDays} দিনের pending ৳${remainingPending} বাদ, বোনাস সমন্বয় ৳${bonusToAdjust})`,
       now
     );
   });
 
   trx();
+  if (alreadyRefunded) {
+    return res.status(409).json({ error: 'এই অর্ডারটি ইতিমধ্যে বাতিল/ফেরত দেওয়া হয়েছে।' });
+  }
   logAdminAudit(req.authUser!.id, req.authUser!.name, 'ORDER_REFUND_ADJUST', 'order', ord.order_number, {
     reason,
   });

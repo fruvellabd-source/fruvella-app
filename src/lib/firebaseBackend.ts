@@ -12,6 +12,7 @@ import {
   doc,
   getCountFromServer,
   getDoc,
+  getDocFromServer,
   getDocs,
   increment,
   limit,
@@ -29,9 +30,11 @@ import { auth, authPersistenceReady, db, withAuthPersistenceRetry } from '../fir
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { MerchantAccountType, MerchantEntry, OrderRecord, Product, SupportMessage, SupportNavTarget, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
-  generateClientCaptcha,
+  clearPhoneAuthFailures,
+  formatAuthCooldownBn,
+  getPhoneAuthCooldownMs,
+  recordPhoneAuthFailure,
   sha256Hex,
-  verifyClientCaptcha,
   verifyScryptPassword,
 } from './scryptVerifier.ts';
 import {
@@ -231,6 +234,7 @@ import {
   ensureMemberReferralTreeInFirestore,
   fetchMemberTeamTiersFromFirestore,
   isDeletedMemberInFirestore,
+  isMemberAuthTransitionInProgress,
   isMemberRegistrationInProgress,
   normalizeBdPhoneClient,
   normalizeFirebaseAuthErrorMessage,
@@ -376,7 +380,7 @@ const STATIC_PRODUCTS: Product[] = [
     weight_label: '৪ পিস বক্স (প্রায় ১.২ কেজি)',
     price: 16800,
     daily_return: 681,
-    total_return: 34050,
+    total_return: 34731,
     cycle_days: 51,
     max_per_user: 1,
     invite_bonus: 360,
@@ -751,6 +755,191 @@ let _globalNoticesCache: { ts: number; data: LiveGlobalNotice[] } | null = null;
 let _snapshotsCache: { ts: number; data: any[] } | null = null;
 let _adminOverviewCache: { ts: number; data: any } | null = null;
 const _meCache = new Map<string, { ts: number; data: any }>();
+const _inFlightOrderClaims = new Map<string, Promise<any>>();
+
+const BD_OFFSET_MS = 6 * 3600 * 1000;
+
+export function toBangladeshDateKey(input: number | string | Date): string {
+  const ms = input instanceof Date ? input.getTime() : typeof input === 'number' ? input : Date.parse(String(input || ''));
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms + BD_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+export function parseFirestoreTimestampMs(val: unknown): number {
+  if (!val) return NaN;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+  if (typeof (val as any)?.toDate === 'function') {
+    const d = (val as any).toDate();
+    return d instanceof Date && Number.isFinite(d.getTime()) ? d.getTime() : NaN;
+  }
+  if (typeof val === 'string') {
+    const t = Date.parse(val);
+    return Number.isFinite(t) ? t : NaN;
+  }
+  return NaN;
+}
+
+export interface ClaimGuardEvaluationInput {
+  nowMs: number;
+  firstHours: number;
+  secondHours: number;
+  curDays: number;
+  totalDays: number;
+  status: string;
+  storedFirstMs: number;
+  createdTsMs: number;
+  orderedAtMs: number;
+  lastClaimTimestamps: number[];
+  txExistsForNextDay: boolean;
+}
+
+export function evaluateOrderDailyClaimWindow(input: ClaimGuardEvaluationInput): {
+  allowed: boolean;
+  statusCode?: number;
+  reason?: string;
+  effectiveFirstEndsMs: number;
+  latestClaimMs: number;
+  nextFirstEndsMs: number;
+  nextSecondEndsMs: number;
+  todayBdKey: string;
+} {
+  const firstIntervalMs = Math.max(1, input.firstHours) * 3600 * 1000;
+  const secondIntervalMs = Math.max(1, input.secondHours) * 3600 * 1000;
+  const todayBdKey = toBangladeshDateKey(input.nowMs);
+  const terminalStatuses = ['completed', 'cancelled', 'refunded', 'missed_window'];
+
+  const validClaims = input.lastClaimTimestamps.filter(
+    (ms) => Number.isFinite(ms) && ms > 0 && ms <= input.nowMs + 120_000
+  );
+  const latestClaimMs = validClaims.length > 0 ? Math.max(...validClaims) : NaN;
+  const lastClaimCooldownMs =
+    input.curDays > 0 && Number.isFinite(latestClaimMs) ? latestClaimMs + firstIntervalMs : NaN;
+  const serverScheduleMs = Number.isFinite(input.createdTsMs)
+    ? input.createdTsMs + (input.curDays + 1) * firstIntervalMs
+    : NaN;
+  const fallbackFirstMs = Number.isFinite(input.storedFirstMs)
+    ? input.storedFirstMs
+    : Number.isFinite(input.orderedAtMs)
+      ? input.orderedAtMs + firstIntervalMs
+      : input.nowMs + firstIntervalMs;
+
+  const effectiveFirstEndsMs = Math.max(
+    fallbackFirstMs,
+    Number.isFinite(serverScheduleMs) ? serverScheduleMs : 0,
+    Number.isFinite(lastClaimCooldownMs) ? lastClaimCooldownMs : 0
+  );
+
+  let nextFirstEndsMs = Math.max(input.nowMs + firstIntervalMs, effectiveFirstEndsMs + firstIntervalMs);
+  while (nextFirstEndsMs <= input.nowMs + 60_000) {
+    nextFirstEndsMs += firstIntervalMs;
+  }
+  const nextSecondEndsMs = nextFirstEndsMs + secondIntervalMs;
+
+  if (terminalStatuses.includes(input.status)) {
+    return {
+      allowed: false,
+      statusCode: 400,
+      reason: 'এই পণ্যটি ইতিমধ্যে সম্পন্ন বা বন্ধ রয়েছে।',
+      effectiveFirstEndsMs,
+      latestClaimMs,
+      nextFirstEndsMs,
+      nextSecondEndsMs,
+      todayBdKey,
+    };
+  }
+  if (input.curDays >= input.totalDays) {
+    return {
+      allowed: false,
+      statusCode: 400,
+      reason: 'এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।',
+      effectiveFirstEndsMs,
+      latestClaimMs,
+      nextFirstEndsMs,
+      nextSecondEndsMs,
+      todayBdKey,
+    };
+  }
+  if (input.txExistsForNextDay) {
+    return {
+      allowed: false,
+      statusCode: 409,
+      reason: 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।',
+      effectiveFirstEndsMs,
+      latestClaimMs,
+      nextFirstEndsMs,
+      nextSecondEndsMs,
+      todayBdKey,
+    };
+  }
+  if (Number.isFinite(latestClaimMs) && todayBdKey && toBangladeshDateKey(latestClaimMs) === todayBdKey) {
+    return {
+      allowed: false,
+      statusCode: 409,
+      reason: 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।',
+      effectiveFirstEndsMs,
+      latestClaimMs,
+      nextFirstEndsMs,
+      nextSecondEndsMs,
+      todayBdKey,
+    };
+  }
+  if (input.curDays > 0 && Number.isFinite(latestClaimMs) && input.nowMs < latestClaimMs + firstIntervalMs) {
+    const waitSec = Math.max(1, Math.ceil((latestClaimMs + firstIntervalMs - input.nowMs) / 1000));
+    return {
+      allowed: false,
+      statusCode: 409,
+      reason:
+        waitSec <= 300
+          ? `২৪ ঘণ্টা পূর্ণ হতে আর মাত্র ${waitSec} সেকেন্ড বাকি আছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।`
+          : 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে। পরবর্তী টাকা ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।',
+      effectiveFirstEndsMs,
+      latestClaimMs,
+      nextFirstEndsMs,
+      nextSecondEndsMs,
+      todayBdKey,
+    };
+  }
+  if (!Number.isFinite(effectiveFirstEndsMs) || input.nowMs < effectiveFirstEndsMs) {
+    const waitSec = Number.isFinite(effectiveFirstEndsMs)
+      ? Math.max(1, Math.ceil((effectiveFirstEndsMs - input.nowMs) / 1000))
+      : 0;
+    const isRecentClaim = Number.isFinite(latestClaimMs) && input.nowMs - latestClaimMs < 60_000;
+    if (isRecentClaim || input.status === 'waiting_24h') {
+      return {
+        allowed: false,
+        statusCode: 409,
+        reason: 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।',
+        effectiveFirstEndsMs,
+        latestClaimMs,
+        nextFirstEndsMs,
+        nextSecondEndsMs,
+        todayBdKey,
+      };
+    }
+    return {
+      allowed: false,
+      statusCode: 400,
+      reason:
+        waitSec > 0 && waitSec <= 300
+          ? `২৪ ঘণ্টা পূর্ণ হতে আর মাত্র ${waitSec} সেকেন্ড বাকি আছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।`
+          : '২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না।',
+      effectiveFirstEndsMs,
+      latestClaimMs,
+      nextFirstEndsMs,
+      nextSecondEndsMs,
+      todayBdKey,
+    };
+  }
+
+  return {
+    allowed: true,
+    effectiveFirstEndsMs,
+    latestClaimMs,
+    nextFirstEndsMs,
+    nextSecondEndsMs,
+    todayBdKey,
+  };
+}
 
 const _supportMemberProfileCache = new Map<string, { ts: number; data: UserProfile | null }>();
 const _supportMemberStatsCache = new Map<
@@ -1789,10 +1978,6 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // 3. Captcha
-  if (cleanPath === '/api/auth/captcha') {
-    return generateClientCaptcha();
-  }
 
   // 4. Referral Preview
   if (cleanPath.startsWith('/api/auth/referral-preview/')) {
@@ -1841,49 +2026,11 @@ export async function handleFirebaseApiRequest(
     return { valid: false, code: rawCode, isAdminCode: false };
   }
 
-  // 5. Check Phone
+  // 5. Check Phone (no unauthenticated phone enumeration)
   if (cleanPath.startsWith('/api/auth/check-phone/')) {
     const phone = decodeURIComponent(cleanPath.replace('/api/auth/check-phone/', '')).trim();
     const cleanPhone = normalizeBdPhoneClient(phone);
-    if (!cleanPhone) return { valid: false, exists: false, available: false };
-    try {
-      const [pSnap, legSnap, delPhoneSnap] = await Promise.all([
-        auth.currentUser ? getDoc(doc(db, 'phone_index', cleanPhone)).catch(() => null) : Promise.resolve(null),
-        auth.currentUser ? getDoc(doc(db, 'legacy_accounts', cleanPhone)).catch(() => null) : Promise.resolve(null),
-        getDoc(doc(db, 'deleted_members', `del_phone_${cleanPhone}`)).catch(() => null),
-      ]);
-      const delUid = delPhoneSnap?.exists() ? String(delPhoneSnap.data()?.uid || '').trim() : '';
-      if (pSnap?.exists()) {
-        const idxUid = String(pSnap.data()?.uid || '').trim();
-        const idxStatus = String(pSnap.data()?.status || '').trim().toLowerCase();
-        const isStaleDeletedIndex =
-          idxStatus === 'deleted' ||
-          (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
-        if (!isStaleDeletedIndex) return { valid: true, exists: true, available: false };
-        return { valid: true, exists: false, available: true };
-      }
-      if (legSnap?.exists()) {
-        if (!delPhoneSnap?.exists()) return { valid: true, exists: true, available: false };
-      }
-      if (!auth.currentUser) {
-        const bases = await resolveExpressSyncBaseUrls();
-        for (const base of bases) {
-          const resp = await fetch(
-            `${base}/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`
-          ).catch(() => null);
-          if (resp?.ok) {
-            const data = await resp.json().catch(() => null);
-            if (data?.exists) {
-              return { valid: true, exists: true, available: false };
-            }
-            break;
-          }
-        }
-      }
-    } catch {
-      // fallback
-    }
-    return { valid: true, exists: false, available: true };
+    return { valid: Boolean(cleanPhone) };
   }
 
   async function allocateUniqueReferralCode(): Promise<string> {
@@ -1902,16 +2049,28 @@ export async function handleFirebaseApiRequest(
     return `FR${String(Date.now()).slice(-6)}`;
   }
 
-  // 6. Member Register (Referral code is OPTIONAL; every member gets a guaranteed unique referral code)
+  // 6. Member Register (Referral code required; every member gets a guaranteed unique referral code)
   if (cleanPath === '/api/auth/register' && method === 'POST') {
-    const { name, phone, password, inviteCode, captchaToken, captchaAnswer } = body;
+    const { name, phone, password, inviteCode } = body;
     const cleanPhone = normalizeBdPhoneClient(phone);
     if (!name || !cleanPhone || !password || password.length < 6) {
+      if (cleanPhone) {
+        const rec = recordPhoneAuthFailure('register', cleanPhone);
+        if (rec.blockedMs > 0) {
+          throw Object.assign(
+            new Error(`এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatAuthCooldownBn(rec.blockedMs)} পর আবার চেষ্টা করুন।`),
+            { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+          );
+        }
+      }
       throw Object.assign(new Error('নাম, সঠিক ১১ সংখ্যার মোবাইল নম্বর এবং কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।'), { status: 400 });
     }
-    if (captchaToken) {
-      const v = await verifyClientCaptcha(captchaAnswer, captchaToken);
-      if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
+    const regCooldownMs = getPhoneAuthCooldownMs('register', cleanPhone);
+    if (regCooldownMs > 0) {
+      throw Object.assign(
+        new Error(`এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatAuthCooldownBn(regCooldownMs)} পর আবার চেষ্টা করুন।`),
+        { status: 429, remainingMs: regCooldownMs, rateLimited: true }
+      );
     }
 
     const liveSettings = await loadMergedAppSettings();
@@ -1931,6 +2090,13 @@ export async function handleFirebaseApiRequest(
         idxStatus === 'deleted' ||
         (Boolean(delPhoneSnap?.exists()) && (!delUid || (idxUid && delUid === idxUid)));
       if (!isStaleDeletedIndex) {
+        const rec = recordPhoneAuthFailure('register', cleanPhone);
+        if (rec.blockedMs > 0) {
+          throw Object.assign(
+            new Error(`এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatAuthCooldownBn(rec.blockedMs)} পর আবার চেষ্টা করুন।`),
+            { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+          );
+        }
         throw Object.assign(new Error('এই মোবাইল নম্বরে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে।'), { status: 409 });
       }
     }
@@ -2228,6 +2394,7 @@ export async function handleFirebaseApiRequest(
     }
 
     _meCache.delete(uid);
+    clearPhoneAuthFailures('register', cleanPhone);
     await migrateGuestSupportTicketToMember(uid, userProfile).catch(() => {});
     return { ok: true, user: userProfile, token };
     } finally {
@@ -2235,18 +2402,20 @@ export async function handleFirebaseApiRequest(
     }
   }
 
-  // 7. Member Login
+  // 7. Member Login (protected by per-phone 5-attempt / 10-minute lockout)
   if (cleanPath === '/api/auth/login' && method === 'POST') {
-    const { phone, password, captchaToken, captchaAnswer } = body;
+    const { phone, password } = body;
     const cleanPhone = normalizeBdPhoneClient(phone);
     if (!cleanPhone || !password) {
       throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 400 });
     }
-    if (!captchaToken || !String(captchaAnswer || '').trim()) {
-      throw Object.assign(new Error('ক্যাপচা কোড দেওয়া বাধ্যতামূলক।'), { status: 400 });
+    const loginCooldownMs = getPhoneAuthCooldownMs('login', cleanPhone);
+    if (loginCooldownMs > 0) {
+      throw Object.assign(
+        new Error(`পরপর ৫ বার ভুল পাসওয়ার্ড দেওয়ার কারণে এই নম্বরের লগইন বন্ধ আছে। ${formatAuthCooldownBn(loginCooldownMs)} পর আবার চেষ্টা করুন।`),
+        { status: 429, remainingMs: loginCooldownMs, rateLimited: true }
+      );
     }
-    const v = await verifyClientCaptcha(captchaAnswer, captchaToken);
-    if (!v.valid) throw Object.assign(new Error(v.error || 'ক্যাপচা কোড সঠিক নয়।'), { status: 400 });
 
     let uid: string | null = null;
     let token: string | null = null;
@@ -2262,7 +2431,25 @@ export async function handleFirebaseApiRequest(
       uid = fbRes.uid;
       token = fbRes.idToken;
     } catch (authErr: any) {
-      if (authErr?.status === 401 || String(authErr?.code || '').startsWith('auth/')) {
+      const code = String(authErr?.code || '');
+      if (
+        code === 'auth/wrong-password' ||
+        code === 'auth/invalid-credential' ||
+        code === 'auth/user-not-found'
+      ) {
+        const rec = recordPhoneAuthFailure('login', cleanPhone);
+        if (rec.blockedMs > 0) {
+          throw Object.assign(
+            new Error(`পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`),
+            { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+          );
+        }
+        throw Object.assign(
+          new Error(`মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়। (আরও ${rec.remainingAttempts} বার চেষ্টা বাকি)`),
+          { status: 401, remainingAttempts: rec.remainingAttempts, rateLimited: true }
+        );
+      }
+      if (authErr?.status === 401 || code.startsWith('auth/')) {
         throw Object.assign(
           new Error(normalizeFirebaseAuthErrorMessage(authErr, 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।')),
           { status: authErr?.status || 401 }
@@ -2320,7 +2507,7 @@ export async function handleFirebaseApiRequest(
                 : await allocateUniqueReferralCode();
 
             const userProfile: UserProfile = {
-              id: cleanPhone === '01612886777' ? 1 : 2,
+              id: 2,
               firebase_uid: uid,
               member_code: leg.member_code || 'FRV-200201',
               name: leg.name || 'সদস্য',
@@ -2424,10 +2611,30 @@ export async function handleFirebaseApiRequest(
             return { ok: true, user: userProfile, token };
           }
         } else {
-          throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
+          const rec = recordPhoneAuthFailure('login', cleanPhone);
+          if (rec.blockedMs > 0) {
+            throw Object.assign(
+              new Error(`পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`),
+              { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+            );
+          }
+          throw Object.assign(
+            new Error(`মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়। (আরও ${rec.remainingAttempts} বার চেষ্টা বাকি)`),
+            { status: 401, remainingAttempts: rec.remainingAttempts, rateLimited: true }
+          );
         }
       } else {
-        throw Object.assign(new Error('মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'), { status: 401 });
+        const rec = recordPhoneAuthFailure('login', cleanPhone);
+        if (rec.blockedMs > 0) {
+          throw Object.assign(
+            new Error(`পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`),
+            { status: 429, remainingMs: rec.blockedMs, rateLimited: true }
+          );
+        }
+        throw Object.assign(
+          new Error(`মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়। (আরও ${rec.remainingAttempts} বার চেষ্টা বাকি)`),
+          { status: 401, remainingAttempts: rec.remainingAttempts, rateLimited: true }
+        );
       }
     }
 
@@ -2458,6 +2665,7 @@ export async function handleFirebaseApiRequest(
       )
       .catch(() => {});
 
+    clearPhoneAuthFailures('login', cleanPhone);
     void ensureMemberReferralTreeInFirestore(uid, loadedProfile).catch(() => {});
     await migrateGuestSupportTicketToMember(uid, loadedProfile).catch(() => {});
 
@@ -2472,22 +2680,28 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/auth/firebase-session' && method === 'POST') {
     const cur = auth.currentUser;
     if (cur) {
-      if (isMemberRegistrationInProgress()) {
-        throw Object.assign(new Error('রেজিস্ট্রেশন প্রক্রিয়াধীন আছে।'), { status: 409 });
+      if (isMemberRegistrationInProgress() || isMemberAuthTransitionInProgress()) {
+        throw Object.assign(new Error('লগইন/রেজিস্ট্রেশন প্রক্রিয়াধীন আছে।'), { status: 409 });
       }
       const [memSnap, isDel] = await Promise.all([
-        getDoc(doc(db, 'members', cur.uid)),
-        isDeletedMemberInFirestore(cur.uid, null),
+        getDocFromServer(doc(db, 'members', cur.uid)).catch(() => null),
+        isDeletedMemberInFirestore(cur.uid, null).catch(() => false),
       ]);
-      if (!isDel && memSnap.exists()) {
+      if (!isDel && memSnap && memSnap.exists()) {
         const token = await cur.getIdToken();
         return { ok: true, user: memSnap.data(), token };
       }
-      if (isMemberRegistrationInProgress()) {
-        throw Object.assign(new Error('রেজিস্ট্রেশন প্রক্রিয়াধীন আছে।'), { status: 409 });
+      if (!memSnap && !isDel) {
+        throw Object.assign(new Error('প্রোফাইল যাচাইয়ে সাময়িক সমস্যা হয়েছে, আবার চেষ্টা করুন।'), { status: 503 });
       }
-      await signOut(auth).catch(() => {});
-      throw Object.assign(new Error('অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401 });
+      if (isMemberRegistrationInProgress() || isMemberAuthTransitionInProgress()) {
+        throw Object.assign(new Error('লগইন/রেজিস্ট্রেশন প্রক্রিয়াধীন আছে।'), { status: 409 });
+      }
+      if (isDel) {
+        await signOut(auth).catch(() => {});
+        throw Object.assign(new Error('অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401, accountDeleted: true });
+      }
+      throw Object.assign(new Error('সদস্য প্রোফাইল Firestore-এ পাওয়া যায়নি।'), { status: 401 });
     }
     return { ok: true };
   }
@@ -2694,9 +2908,13 @@ export async function handleFirebaseApiRequest(
 
   // 12. /api/me
   if (cleanPath === '/api/me') {
+    await authPersistenceReady;
     const cur = auth.currentUser;
     if (!cur || isFirebaseAdminSessionEmail(cur.email)) {
-      throw Object.assign(new Error('অনুগ্রহ করে প্রথমে সদস্য অ্যাকাউন্টে লগইন করুন।'), { status: 401 });
+      throw Object.assign(
+        new Error('আপনার Firebase লগইন সেশন পাওয়া যায়নি। অনুগ্রহ করে আবার লগইন করুন।'),
+        { status: 401, code: 'auth/no-current-user' }
+      );
     }
     const forceMeRefresh = queryParams.get('fresh') === '1';
     const cachedMe = _meCache.get(cur.uid);
@@ -2704,20 +2922,68 @@ export async function handleFirebaseApiRequest(
       return cachedMe.data;
     }
 
-    let memSnap: import('firebase/firestore').DocumentSnapshot;
-    try {
-      memSnap = await getDoc(doc(db, 'members', cur.uid));
-    } catch (readErr: any) {
+    let memSnap: import('firebase/firestore').DocumentSnapshot | null = null;
+    let lastReadErr: any = null;
+    const retryDelays = [250, 600];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        memSnap =
+          attempt === 0
+            ? await getDoc(doc(db, 'members', cur.uid))
+            : await getDocFromServer(doc(db, 'members', cur.uid));
+        if (!memSnap.exists() && attempt === 0) {
+          // Confirm directly from Firestore server before assuming account is missing
+          try {
+            const srvSnap = await getDocFromServer(doc(db, 'members', cur.uid));
+            memSnap = srvSnap;
+          } catch (srvErr: any) {
+            lastReadErr = srvErr;
+            memSnap = null;
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            continue;
+          }
+        }
+        lastReadErr = null;
+        break;
+      } catch (readErr: any) {
+        lastReadErr = readErr;
+        const code = String(readErr?.code || '');
+        if (attempt < 2) {
+          if (code === 'permission-denied' || code === 'unauthenticated') {
+            await cur.getIdToken(true).catch(() => {});
+          }
+          await new Promise((r) => setTimeout(r, retryDelays[attempt] || 400));
+          continue;
+        }
+      }
+    }
+
+    if (!memSnap) {
+      const errCode = String(lastReadErr?.code || '').trim();
+      const errMsg = String(lastReadErr?.message || 'প্রোফাইল লোড করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।').trim();
       throw Object.assign(
-        new Error(readErr?.message || 'প্রোফাইল লোড করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।'),
-        { status: 503 }
+        new Error(errCode ? `প্রোফাইল লোড করা যায়নি (${errCode}): ${errMsg}` : errMsg),
+        { status: 503, code: errCode || 'firestore/unavailable' }
       );
     }
+
     const isDel = await isDeletedMemberInFirestore(cur.uid, null).catch(() => false);
-    if (isDel || !memSnap.exists()) {
+    if (isDel) {
       _meCache.delete(cur.uid);
-      await signOut(auth).catch(() => {});
-      throw Object.assign(new Error('আপনার অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), { status: 401 });
+      if (!isMemberAuthTransitionInProgress() && !isMemberRegistrationInProgress()) {
+        await signOut(auth).catch(() => {});
+      }
+      throw Object.assign(new Error('আপনার অ্যাকাউন্টটি ডিলিট করা হয়েছে বা পাওয়া যায়নি।'), {
+        status: 401,
+        accountDeleted: true,
+      });
+    }
+    if (!memSnap.exists()) {
+      _meCache.delete(cur.uid);
+      throw Object.assign(new Error('সদস্য প্রোফাইল Firestore-এ পাওয়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন বা সাপোর্টে যোগাযোগ করুন।'), {
+        status: 401,
+        code: 'member/not-found',
+      });
     }
     const user: UserProfile = firestoreMemberToUserProfile(cur.uid, memSnap.data() as Record<string, any>);
     if (user.phone && user.name) {
@@ -2732,6 +2998,59 @@ export async function handleFirebaseApiRequest(
     }
     // Non-destructive self-heal of referral index & upline B/C/D team edges (fingerprint-cached)
     void ensureMemberReferralTreeInFirestore(cur.uid, user).catch(() => {});
+
+    // Transactions (read alongside orders so /api/me accurately marks claimed_today & cooldown)
+    let transactions: any[] = [];
+    let todayReceived = 0;
+    let yesterdayReceived = 0;
+    const dailyPayoutLatestMsByOrder = new Map<string, number>();
+    const clockForTxMs = await syncServerClockOffset().catch(() => 0);
+    const effectiveTxNowMs = Date.now() + clockForTxMs;
+    const todayBdDay = toBangladeshDateKey(effectiveTxNowMs);
+    const yestBdDay = toBangladeshDateKey(effectiveTxNowMs - 86400 * 1000);
+    try {
+      const txSnap = await getDocs(
+        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(150))
+      );
+      transactions = txSnap.docs
+        .map((d, i) => {
+          const td = d.data();
+          const createdTsMs = parseFirestoreTimestampMs(td.createdAt);
+          const createdIsoMs = parseFirestoreTimestampMs(td.created_at);
+          const bestTxMs = Number.isFinite(createdTsMs) ? createdTsMs : createdIsoMs;
+          const createdAtStr = Number.isFinite(bestTxMs)
+            ? new Date(bestTxMs).toISOString()
+            : String(td.created_at || new Date().toISOString());
+          if (td.type === 'daily_payout' && td.status === 'completed') {
+            const txBdDay = Number.isFinite(bestTxMs) ? toBangladeshDateKey(bestTxMs) : '';
+            if (txBdDay === todayBdDay) todayReceived += Number(td.amount || 0);
+            else if (txBdDay === yestBdDay) yesterdayReceived += Number(td.amount || 0);
+            const refOrd = String(td.reference_id || '').trim();
+            if (refOrd && Number.isFinite(bestTxMs)) {
+              const prevMax = dailyPayoutLatestMsByOrder.get(refOrd) || 0;
+              if (bestTxMs > prevMax) dailyPayoutLatestMsByOrder.set(refOrd, bestTxMs);
+            }
+          }
+          return {
+            id: i + 1,
+            tx_number: String(td.tx_number || d.id),
+            user_id: user.id,
+            type: String(td.type || ''),
+            amount: Number(td.amount || 0),
+            balance_after:
+              td.balance_after === null || td.balance_after === undefined
+                ? null
+                : Number(td.balance_after),
+            status: String(td.status || 'completed'),
+            reference_id: td.reference_id || null,
+            description_bn: String(td.description_bn || ''),
+            created_at: createdAtStr,
+          };
+        })
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    } catch {
+      // ignore
+    }
 
     // Orders (merge members/{uid}/orders + top-level /orders; never silently cache empty on read error)
     let orders: OrderRecord[] = [];
@@ -2770,29 +3089,56 @@ export async function handleFirebaseApiRequest(
           const nextDays = Number(od.days_claimed || 0);
           const prevTerminal = terminalOrderStatuses.has(String(prev.status || ''));
           const nextTerminal = terminalOrderStatuses.has(String(od.status || ''));
+          const prevClaimMs = parseFirestoreTimestampMs(prev.claimed_at);
+          const nextClaimMs = parseFirestoreTimestampMs(od.claimed_at);
           const pickNext =
-            nextDays > prevDays || (nextTerminal && !prevTerminal) || (nextDays === prevDays && !prev.ordered_at && od.ordered_at);
+            nextDays > prevDays ||
+            (nextTerminal && !prevTerminal) ||
+            (nextDays === prevDays && Number.isFinite(nextClaimMs) && (!Number.isFinite(prevClaimMs) || nextClaimMs > prevClaimMs)) ||
+            (nextDays === prevDays && !prev.ordered_at && od.ordered_at);
+          const latestClaimMsForMerge = Math.max(
+            Number.isFinite(prevClaimMs) ? prevClaimMs : 0,
+            Number.isFinite(nextClaimMs) ? nextClaimMs : 0
+          );
           orderByNum.set(orderNum, {
             ...(pickNext ? od : prev),
             order_number: orderNum,
             days_claimed: Math.max(prevDays, nextDays),
+            ...(latestClaimMsForMerge > 0 ? { claimed_at: new Date(latestClaimMsForMerge).toISOString() } : {}),
             status: nextTerminal ? od.status : prevTerminal ? prev.status : (pickNext ? od.status : prev.status),
           });
         }
       };
       ingestDocs(subRes.snap);
       ingestDocs(topRes.snap);
+      const effectiveMeNowMs = Date.now() + clockOffsetMs;
+      const effectiveTodayBdDay = toBangladeshDateKey(effectiveMeNowMs);
       orders = Array.from(orderByNum.values()).map((od, i) => {
+        const orderNumStr = String(od.order_number || '');
         const orderedAtMs = new Date(od.ordered_at || Date.now()).getTime();
         const claimedDays = Math.max(0, Math.floor(Number(od.days_claimed || 0) || 0));
         const storedFirstMs = od.first_24h_ends_at ? new Date(od.first_24h_ends_at).getTime() : NaN;
         const createdTsMs = typeof od.createdAt?.toDate === 'function' ? od.createdAt.toDate().getTime() : NaN;
+        const claimMsCandidates = [
+          parseFirestoreTimestampMs(od.claimed_at),
+          parseFirestoreTimestampMs(od.payout_verified_at),
+          dailyPayoutLatestMsByOrder.get(orderNumStr) || NaN,
+        ].filter((ms) => Number.isFinite(ms) && ms > 0);
+        const latestClaimMs = claimMsCandidates.length > 0 ? Math.max(...claimMsCandidates) : NaN;
+        const claimedTodayFlag =
+          Number.isFinite(latestClaimMs) && effectiveTodayBdDay !== '' && toBangladeshDateKey(latestClaimMs) === effectiveTodayBdDay;
+        const lastClaimCooldownMs =
+          claimedDays > 0 && Number.isFinite(latestClaimMs)
+            ? latestClaimMs + liveFirstHours * 3600 * 1000
+            : NaN;
         const serverScheduleMs = Number.isFinite(createdTsMs)
           ? createdTsMs + (claimedDays + 1) * liveFirstHours * 3600 * 1000 + 2000
           : NaN;
-        const canonicalFirstMs = Number.isFinite(serverScheduleMs)
-          ? (Number.isFinite(storedFirstMs) ? Math.max(storedFirstMs, serverScheduleMs) : serverScheduleMs)
-          : (Number.isFinite(storedFirstMs) ? storedFirstMs : orderedAtMs + liveFirstHours * 3600 * 1000);
+        const canonicalFirstMs = Math.max(
+          Number.isFinite(storedFirstMs) ? storedFirstMs : orderedAtMs + liveFirstHours * 3600 * 1000,
+          Number.isFinite(serverScheduleMs) ? serverScheduleMs : 0,
+          Number.isFinite(lastClaimCooldownMs) ? lastClaimCooldownMs : 0
+        );
         const displayFirstIso = new Date(canonicalFirstMs - clockOffsetMs).toISOString();
         const storedSecondMs = od.second_24h_ends_at ? new Date(od.second_24h_ends_at).getTime() : NaN;
         const canonicalSecondMs = Number.isFinite(storedSecondMs)
@@ -2814,10 +3160,16 @@ export async function handleFirebaseApiRequest(
           product_bonus_amount: Number(od.product_bonus_amount || 0),
           bonus_eligible: 1,
           ...(od as any),
+          status:
+            claimedTodayFlag && claimedDays < totalDays && !terminalOrderStatuses.has(String(od.status || ''))
+              ? 'waiting_24h'
+              : od.status,
           first_24h_ends_at: displayFirstIso,
           second_24h_ends_at: displaySecondIso,
+          claimed_today: claimedTodayFlag ? 1 : 0,
+          last_claimed_at: Number.isFinite(latestClaimMs) ? new Date(latestClaimMs).toISOString() : (od.claimed_at || null),
           ...(displayTermEndIso ? { term_ends_at: displayTermEndIso } : {}),
-          order_number: String(od.order_number || ''),
+          order_number: orderNumStr,
         };
       });
     } catch {
@@ -2876,48 +3228,6 @@ export async function handleFirebaseApiRequest(
 
     // Payment Change Requests are no longer active for members under locked-account policy
     const paymentChangeRequests: any[] = [];
-
-    // Transactions
-    let transactions: any[] = [];
-    let todayReceived = 0;
-    let yesterdayReceived = 0;
-    try {
-      const txSnap = await getDocs(
-        query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(50))
-      );
-      const nowDay = new Date().toISOString().slice(0, 10);
-      const yestDay = new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
-      transactions = txSnap.docs
-        .map((d, i) => {
-          const td = d.data();
-          const createdAtStr =
-            typeof td.createdAt?.toDate === 'function'
-              ? td.createdAt.toDate().toISOString()
-              : String(td.created_at || new Date().toISOString());
-          if (td.type === 'daily_payout' && td.status === 'completed') {
-            if (createdAtStr.startsWith(nowDay)) todayReceived += Number(td.amount || 0);
-            else if (createdAtStr.startsWith(yestDay)) yesterdayReceived += Number(td.amount || 0);
-          }
-          return {
-            id: i + 1,
-            tx_number: String(td.tx_number || d.id),
-            user_id: user.id,
-            type: String(td.type || ''),
-            amount: Number(td.amount || 0),
-            balance_after:
-              td.balance_after === null || td.balance_after === undefined
-                ? null
-                : Number(td.balance_after),
-            status: String(td.status || 'completed'),
-            reference_id: td.reference_id || null,
-            description_bn: String(td.description_bn || ''),
-            created_at: createdAtStr,
-          };
-        })
-        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-    } catch {
-      // ignore
-    }
 
     // Topups
     let topups: TopupRequest[] = [];
@@ -3279,6 +3589,30 @@ export async function handleFirebaseApiRequest(
       } catch (err: any) {
         if (err?.code && err.code !== 'permission-denied') {
           throw err;
+        }
+      }
+    }
+
+    // Prevent duplicate TrxID or duplicate payment screenshot inside member's own topup submissions
+    const existingMemberTopups = await getDocs(
+      query(collection(db, 'topup_requests'), where('uid', '==', cur.uid), limit(50))
+    ).catch(() => null);
+    if (existingMemberTopups) {
+      const lowerTrx = cleanTrx.toLowerCase();
+      for (const td of existingMemberTopups.docs) {
+        const t = td.data();
+        if (String(t.status || '').toLowerCase() === 'rejected') continue;
+        if (String(t.trx_id || '').trim().toLowerCase() === lowerTrx) {
+          throw Object.assign(
+            new Error('এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে ব্যবহৃত হয়েছে। একই TrxID পুনরায় জমা দেওয়া যাবে না।'),
+            { status: 409 }
+          );
+        }
+        if (String(t.screenshot_url || '').trim() === cleanScreenshot) {
+          throw Object.assign(
+            new Error('এই পেমেন্ট স্ক্রিনশটটি ইতিমধ্যে ব্যবহৃত হয়েছে। একই স্ক্রিনশট দিয়ে পুনরায় টপ-আপ জমা দেওয়া যাবে না।'),
+            { status: 409 }
+          );
         }
       }
     }
@@ -4028,292 +4362,371 @@ export async function handleFirebaseApiRequest(
     };
   }
 
-  // 19. Orders Claim (Atomic 24h window verification + daily payout + idempotency)
+  // 19. Orders Claim (Atomic 24h window verification + same-day BD date lock + in-flight mutex + idempotency)
   if (cleanPath.startsWith('/api/orders/') && cleanPath.endsWith('/claim') && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
     const idOrNum = decodeURIComponent(cleanPath.split('/')[3] || '').trim();
     if (!idOrNum) throw Object.assign(new Error('পণ্য সংগ্রহের আইডি সঠিক নয়।'), { status: 400 });
-    const isNumericId = /^\d+$/.test(idOrNum);
-
-    // Search BOTH collections used by /api/me and fetchOrdersFromFirestoreDetailed
-    const [subSnapList, topSnapList] = await Promise.all([
-      getDocs(collection(db, 'members', cur.uid, 'orders')).catch(() => null),
-      getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid))).catch(() => null),
-    ]);
-    const matchesKey = (d: any) => {
-      const data = d.data() || {};
-      return (
-        d.id === idOrNum ||
-        String(data.order_number || '').trim() === idOrNum ||
-        (isNumericId && String(data.id || '').trim() === idOrNum)
+    const rawMutexKey = `${cur.uid}:${idOrNum}`;
+    if (_inFlightOrderClaims.has(rawMutexKey)) {
+      throw Object.assign(
+        new Error('এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ হচ্ছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।'),
+        { status: 409 }
       );
-    };
-    const matchedSubDoc = subSnapList?.docs.find(matchesKey) || null;
-    const matchedTopDoc =
-      topSnapList?.docs.find((d) => String(d.data()?.uid || '') === cur.uid && matchesKey(d)) || null;
-    if (!matchedSubDoc && !matchedTopDoc) {
-      throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
     }
 
-    const primaryDoc = matchedSubDoc || matchedTopDoc!;
-    const primaryData = primaryDoc.data() || {};
-    const orderNum = String(primaryData.order_number || primaryDoc.id).trim() || primaryDoc.id;
-    const subOrderDocId = matchedSubDoc?.id || orderNum;
-    const globalOrderDocId = matchedTopDoc?.id || orderNum;
-    // Also check if global/sub doc matches by orderNum even if key matched the other collection
-    const siblingSubRef = matchedSubDoc
-      ? matchedSubDoc.ref
-      : subSnapList?.docs.find((d) => String(d.data()?.order_number || d.id).trim() === orderNum)?.ref ||
-        doc(db, 'members', cur.uid, 'orders', subOrderDocId);
-    const siblingTopRef = matchedTopDoc
-      ? matchedTopDoc.ref
-      : topSnapList?.docs.find(
-          (d) =>
-            String(d.data()?.uid || '') === cur.uid &&
-            String(d.data()?.order_number || d.id).trim() === orderNum
-        )?.ref || doc(db, 'orders', globalOrderDocId);
+    let resolvedMutexKey = '';
+    let claimWorkPromise!: Promise<any>;
+    claimWorkPromise = (async () => {
+      const isNumericId = /^\d+$/.test(idOrNum);
 
-    const [liveSettings, clockOffsetMs] = await Promise.all([
-      loadMergedAppSettings(),
-      syncServerClockOffset(true).catch(() => 0),
-    ]);
-    const rawFirstHours = Number(liveSettings.first_window_hours || '24');
-    const firstHours = Number.isFinite(rawFirstHours) && rawFirstHours >= 1 && rawFirstHours <= 168 ? Math.floor(rawFirstHours) : 24;
-    const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
-    let outcomeMsg = '২৪ ঘণ্টার লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যুক্ত হয়েছে।';
-    const claimDiagRef: {
-      current: {
-        uid: string;
-        subOrderDocId: string;
-        globalOrderId: string;
-        mData: Record<string, any>;
-        oData: Record<string, any>;
-        memberUpdate: Record<string, any>;
-        orderPatch: Record<string, any>;
-        txPayload: Record<string, any>;
-      } | null;
-    } = { current: null };
-    let claimedOrderRes: OrderRecord | null = null;
-    let claimedPayoutAmt = 0;
-
-    try {
-      await runTransaction(db, async (tx) => {
-        const memRef = doc(db, 'members', cur.uid);
-        const [mSnap, subSnap, gSnap] = await Promise.all([
-          tx.get(memRef),
-          tx.get(siblingSubRef),
-          tx.get(siblingTopRef),
-        ]);
-        if (!mSnap.exists() || (!subSnap.exists() && !gSnap.exists())) {
-          throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
-        }
-        const mData = mSnap.data();
-        const subData = subSnap.exists() ? (subSnap.data() as Record<string, any>) : null;
-        const gData = gSnap.exists() ? (gSnap.data() as Record<string, any>) : null;
-        // Strict owner verification across whichever copy exists
-        if (subData && subData.uid && String(subData.uid) !== cur.uid) {
-          throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
-        }
-        if (gData && String(gData.uid || '') !== cur.uid) {
-          throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
-        }
-        const oData: Record<string, any> = subData || gData!;
-        const toSafeNonNeg = (v: unknown, fallback = 0): number => {
-          const n = Number(v);
-          return Number.isFinite(n) && n >= 0 ? n : fallback;
-        };
-        const terminalStatuses = ['completed', 'cancelled', 'refunded', 'missed_window'];
-        const effectiveStatus =
-          (subData && terminalStatuses.includes(String(subData.status)))
-            ? String(subData.status)
-            : (gData && terminalStatuses.includes(String(gData.status)))
-            ? String(gData.status)
-            : String(oData.status || '');
-        if (terminalStatuses.includes(effectiveStatus)) {
-          throw new Error('এই পণ্যটি ইতিমধ্যে সম্পন্ন বা বন্ধ রয়েছে।');
-        }
-
-        const totalDays = Math.max(1, Math.floor(toSafeNonNeg(oData.total_days, 1)));
-        const curDays = Math.max(
-          subData ? Math.floor(toSafeNonNeg(subData.days_claimed, 0)) : 0,
-          gData ? Math.floor(toSafeNonNeg(gData.days_claimed, 0)) : 0
+      // Search BOTH collections used by /api/me and fetchOrdersFromFirestoreDetailed + existing member daily_payout txs
+      const [subSnapList, topSnapList, memberTxSnap] = await Promise.all([
+        getDocs(collection(db, 'members', cur.uid, 'orders')).catch(() => null),
+        getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid))).catch(() => null),
+        getDocs(query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(250))).catch(() => null),
+      ]);
+      const matchesKey = (d: any) => {
+        const data = d.data() || {};
+        return (
+          d.id === idOrNum ||
+          String(data.order_number || '').trim() === idOrNum ||
+          (isNumericId && String(data.id || '').trim() === idOrNum)
         );
-        if (curDays >= totalDays) {
-          throw new Error('এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
-        }
+      };
+      const matchedSubDoc = subSnapList?.docs.find(matchesKey) || null;
+      const matchedTopDoc =
+        topSnapList?.docs.find((d) => String(d.data()?.uid || '') === cur.uid && matchesKey(d)) || null;
+      if (!matchedSubDoc && !matchedTopDoc) {
+        throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
+      }
 
-        const effectiveNowMs = Date.now() + clockOffsetMs;
-        const nowIso = new Date(effectiveNowMs).toISOString();
-        const orderedAtMs = new Date(oData.ordered_at || effectiveNowMs).getTime();
-        const storedFirstMs = oData.first_24h_ends_at
-          ? new Date(oData.first_24h_ends_at).getTime()
-          : orderedAtMs + firstHours * 3600 * 1000;
-        const createdTsMs = typeof oData.createdAt?.toDate === 'function' ? oData.createdAt.toDate().getTime() : NaN;
-        const termStartMs = Number.isFinite(createdTsMs) ? createdTsMs : orderedAtMs;
-        const termEndMs = Number.isFinite(termStartMs)
-          ? termStartMs + (totalDays * firstHours + secondHours) * 3600 * 1000
-          : NaN;
-        if (Number.isFinite(termEndMs) && effectiveNowMs >= termEndMs) {
-          throw new Error('এই পণ্যের মেয়াদ শেষ হয়ে গেছে। মেয়াদোত্তীর্ণ পণ্য থেকে আর আয় আসবে না।');
-        }
-        const serverScheduleMs = Number.isFinite(createdTsMs)
-          ? createdTsMs + (curDays + 1) * firstHours * 3600 * 1000
-          : NaN;
-        const effectiveFirstEndsMs = Number.isFinite(serverScheduleMs)
-          ? Math.max(Number.isFinite(storedFirstMs) ? storedFirstMs : 0, serverScheduleMs)
-          : storedFirstMs;
-
-        if (!Number.isFinite(effectiveFirstEndsMs) || effectiveNowMs < effectiveFirstEndsMs) {
-          const waitSec = Number.isFinite(effectiveFirstEndsMs)
-            ? Math.max(1, Math.ceil((effectiveFirstEndsMs - effectiveNowMs) / 1000))
-            : 0;
-          const lastClaimedMs = oData.claimed_at ? new Date(oData.claimed_at).getTime() : 0;
-          const isRecentClaim = lastClaimedMs > 0 && (effectiveNowMs - lastClaimedMs) < 60 * 1000;
-          if (isRecentClaim || effectiveStatus === 'waiting_24h') {
-            throw new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
-          }
-          throw new Error(
-            waitSec > 0 && waitSec <= 300
-              ? `২৪ ঘণ্টা পূর্ণ হতে আর মাত্র ${waitSec} সেকেন্ড বাকি আছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।`
-              : '২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না।'
+      const primaryDoc = matchedSubDoc || matchedTopDoc!;
+      const primaryData = primaryDoc.data() || {};
+      const orderNum = String(primaryData.order_number || primaryDoc.id).trim() || primaryDoc.id;
+      resolvedMutexKey = `${cur.uid}:${orderNum}`;
+      if (resolvedMutexKey !== rawMutexKey) {
+        if (_inFlightOrderClaims.has(resolvedMutexKey)) {
+          throw Object.assign(
+            new Error('এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ হচ্ছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।'),
+            { status: 409 }
           );
         }
+        _inFlightOrderClaims.set(resolvedMutexKey, claimWorkPromise);
+      }
 
-        const nextDaysClaimed = Math.min(totalDays, curDays + 1);
-        const payoutTx = `PAY_${orderNum}_D${nextDaysClaimed}`;
-        const payoutTxRef = doc(db, 'transactions', payoutTx);
-        const existingTxSnap = await tx.get(payoutTxRef);
-        if (existingTxSnap.exists()) {
-          throw Object.assign(new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 409 });
-        }
+      const subOrderDocId = matchedSubDoc?.id || orderNum;
+      const globalOrderDocId = matchedTopDoc?.id || orderNum;
+      const siblingSubRef = matchedSubDoc
+        ? matchedSubDoc.ref
+        : subSnapList?.docs.find((d) => String(d.data()?.order_number || d.id).trim() === orderNum)?.ref ||
+          doc(db, 'members', cur.uid, 'orders', subOrderDocId);
+      const siblingTopRef = matchedTopDoc
+        ? matchedTopDoc.ref
+        : topSnapList?.docs.find(
+            (d) =>
+              String(d.data()?.uid || '') === cur.uid &&
+              String(d.data()?.order_number || d.id).trim() === orderNum
+          )?.ref || doc(db, 'orders', globalOrderDocId);
 
-        const isFinalDay = nextDaysClaimed >= totalDays;
-        const payoutAmt = toSafeNonNeg(oData.daily_payout_amount, 0);
-        if (payoutAmt <= 0) {
-          throw new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।');
-        }
-        const newWallet = Math.round((toSafeNonNeg(mData.wallet_balance, 0) + payoutAmt) * 100) / 100;
-        const newPending = Math.max(0, Math.round((toSafeNonNeg(mData.pending_amount, 0) - payoutAmt) * 100) / 100);
-        const newReceived = Math.round((toSafeNonNeg(mData.received_amount, 0) + payoutAmt) * 100) / 100;
+      const [liveSettings, clockOffsetMs] = await Promise.all([
+        loadMergedAppSettings(),
+        syncServerClockOffset(true).catch(() => 0),
+      ]);
+      const rawFirstHours = Number(liveSettings.first_window_hours || '24');
+      const firstHours = Number.isFinite(rawFirstHours) && rawFirstHours >= 1 && rawFirstHours <= 168 ? Math.floor(rawFirstHours) : 24;
+      const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
 
-        const memberUpdate: Record<string, any> = {
-          wallet_balance: newWallet,
-          pending_amount: newPending,
-          received_amount: newReceived,
-          last_claim_order_num: subOrderDocId,
-          updatedAt: serverTimestamp(),
-        };
-
-        // Fixed-schedule 24h progression anchored to server schedule
-        const firstIntervalMs = firstHours * 3600 * 1000;
-        const secondIntervalMs = secondHours * 3600 * 1000;
-        let nextFirstEndsMs = effectiveFirstEndsMs + firstIntervalMs;
-        while (nextFirstEndsMs <= effectiveNowMs) {
-          nextFirstEndsMs += firstIntervalMs;
-        }
-        const nextSecondEndsMs = nextFirstEndsMs + secondIntervalMs;
-
-        const nextOrderPatch: Record<string, any> = isFinalDay
-          ? {
-              status: 'completed',
-              days_claimed: nextDaysClaimed,
-              claimed_at: nowIso,
-              payout_verified_at: nowIso,
-              updatedAt: serverTimestamp(),
+      // Pre-transaction scan of ALL completed daily_payout transactions for this order (catches legacy random tx IDs too)
+      const historicalOrderTxMs: number[] = [];
+      if (memberTxSnap) {
+        for (const td of memberTxSnap.docs) {
+          const tData = td.data() as Record<string, any>;
+          if (
+            String(tData.type || '') === 'daily_payout' &&
+            String(tData.status || '') === 'completed' &&
+            String(tData.reference_id || '').trim() === orderNum
+          ) {
+            const ts = parseFirestoreTimestampMs(tData.createdAt);
+            const isoTs = parseFirestoreTimestampMs(tData.created_at);
+            const best = Number.isFinite(ts) ? ts : isoTs;
+            if (Number.isFinite(best)) {
+              historicalOrderTxMs.push(best);
             }
-          : {
-              status: 'waiting_24h',
-              days_claimed: nextDaysClaimed,
-              claimed_at: nowIso,
-              first_24h_ends_at: new Date(nextFirstEndsMs).toISOString(),
-              second_24h_ends_at: new Date(nextSecondEndsMs).toISOString(),
-              updatedAt: serverTimestamp(),
-            };
-
-        const txPayload: Record<string, any> = {
-          tx_number: payoutTx,
-          uid: cur.uid,
-          type: 'daily_payout',
-          amount: payoutAmt,
-          balance_after: newWallet,
-          status: 'completed',
-          reference_id: orderNum,
-          description_bn: `পণ্য সংগ্রহ #${orderNum} — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
-          created_at: nowIso,
-          createdAt: serverTimestamp(),
-        };
-
-        claimDiagRef.current = {
-          uid: cur.uid,
-          subOrderDocId,
-          globalOrderId: globalOrderDocId,
-          mData,
-          oData,
-          memberUpdate,
-          orderPatch: nextOrderPatch,
-          txPayload,
-        };
-
-        tx.update(memRef, memberUpdate);
-        if (subSnap.exists()) {
-          tx.update(siblingSubRef, nextOrderPatch);
-        }
-        if (gSnap.exists()) {
-          tx.update(siblingTopRef, nextOrderPatch);
-        }
-        tx.set(payoutTxRef, txPayload);
-
-        outcomeMsg = isFinalDay
-          ? `৳${payoutAmt} সফলভাবে ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
-          : `৳${payoutAmt} সফলভাবে ওয়ালেটে যুক্ত হয়েছে!`;
-        claimedOrderRes = {
-          ...oData,
-          ...nextOrderPatch,
-          id: oData.id || orderNum,
-          order_number: orderNum,
-        } as OrderRecord;
-        claimedPayoutAmt = payoutAmt;
-      });
-    } catch (err: any) {
-      const errCode = err?.code ? String(err.code) : '';
-      let diagDetail = '';
-      if (errCode === 'permission-denied' && claimDiagRef.current) {
-        const { uid: dUid, subOrderDocId: dSubId, mData: exM, oData: exO } = claimDiagRef.current;
-        const fails: string[] = [];
-        if (exO.uid !== dUid) fails.push(`order.uid (${String(exO.uid)}) != auth.uid (${dUid})`);
-        if (!['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(String(exO.status))) {
-          fails.push(`order.status (${String(exO.status)}) invalid`);
-        }
-        const exCreatedMs = typeof exO.createdAt?.toDate === 'function' ? exO.createdAt.toDate().getTime() : NaN;
-        if (Number.isFinite(exCreatedMs)) {
-          const curDaysNum = Math.max(0, Math.floor(Number(exO.days_claimed || 0) || 0));
-          const neededMs = exCreatedMs + (curDaysNum + 1) * firstHours * 3600 * 1000;
-          if (Date.now() + clockOffsetMs < neededMs) {
-            fails.push(`server window not elapsed (deltaMs=${Math.round(Date.now() + clockOffsetMs - neededMs)})`);
           }
         }
-        if (exM.uid !== dUid) fails.push(`member.uid (${String(exM.uid)}) != auth.uid`);
-        diagDetail = fails.length ? fails.join('; ') : `subOrder=${dSubId} (check deployed rules / clock skew)`;
-        console.error('[FRUVELLA Claim Rule Diagnostic]', diagDetail);
       }
-      logErrorToFirestore({
-        source: 'firebaseBackend',
-        action: 'order_claim',
-        severity: 'error',
-        message: err?.code ? `[${err.code}] ${err?.message || 'Order claim failed'}` : err?.message || 'Order claim failed',
-        details: { orderNum, subOrderDocId, code: err?.code || null, diagnostic: diagDetail || null },
-      }).catch(() => {});
-      const rawMsg = String(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।');
-      const fullMsg = errCode && !rawMsg.includes(errCode) ? `[${errCode}] ${rawMsg}` : rawMsg;
-      throw Object.assign(new Error(fullMsg), {
-        status: err?.status || (errCode === 'permission-denied' ? 403 : 400),
-        code: errCode || undefined,
-      });
-    }
+      const preTxNowMs = Date.now() + clockOffsetMs;
+      const preTxTodayBd = toBangladeshDateKey(preTxNowMs);
+      for (const hMs of historicalOrderTxMs) {
+        if (preTxTodayBd && toBangladeshDateKey(hMs) === preTxTodayBd) {
+          throw Object.assign(
+            new Error('আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।'),
+            { status: 409 }
+          );
+        }
+        if (preTxNowMs < hMs + firstHours * 3600 * 1000) {
+          throw Object.assign(
+            new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে। পরবর্তী টাকা ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।'),
+            { status: 409 }
+          );
+        }
+      }
 
-    invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
-    return { ok: true, message: outcomeMsg, order: claimedOrderRes || undefined, payoutAmt: claimedPayoutAmt || undefined };
+      let outcomeMsg = '২৪ ঘণ্টার লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যুক্ত হয়েছে।';
+      const claimDiagRef: {
+        current: {
+          uid: string;
+          subOrderDocId: string;
+          globalOrderId: string;
+          mData: Record<string, any>;
+          oData: Record<string, any>;
+          memberUpdate: Record<string, any>;
+          orderPatch: Record<string, any>;
+          txPayload: Record<string, any>;
+        } | null;
+      } = { current: null };
+      let claimedOrderRes: OrderRecord | null = null;
+      let claimedPayoutAmt = 0;
+
+      try {
+        await runTransaction(db, async (tx) => {
+          const memRef = doc(db, 'members', cur.uid);
+          const [mSnap, subSnap, gSnap] = await Promise.all([
+            tx.get(memRef),
+            tx.get(siblingSubRef),
+            tx.get(siblingTopRef),
+          ]);
+          if (!mSnap.exists() || (!subSnap.exists() && !gSnap.exists())) {
+            throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
+          }
+          const mData = mSnap.data();
+          const subData = subSnap.exists() ? (subSnap.data() as Record<string, any>) : null;
+          const gData = gSnap.exists() ? (gSnap.data() as Record<string, any>) : null;
+          if (subData && subData.uid && String(subData.uid) !== cur.uid) {
+            throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
+          }
+          if (gData && String(gData.uid || '') !== cur.uid) {
+            throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
+          }
+          const oData: Record<string, any> = subData || gData!;
+          const toSafeNonNeg = (v: unknown, fallback = 0): number => {
+            const n = Number(v);
+            return Number.isFinite(n) && n >= 0 ? n : fallback;
+          };
+          const terminalStatuses = ['completed', 'cancelled', 'refunded', 'missed_window'];
+          const effectiveStatus =
+            subData && terminalStatuses.includes(String(subData.status))
+              ? String(subData.status)
+              : gData && terminalStatuses.includes(String(gData.status))
+                ? String(gData.status)
+                : String(oData.status || '');
+
+          const totalDays = Math.max(1, Math.floor(toSafeNonNeg(oData.total_days, 1)));
+          const curDays = Math.max(
+            subData ? Math.floor(toSafeNonNeg(subData.days_claimed, 0)) : 0,
+            gData ? Math.floor(toSafeNonNeg(gData.days_claimed, 0)) : 0
+          );
+          const nextDaysClaimed = Math.min(totalDays, curDays + 1);
+          const payoutTx = `PAY_${orderNum}_D${nextDaysClaimed}`;
+          const payoutTxRef = doc(db, 'transactions', payoutTx);
+          const prevTxRef = curDays >= 1 ? doc(db, 'transactions', `PAY_${orderNum}_D${curDays}`) : null;
+
+          // Read deterministic payout lock AND previous day's payout inside the atomic transaction
+          const [existingTxSnap, prevTxSnap] = await Promise.all([
+            tx.get(payoutTxRef),
+            prevTxRef ? tx.get(prevTxRef) : Promise.resolve(null),
+          ]);
+
+          const effectiveNowMs = Date.now() + clockOffsetMs;
+          const nowIso = new Date(effectiveNowMs).toISOString();
+          const orderedAtMs = new Date(oData.ordered_at || effectiveNowMs).getTime();
+          const storedFirstMsCandidates = [
+            parseFirestoreTimestampMs(subData?.first_24h_ends_at),
+            parseFirestoreTimestampMs(gData?.first_24h_ends_at),
+          ].filter((ms) => Number.isFinite(ms));
+          const storedFirstMs =
+            storedFirstMsCandidates.length > 0
+              ? Math.max(...storedFirstMsCandidates)
+              : orderedAtMs + firstHours * 3600 * 1000;
+          const createdTsMs = parseFirestoreTimestampMs(subData?.createdAt ?? gData?.createdAt);
+          const termStartMs = Number.isFinite(createdTsMs) ? createdTsMs : orderedAtMs;
+          const termEndMs = Number.isFinite(termStartMs)
+            ? termStartMs + (totalDays * firstHours + secondHours) * 3600 * 1000
+            : NaN;
+          if (Number.isFinite(termEndMs) && effectiveNowMs >= termEndMs) {
+            throw new Error('এই পণ্যের মেয়াদ শেষ হয়ে গেছে। মেয়াদোত্তীর্ণ পণ্য থেকে আর আয় আসবে না।');
+          }
+
+          const claimTimestamps: number[] = [
+            ...historicalOrderTxMs,
+            parseFirestoreTimestampMs(subData?.claimed_at),
+            parseFirestoreTimestampMs(gData?.claimed_at),
+            parseFirestoreTimestampMs(subData?.payout_verified_at),
+            parseFirestoreTimestampMs(gData?.payout_verified_at),
+          ];
+          if (prevTxSnap?.exists()) {
+            const ptd = prevTxSnap.data() as Record<string, any>;
+            claimTimestamps.push(parseFirestoreTimestampMs(ptd.createdAt));
+            claimTimestamps.push(parseFirestoreTimestampMs(ptd.created_at));
+          }
+          if (curDays > 0 && (subData?.claimed_at || gData?.claimed_at)) {
+            claimTimestamps.push(parseFirestoreTimestampMs(subData?.updatedAt));
+            claimTimestamps.push(parseFirestoreTimestampMs(gData?.updatedAt));
+          }
+
+          const guard = evaluateOrderDailyClaimWindow({
+            nowMs: effectiveNowMs,
+            firstHours,
+            secondHours,
+            curDays,
+            totalDays,
+            status: effectiveStatus,
+            storedFirstMs,
+            createdTsMs,
+            orderedAtMs,
+            lastClaimTimestamps: claimTimestamps,
+            txExistsForNextDay: existingTxSnap.exists(),
+          });
+          if (!guard.allowed) {
+            throw Object.assign(new Error(guard.reason || 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), {
+              status: guard.statusCode || 400,
+            });
+          }
+
+          const isFinalDay = nextDaysClaimed >= totalDays;
+          const payoutAmt = toSafeNonNeg(oData.daily_payout_amount, 0);
+          if (payoutAmt <= 0) {
+            throw new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।');
+          }
+          const newWallet = Math.round((toSafeNonNeg(mData.wallet_balance, 0) + payoutAmt) * 100) / 100;
+          const newPending = Math.max(0, Math.round((toSafeNonNeg(mData.pending_amount, 0) - payoutAmt) * 100) / 100);
+          const newReceived = Math.round((toSafeNonNeg(mData.received_amount, 0) + payoutAmt) * 100) / 100;
+
+          const memberUpdate: Record<string, any> = {
+            wallet_balance: newWallet,
+            pending_amount: newPending,
+            received_amount: newReceived,
+            last_claim_order_num: subOrderDocId,
+            updatedAt: serverTimestamp(),
+          };
+
+          const nextOrderPatch: Record<string, any> = isFinalDay
+            ? {
+                status: 'completed',
+                days_claimed: nextDaysClaimed,
+                claimed_at: nowIso,
+                payout_verified_at: nowIso,
+                updatedAt: serverTimestamp(),
+              }
+            : {
+                status: 'waiting_24h',
+                days_claimed: nextDaysClaimed,
+                claimed_at: nowIso,
+                first_24h_ends_at: new Date(guard.nextFirstEndsMs).toISOString(),
+                second_24h_ends_at: new Date(guard.nextSecondEndsMs).toISOString(),
+                updatedAt: serverTimestamp(),
+              };
+
+          const txPayload: Record<string, any> = {
+            tx_number: payoutTx,
+            uid: cur.uid,
+            type: 'daily_payout',
+            amount: payoutAmt,
+            balance_after: newWallet,
+            status: 'completed',
+            reference_id: orderNum,
+            description_bn: `পণ্য সংগ্রহ #${orderNum} — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
+            created_at: nowIso,
+            createdAt: serverTimestamp(),
+          };
+
+          claimDiagRef.current = {
+            uid: cur.uid,
+            subOrderDocId,
+            globalOrderId: globalOrderDocId,
+            mData,
+            oData,
+            memberUpdate,
+            orderPatch: nextOrderPatch,
+            txPayload,
+          };
+
+          tx.update(memRef, memberUpdate);
+          if (subSnap.exists()) {
+            tx.update(siblingSubRef, nextOrderPatch);
+          }
+          if (gSnap.exists()) {
+            tx.update(siblingTopRef, nextOrderPatch);
+          }
+          tx.set(payoutTxRef, txPayload);
+
+          outcomeMsg = isFinalDay
+            ? `৳${payoutAmt} সফলভাবে ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
+            : `৳${payoutAmt} সফলভাবে ওয়ালেটে যুক্ত হয়েছে!`;
+          claimedOrderRes = {
+            ...oData,
+            ...nextOrderPatch,
+            id: oData.id || orderNum,
+            order_number: orderNum,
+            claimed_today: 1,
+            last_claimed_at: nowIso,
+          } as OrderRecord;
+          claimedPayoutAmt = payoutAmt;
+        });
+      } catch (err: any) {
+        const errCode = err?.code ? String(err.code) : '';
+        let diagDetail = '';
+        if (errCode === 'permission-denied' && claimDiagRef.current) {
+          const { uid: dUid, subOrderDocId: dSubId, mData: exM, oData: exO } = claimDiagRef.current;
+          const fails: string[] = [];
+          if (exO.uid !== dUid) fails.push(`order.uid (${String(exO.uid)}) != auth.uid (${dUid})`);
+          if (!['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(String(exO.status))) {
+            fails.push(`order.status (${String(exO.status)}) invalid`);
+          }
+          const exCreatedMs = typeof exO.createdAt?.toDate === 'function' ? exO.createdAt.toDate().getTime() : NaN;
+          if (Number.isFinite(exCreatedMs)) {
+            const curDaysNum = Math.max(0, Math.floor(Number(exO.days_claimed || 0) || 0));
+            const neededMs = exCreatedMs + (curDaysNum + 1) * firstHours * 3600 * 1000;
+            if (Date.now() + clockOffsetMs < neededMs) {
+              fails.push(`server window not elapsed (deltaMs=${Math.round(Date.now() + clockOffsetMs - neededMs)})`);
+            }
+          }
+          if (exM.uid !== dUid) fails.push(`member.uid (${String(exM.uid)}) != auth.uid`);
+          diagDetail = fails.length ? fails.join('; ') : `subOrder=${dSubId} (check deployed rules / clock skew)`;
+          console.error('[FRUVELLA Claim Rule Diagnostic]', diagDetail);
+        }
+        logErrorToFirestore({
+          source: 'firebaseBackend',
+          action: 'order_claim',
+          severity: 'error',
+          message: err?.code ? `[${err.code}] ${err?.message || 'Order claim failed'}` : err?.message || 'Order claim failed',
+          details: { orderNum, subOrderDocId, code: err?.code || null, diagnostic: diagDetail || null },
+        }).catch(() => {});
+        const rawMsg = String(err?.message || 'অর্থ গ্রহণ ব্যর্থ হয়েছে।');
+        const fullMsg = errCode && !rawMsg.includes(errCode) ? `[${errCode}] ${rawMsg}` : rawMsg;
+        throw Object.assign(new Error(fullMsg), {
+          status: err?.status || (errCode === 'permission-denied' ? 403 : 400),
+          code: errCode || undefined,
+        });
+      }
+
+      invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
+      return { ok: true, message: outcomeMsg, order: claimedOrderRes || undefined, payoutAmt: claimedPayoutAmt || undefined };
+    })();
+
+    _inFlightOrderClaims.set(rawMutexKey, claimWorkPromise);
+    try {
+      return await claimWorkPromise;
+    } finally {
+      if (_inFlightOrderClaims.get(rawMutexKey) === claimWorkPromise) {
+        _inFlightOrderClaims.delete(rawMutexKey);
+      }
+      if (resolvedMutexKey && _inFlightOrderClaims.get(resolvedMutexKey) === claimWorkPromise) {
+        _inFlightOrderClaims.delete(resolvedMutexKey);
+      }
+    }
   }
 
   // Weekly Salary Claim (Wednesday rule & fixed tiers: 5=400, 10=900, 20=1900, 45=5500, 100=15000)

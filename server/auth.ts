@@ -148,8 +148,16 @@ function getSessionSecret(): string {
   );
 }
 
+function toAsciiDigits(raw: string): string {
+  const bn = '০১২৩৪৫৬৭৮৯';
+  return String(raw || '').replace(/[০-৯]/g, (ch) => String(bn.indexOf(ch)));
+}
+
 export function normalizeBdPhone(raw: string): string | null {
-  const digits = String(raw || '').replace(/\D/g, '');
+  const digits = toAsciiDigits(raw).replace(/\D/g, '');
+  if (digits.startsWith('88001') && digits.length === 14) {
+    return '0' + digits.slice(4);
+  }
   if (digits.startsWith('8801') && digits.length === 13) {
     return '0' + digits.slice(3);
   }

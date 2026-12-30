@@ -984,9 +984,21 @@ export function MyProductsView({
                     claimedDays < totalDays &&
                     (() => {
                       const firstEndsMs = new Date(ord.first_24h_ends_at).getTime();
+                      const bdKey = (ms: number) => new Date(ms + 6 * 3600 * 1000).toISOString().slice(0, 10);
+                      const todayBdKey = bdKey(nowMs);
+                      const lastClaimIso = String(
+                        ord.last_claimed_at || ord.claimed_at || ord.payout_verified_at || ''
+                      );
+                      const lastClaimMs = lastClaimIso ? Date.parse(lastClaimIso) : NaN;
+                      const claimedSameBdDay =
+                        Boolean(ord.claimed_today) ||
+                        (claimedDays > 0 &&
+                          Number.isFinite(lastClaimMs) &&
+                          bdKey(lastClaimMs) === todayBdKey);
                       const isReadyToClaim =
-                        ord.status === 'claim_window_open' ||
-                        (ord.status === 'waiting_24h' && Number.isFinite(firstEndsMs) && nowMs >= firstEndsMs);
+                        !claimedSameBdDay &&
+                        (ord.status === 'claim_window_open' ||
+                          (ord.status === 'waiting_24h' && Number.isFinite(firstEndsMs) && nowMs >= firstEndsMs));
                       if (isReadyToClaim) {
                         const isClaimingThis = Boolean(
                           claimingOrderIds &&
@@ -1016,14 +1028,18 @@ export function MyProductsView({
                           </button>
                         );
                       }
-                      if (ord.status === 'waiting_24h') {
+                      if (ord.status === 'waiting_24h' || claimedSameBdDay) {
                         return (
                           <button
                             type="button"
                             disabled
                             className="w-full py-2 rounded-full bg-slate-500/70 text-white font-bold text-xs sm:text-sm font-mono-num"
                           >
-                            {firstLeft}
+                            {claimedSameBdDay && !Number.isFinite(firstEndsMs)
+                              ? isBn
+                                ? '✓ আজকে রিসিভ সম্পন্ন'
+                                : '✓ Claimed Today'
+                              : firstLeft}
                           </button>
                         );
                       }

@@ -322,44 +322,41 @@ function isMemberSupportRoute(rawUrl: string): boolean {
 }
 
 export function isMemberSupportUsingServer(): boolean {
-  if (permanentStaticDirectMode) return false;
-  return Boolean(
-    serverSessionActive ||
-      (memoryAuthToken && !memoryAuthToken.startsWith('fb_direct_'))
-  );
+  // Single source of truth: Cloud Firestore is authoritative for ALL member data & support chat
+  // (never flip between Firestore and Express SQLite).
+  return false;
 }
 
 export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
   if (!cleanPath.startsWith('/api/')) return false;
-  const hasMemberFbAuth = Boolean(auth.currentUser && !isFirebaseAdminSessionEmail(auth.currentUser.email));
-  const useMemberFirestore = hasMemberFbAuth || !memoryAuthToken;
   if (cleanPath === '/api/auth/register') return true;
   if (cleanPath.startsWith('/api/auth/referral-preview/')) return true;
   if (cleanPath === '/api/weekly-salary/claim') return true;
   if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
   if (cleanPath === '/api/support/guest' || cleanPath.startsWith('/api/support/guest/')) return true;
   if (isMemberSupportRoute(cleanPath)) {
-    // Single source of truth: server-authenticated sessions ALWAYS use Express SQLite
-    // (never flip between Firestore on fresh login and SQLite on refresh).
-    return !isMemberSupportUsingServer();
+    // Always Cloud Firestore for member support chat — never SQLite.
+    return true;
   }
+  // Single source of truth: ALL member account, wallet, orders, topups, withdrawals,
+  // target bonus, payment accounts & notifications ALWAYS read/write Cloud Firestore,
+  // regardless of whether memoryAuthToken exists or auth.currentUser is still hydrating.
   if (
-    useMemberFirestore &&
-    (cleanPath === '/api/me' ||
-      cleanPath === '/api/auth/change-password' ||
-      cleanPath === '/api/auth/otp/ai-issue' ||
-      cleanPath === '/api/topups' ||
-      cleanPath.startsWith('/api/topups/') ||
-      cleanPath === '/api/withdrawals' ||
-      cleanPath.startsWith('/api/withdrawals/') ||
-      cleanPath === '/api/payment-accounts' ||
-      cleanPath.startsWith('/api/payment-accounts/') ||
-      cleanPath === '/api/orders' ||
-      cleanPath.startsWith('/api/orders/') ||
-      cleanPath === '/api/target/status' ||
-      cleanPath === '/api/target/claim' ||
-      cleanPath === '/api/notifications/read-all')
+    cleanPath === '/api/me' ||
+    cleanPath === '/api/auth/change-password' ||
+    cleanPath === '/api/auth/otp/ai-issue' ||
+    cleanPath === '/api/topups' ||
+    cleanPath.startsWith('/api/topups/') ||
+    cleanPath === '/api/withdrawals' ||
+    cleanPath.startsWith('/api/withdrawals/') ||
+    cleanPath === '/api/payment-accounts' ||
+    cleanPath.startsWith('/api/payment-accounts/') ||
+    cleanPath === '/api/orders' ||
+    cleanPath.startsWith('/api/orders/') ||
+    cleanPath === '/api/target/status' ||
+    cleanPath === '/api/target/claim' ||
+    cleanPath === '/api/notifications/read-all'
   ) {
     return true;
   }
@@ -561,12 +558,14 @@ export async function apiFetch<T = any>(
   }
 
   let res: Response;
+  const httpMethod = String(options.method || 'GET').toUpperCase();
+  const isReadOnlyMethod = httpMethod === 'GET' || httpMethod === 'HEAD';
   try {
     res = await fetchWithBaseResolution(
       url,
       directOptions,
       false,
-      2
+      isReadOnlyMethod ? 2 : 0
     );
     cachedFirebaseDirectMode = false;
   } catch (err: any) {
@@ -900,6 +899,7 @@ export function formatDateTimeBn(iso: string | undefined | null, isBn = true): s
   if (!iso) return '—';
   try {
     return new Date(iso).toLocaleString(isBn ? 'bn-BD' : 'en-US', {
+      timeZone: 'Asia/Dhaka',
       year: 'numeric',
       month: 'short',
       day: 'numeric',

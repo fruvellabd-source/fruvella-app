@@ -9,9 +9,9 @@
   "backgroundColor": "#ffffff",
   "enableNotifications": false,
   "startUrl": "/",
-  "iconUrl": "https://fruvella.xyz/icon-512.png",
-  "maskableIconUrl": "https://fruvella.xyz/icon-512.png",
-  "manifestUrl": "https://fruvella.xyz/manifest.json",
+  "iconUrl": "https://fruvella.xyz/pwa-512x512.png",
+  "maskableIconUrl": "https://fruvella.xyz/pwa-maskable-512x512.png",
+  "manifestUrl": "https://fruvella.xyz/manifest.webmanifest",
   "splashScreenFadeOutDuration": 300,
   "shortcuts": [],
   "generatorApp": "bubblewrap-cli"

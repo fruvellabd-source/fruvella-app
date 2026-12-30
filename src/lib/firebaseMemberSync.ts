@@ -9,6 +9,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -30,8 +31,14 @@ import type {
   WithdrawRequest,
 } from '../types.ts';
 
+function toAsciiDigitsClient(raw: string): string {
+  const bn = '০১২৩৪৫৬৭৮৯';
+  return String(raw || '').replace(/[০-৯]/g, (ch) => String(bn.indexOf(ch)));
+}
+
 export function normalizeBdPhoneClient(raw: string): string | null {
-  const digits = String(raw || '').replace(/\D/g, '');
+  const digits = toAsciiDigitsClient(raw).replace(/\D/g, '');
+  if (digits.startsWith('88001') && digits.length === 14) return '0' + digits.slice(4);
   if (digits.startsWith('8801') && digits.length === 13) return '0' + digits.slice(3);
   if (digits.startsWith('01') && digits.length === 11) return digits;
   if (digits.startsWith('1') && digits.length === 10) return '0' + digits;
@@ -50,6 +57,20 @@ export function endMemberRegistration(): void {
 
 export function isMemberRegistrationInProgress(): boolean {
   return _memberRegistrationInProgressCount > 0;
+}
+
+let _memberAuthTransitionCount = 0;
+
+export function beginMemberAuthTransition(): void {
+  _memberAuthTransitionCount += 1;
+}
+
+export function endMemberAuthTransition(): void {
+  _memberAuthTransitionCount = Math.max(0, _memberAuthTransitionCount - 1);
+}
+
+export function isMemberAuthTransitionInProgress(): boolean {
+  return _memberAuthTransitionCount > 0;
 }
 
 const MEMBER_AUTH_EMAILS_STORAGE_KEY = 'fruvella_member_auth_emails_v1';
@@ -108,7 +129,7 @@ export function clearCachedMemberAuthEmail(phone?: string): void {
 
 export function normalizeFirebaseAuthErrorMessage(
   err: any,
-  fallbackBn = 'লগইন সম্পন্ন করা যায়নি। অনুগ্রহ করে নম্বর, পাসওয়ার্ড ও ক্যাপচা যাচাই করে আবার চেষ্টা করুন।'
+  fallbackBn = 'লগইন সম্পন্ন করা যায়নি। অনুগ্রহ করে মোবাইল নম্বর ও পাসওয়ার্ড যাচাই করে আবার চেষ্টা করুন।'
 ): string {
   const code = String(err?.code || '').trim();
   if (
@@ -553,10 +574,36 @@ export async function fetchMemberFromFirestoreDetailed(uid: string): Promise<Fet
     };
   }
   const path = `members/${uid}`;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const retryDelays = [250, 650];
+  let lastErrorCode = '';
+  let lastErrorMessage = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const snap = await getDoc(doc(db, 'members', uid));
+      const snap =
+        attempt === 0
+          ? await getDoc(doc(db, 'members', uid))
+          : await getDocFromServer(doc(db, 'members', uid));
       if (!snap.exists()) {
+        // Never trust a single potentially-cached empty read: confirm directly from Firestore server.
+        if (attempt === 0) {
+          try {
+            const serverSnap = await getDocFromServer(doc(db, 'members', uid));
+            if (serverSnap.exists()) {
+              return {
+                snapshot: mapMemberSnapToSnapshot(uid, serverSnap.data() as Record<string, any>),
+                exists: true,
+              };
+            }
+            return { snapshot: null, exists: false };
+          } catch (srvErr: any) {
+            lastErrorCode = String(srvErr?.code || 'unavailable').trim();
+            lastErrorMessage = String(srvErr?.message || srvErr || '').trim();
+            if (attempt < retryDelays.length) {
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            }
+            continue;
+          }
+        }
         return { snapshot: null, exists: false };
       }
       return {
@@ -566,23 +613,38 @@ export async function fetchMemberFromFirestoreDetailed(uid: string): Promise<Fet
     } catch (err: any) {
       const code = String(err?.code || '').trim();
       const message = String(err?.message || err || '').trim();
-      if (
-        attempt === 0 &&
-        (code === 'permission-denied' || code === 'unauthenticated' || code === 'unavailable')
-      ) {
-        await auth.currentUser.getIdToken(true).catch(() => {});
+      lastErrorCode = code || 'firestore/unknown';
+      lastErrorMessage = message;
+      const isRetryable =
+        code === 'permission-denied' ||
+        code === 'unauthenticated' ||
+        code === 'unavailable' ||
+        code === 'deadline-exceeded' ||
+        code === 'aborted' ||
+        code === 'internal' ||
+        /offline|network|timeout|unavailable/i.test(message);
+      if (attempt < 2 && isRetryable) {
+        if (code === 'permission-denied' || code === 'unauthenticated') {
+          await auth.currentUser?.getIdToken(true).catch(() => {});
+        }
+        await new Promise((r) => setTimeout(r, retryDelays[attempt] || 500));
         continue;
       }
       console.warn(`Firestore member fetch failed (${path}):`, code || message);
       return {
         snapshot: null,
         exists: false,
-        errorCode: code || 'firestore/unknown',
-        errorMessage: message,
+        errorCode: lastErrorCode,
+        errorMessage: lastErrorMessage,
       };
     }
   }
-  return { snapshot: null, exists: false };
+  return {
+    snapshot: null,
+    exists: false,
+    errorCode: lastErrorCode || undefined,
+    errorMessage: lastErrorMessage || undefined,
+  };
 }
 
 export async function fetchMemberFromFirestore(uid: string): Promise<FirestoreMemberSnapshot | null> {
@@ -598,19 +660,31 @@ export function subscribeMemberFromFirestore(
   if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return () => {};
   let sawExisting = false;
   let deletedNotified = false;
+  let verifyingMissing = false;
   try {
     return onSnapshot(
       doc(db, 'members', uid),
       (snap) => {
         if (!snap.exists()) {
-          isDeletedMemberInFirestore(uid, null)
-            .then((isDel) => {
-              if ((isDel || sawExisting) && !deletedNotified) {
+          // Ignore empty cache-only snapshots and confirm deletion against Firestore server first
+          if (snap.metadata?.fromCache || verifyingMissing || deletedNotified) return;
+          verifyingMissing = true;
+          Promise.all([
+            isDeletedMemberInFirestore(uid, null).catch(() => false),
+            getDocFromServer(doc(db, 'members', uid))
+              .then((s) => ({ ok: true as const, exists: s.exists() }))
+              .catch(() => ({ ok: false as const, exists: true })),
+          ])
+            .then(([isDel, srvCheck]) => {
+              if (deletedNotified) return;
+              if (isDel || (srvCheck.ok && !srvCheck.exists && sawExisting)) {
                 deletedNotified = true;
                 onDeleted?.();
               }
             })
-            .catch(() => {});
+            .finally(() => {
+              verifyingMissing = false;
+            });
           return;
         }
         sawExisting = true;
@@ -1991,7 +2065,13 @@ export async function syncCustomerOrderClaimToFirestore(
   const payoutAmt = Math.max(0, Number(opts.payoutAmt || ord.daily_payout_amount || 0));
   const claimedDay = Math.max(1, Number(opts.claimedDay || ord.days_claimed || 1));
   const payoutTxId = `PAY_${orderNum}_D${claimedDay}`;
+  const prevTxId = claimedDay > 1 ? `PAY_${orderNum}_D${claimedDay - 1}` : null;
   const nowIso = new Date().toISOString();
+  const bdKey = (msOrIso: number | string) => {
+    const ms = typeof msOrIso === 'number' ? msOrIso : Date.parse(String(msOrIso || ''));
+    return Number.isFinite(ms) ? new Date(ms + 6 * 3600 * 1000).toISOString().slice(0, 10) : '';
+  };
+  const todayBd = bdKey(Date.now());
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1999,15 +2079,26 @@ export async function syncCustomerOrderClaimToFirestore(
       const ordRef = doc(db, 'members', uid, 'orders', orderNum);
       const globalOrdRef = doc(db, 'orders', orderNum);
       const txLockRef = doc(db, 'transactions', payoutTxId);
+      const prevTxRef = prevTxId ? doc(db, 'transactions', prevTxId) : null;
 
-      const [mSnap, oSnap, gSnap, txLockSnap] = await Promise.all([
+      const [mSnap, oSnap, gSnap, txLockSnap, prevTxSnap] = await Promise.all([
         tx.get(memRef),
         tx.get(ordRef),
         tx.get(globalOrdRef),
         tx.get(txLockRef),
+        prevTxRef ? tx.get(prevTxRef) : Promise.resolve(null),
       ]);
       if (txLockSnap.exists() || !mSnap.exists()) return;
       if (oSnap.exists() && Number(oSnap.data()?.days_claimed || 0) >= claimedDay) return;
+      if (gSnap.exists() && Number(gSnap.data()?.days_claimed || 0) >= claimedDay) return;
+      const existingClaimAt = oSnap.data()?.claimed_at || gSnap.data()?.claimed_at;
+      if (existingClaimAt && bdKey(existingClaimAt) === todayBd) return;
+      if (prevTxSnap?.exists()) {
+        const pd = prevTxSnap.data() as Record<string, any>;
+        const prevMs =
+          typeof pd.createdAt?.toDate === 'function' ? pd.createdAt.toDate().getTime() : Date.parse(String(pd.created_at || ''));
+        if (Number.isFinite(prevMs) && bdKey(prevMs) === todayBd) return;
+      }
 
       const mData = mSnap.data() as Record<string, any>;
       const newWallet = Math.round((Number(mData.wallet_balance || 0) + payoutAmt) * 100) / 100;
@@ -2151,7 +2242,7 @@ export async function syncCustomerBonusCreditToFirestore(
         : null;
       const trgRef =
         opts.targetClaimCycle && opts.targetClaimCycle >= 1
-          ? doc(db, 'members', uid, 'target_claims', `cycle_${opts.targetClaimCycle}`)
+          ? doc(db, 'members', uid, 'target_claims', String(Math.floor(opts.targetClaimCycle) - 1))
           : null;
 
       const [txSnap, mSnap, wscSnap, trgSnap] = await Promise.all([

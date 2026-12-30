@@ -17,6 +17,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -463,7 +464,6 @@ export async function lockPrimaryAdminInFirestore(
 
   const isAuthorizedOwner =
     cleanPhone === '01777777770' ||
-    cleanPhone === '01612886777' ||
     email === 'admin.01777777770@auth.fruvella.app' ||
     email === 'fruvella.bd@gmail.com';
 
@@ -1451,54 +1451,70 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
   const uid = String(member?.firebase_uid || topup?.uid || '').trim();
 
   try {
-    const batch = writeBatch(db);
-    if (reqNum) {
-      batch.update(doc(db, 'topup_requests', reqNum), {
-        status: topup.status === 'approved' ? 'approved' : 'rejected',
-        verified_by: 'ADMIN',
-        updatedAt: serverTimestamp(),
-      });
-    }
-    if (uid && topup.status === 'approved') {
-      const mRef = doc(db, 'members', uid);
-      const updates: Record<string, any> = { updatedAt: serverTimestamp() };
-      if (member?.topup_wallet_balance !== undefined) {
-        updates.topup_wallet_balance = Number(member.topup_wallet_balance);
+    const decision = topup.status === 'approved' ? 'approved' : 'rejected';
+    await runTransaction(db, async (tx) => {
+      const topRef = reqNum ? doc(db, 'topup_requests', reqNum) : null;
+      const topSnap = topRef ? await tx.get(topRef) : null;
+      if (topSnap?.exists() && topSnap.data()?.status !== 'pending') {
+        throw new Error('এই টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।');
       }
-      if (member?.wallet_balance !== undefined) {
-        updates.wallet_balance = Number(member.wallet_balance);
+      const mRef = uid ? doc(db, 'members', uid) : null;
+      const mSnap = mRef && decision === 'approved' ? await tx.get(mRef) : null;
+      const curTopupBal = mSnap?.exists() ? Number(mSnap.data()?.topup_wallet_balance || 0) : 0;
+      const deltaAmt = Number(topup?.amount || 0);
+      const nextTopupBal = Math.round((curTopupBal + deltaAmt) * 100) / 100;
+
+      if (topRef && topSnap?.exists()) {
+        tx.update(topRef, {
+          status: decision,
+          verified_by: 'ADMIN',
+          updatedAt: serverTimestamp(),
+        });
       }
-      batch.update(mRef, updates);
-    }
-    if (transaction?.trx_id || transaction?.id) {
-      const txId = String(transaction.trx_id || transaction.id);
-      batch.set(
-        doc(db, 'transactions', txId),
-        {
-          uid,
-          type: 'topup',
-          amount: Number(transaction.amount || topup?.amount || 0),
-          status: 'completed',
-          trx_id: txId,
-          createdAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
-    if (notification?.id && uid) {
-      batch.set(
-        doc(db, 'notifications', String(notification.id)),
-        {
-          uid,
-          title: String(notification.title || 'টপ-আপ আপডেট'),
-          message: String(notification.message || ''),
-          type: 'topup',
-          createdAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
-    await batch.commit();
+      if (mRef && mSnap?.exists() && decision === 'approved') {
+        const updates: Record<string, any> = {
+          topup_wallet_balance: nextTopupBal,
+          updatedAt: serverTimestamp(),
+        };
+        if (member?.wallet_balance !== undefined) {
+          updates.wallet_balance = Math.max(0, Number(member.wallet_balance));
+        }
+        tx.update(mRef, updates);
+      }
+      if (transaction?.tx_number || transaction?.trx_id || transaction?.id) {
+        const txId = String(transaction.tx_number || transaction.trx_id || transaction.id);
+        tx.set(
+          doc(db, 'transactions', txId),
+          {
+            tx_number: txId,
+            uid,
+            type: 'topup',
+            amount: Number(transaction.amount || deltaAmt || 0),
+            balance_after: decision === 'approved' ? nextTopupBal : curTopupBal,
+            status: decision === 'approved' ? 'approved' : 'rejected',
+            reference_id: reqNum || txId,
+            description_bn: String(transaction.description_bn || `টপ-আপ ${decision === 'approved' ? 'অনুমোদিত' : 'বাতিল'} (${reqNum})`),
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      if (notification?.id && uid) {
+        const nTitle = String(notification.title_bn || notification.title || 'টপ-আপ আপডেট');
+        const nBody = String(notification.body_bn || notification.message || '');
+        tx.set(
+          doc(db, 'notifications', String(notification.id)),
+          {
+            uid,
+            title_bn: nTitle,
+            body_bn: nBody,
+            category: 'payment',
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+    });
 
     // Propagate team target recharges to uplines (B/C/D) and refresh target_eligibility
     if (topup.status === 'approved' && uid && reqNum && Number(topup.amount || 0) > 0) {
@@ -1533,39 +1549,46 @@ export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
   const uid = String(firebaseUid || withdrawal?.uid || '').trim();
 
   try {
-    const batch = writeBatch(db);
-    if (reqNum) {
-      batch.update(doc(db, 'withdraw_requests', reqNum), {
-        status: withdrawal.status === 'approved' ? 'approved' : 'rejected',
-        updatedAt: serverTimestamp(),
-      });
-    }
-    if (uid && withdrawal.status === 'rejected') {
-      const mRef = doc(db, 'members', uid);
-      const snap = await getDoc(mRef);
-      if (snap.exists()) {
-        const curBal = Number(snap.data()?.wallet_balance || 0);
-        const refundAmt = Number(withdrawal.amount || 0);
-        batch.update(mRef, {
-          wallet_balance: curBal + refundAmt,
+    const decision = withdrawal.status === 'approved' ? 'approved' : 'rejected';
+    await runTransaction(db, async (tx) => {
+      const wdRef = reqNum ? doc(db, 'withdraw_requests', reqNum) : null;
+      const wdSnap = wdRef ? await tx.get(wdRef) : null;
+      if (wdSnap?.exists() && wdSnap.data()?.status !== 'pending') {
+        throw new Error('এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রক্রিয়াকরণ করা হয়েছে।');
+      }
+      const mRef = uid && decision === 'rejected' ? doc(db, 'members', uid) : null;
+      const mSnap = mRef ? await tx.get(mRef) : null;
+
+      if (wdRef && wdSnap?.exists()) {
+        tx.update(wdRef, {
+          status: decision,
           updatedAt: serverTimestamp(),
         });
       }
-    }
-    if (notification?.id && uid) {
-      batch.set(
-        doc(db, 'notifications', String(notification.id)),
-        {
-          uid,
-          title: String(notification.title || 'উত্তোলন আপডেট'),
-          message: String(notification.message || ''),
-          type: 'withdraw',
-          createdAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
-    await batch.commit();
+      if (mRef && mSnap?.exists() && decision === 'rejected') {
+        const curBal = Number(mSnap.data()?.wallet_balance || 0);
+        const refundAmt = Math.max(0, Number(withdrawal.amount || 0));
+        tx.update(mRef, {
+          wallet_balance: Math.round((curBal + refundAmt) * 100) / 100,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (notification?.id && uid) {
+        const nTitle = String(notification.title_bn || notification.title || 'উত্তোলন আপডেট');
+        const nBody = String(notification.body_bn || notification.message || '');
+        tx.set(
+          doc(db, 'notifications', String(notification.id)),
+          {
+            uid,
+            title_bn: nTitle,
+            body_bn: nBody,
+            category: 'payment',
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+    });
     return { ok: true };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'উত্তোলন আপডেট ব্যর্থ হয়েছে।' };
@@ -1588,52 +1611,58 @@ export async function creditMemberInFirestoreByAdmin(params: {
   if (!uid) return { ok: false, error: 'সদস্য UID অনুপস্থিত।' };
 
   try {
-    const mRef = doc(db, 'members', uid);
-    const snap = await getDoc(mRef);
-    if (!snap.exists()) return { ok: false, error: 'সদস্য পাওয়া যায়নি।' };
-
-    const data = snap.data();
     const wType = params.walletType === 'topup_wallet_balance' ? 'topup_wallet_balance' : 'wallet_balance';
-    const curVal = Number(data[wType] || 0);
-    const nextVal = Math.max(0, curVal + params.amount);
+    await runTransaction(db, async (tx) => {
+      const mRef = doc(db, 'members', uid);
+      const snap = await tx.get(mRef);
+      if (!snap.exists()) {
+        throw new Error('সদস্য পাওয়া যায়নি।');
+      }
 
-    const batch = writeBatch(db);
-    batch.update(mRef, {
-      [wType]: nextVal,
-      updatedAt: serverTimestamp(),
+      const data = snap.data();
+      const curVal = Number(data[wType] || 0);
+      const nextVal = Math.max(0, Math.round((curVal + Number(params.amount || 0)) * 100) / 100);
+
+      tx.update(mRef, {
+        [wType]: nextVal,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (params.transaction) {
+        const txId = String(params.transaction.tx_number || params.transaction.trx_id || params.transaction.id || `TX_${Date.now()}`);
+        tx.set(
+          doc(db, 'transactions', txId),
+          {
+            tx_number: txId,
+            uid,
+            type: 'admin_adjustment',
+            amount: Number(params.amount || 0),
+            balance_after: nextVal,
+            status: 'completed',
+            reference_id: String(params.transaction.reference_id || txId),
+            description_bn: String(params.transaction.description_bn || 'অ্যাডমিন ব্যালেন্স সমন্বয়'),
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      if (params.notification && params.notification.id) {
+        const nTitle = String(params.notification.title_bn || params.notification.title || 'ব্যালেন্স সমন্বয়');
+        const nBody = String(params.notification.body_bn || params.notification.message || '');
+        tx.set(
+          doc(db, 'notifications', String(params.notification.id)),
+          {
+            uid,
+            title_bn: nTitle,
+            body_bn: nBody,
+            category: 'payment',
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
     });
-
-    if (params.transaction) {
-      const txId = String(params.transaction.trx_id || params.transaction.id || `TX_${Date.now()}`);
-      batch.set(
-        doc(db, 'transactions', txId),
-        {
-          uid,
-          type: 'admin_adjustment',
-          amount: params.amount,
-          status: 'completed',
-          trx_id: txId,
-          createdAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
-
-    if (params.notification && params.notification.id) {
-      batch.set(
-        doc(db, 'notifications', String(params.notification.id)),
-        {
-          uid,
-          title: String(params.notification.title || 'ব্যালেন্স সমন্বয়'),
-          message: String(params.notification.message || ''),
-          type: 'balance',
-          createdAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
-
-    await batch.commit();
     return { ok: true };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'ব্যালেন্স আপডেট ব্যর্থ হয়েছে।' };
@@ -3245,6 +3274,518 @@ export async function auditOrderRuleReadinessByAdmin(): Promise<OrderRuleAuditRe
       productIssueCount: 0,
       counterIssueCount: 0,
       issues: [],
+    };
+  }
+}
+
+export interface DoubleClaimTxEntry {
+  txNumber: string;
+  amount: number;
+  timestampIso: string;
+  bdDate: string;
+  bdDateDisplay: string;
+  bdTimeDisplay: string;
+  bdFullDisplay: string;
+}
+
+export interface DoubleClaimAnomaly {
+  anomalyKey: string;
+  uid: string;
+  memberPhone: string;
+  memberName: string;
+  orderNumber: string;
+  productNameBn: string;
+  dailyPayoutAmount: number;
+  currentDaysClaimed: number;
+  totalDays: number;
+  bdDate: string;
+  bdDateDisplay: string;
+  reasonBn: string;
+  claimCount: number;
+  keptAmount: number;
+  excessAmount: number;
+  excessDays: number;
+  txDetails: DoubleClaimTxEntry[];
+  alreadyAdjusted: boolean;
+  adjustedNow?: boolean;
+  adjustmentTxId?: string;
+}
+
+export interface DoubleClaimAuditResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  scannedOrders: number;
+  scannedPayoutTxs: number;
+  anomalyCount: number;
+  unadjustedCount: number;
+  alreadyAdjustedCount: number;
+  totalExcessAmount: number;
+  appliedCount: number;
+  appliedExcessAmount: number;
+  anomalies: DoubleClaimAnomaly[];
+}
+
+export function toBdDateKeyAdmin(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms + 6 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+export function formatBdDateTimeEvidence(ms: number): {
+  bdDate: string;
+  bdDateDisplay: string;
+  bdTimeDisplay: string;
+  bdFullDisplay: string;
+} {
+  if (!Number.isFinite(ms)) {
+    return {
+      bdDate: '',
+      bdDateDisplay: 'তারিখ অজানা',
+      bdTimeDisplay: 'সময় অজানা',
+      bdFullDisplay: 'তারিখ ও সময় অজানা',
+    };
+  }
+  const bd = new Date(ms + 6 * 3600 * 1000);
+  const y = bd.getUTCFullYear();
+  const m = bd.getUTCMonth() + 1;
+  const d = bd.getUTCDate();
+  const h24 = bd.getUTCHours();
+  const min = bd.getUTCMinutes();
+  const sec = bd.getUTCSeconds();
+
+  const bnDigits = (s: string | number) =>
+    String(s).replace(/\d/g, (ch) => '০১২৩৪৫৬৭৮৯'[Number(ch)] || ch);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const bdDate = `${y}-${pad2(m)}-${pad2(d)}`;
+  const monthNamesBn = [
+    'জানুয়ারি', 'ফেব্রুয়ারি', 'মার্চ', 'এপ্রিল', 'মে', 'জুন',
+    'জুলাই', 'আগস্ট', 'সেপ্টেম্বর', 'অক্টোবর', 'নভেম্বর', 'ডিসেম্বর',
+  ];
+  const bdDateDisplay = `${bnDigits(d)} ${monthNamesBn[m - 1] || ''} ${bnDigits(y)} (${pad2(d)}/${pad2(m)}/${y})`;
+
+  const periodBn =
+    h24 < 6 ? 'ভোর' : h24 < 12 ? 'সকাল' : h24 < 15 ? 'দুপুর' : h24 < 18 ? 'বিকাল' : h24 < 20 ? 'সন্ধ্যা' : 'রাত';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  const ampm = h24 < 12 ? 'AM' : 'PM';
+  const bdTimeDisplay = `${periodBn} ${bnDigits(pad2(h12))}:${bnDigits(pad2(min))}:${bnDigits(pad2(sec))} (${pad2(h12)}:${pad2(min)}:${pad2(sec)} ${ampm} BDT)`;
+
+  return {
+    bdDate,
+    bdDateDisplay,
+    bdTimeDisplay,
+    bdFullDisplay: `${bdDateDisplay} · ${bdTimeDisplay}`,
+  };
+}
+
+export function parseTsMsAdmin(val: unknown): number {
+  if (!val) return NaN;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+  if (typeof (val as any)?.toDate === 'function') {
+    const d = (val as any).toDate();
+    return d instanceof Date && Number.isFinite(d.getTime()) ? d.getTime() : NaN;
+  }
+  if (typeof (val as any)?.seconds === 'number') {
+    return (val as any).seconds * 1000 + Math.floor(((val as any).nanoseconds || 0) / 1e6);
+  }
+  if (typeof (val as any)?._seconds === 'number') {
+    return (val as any)._seconds * 1000 + Math.floor(((val as any)._nanoseconds || 0) / 1e6);
+  }
+  if (typeof val === 'string') {
+    const t = Date.parse(val);
+    return Number.isFinite(t) ? t : NaN;
+  }
+  return NaN;
+}
+
+function sanitizeFirestoreIdAdmin(raw: string): string {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
+export interface DoubleClaimParsedTxInput {
+  txNumber: string;
+  uid: string;
+  orderNumber: string;
+  amount: number;
+  tsMs: number;
+}
+
+/**
+ * Pure detector used by both the live Admin audit scan and automated verification tests.
+ * Strictly flags ONLY claims occurring on the EXACT SAME Bangladesh calendar date (UTC+6).
+ * Consecutive Bangladesh dates (e.g., 2026-12-28 and 2026-12-29) are NEVER flagged as double-receives.
+ */
+export function detectSameBangladeshDayDoubleClaims(params: {
+  payouts: DoubleClaimParsedTxInput[];
+  memberMap: Map<string, Record<string, any>>;
+  orderByUidAndNum: Map<string, Record<string, any>>;
+  adjustedTxIds: Set<string>;
+}): DoubleClaimAnomaly[] {
+  const { payouts, memberMap, orderByUidAndNum, adjustedTxIds } = params;
+
+  type EnrichedTx = DoubleClaimParsedTxInput & {
+    timestampIso: string;
+    bdDate: string;
+    bdDateDisplay: string;
+    bdTimeDisplay: string;
+    bdFullDisplay: string;
+  };
+
+  const payoutsByUidAndOrder = new Map<string, EnrichedTx[]>();
+  for (const p of payouts) {
+    if (!p.uid || !p.orderNumber || !Number.isFinite(p.amount) || p.amount <= 0 || !Number.isFinite(p.tsMs)) {
+      continue;
+    }
+    const fmt = formatBdDateTimeEvidence(p.tsMs);
+    if (!fmt.bdDate) continue;
+    const key = `${p.uid}::${p.orderNumber}`;
+    const list = payoutsByUidAndOrder.get(key) || [];
+    list.push({
+      ...p,
+      amount: Math.round(p.amount * 100) / 100,
+      timestampIso: new Date(p.tsMs).toISOString(),
+      ...fmt,
+    });
+    payoutsByUidAndOrder.set(key, list);
+  }
+
+  const anomalies: DoubleClaimAnomaly[] = [];
+  for (const [uidOrderKey, rawList] of payoutsByUidAndOrder.entries()) {
+    const [uid, orderNumber] = uidOrderKey.split('::');
+    const mem = memberMap.get(uid) || {};
+    const ord = orderByUidAndNum.get(uidOrderKey) || {};
+    const sorted = [...rawList].sort((a, b) =>
+      a.tsMs !== b.tsMs ? a.tsMs - b.tsMs : a.txNumber.localeCompare(b.txNumber)
+    );
+
+    const byBdDate = new Map<string, EnrichedTx[]>();
+    for (const item of sorted) {
+      const grp = byBdDate.get(item.bdDate) || [];
+      grp.push(item);
+      byBdDate.set(item.bdDate, grp);
+    }
+
+    for (const [bdDate, grp] of byBdDate.entries()) {
+      if (grp.length <= 1) continue;
+      const kept = grp[0];
+      const extras = grp.slice(1);
+      const excessAmount = Math.round(extras.reduce((s, x) => s + x.amount, 0) * 100) / 100;
+      const adjTxId = sanitizeFirestoreIdAdmin(`ADJ_DBL_${uid}_${orderNumber}_${bdDate}`);
+      const anomalyKey = `${uid}_${orderNumber}_${bdDate}`;
+      anomalies.push({
+        anomalyKey,
+        uid,
+        memberPhone: String(mem.phone || uid),
+        memberName: String(mem.name || 'সদস্য'),
+        orderNumber,
+        productNameBn: String(ord.product_name_bn || orderNumber),
+        dailyPayoutAmount: Number(ord.daily_payout_amount || kept.amount || 0),
+        currentDaysClaimed: Number(ord.days_claimed || 0),
+        totalDays: Number(ord.total_days || 1),
+        bdDate,
+        bdDateDisplay: kept.bdDateDisplay,
+        reasonBn: `একই বাংলাদেশ তারিখ ${kept.bdDateDisplay}-এ মোট ${grp.length} বার রিসিভ হয়েছে (প্রথম বারের ৳${kept.amount} বৈধ, বাকি ${extras.length} বার বাড়তি ৳${excessAmount})।`,
+        claimCount: grp.length,
+        keptAmount: kept.amount,
+        excessAmount,
+        excessDays: extras.length,
+        txDetails: grp.map((g) => ({
+          txNumber: g.txNumber,
+          amount: g.amount,
+          timestampIso: g.timestampIso,
+          bdDate: g.bdDate,
+          bdDateDisplay: g.bdDateDisplay,
+          bdTimeDisplay: g.bdTimeDisplay,
+          bdFullDisplay: g.bdFullDisplay,
+        })),
+        alreadyAdjusted: adjustedTxIds.has(adjTxId),
+        adjustmentTxId: adjTxId,
+      });
+    }
+  }
+
+  anomalies.sort((a, b) => (a.bdDate < b.bdDate ? 1 : a.bdDate > b.bdDate ? -1 : a.orderNumber.localeCompare(b.orderNumber)));
+  return anomalies;
+}
+
+/**
+ * Audits live Firestore for duplicate daily_payout claims occurring on the EXACT SAME Bangladesh calendar date (UTC+6).
+ * When apply is false (default), strictly READ-ONLY — modifies zero balances or documents.
+ */
+export async function auditAndFixDoubleDailyClaimsByAdmin(
+  options: { apply?: boolean } = {}
+): Promise<DoubleClaimAuditResult> {
+  const apply = Boolean(options.apply);
+  await authPersistenceReady;
+  const adminUser = auth.currentUser;
+  if (!adminUser || !(await verifyRegisteredAdminInFirestore(adminUser))) {
+    return {
+      ok: false,
+      error: 'যাচাইয়ের জন্য নিবন্ধিত Firebase অ্যাডমিন সেশন প্রয়োজন।',
+      scannedMembers: 0,
+      scannedOrders: 0,
+      scannedPayoutTxs: 0,
+      anomalyCount: 0,
+      unadjustedCount: 0,
+      alreadyAdjustedCount: 0,
+      totalExcessAmount: 0,
+      appliedCount: 0,
+      appliedExcessAmount: 0,
+      anomalies: [],
+    };
+  }
+
+  try {
+    const [membersSnap, dailyPayoutSnap, adjSnap, globalOrdersSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(2000))),
+      getDocs(query(collection(db, 'transactions'), where('type', '==', 'daily_payout'), limit(5000))),
+      getDocs(query(collection(db, 'transactions'), where('type', '==', 'double_claim_adjustment'), limit(2000))).catch(() => null),
+      getDocs(query(collection(db, 'orders'), limit(5000))).catch(() => null),
+    ]);
+
+    const adjustedTxIds = new Set<string>();
+    if (adjSnap) {
+      for (const d of adjSnap.docs) adjustedTxIds.add(d.id);
+    }
+
+    const memberMap = new Map<string, Record<string, any>>();
+    for (const md of membersSnap.docs) {
+      memberMap.set(md.id, { uid: md.id, ...md.data() });
+    }
+
+    const orderByUidAndNum = new Map<string, Record<string, any>>();
+    if (globalOrdersSnap) {
+      for (const od of globalOrdersSnap.docs) {
+        const d = od.data() as Record<string, any>;
+        const uid = String(d.uid || '').trim();
+        const orderNum = String(d.order_number || od.id).trim();
+        if (uid && orderNum) {
+          orderByUidAndNum.set(`${uid}::${orderNum}`, { ...d, docId: od.id });
+        }
+      }
+    }
+
+    const parsedPayouts: DoubleClaimParsedTxInput[] = [];
+    const activeUids = new Set<string>();
+
+    for (const td of dailyPayoutSnap.docs) {
+      const d = td.data() as Record<string, any>;
+      if (String(d.status || '') !== 'completed') continue;
+      const uid = String(d.uid || '').trim();
+      const orderNumber = String(d.reference_id || '').trim();
+      const amount = Number(d.amount || 0);
+      if (!uid || !orderNumber || !Number.isFinite(amount) || amount <= 0) continue;
+
+      const ms1 = parseTsMsAdmin(d.createdAt);
+      const ms2 = parseTsMsAdmin(d.created_at);
+      const ms3 = parseTsMsAdmin(d.updatedAt);
+      const tsMs = Number.isFinite(ms1) ? ms1 : Number.isFinite(ms2) ? ms2 : ms3;
+      if (!Number.isFinite(tsMs)) continue;
+
+      activeUids.add(uid);
+      parsedPayouts.push({
+        txNumber: String(d.tx_number || td.id),
+        uid,
+        orderNumber,
+        amount,
+        tsMs,
+      });
+    }
+
+    // Fetch subcollection orders for all members with payouts or received/pending amounts
+    const subOrderUids = Array.from(
+      new Set([
+        ...activeUids,
+        ...membersSnap.docs
+          .filter((d) => {
+            const data = d.data();
+            return Number(data.received_amount || 0) > 0 || Number(data.pending_amount || 0) > 0;
+          })
+          .map((d) => d.id),
+      ])
+    );
+    let scannedOrders = orderByUidAndNum.size;
+    for (let i = 0; i < subOrderUids.length; i += 20) {
+      const chunk = subOrderUids.slice(i, i + 20);
+      const snaps = await Promise.all(
+        chunk.map((uid) => getDocs(collection(db, 'members', uid, 'orders')).catch(() => null))
+      );
+      for (let j = 0; j < chunk.length; j++) {
+        const uid = chunk[j];
+        const snap = snaps[j];
+        if (!snap) continue;
+        for (const od of snap.docs) {
+          scannedOrders++;
+          const d = od.data() as Record<string, any>;
+          const orderNum = String(d.order_number || od.id).trim();
+          const k = `${uid}::${orderNum}`;
+          const prev = orderByUidAndNum.get(k);
+          orderByUidAndNum.set(k, {
+            ...(prev || {}),
+            ...d,
+            subDocId: od.id,
+          });
+        }
+      }
+    }
+
+    const anomalies = detectSameBangladeshDayDoubleClaims({
+      payouts: parsedPayouts,
+      memberMap,
+      orderByUidAndNum,
+      adjustedTxIds,
+    });
+
+    let appliedCount = 0;
+    let appliedExcessAmount = 0;
+
+    if (apply) {
+      for (const anom of anomalies) {
+        if (anom.alreadyAdjusted || anom.excessAmount <= 0 || !anom.adjustmentTxId) continue;
+        const adjTxRef = doc(db, 'transactions', anom.adjustmentTxId);
+        const memRef = doc(db, 'members', anom.uid);
+        const subOrdRef = doc(db, 'members', anom.uid, 'orders', anom.orderNumber);
+        const topOrdRef = doc(db, 'orders', anom.orderNumber);
+        const nowIso = new Date().toISOString();
+
+        const txApplied = await runTransaction(db, async (tx) => {
+          const [adjSnap, memSnap, subSnap, topSnap] = await Promise.all([
+            tx.get(adjTxRef),
+            tx.get(memRef),
+            tx.get(subOrdRef),
+            tx.get(topOrdRef),
+          ]);
+          if (adjSnap.exists() || !memSnap.exists()) return false;
+
+          const mData = memSnap.data() as Record<string, any>;
+          const curWallet = Number(mData.wallet_balance || 0);
+          const curReceived = Number(mData.received_amount || 0);
+          const curPending = Number(mData.pending_amount || 0);
+
+          const ordData = (subSnap.exists() ? subSnap.data() : topSnap.exists() ? topSnap.data() : null) as Record<
+            string,
+            any
+          > | null;
+          const totalDays = Math.max(1, Number(ordData?.total_days || anom.totalDays || 1));
+          const curDaysClaimed = Math.max(0, Math.floor(Number(ordData?.days_claimed || 0)));
+          const nextDaysClaimed = Math.max(0, curDaysClaimed - anom.excessDays);
+          const dailyAmt = Math.max(0, Number(ordData?.daily_payout_amount || anom.dailyPayoutAmount || 0));
+          const maxRemainingPending = Math.max(0, Math.round((totalDays - nextDaysClaimed) * dailyAmt * 100) / 100);
+
+          const nextWallet = Math.max(0, Math.round((curWallet - anom.excessAmount) * 100) / 100);
+          const nextReceived = Math.max(0, Math.round((curReceived - anom.excessAmount) * 100) / 100);
+          const nextPending = Math.min(
+            maxRemainingPending,
+            Math.max(0, Math.round((curPending + anom.excessAmount) * 100) / 100)
+          );
+
+          tx.update(memRef, {
+            wallet_balance: nextWallet,
+            received_amount: nextReceived,
+            pending_amount: nextPending,
+            updatedAt: serverTimestamp(),
+          });
+
+          if (ordData) {
+            const firstKeptIso = anom.txDetails[0]?.timestampIso || nowIso;
+            const firstKeptMs = Date.parse(firstKeptIso);
+            const restoredNextWindowIso = Number.isFinite(firstKeptMs)
+              ? new Date(Math.max(Date.now() + 3600 * 1000, firstKeptMs + 24 * 3600 * 1000)).toISOString()
+              : new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+            const restoredSecondWindowIso = new Date(Date.parse(restoredNextWindowIso) + 24 * 3600 * 1000).toISOString();
+
+            const ordPatch: Record<string, any> = {
+              days_claimed: nextDaysClaimed,
+              claimed_at: firstKeptIso,
+              updatedAt: serverTimestamp(),
+            };
+            if (nextDaysClaimed < totalDays && String(ordData.status) === 'completed') {
+              ordPatch.status = 'waiting_24h';
+              ordPatch.first_24h_ends_at = restoredNextWindowIso;
+              ordPatch.second_24h_ends_at = restoredSecondWindowIso;
+              ordPatch.payout_verified_at = null;
+            }
+            if (subSnap.exists()) tx.update(subOrdRef, ordPatch);
+            if (topSnap.exists()) tx.update(topOrdRef, ordPatch);
+          }
+
+          tx.set(adjTxRef, {
+            tx_number: anom.adjustmentTxId,
+            uid: anom.uid,
+            type: 'double_claim_adjustment',
+            amount: -anom.excessAmount,
+            balance_after: nextWallet,
+            status: 'completed',
+            reference_id: anom.orderNumber,
+            description_bn: `ডবল রিসিভ সমন্বয় (ইতিহাস সংরক্ষিত): অর্ডার #${anom.orderNumber} (${anom.bdDate})-এ ${anom.claimCount} বার রিসিভ হওয়ায় ৳${anom.keptAmount} রেখে বাড়তি ৳${anom.excessAmount} সমন্বয় করা হয়েছে।`,
+            created_at: nowIso,
+            createdAt: serverTimestamp(),
+          });
+
+          const auditId = sanitizeFirestoreIdAdmin(`AUD_${anom.adjustmentTxId}`);
+          tx.set(doc(db, 'audit_logs', auditId), {
+            action: 'reconcile_double_daily_claim',
+            actor_uid: adminUser.uid,
+            target_uid: anom.uid,
+            order_number: anom.orderNumber,
+            bd_date: anom.bdDate,
+            kept_amount: anom.keptAmount,
+            excess_amount: anom.excessAmount,
+            excess_days: anom.excessDays,
+            wallet_before: curWallet,
+            wallet_after: nextWallet,
+            received_before: curReceived,
+            received_after: nextReceived,
+            tx_details: anom.txDetails,
+            created_at: nowIso,
+            createdAt: serverTimestamp(),
+          });
+
+          return true;
+        });
+
+        if (txApplied) {
+          anom.adjustedNow = true;
+          anom.alreadyAdjusted = true;
+          appliedCount++;
+          appliedExcessAmount = Math.round((appliedExcessAmount + anom.excessAmount) * 100) / 100;
+        }
+      }
+    }
+
+    const totalExcessAmount = Math.round(anomalies.reduce((s, a) => s + a.excessAmount, 0) * 100) / 100;
+    const alreadyAdjustedCount = anomalies.filter((a) => a.alreadyAdjusted).length;
+    const unadjustedCount = anomalies.length - alreadyAdjustedCount;
+
+    return {
+      ok: true,
+      scannedMembers: membersSnap.size,
+      scannedOrders,
+      scannedPayoutTxs: dailyPayoutSnap.size,
+      anomalyCount: anomalies.length,
+      unadjustedCount,
+      alreadyAdjustedCount,
+      totalExcessAmount,
+      appliedCount,
+      appliedExcessAmount,
+      anomalies,
+    };
+  } catch (err: any) {
+    console.error('[FRUVELLA Double Claim Audit Error]', err);
+    return {
+      ok: false,
+      error: err?.message || 'ডবল রিসিভ যাচাই ব্যর্থ হয়েছে।',
+      scannedMembers: 0,
+      scannedOrders: 0,
+      scannedPayoutTxs: 0,
+      anomalyCount: 0,
+      unadjustedCount: 0,
+      alreadyAdjustedCount: 0,
+      totalExcessAmount: 0,
+      appliedCount: 0,
+      appliedExcessAmount: 0,
+      anomalies: [],
     };
   }
 }

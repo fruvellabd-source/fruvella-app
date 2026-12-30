@@ -526,12 +526,14 @@ service cloud.firestore {
 
     function orderClaimWindowElapsed(ord) {
       let claimed = safeOrderDaysClaimed(ord);
-      return (!('createdAt' in ord && ord.createdAt is timestamp) && claimed == 0) ||
+      let hrs = claimWindowHours();
+      let createdOk = (!('createdAt' in ord && ord.createdAt is timestamp) && claimed == 0) ||
         ('createdAt' in ord && ord.createdAt is timestamp &&
-          request.time >= ord.createdAt + duration.value(int(claimed + 1) * claimWindowHours(), 'h')) ||
-        (!('createdAt' in ord && ord.createdAt is timestamp) &&
-          'updatedAt' in ord && ord.updatedAt is timestamp &&
-          request.time >= ord.updatedAt + duration.value(claimWindowHours(), 'h'));
+          request.time >= ord.createdAt + duration.value(int(claimed + 1) * hrs, 'h'));
+      let updatedCooldownOk = claimed == 0 ||
+        ('updatedAt' in ord && ord.updatedAt is timestamp &&
+          request.time >= ord.updatedAt + duration.value(hrs, 'h'));
+      return createdOk && updatedCooldownOk;
     }
 
     function isValidDailyClaimDelta(inc, ex, preOrd, postOrd) {
@@ -2676,6 +2678,12 @@ service cloud.firestore {
         function isValidClientSupportMsg(d, allowedSenders) {
           return d is map &&
             d.get('sender_type', '') in allowedSenders &&
+            d.get('sender_type', '') != 'agent' &&
+            d.get('sender_id', '') != 'ADMIN' &&
+            !('is_archived' in d) &&
+            !('is_hidden' in d) &&
+            !('archived_at' in d) &&
+            !('archived_by' in d) &&
             (!('content' in d) || (d.content is string && d.content.size() <= 4000));
         }
         allow get: if isValidId(ticketId) && isValidId(msgId) && (

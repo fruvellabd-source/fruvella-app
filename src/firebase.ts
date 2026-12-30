@@ -90,13 +90,38 @@ export async function withAuthPersistenceRetry<T>(operation: () => Promise<T>): 
   }
 }
 
-// Wait safely for initial auth state without truncating slower cold-start hydration
+// Wait safely for initial Firebase Auth state hydration on refresh/cold start
+// before any Firestore read/write or login-screen redirect runs.
 export const authPersistenceReady: Promise<void> = auth.currentUser
   ? Promise.resolve()
   : Promise.race([
       auth.authStateReady().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+      new Promise<void>((resolve) => setTimeout(resolve, 6000)),
     ]);
+
+export async function waitForFirebaseAuthUser(timeoutMs = 5000): Promise<import('firebase/auth').User | null> {
+  if (auth.currentUser) return auth.currentUser;
+  await authPersistenceReady;
+  if (auth.currentUser) return auth.currentUser;
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        unsub();
+        resolve(auth.currentUser);
+      }
+    }, Math.max(500, timeoutMs));
+    const unsub = auth.onAuthStateChanged((user) => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(user);
+      }
+    });
+  });
+}
 
 async function testConnection() {
   try {

@@ -115,6 +115,7 @@ import {
   backfillTeamTargetRechargesByAdmin,
   auditAndRecoverMembersFromFirestoreByAdmin,
   auditOrderRuleReadinessByAdmin,
+  auditAndFixDoubleDailyClaimsByAdmin,
   checkCurrentAdminRegistrationStatus,
   safelyRegisterCurrentAdminBeforeRollout,
   syncTargetEligibilityByAdmin,
@@ -122,6 +123,7 @@ import {
   recordAdminDiagnosticSuccess,
   getAdminDiagnosticDetails,
   type AdminRegistrationStatus,
+  type DoubleClaimAuditResult,
   type FirestoreSyncResult,
   type OrderRuleAuditResult,
 } from '../lib/firebaseAdminSync.ts';
@@ -436,6 +438,8 @@ export function AdminPortal({
   const [adminRegMsg, setAdminRegMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [orderAuditBusy, setOrderAuditBusy] = useState(false);
   const [orderAuditResult, setOrderAuditResult] = useState<OrderRuleAuditResult | null>(null);
+  const [doubleClaimAuditBusy, setDoubleClaimAuditBusy] = useState(false);
+  const [doubleClaimAuditResult, setDoubleClaimAuditResult] = useState<DoubleClaimAuditResult | null>(null);
   const [newChannelNumber, setNewChannelNumber] = useState<{
     bkash: string;
     nagad: string;
@@ -2126,9 +2130,9 @@ export function AdminPortal({
   const totalKnownMembers = Number(overview?.totalMembersCount || stats.totalMembers || members.length);
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
       {/* Sidebar */}
-      <aside className="lg:w-64 bg-slate-900 text-white lg:fixed lg:inset-y-0 flex flex-col z-30">
+      <aside className="w-full max-w-full shrink-0 lg:w-64 bg-slate-900 text-white lg:fixed lg:inset-y-0 flex flex-col z-30">
         <div className="p-5 border-b border-slate-800 flex items-center justify-between">
           <FruvellaLogo size="sm" light />
           <Shield className="w-5 h-5 text-amber-300" />
@@ -2182,19 +2186,19 @@ export function AdminPortal({
       </aside>
 
       {/* Main Workspace */}
-      <div className="flex-1 lg:pl-64 flex flex-col">
-        <header className="bg-white border-b border-slate-200 px-6 h-14 flex items-center justify-between gap-3">
-          <p className="text-sm font-bold text-slate-800 truncate">
+      <div className="flex-1 min-w-0 w-full lg:pl-64 flex flex-col overflow-x-hidden">
+        <header className="bg-white border-b border-slate-200 px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs sm:text-sm font-bold text-slate-800 truncate min-w-0">
             FRUVELLA অ্যাডমিন নিয়ন্ত্রণ · {navItems.find((n) => n.id === tab)?.label}
           </p>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 max-w-full">
             {standalone && (
               <span className="hidden sm:inline-block px-2 py-0.5 rounded-md bg-slate-900 text-amber-300 text-[10px] font-bold">
                 Standalone Admin
               </span>
             )}
             <span
-              className={`text-xs font-semibold ${
+              className={`text-[11px] sm:text-xs font-semibold ${
                 fbAdminConnected ? 'text-emerald-700' : 'text-amber-700'
               }`}
             >
@@ -2207,7 +2211,7 @@ export function AdminPortal({
 
         {authed && fbAdminConnected && (
           <div
-            className={`mx-6 mt-4 p-3.5 rounded-xl border text-xs space-y-2 ${
+            className={`mx-3 sm:mx-6 mt-3 sm:mt-4 p-3 sm:p-3.5 rounded-xl border text-xs space-y-2 ${
               adminRegStatus?.isRegisteredForNewRules
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
                 : adminRegStatus
@@ -2383,8 +2387,8 @@ export function AdminPortal({
           </div>
         )}
         {authed && (!fbAdminConnected || firestoreSyncError) && (
-          <div className="mx-6 mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
-            <span>
+          <div className="mx-3 sm:mx-6 mt-3 sm:mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-words">
               {firestoreSyncError ||
                 'Firebase Firestore-এ স্থায়ী সিঙ্ক চালু রাখতে অ্যাডমিন পাসওয়ার্ড দিয়ে পুনরায় লগইন করুন।'}
             </span>
@@ -2395,7 +2399,7 @@ export function AdminPortal({
                   setAdminToken(null);
                   setAuthed(false);
                 }}
-                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs"
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shrink-0"
               >
                 পুনরায় লগইন
               </button>
@@ -2410,7 +2414,7 @@ export function AdminPortal({
             backfillStatus.includes('সক্রিয় নয়');
           return (
             <div
-              className={`mx-6 mt-3 p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              className={`mx-3 sm:mx-6 mt-3 p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
                 isWarn
                   ? 'bg-amber-50 border-amber-300 text-amber-950'
                   : 'bg-emerald-50 border-emerald-200 text-emerald-950'
@@ -2462,7 +2466,7 @@ export function AdminPortal({
           </div>
         )}
 
-        <main className="p-4 sm:p-6 space-y-6 max-w-7xl w-full">
+        <main className="p-3 sm:p-6 space-y-4 sm:space-y-6 max-w-7xl w-full min-w-0 overflow-x-hidden">
           {/* 1. DASHBOARD */}
           {tab === 'dashboard' && (
             <div className="space-y-6">
@@ -2673,10 +2677,10 @@ export function AdminPortal({
               )}
 
               {/* Member Search + Expiry Selector */}
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 sm:p-5 space-y-4 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <h2 className="font-bold text-base">
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0 w-full">
+                    <h2 className="font-bold text-sm sm:text-base w-full sm:w-auto">
                       সদস্য অনুসন্ধান ও পাসওয়ার্ড রিসেট OTP ({filteredMembers.length}/{totalKnownMembers})
                     </h2>
                     <button
@@ -2787,6 +2791,39 @@ export function AdminPortal({
                     {authed && (
                       <button
                         type="button"
+                        disabled={doubleClaimAuditBusy}
+                        onClick={async () => {
+                          setDoubleClaimAuditBusy(true);
+                          try {
+                            const res = await auditAndFixDoubleDailyClaimsByAdmin({ apply: false });
+                            setDoubleClaimAuditResult(res);
+                            if (!res.ok) {
+                              notify(res.error || 'ডবল রিসিভ যাচাই ব্যর্থ হয়েছে।', 'err');
+                            } else if (res.anomalyCount === 0) {
+                              notify(
+                                `কোনো ডবল রিসিভ পাওয়া যায়নি (${res.scannedMembers} সদস্য, ${res.scannedPayoutTxs} টি রিসিভ যাচাইকৃত)।`,
+                                'ok'
+                              );
+                            } else {
+                              notify(
+                                `ডবল রিসিভ শনাক্ত: ${res.anomalyCount}টি ক্ষেত্রে মোট বাড়তি ৳${res.totalExcessAmount} (বাকি সমন্বয়: ${res.unadjustedCount}টি)।`,
+                                'err'
+                              );
+                            }
+                          } finally {
+                            setDoubleClaimAuditBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        title="কোনো ইতিহাস না মুছে একই দিনে ২ বার রিসিভ হওয়া অর্ডার খুঁজুন ও প্রয়োজনে বাড়তিটা সমন্বয় করুন"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        {doubleClaimAuditBusy ? 'স্ক্যান চলছে…' : 'ডবল রিসিভ যাচাই (শুধু পড়া)'}
+                      </button>
+                    )}
+                    {authed && (
+                      <button
+                        type="button"
                         onClick={() => {
                           setWipeAllOpen((prev) => !prev);
                           setWipeAllConfirmText('');
@@ -2839,6 +2876,150 @@ export function AdminPortal({
                     )}
                   </div>
                 )}
+                {doubleClaimAuditResult && (
+                  <div className="p-3 sm:p-4 rounded-2xl bg-rose-50/70 border border-rose-300 space-y-3 text-xs min-w-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <p className="font-bold text-slate-900 break-words">
+                          লাইভ Firestore ডবল রিসিভ প্রমাণ-স্ক্যান (শুধু পড়া — কোনো টাকা/ডাটা বদলানো হয়নি)
+                        </p>
+                        <p className="text-[11px] text-slate-700 break-words">
+                          নিয়ম: কেবল <strong>একই বাংলাদেশ তারিখে (UTC+6)</strong> ২+ বার রিসিভ হলেই ডবল ধরা হয়েছে; পরপর দুই তারিখে হলে ডবল ধরা হয়নি।
+                          যাচাই: {doubleClaimAuditResult.scannedMembers} সদস্য · {doubleClaimAuditResult.scannedOrders} অর্ডার · {doubleClaimAuditResult.scannedPayoutTxs} রিসিভ লেনদেন — শনাক্ত:{' '}
+                          <strong className="text-rose-800">{doubleClaimAuditResult.anomalyCount}টি</strong> (মোট বাড়তি{' '}
+                          <strong className="text-rose-800">৳{doubleClaimAuditResult.totalExcessAmount}</strong>)
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {doubleClaimAuditResult.ok && doubleClaimAuditResult.unadjustedCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={doubleClaimAuditBusy}
+                            onClick={async () => {
+                              setDoubleClaimAuditBusy(true);
+                              try {
+                                const res = await auditAndFixDoubleDailyClaimsByAdmin({ apply: true });
+                                setDoubleClaimAuditResult(res);
+                                if (!res.ok) {
+                                  notify(res.error || 'সমন্বয় ব্যর্থ হয়েছে।', 'err');
+                                } else {
+                                  notify(
+                                    `ইতিহাস সংরক্ষণ করে ${res.appliedCount}টি ডবল রিসিভ সমন্বয় সম্পন্ন (সমন্বিত ৳${res.appliedExcessAmount})।`,
+                                    'ok'
+                                  );
+                                  await loadData(true);
+                                }
+                              } finally {
+                                setDoubleClaimAuditBusy(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white text-[11px] font-bold"
+                          >
+                            {doubleClaimAuditBusy
+                              ? 'সমন্বয় হচ্ছে…'
+                              : `বাড়তি ৳${doubleClaimAuditResult.totalExcessAmount} নিরাপদে সমন্বয় করুন (ইতিহাস থাকবে)`}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDoubleClaimAuditResult(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-[11px] font-bold"
+                        >
+                          বন্ধ করুন
+                        </button>
+                      </div>
+                    </div>
+                    {!doubleClaimAuditResult.ok ? (
+                      <p className="text-red-700 font-bold break-words">{doubleClaimAuditResult.error}</p>
+                    ) : doubleClaimAuditResult.anomalies.length === 0 ? (
+                      <p className="text-emerald-800 font-bold">
+                        লাইভ Firestore-এ একই বাংলাদেশ তারিখে দুইবার রিসিভ হওয়ার কোনো ঘটনা পাওয়া যায়নি।
+                      </p>
+                    ) : (
+                      <div className="max-h-[32rem] overflow-y-auto space-y-3 pr-1">
+                        {doubleClaimAuditResult.anomalies.map((anom, caseIdx) => (
+                          <div
+                            key={anom.anomalyKey}
+                            className="p-3 rounded-xl bg-white border border-rose-200 space-y-2.5 shadow-xs min-w-0"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-100 pb-2">
+                              <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
+                                কেস #{caseIdx + 1} · বাংলাদেশ তারিখ: {anom.bdDateDisplay || anom.bdDate}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-md font-bold text-[11px] ${
+                                  anom.alreadyAdjusted
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                {anom.alreadyAdjusted
+                                  ? `✓ সমন্বয় সম্পন্ন (বাড়তি ছিল ৳${anom.excessAmount})`
+                                  : `বাড়তি যোগ: ৳${anom.excessAmount} (রাখা হবে: ৳${anom.keptAmount})`}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                              <div className="min-w-0 break-words">
+                                <span className="text-slate-500 font-semibold">সদস্য:</span>{' '}
+                                <strong className="text-slate-900">{anom.memberName}</strong>{' '}
+                                <span className="font-mono text-emerald-800 font-bold">({anom.memberPhone})</span>
+                              </div>
+                              <div className="min-w-0 break-all">
+                                <span className="text-slate-500 font-semibold">অর্ডার নম্বর:</span>{' '}
+                                <strong className="font-mono text-slate-900">#{anom.orderNumber}</strong>
+                              </div>
+                              <div className="min-w-0 break-words">
+                                <span className="text-slate-500 font-semibold">পণ্য:</span>{' '}
+                                <strong className="text-slate-900">{anom.productNameBn}</strong>{' '}
+                                <span className="text-slate-600">(দৈনিক ৳{anom.dailyPayoutAmount})</span>
+                              </div>
+                              <div className="min-w-0 break-words">
+                                <span className="text-slate-500 font-semibold">রিসিভ সংখ্যা:</span>{' '}
+                                <strong className="text-rose-700">{anom.claimCount} বার</strong>{' '}
+                                <span className="text-slate-600">
+                                  (অর্ডার স্টেট: {anom.currentDaysClaimed}/{anom.totalDays} দিন)
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-bold text-slate-700">
+                                ওই তারিখে প্রতিবার রিসিভের বাংলাদেশ সময় ও টাকার প্রমাণ:
+                              </p>
+                              {anom.txDetails.map((tx, idx) => (
+                                <div
+                                  key={tx.txNumber}
+                                  className={`p-2 rounded-lg border text-[11px] space-y-1 ${
+                                    idx === 0
+                                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                                      : 'bg-rose-50/80 border-rose-200 text-rose-950'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <span className="font-bold">
+                                      {idx === 0
+                                        ? '১ম বার রিসিভ (বৈধ — রাখা হবে)'
+                                        : `${idx + 1}য়/ম বার রিসিভ (একই দিনে বাড়তি)`}
+                                    </span>
+                                    <span className="font-extrabold font-mono text-xs">৳{tx.amount}</span>
+                                  </div>
+                                  <div className="text-slate-800 break-words">
+                                    <strong>তারিখ ও সময় (বাংলাদেশ):</strong>{' '}
+                                    {tx.bdFullDisplay || formatDateTimeBn(tx.timestampIso, true)}
+                                  </div>
+                                  <div className="text-[10px] text-slate-600 break-all font-mono">
+                                    লেনদেন আইডি: {tx.txNumber}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {wipeAllOpen && authed && (
                   <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-3">
                     <p className="text-xs font-bold text-red-900">
@@ -2853,7 +3034,7 @@ export function AdminPortal({
                         value={wipeAllConfirmText}
                         onChange={(e) => setWipeAllConfirmText(e.target.value)}
                         placeholder="DELETE ALL MEMBERS"
-                        className="px-3 py-2 rounded-xl border border-red-300 bg-white text-xs font-mono w-56"
+                        className="px-3 py-2 rounded-xl border border-red-300 bg-white text-xs font-mono w-full sm:w-56"
                       />
                       <button
                         type="button"
@@ -2925,13 +3106,13 @@ export function AdminPortal({
                       <span className="font-bold">ডিলিট করা নম্বর পুনরায় রেজিস্ট্রেশন না হলে:</span>{' '}
                       পুরনো অর্ফান লক (<code className="font-mono">phone_index</code> / <code className="font-mono">legacy_accounts</code> / <code className="font-mono">deleted_members</code>) এক ক্লিকে পরিষ্কার করুন।
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 w-full sm:w-auto">
                       <input
                         type="tel"
                         value={orphanPhoneInput}
                         onChange={(e) => setOrphanPhoneInput(e.target.value)}
                         placeholder="01XXXXXXXXX"
-                        className="px-3 py-1.5 rounded-xl border border-amber-300 bg-white text-xs font-mono w-36"
+                        className="px-3 py-1.5 rounded-xl border border-amber-300 bg-white text-xs font-mono flex-1 min-w-0 sm:flex-none sm:w-36"
                       />
                       <button
                         type="button"
@@ -2975,16 +3156,16 @@ export function AdminPortal({
                             setBusy(false);
                           }
                         }}
-                        className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-bold"
+                        className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-bold shrink-0"
                       >
                         নম্বর পরিষ্কার করুন
                       </button>
                     </div>
                   </div>
                 )}
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                    <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50">
-                      <Search className="w-4 h-4 text-slate-400" />
+                <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
+                    <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 w-full sm:w-auto min-w-0">
+                      <Search className="w-4 h-4 text-slate-400 shrink-0" />
                       <input
                         type="text"
                         value={memberSearch}
@@ -2993,7 +3174,7 @@ export function AdminPortal({
                           setMemberPage(1);
                         }}
                         placeholder="নাম, মোবাইল, আইডি বা রেফার কোড..."
-                        className="bg-transparent text-xs sm:text-sm focus:outline-none w-52"
+                        className="bg-transparent text-xs sm:text-sm focus:outline-none w-full sm:w-52 min-w-0"
                       />
                     </div>
                     <select
@@ -3002,7 +3183,7 @@ export function AdminPortal({
                         setMemberStatusFilter(e.target.value as 'all' | 'active' | 'suspended');
                         setMemberPage(1);
                       }}
-                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
+                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white w-full sm:w-auto max-w-full"
                       title="অবস্থা অনুযায়ী ফিল্টার"
                     >
                       <option value="all">সব অবস্থা</option>
@@ -3019,19 +3200,19 @@ export function AdminPortal({
                         setOtpPurpose(nextPurpose);
                         setOtpExpiryMinutes(nextPurpose === 'admin_password_reset' ? '3' : '2');
                       }}
-                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
+                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white w-full sm:w-auto max-w-full"
                       title="OTP উদ্দেশ্য"
                     >
                       <option value="admin_password_reset">উদ্দেশ্য: পাসওয়ার্ড ভুলে যাওয়া (৩ মিনিট · শুধু অ্যাডমিন)</option>
                       <option value="password_change">উদ্দেশ্য: লগইন-পরবর্তী পাসওয়ার্ড পরিবর্তন (২ মিনিট)</option>
                       <option value="payment_account_change">উদ্দেশ্য: বিকাশ/নগদ যোগ/পরিবর্তন (২ মিনিট)</option>
                     </select>
-                    <span className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 text-xs font-bold">
+                    <span className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 text-xs font-bold w-full sm:w-auto">
                       OTP মেয়াদ: {otpExpiryMinutes} মিনিট ({otpPurpose === 'admin_password_reset' ? 'শুধু অ্যাডমিন' : 'লগইন-পরবর্তী'})
                     </span>
                 </div>
 
-                <div className="overflow-x-auto">
+                <div className="w-full max-w-full overflow-x-auto">
                   <table className="w-full text-xs sm:text-sm text-left">
                     <thead className="text-xs text-slate-500 border-b border-slate-200">
                       <tr>
@@ -7224,19 +7405,19 @@ export function AdminPortal({
                         কে কাকে রেফার করেছে, কোন রেফার কোড ব্যবহার হয়েছে এবং মোট নিবন্ধনের পূর্ণাঙ্গ তালিকা।
                       </p>
                     </div>
-                    <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50">
-                      <Search className="w-4 h-4 text-slate-400" />
+                    <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 w-full sm:w-auto min-w-0">
+                      <Search className="w-4 h-4 text-slate-400 shrink-0" />
                       <input
                         type="text"
                         value={referralSearch}
                         onChange={(e) => setReferralSearch(e.target.value)}
                         placeholder="সদস্য, কোড বা রেফারার খুঁজুন..."
-                        className="bg-transparent text-xs sm:text-sm focus:outline-none w-52"
+                        className="bg-transparent text-xs sm:text-sm focus:outline-none w-full sm:w-52 min-w-0"
                       />
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
+                  <div className="w-full max-w-full overflow-x-auto">
                     <table className="w-full text-xs sm:text-sm text-left">
                       <thead className="text-xs text-slate-500 border-b border-slate-200">
                         <tr>

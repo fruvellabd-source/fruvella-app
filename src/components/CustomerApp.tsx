@@ -30,6 +30,7 @@ import {
   Target,
   Loader2,
   Ban,
+  RefreshCw,
 } from 'lucide-react';
 import { onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
 import {
@@ -50,6 +51,8 @@ import {
   fetchMemberWithdrawalsFromFirestore,
   fetchOrdersFromFirestore,
   isDeletedMemberInFirestore,
+  isMemberAuthTransitionInProgress,
+  isMemberRegistrationInProgress,
   subscribeMemberFromFirestore,
   subscribeMemberLiveCollections,
   syncCustomerBonusCreditToFirestore,
@@ -202,6 +205,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [maintChecking, setMaintChecking] = useState(false);
   const [maintCheckFeedback, setMaintCheckFeedback] = useState('');
   const [supportUnreadCount, setSupportUnreadCount] = useState(0);
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
+  const [retryingProfile, setRetryingProfile] = useState(false);
 
   const [nowMs, setNowMs] = useState(Date.now());
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -417,262 +422,140 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }, [loadActiveTopupNumbers]);
 
   const loadMe = useCallback(async (fresh = false) => {
-    try {
-      await authPersistenceReady;
-      const data = await apiFetch<any>(fresh ? '/api/me?fresh=1' : '/api/me');
-      let effectiveUser: UserProfile = data.user;
-      let effectiveOrders: OrderRecord[] = data.orders || [];
-      let effectiveTopups: TopupRequest[] = data.topups || [];
-      let effectiveWithdrawals: WithdrawRequest[] = data.withdrawals || [];
-      let effectiveTransactions: TransactionRecord[] = data.transactions || [];
-      let effectivePayAccounts: PaymentAccount[] = data.paymentAccounts || [];
+    const retryDelays = [350, 800];
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await authPersistenceReady;
+        const data = await apiFetch<any>(fresh || attempt > 0 ? '/api/me?fresh=1' : '/api/me');
+        let effectiveUser: UserProfile = data.user;
+        let effectiveOrders: OrderRecord[] = data.orders || [];
+        let effectiveTopups: TopupRequest[] = data.topups || [];
+        let effectiveWithdrawals: WithdrawRequest[] = data.withdrawals || [];
+        let effectiveTransactions: TransactionRecord[] = data.transactions || [];
+        let effectivePayAccounts: PaymentAccount[] = data.paymentAccounts || [];
 
-      if (data.user && data.user.role === 'member' && auth.currentUser) {
-        const fbUser = auth.currentUser;
-        const fbUid = fbUser.uid;
-        const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone, data.user.created_at).catch(() => false);
+        if (data.user && data.user.role === 'member' && auth.currentUser) {
+          const fbUid = auth.currentUser.uid;
+          const isDel = await isDeletedMemberInFirestore(fbUid, data.user.phone, data.user.created_at).catch(() => false);
+          if (isDel) {
+            onLogoutRef.current('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
+            return;
+          }
+        }
+
+        if (timedBonusOverlayRef.current) {
+          const overlay = timedBonusOverlayRef.current;
+          const alreadyInTx = Boolean(
+            overlay.tx &&
+              effectiveTransactions.some((t) => String(t.tx_number || '') === String(overlay.tx?.tx_number || ''))
+          );
+          if (alreadyInTx) {
+            timedBonusOverlayRef.current = null;
+          } else {
+            effectiveUser = {
+              ...effectiveUser,
+              wallet_balance: Math.round((Number(effectiveUser.wallet_balance || 0) + overlay.amount) * 100) / 100,
+              product_bonus_total: Math.round((Number(effectiveUser.product_bonus_total || 0) + overlay.amount) * 100) / 100,
+            };
+            if (overlay.tx) {
+              effectiveTransactions = [overlay.tx, ...effectiveTransactions];
+            }
+          }
+        }
+
+        setProfileLoadError(null);
+        setUser(effectiveUser);
+        saveCachedMemberProfile(effectiveUser);
+        setPaymentAccounts(effectivePayAccounts);
+        setPaymentChangeRequests(data.paymentChangeRequests || []);
+        if (!data.ordersFetchFailed) {
+          setOrders(effectiveOrders);
+          setProductPurchaseCounts(data.productPurchaseCounts || {});
+          setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
+        }
+        setDailyLedgers(data.dailyLedgers || []);
+        setTransactions(effectiveTransactions);
+        setTopups(effectiveTopups);
+        setWithdrawals(effectiveWithdrawals);
+        setReferrals(data.referrals || []);
+        if (data.teamTiers) {
+          setTeamTiers(data.teamTiers);
+        }
+        setNotifications(data.notifications || []);
+        setTodayReceived(Number(data.todayReceived || 0));
+        setYesterdayReceived(Number(data.yesterdayReceived || 0));
+        setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        if (isMemberAuthTransitionInProgress() || isMemberRegistrationInProgress()) {
+          return;
+        }
+        if (err?.accountDeleted) {
+          onLogoutRef.current(
+            typeof err?.message === 'string' && err.message.trim()
+              ? err.message.trim()
+              : 'এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।'
+          );
+          return;
+        }
+        // Retry on transient errors, 503, or initial 401 while Firebase token refreshes
+        if (attempt < 2) {
+          if (auth.currentUser) {
+            await auth.currentUser.getIdToken(true).catch(() => {});
+          }
+          await new Promise((r) => setTimeout(r, retryDelays[attempt] || 500));
+          continue;
+        }
+      }
+    }
+
+    if (lastErr && lastErr.status === 401) {
+      await authPersistenceReady;
+      const fbUser = auth.currentUser;
+      if (fbUser) {
+        const [isDel, fsSnap] = await Promise.all([
+          isDeletedMemberInFirestore(fbUser.uid, null).catch(() => false),
+          fetchMemberFromFirestoreDetailed(fbUser.uid),
+        ]);
         if (isDel) {
           onLogoutRef.current('এই অ্যাকাউন্টটি ডিলিট করা হয়েছে। অনুগ্রহ করে নতুন করে নিবন্ধন করুন।');
           return;
         }
-
-        if (!isFirebaseDirectMode()) {
-          const [fsProfileRes, fsTopups, fsOrders, fsTransactions, fsWithdrawals, fsPayAccounts] =
-            await Promise.all([
-              fetchMemberFromFirestoreDetailed(fbUid),
-              fetchMemberTopupsFromFirestore(fbUid).catch(() => []),
-              fetchOrdersFromFirestore(fbUid).catch(() => []),
-              fetchMemberTransactionsFromFirestore(fbUid).catch(() => []),
-              fetchMemberWithdrawalsFromFirestore(fbUid).catch(() => []),
-              fetchMemberPaymentAccountsFromFirestore(fbUid).catch(() => []),
-            ]);
-          const fsProfile = fsProfileRes.snapshot;
-
-          // Never auto-create/overwrite a missing or errored Firestore member doc from background loadMe()
-          if (fsProfile) {
-            effectiveUser = {
-              ...data.user,
-              name: fsProfile.name || data.user.name,
-              status: fsProfile.status,
-              suspension_reason: fsProfile.suspension_reason ?? data.user.suspension_reason,
-              wallet_balance: fsProfile.wallet_balance,
-              topup_wallet_balance: fsProfile.topup_wallet_balance,
-              pending_amount: fsProfile.pending_amount,
-              received_amount: fsProfile.received_amount,
-              referral_bonus_total: fsProfile.referral_bonus_total,
-              product_bonus_total: fsProfile.product_bonus_total,
-              login_bonus_awarded: fsProfile.login_bonus_awarded ? 1 : 0,
-            };
-
-            if (fsTopups.length > 0) {
-              const fsTopMap = new Map(fsTopups.map((t) => [t.request_number, t]));
-              const seenTop = new Set<string>();
-              const mergedTopups: TopupRequest[] = effectiveTopups.map((st) => {
-                seenTop.add(st.request_number);
-                const ft = fsTopMap.get(st.request_number);
-                if (!ft) return st;
-                const preferFsStatus = st.status === 'pending' && ft.status !== 'pending';
-                return {
-                  ...st,
-                  status: preferFsStatus ? ft.status : st.status,
-                  verified_by: preferFsStatus ? ft.verified_by ?? st.verified_by : st.verified_by,
-                  admin_note: preferFsStatus ? ft.admin_note ?? st.admin_note : st.admin_note,
-                  verified_at: preferFsStatus ? ft.verified_at ?? st.verified_at : st.verified_at,
-                  screenshot_url: st.screenshot_url || ft.screenshot_url || null,
-                };
-              });
-              for (const ft of fsTopups) {
-                if (!seenTop.has(ft.request_number)) {
-                  mergedTopups.push(ft);
-                }
-              }
-              mergedTopups.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-              effectiveTopups = mergedTopups;
-            }
-
-            if (fsOrders.length > 0) {
-              const fsOrdMap = new Map(fsOrders.map((o) => [o.order_number, o]));
-              const seenOrd = new Set<string>();
-              const mergedOrders: OrderRecord[] = effectiveOrders.map((so) => {
-                seenOrd.add(so.order_number);
-                const fo = fsOrdMap.get(so.order_number);
-                if (!fo) return so;
-                const useFsStatus =
-                  (['completed', 'cancelled', 'refunded', 'paused'].includes(String(fo.status)) &&
-                    !['completed', 'cancelled', 'refunded'].includes(String(so.status)) &&
-                    fo.status !== so.status) ||
-                  (String(so.status) === 'paused' && ['waiting_24h', 'claim_window_open', 'active'].includes(String(fo.status)));
-                const maxDays = Math.max(Number(so.days_claimed || 0), Number(fo.days_claimed || 0));
-                return {
-                  ...so,
-                  days_claimed: maxDays,
-                  status: useFsStatus ? fo.status : so.status,
-                };
-              });
-              for (const fo of fsOrders) {
-                if (!seenOrd.has(fo.order_number)) {
-                  mergedOrders.push(fo);
-                }
-              }
-              mergedOrders.sort((a, b) => (a.ordered_at < b.ordered_at ? 1 : -1));
-              effectiveOrders = mergedOrders;
-            }
-
-            if (fsWithdrawals.length > 0) {
-              const fsWdMap = new Map(fsWithdrawals.map((w) => [w.request_number, w]));
-              const seenWd = new Set<string>();
-              const mergedWd: WithdrawRequest[] = effectiveWithdrawals.map((sw) => {
-                seenWd.add(sw.request_number);
-                const fw = fsWdMap.get(sw.request_number);
-                if (!fw) return sw;
-                const preferFsStatus = sw.status === 'pending' && fw.status !== 'pending';
-                return {
-                  ...sw,
-                  status: preferFsStatus ? fw.status : sw.status,
-                  admin_note: preferFsStatus ? fw.admin_note ?? sw.admin_note : sw.admin_note,
-                  processed_at: preferFsStatus ? fw.processed_at ?? sw.processed_at : sw.processed_at,
-                };
-              });
-              for (const fw of fsWithdrawals) {
-                if (!seenWd.has(fw.request_number)) {
-                  mergedWd.push(fw);
-                }
-              }
-              mergedWd.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-              effectiveWithdrawals = mergedWd;
-            }
-
-            if (fsTransactions.length > 0) {
-              const seenTx = new Set(effectiveTransactions.map((tx) => tx.tx_number));
-              const extraTx = fsTransactions.filter((tx) => !seenTx.has(tx.tx_number));
-              if (extraTx.length > 0) {
-                effectiveTransactions = [...effectiveTransactions, ...extraTx].sort((a, b) =>
-                  a.created_at < b.created_at ? 1 : -1
-                );
-              }
-            }
-
-            if (effectivePayAccounts.length === 0 && fsPayAccounts.length > 0) {
-              effectivePayAccounts = fsPayAccounts;
-            }
-
-            // Reconcile local SQLite cache FROM authoritative Firestore when SQLite is behind
-            const sqliteBehind =
-              Math.abs(Number(data.user.topup_wallet_balance || 0) - Number(fsProfile.topup_wallet_balance || 0)) > 0.01 ||
-              Math.abs(Number(data.user.wallet_balance || 0) - Number(fsProfile.wallet_balance || 0)) > 0.01 ||
-              fsTopups.some((ft) => {
-                const st = (data.topups || []).find((x: TopupRequest) => x.request_number === ft.request_number);
-                return !st || (st.status === 'pending' && ft.status !== 'pending');
-              });
-
-            if (sqliteBehind && Date.now() - lastReconcileAtRef.current > 15000) {
-              lastReconcileAtRef.current = Date.now();
-              fbUser
-                .getIdToken()
-                .then((firebaseIdToken) =>
-                  apiFetch(
-                    '/api/auth/firebase-session',
-                    {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        firebaseIdToken,
-                        firestoreProfile: fsProfile,
-                        firestoreOrders: fsOrders,
-                        firestoreTopups: fsTopups,
-                        firestorePaymentAccounts: fsPayAccounts,
-                      }),
-                    },
-                    null
-                  )
-                )
-                .catch(() => {});
-            }
-          }
+        if (!fsSnap.errorCode && !fsSnap.exists && !isMemberAuthTransitionInProgress() && !isMemberRegistrationInProgress()) {
+          onLogoutRef.current(
+            typeof lastErr?.message === 'string' && lastErr.message.trim()
+              ? lastErr.message.trim()
+              : 'আপনার সদস্য প্রোফাইল Firestore-এ পাওয়া যায়নি। অনুগ্রহ করে আবার লগইন করুন।'
+          );
+          return;
         }
-      }
-
-      if (timedBonusOverlayRef.current) {
-        const overlay = timedBonusOverlayRef.current;
-        const alreadyInTx = Boolean(
-          overlay.tx &&
-            effectiveTransactions.some((t) => String(t.tx_number || '') === String(overlay.tx?.tx_number || ''))
-        );
-        if (alreadyInTx) {
-          timedBonusOverlayRef.current = null;
-        } else {
-          effectiveUser = {
-            ...effectiveUser,
-            wallet_balance: Math.round((Number(effectiveUser.wallet_balance || 0) + overlay.amount) * 100) / 100,
-            product_bonus_total: Math.round((Number(effectiveUser.product_bonus_total || 0) + overlay.amount) * 100) / 100,
-          };
-          if (overlay.tx) {
-            effectiveTransactions = [overlay.tx, ...effectiveTransactions];
-          }
-        }
-      }
-
-      setUser(effectiveUser);
-      saveCachedMemberProfile(effectiveUser);
-      setPaymentAccounts(effectivePayAccounts);
-      setPaymentChangeRequests(data.paymentChangeRequests || []);
-      if (!data.ordersFetchFailed) {
-        setOrders(effectiveOrders);
-        setProductPurchaseCounts(data.productPurchaseCounts || {});
-        setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
-      }
-      setDailyLedgers(data.dailyLedgers || []);
-      setTransactions(effectiveTransactions);
-      setTopups(effectiveTopups);
-      setWithdrawals(effectiveWithdrawals);
-      setReferrals(data.referrals || []);
-      if (data.teamTiers) {
-        setTeamTiers(data.teamTiers);
-      }
-      setNotifications(data.notifications || []);
-      setTodayReceived(Number(data.todayReceived || 0));
-      setYesterdayReceived(Number(data.yesterdayReceived || 0));
-      setSupportUnreadCount(Number((data as any).supportUnreadCount || 0));
-    } catch (err: any) {
-      if (err && err.status === 401) {
-        await authPersistenceReady;
-        const fbUser = auth.currentUser;
-        if (fbUser) {
-          const [isDel, fsSnap] = await Promise.all([
-            isDeletedMemberInFirestore(fbUser.uid, null).catch(() => false),
-            fetchMemberFromFirestoreDetailed(fbUser.uid),
-          ]);
-          if (!isDel && (fsSnap.errorCode || fsSnap.exists)) {
-            return;
-          }
-        } else {
-          const tok = getCustomerToken();
-          if (tok && !tok.startsWith('fb_direct_')) {
-            try {
-              const serverRes = await fetchServerSessionMe<{
-                user?: UserProfile;
-                firebaseCustomToken?: string;
-              }>(tok, { withFirebaseToken: true });
-              if (serverRes?.user && serverRes.user.role === 'member') {
-                // Do NOT overwrite UI balance state with stale Express SQLite data while Firebase hydrates
-                if (serverRes.firebaseCustomToken) {
-                  await signInWithCustomToken(auth, serverRes.firebaseCustomToken).catch(() => {});
-                }
-                return;
-              }
-            } catch (srvErr: any) {
-              if (!srvErr || srvErr.status !== 401) {
+      } else {
+        const tok = getCustomerToken();
+        if (tok && !tok.startsWith('fb_direct_')) {
+          try {
+            const serverRes = await fetchServerSessionMe<{
+              user?: UserProfile;
+              firebaseCustomToken?: string;
+            }>(tok, { withFirebaseToken: true });
+            if (serverRes?.user && serverRes.user.role === 'member' && serverRes.firebaseCustomToken) {
+              await signInWithCustomToken(auth, serverRes.firebaseCustomToken).catch(() => {});
+              if (auth.currentUser) {
+                setProfileLoadError(null);
                 return;
               }
             }
+          } catch {
+            // show diagnostic error below instead of silent bounce loop
           }
         }
-        onLogoutRef.current(
-          typeof err?.message === 'string' && err.message.trim()
-            ? err.message.trim()
-            : 'আপনার লগইন সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।'
-        );
       }
     }
+
+    // Never silently log out on slow/failed Firestore reads: surface the real error with Retry + Logout.
+    const errMsg = String(lastErr?.message || 'প্রোফাইল লোড করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।').trim();
+    setProfileLoadError(errMsg);
   }, []);
 
   useEffect(() => {
@@ -782,14 +665,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     loadMe();
     const refreshAll = () => {
       loadLiveConfig();
-      loadMe();
+      loadMe(true);
     };
     const handleOnlineSync = async () => {
       setSyncingOnReconnect(true);
       try {
         await Promise.all([
           loadLiveConfig(),
-          loadMe(),
+          loadMe(true),
           loadActiveTopupNumbers(false),
         ]);
         showToast(
@@ -1000,12 +883,34 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     const key = String(orderId);
     if (claimingOrderIdsRef.current.has(key)) return;
 
+    const targetOrd = orders.find(
+      (o) => String(o.id) === key || String(o.order_number || '') === key
+    );
+    const todayBdKey = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+    const lastClaimStr = String(
+      targetOrd?.last_claimed_at || targetOrd?.claimed_at || targetOrd?.payout_verified_at || ''
+    );
+    const lastClaimMs = lastClaimStr ? Date.parse(lastClaimStr) : NaN;
+    const claimedSameBdDay =
+      Boolean(targetOrd?.claimed_today) ||
+      (Number(targetOrd?.days_claimed || 0) > 0 &&
+        Number.isFinite(lastClaimMs) &&
+        new Date(lastClaimMs + 6 * 3600 * 1000).toISOString().slice(0, 10) === todayBdKey);
+    if (claimedSameBdDay) {
+      const msg = isBn
+        ? 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।'
+        : 'This order has already been claimed today. A second claim on the same day is blocked.';
+      setActionFeedback({ scope: 'claim', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
+
     claimingOrderIdsRef.current.add(key);
     setClaimingOrderIds(Array.from(claimingOrderIdsRef.current));
     setActionFeedback(null);
 
     try {
-      const clientRequestId = `clm_${key}_${new Date().toISOString().slice(0, 10)}`;
+      const clientRequestId = `clm_${key}_${todayBdKey}`;
       const res = await withActionTimeout(
         apiFetch<{
           ok?: boolean;
@@ -1016,10 +921,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         }>(`/api/orders/${encodeURIComponent(key)}/claim`, {
           method: 'POST',
           body: JSON.stringify({ clientRequestId }),
-        })
+        }),
+        35000
       );
 
       const payout = Number(res.payoutAmt || 0);
+      const nextEndsIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+      const nowIso = new Date().toISOString();
 
       if (res.order) {
         const updatedOrd = res.order;
@@ -1029,7 +937,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             o.order_number === updatedOrd.order_number ||
             String(o.id) === key ||
             o.order_number === key
-              ? { ...o, ...updatedOrd }
+              ? { ...o, ...updatedOrd, claimed_today: 1, last_claimed_at: updatedOrd.last_claimed_at || updatedOrd.claimed_at || nowIso }
               : o
           )
         );
@@ -1042,8 +950,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               return {
                 ...o,
                 days_claimed: nextDays,
-                status: nextDays >= totalDays ? 'completed' : 'claim_window_open',
-                last_claimed_at: new Date().toISOString(),
+                status: nextDays >= totalDays ? 'completed' : 'waiting_24h',
+                first_24h_ends_at: nextDays >= totalDays ? o.first_24h_ends_at : nextEndsIso,
+                claimed_at: nowIso,
+                last_claimed_at: nowIso,
                 claimed_today: 1,
               };
             }
@@ -1066,9 +976,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         : `Success — ${localizeMessage(res.message || 'Daily income added to your wallet.', false)}`;
       setActionFeedback({ scope: 'claim', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
-      loadMe(true).catch(() => {});
+      await loadMe(true).catch(() => {});
     } catch (err: any) {
       console.error('[FRUVELLA Claim Order Error]', err);
+      await loadMe(true).catch(() => {});
       const rawCode = err?.code ? String(err.code) : '';
       const rawMsg = String(err?.message || '').trim();
       const baseMsg = rawCode && rawMsg && !rawMsg.includes(rawCode) ? `[${rawCode}] ${rawMsg}` : rawMsg || (rawCode ? `[${rawCode}]` : '');
@@ -1575,8 +1486,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         })
       );
       const saved = readSavedMemberCreds();
-      if (saved && saved.phone === user.phone) {
-        saveMemberCreds(user.phone, saved.remember ? newPass : undefined);
+      if (saved && saved.remember && saved.phone === user.phone) {
+        saveMemberCreds(user.phone, true);
       }
       await syncFirebasePassword(newPass);
       const localized = localizeMessage(res.message || 'সম্পন্ন হয়েছে।', isBn);
@@ -1841,6 +1752,44 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               )}
             </div>
           </header>
+        )}
+
+        {/* Profile load error banner (never silently bounce to login on transient failures) */}
+        {profileLoadError && (
+          <div className="px-4 pt-3">
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2.5">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span className="leading-relaxed break-words">{profileLoadError}</span>
+              </div>
+              <div className="flex items-center gap-2 pl-6">
+                <button
+                  type="button"
+                  disabled={retryingProfile}
+                  onClick={async () => {
+                    setRetryingProfile(true);
+                    try {
+                      await loadMe(true);
+                    } finally {
+                      setRetryingProfile(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#C8102E] disabled:opacity-60 text-white font-bold text-[11px]"
+                >
+                  <RefreshCw className={`w-3 h-3 ${retryingProfile ? 'animate-spin' : ''}`} />
+                  {isBn ? 'আবার চেষ্টা করুন' : 'Retry'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onLogout()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-amber-300 text-slate-800 font-bold text-[11px]"
+                >
+                  <LogOut className="w-3 h-3" />
+                  {isBn ? 'লগআউট' : 'Log Out'}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {/* Suspension banner if suspended */}

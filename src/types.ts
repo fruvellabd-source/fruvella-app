@@ -90,6 +90,8 @@ export interface OrderRecord {
   second_24h_ends_at: string;
   term_ends_at?: string;
   claimed_at?: string | null;
+  last_claimed_at?: string | null;
+  claimed_today?: number | boolean;
   payout_verified_at?: string | null;
   transaction_number?: string | null;
   notes?: string | null;

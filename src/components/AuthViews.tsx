@@ -12,12 +12,21 @@ import {
 } from 'lucide-react';
 import { signInWithCustomToken } from 'firebase/auth';
 import { auth } from '../firebase.ts';
-import { apiFetch, resolveApiUrl, setCustomerToken } from '../api.ts';
-import { generateClientCaptchaSync } from '../lib/scryptVerifier.ts';
+import { apiFetch, setCustomerToken } from '../api.ts';
 import {
+  clearPhoneAuthFailures,
+  formatAuthCooldownBn,
+  generateDeviceCaptchaCode,
+  getPhoneAuthCooldownMs,
+  recordPhoneAuthFailure,
+  verifyDeviceCaptcha,
+} from '../lib/scryptVerifier.ts';
+import {
+  beginMemberAuthTransition,
   beginMemberRegistration,
   cacheMemberAuthEmail,
   clearCachedMemberAuthEmail,
+  endMemberAuthTransition,
   endMemberRegistration,
   enrollLegacyFirebaseMember,
   ensureMemberReferralTreeInFirestore,
@@ -46,18 +55,33 @@ import { resolveEffectiveTelegramUrl } from '../lib/agentHandoffShared.ts';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
-export function readSavedMemberCreds(): { phone: string; password?: string; remember?: boolean } | null {
+export function readSavedMemberCreds(): { phone: string; remember: boolean } | null {
   try {
     const raw = localStorage.getItem(SAVED_MEMBER_CREDS_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.phone === 'string' && parsed.phone.trim()) {
-      const hasPassword = typeof parsed.password === 'string' && parsed.password.length > 0;
-      const remember = parsed.remember === true || hasPassword;
+      const cleanPhone = parsed.phone.trim();
+      const shouldRemember = parsed.remember !== false;
+      // Security: immediately strip & delete any legacy plaintext password stored in localStorage
+      if (parsed.password !== undefined) {
+        if (shouldRemember) {
+          localStorage.setItem(
+            SAVED_MEMBER_CREDS_KEY,
+            JSON.stringify({ phone: cleanPhone, remember: true })
+          );
+        } else {
+          localStorage.removeItem(SAVED_MEMBER_CREDS_KEY);
+          return null;
+        }
+      }
+      if (!shouldRemember) {
+        localStorage.removeItem(SAVED_MEMBER_CREDS_KEY);
+        return null;
+      }
       return {
-        phone: parsed.phone,
-        ...(hasPassword ? { password: parsed.password } : {}),
-        remember,
+        phone: cleanPhone,
+        remember: true,
       };
     }
   } catch {
@@ -66,18 +90,23 @@ export function readSavedMemberCreds(): { phone: string; password?: string; reme
   return null;
 }
 
-export function saveMemberCreds(phone: string, password?: string) {
+export function saveMemberCreds(phone: string, remember = true) {
   try {
-    const cleanPhone = String(phone || '').trim();
-    if (!cleanPhone) return;
-    if (typeof password === 'string' && password.length > 0) {
-      localStorage.setItem(
-        SAVED_MEMBER_CREDS_KEY,
-        JSON.stringify({ phone: cleanPhone, password, remember: true })
-      );
-    } else {
-      localStorage.setItem(SAVED_MEMBER_CREDS_KEY, JSON.stringify({ phone: cleanPhone, remember: false }));
+    if (!remember) {
+      localStorage.removeItem(SAVED_MEMBER_CREDS_KEY);
+      return;
     }
+    const cleanPhone = String(phone || '').trim();
+    if (!cleanPhone) {
+      localStorage.removeItem(SAVED_MEMBER_CREDS_KEY);
+      return;
+    }
+    // Security: persist phone number ONLY (never plaintext password).
+    // The browser/phone password manager saves & autofills the password via autocomplete attributes.
+    localStorage.setItem(
+      SAVED_MEMBER_CREDS_KEY,
+      JSON.stringify({ phone: cleanPhone, remember: true })
+    );
   } catch {
     // ignore storage errors
   }
@@ -99,6 +128,56 @@ interface AuthViewsProps {
 
 type AuthScreen = 'login' | 'register' | 'support_reset';
 
+function DeviceCaptchaGraphic({ code }: { code: string }) {
+  const chars = Array.from(String(code || ''));
+  const angles = [-8, 6, -5, 7];
+  const yOffsets = [22, 24, 21, 23];
+  const colors = ['#065F46', '#1E3A8A', '#9F1239', '#0F766E'];
+  return (
+    <svg
+      width="104"
+      height="32"
+      viewBox="0 0 104 32"
+      role="img"
+      aria-label={`Captcha ${code}`}
+      className="select-none pointer-events-none shrink-0 rounded-md"
+    >
+      <defs>
+        <linearGradient id="fruvellaCapBg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#F0FDF4" />
+          <stop offset="50%" stopColor="#FFFFFF" />
+          <stop offset="100%" stopColor="#EFF6FF" />
+        </linearGradient>
+      </defs>
+      <rect x="0" y="0" width="104" height="32" rx="6" fill="url(#fruvellaCapBg)" />
+      <path d="M4 9 Q 48 2, 100 12" stroke="#FCA5A5" strokeWidth="1.1" fill="none" opacity="0.65" />
+      <path d="M6 25 Q 52 17, 98 24" stroke="#6EE7B7" strokeWidth="1.1" fill="none" opacity="0.7" />
+      <circle cx="18" cy="7" r="1" fill="#94A3B8" opacity="0.55" />
+      <circle cx="84" cy="26" r="1.1" fill="#94A3B8" opacity="0.55" />
+      {chars.map((ch, idx) => {
+        const x = 16 + idx * 22;
+        const y = yOffsets[idx % yOffsets.length];
+        const rot = angles[idx % angles.length];
+        return (
+          <text
+            key={`${idx}-${ch}`}
+            x={x}
+            y={y}
+            textAnchor="middle"
+            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+            fontWeight="800"
+            fontSize="18"
+            fill={colors[idx % colors.length]}
+            transform={`rotate(${rot} ${x} ${y})`}
+          >
+            {ch}
+          </text>
+        );
+      })}
+    </svg>
+  );
+}
+
 export function AuthViews({
   initialInviteCode = '',
   initialError = '',
@@ -109,20 +188,18 @@ export function AuthViews({
   const { isBn } = useLang();
   const [infoOpen, setInfoOpen] = useState(false);
 
-  // Login state — auto-fill saved phone & password only when user checked "Remember password"
+  // Login state — auto-fill saved phone ONLY when "Remember password" was checked (never store plaintext password)
   const savedInit = readSavedMemberCreds();
   const [loginPhone, setLoginPhone] = useState(savedInit?.phone || '');
-  const [loginPassword, setLoginPassword] = useState(savedInit?.remember ? (savedInit?.password || '') : '');
-  const [rememberPassword, setRememberPassword] = useState(Boolean(savedInit?.remember && savedInit?.password));
-  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone || savedInit?.password));
-  const [initialCaptcha] = useState(() => generateClientCaptchaSync());
-  const [captchaToken, setCaptchaToken] = useState(initialCaptcha.token);
-  const [captchaCode, setCaptchaCode] = useState(initialCaptcha.code);
-  const [captchaInput, setCaptchaInput] = useState('');
-  const [captchaLoading, setCaptchaLoading] = useState(false);
-  const [captchaError, setCaptchaError] = useState('');
-  const prefetchedServerCaptchaRef = useRef<{ token: string; code: string; fetchedAt: number } | null>(null);
-  const captchaSyncAbortRef = useRef<AbortController | null>(null);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [rememberPassword, setRememberPassword] = useState(Boolean(savedInit?.remember));
+  const [hasSavedCreds, setHasSavedCreds] = useState(Boolean(savedInit?.phone));
+  const [loginCaptchaCode, setLoginCaptchaCode] = useState(() => generateDeviceCaptchaCode());
+  const [loginCaptchaInput, setLoginCaptchaInput] = useState('');
+  const [regCaptchaCode, setRegCaptchaCode] = useState(() => generateDeviceCaptchaCode());
+  const [regCaptchaInput, setRegCaptchaInput] = useState('');
+  const loginSubmittingRef = useRef(false);
+  const registerSubmittingRef = useRef(false);
   const isMountedRef = useRef(true);
 
   // Register state (ZERO SMS OTP — Instant Active Login + ৳200 Login Bonus)
@@ -192,107 +269,8 @@ export function AuthViews({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      captchaSyncAbortRef.current?.abort();
     };
   }, []);
-
-  async function syncServerCaptchaInBackground() {
-    captchaSyncAbortRef.current?.abort();
-    const controller = new AbortController();
-    captchaSyncAbortRef.current = controller;
-
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (!isMountedRef.current || controller.signal.aborted) return;
-      if (attempt > 0) {
-        await new Promise((r) => setTimeout(r, 1200 * attempt));
-        if (!isMountedRef.current || controller.signal.aborted) return;
-      }
-      let attemptTimeout: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const timeoutCtrl = new AbortController();
-        const onOuterAbort = () => timeoutCtrl.abort();
-        controller.signal.addEventListener('abort', onOuterAbort, { once: true });
-        attemptTimeout = setTimeout(() => timeoutCtrl.abort(), 5000);
-        const res = await fetch(resolveApiUrl('/api/auth/captcha'), {
-          method: 'GET',
-          credentials: 'include',
-          signal: timeoutCtrl.signal,
-          headers: { 'X-Requested-With': 'FRUVELLA' },
-        });
-        if (attemptTimeout) clearTimeout(attemptTimeout);
-        controller.signal.removeEventListener('abort', onOuterAbort);
-        if (!res.ok) continue;
-        const data = (await res.json().catch(() => null)) as { token?: string; code?: string } | null;
-        if (data?.token && data?.code && isMountedRef.current && !controller.signal.aborted) {
-          prefetchedServerCaptchaRef.current = {
-            token: data.token,
-            code: data.code,
-            fetchedAt: Date.now(),
-          };
-          setCaptchaToken((prev) => {
-            if (!prev || prev.startsWith('loc_')) {
-              setCaptchaCode(data.code!);
-              return data.token!;
-            }
-            return prev;
-          });
-          return;
-        }
-      } catch {
-        if (attemptTimeout) clearTimeout(attemptTimeout);
-      }
-    }
-  }
-
-  async function loadCaptcha() {
-    const prefetched = prefetchedServerCaptchaRef.current;
-    const isPrefetchedFresh = Boolean(prefetched && Date.now() - prefetched.fetchedAt < 3 * 60 * 1000);
-    prefetchedServerCaptchaRef.current = null;
-    if (isPrefetchedFresh && prefetched) {
-      setCaptchaToken(prefetched.token);
-      setCaptchaCode(prefetched.code);
-      setCaptchaInput('');
-      setCaptchaError('');
-      setCaptchaLoading(false);
-      void syncServerCaptchaInBackground();
-      return;
-    }
-
-    setCaptchaLoading(true);
-    setCaptchaError('');
-    try {
-      const timeoutCtrl = new AbortController();
-      const timer = setTimeout(() => timeoutCtrl.abort(), 3500);
-      const res = await fetch(resolveApiUrl('/api/auth/captcha'), {
-        method: 'GET',
-        credentials: 'include',
-        signal: timeoutCtrl.signal,
-        headers: { 'X-Requested-With': 'FRUVELLA' },
-      });
-      clearTimeout(timer);
-      if (res.ok) {
-        const data = (await res.json().catch(() => null)) as { token?: string; code?: string } | null;
-        if (data?.token && data?.code && isMountedRef.current) {
-          setCaptchaToken(data.token);
-          setCaptchaCode(data.code);
-          setCaptchaInput('');
-          setCaptchaLoading(false);
-          return;
-        }
-      }
-    } catch {
-      // Express server offline or sleeping — fall back to secret-free local visual captcha
-    }
-
-    const fallback = generateClientCaptchaSync();
-    if (isMountedRef.current) {
-      setCaptchaToken(fallback.token);
-      setCaptchaCode(fallback.code);
-      setCaptchaInput('');
-      setCaptchaLoading(false);
-    }
-    void syncServerCaptchaInBackground();
-  }
 
   useEffect(() => {
     const unsubMaint = subscribeMaintenanceState((st) => {
@@ -330,40 +308,57 @@ export function AuthViews({
         .catch(() => {});
     }
     if (screen === 'login') {
-      if (!captchaCode || !captchaToken) {
-        loadCaptcha();
-      } else {
-        void syncServerCaptchaInBackground();
-      }
       const saved = readSavedMemberCreds();
-      if (saved && !loginPhone && !hasSavedCreds) {
+      if (saved && saved.remember && !loginPhone && !hasSavedCreds) {
         setLoginPhone(saved.phone);
-        if (saved.remember && saved.password) {
-          setLoginPassword(saved.password);
-          setRememberPassword(true);
-        }
+        setRememberPassword(true);
         setHasSavedCreds(true);
       }
     }
   }, [screen]);
 
+  function refreshLoginCaptcha() {
+    setLoginCaptchaCode((prev) => generateDeviceCaptchaCode(prev));
+    setLoginCaptchaInput('');
+  }
+
+  function refreshRegCaptcha() {
+    setRegCaptchaCode((prev) => generateDeviceCaptchaCode(prev));
+    setRegCaptchaInput('');
+  }
+
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
+    if (loginSubmittingRef.current) return;
+    loginSubmittingRef.current = true;
     setError('');
     setSuccessMsg('');
     setLoading(true);
+    let authGuardActive = false;
+    let attemptPhone = '';
     try {
       const normPhone = normalizeBdPhoneClient(loginPhone);
       if (!normPhone || !loginPassword) {
         throw new Error('মোবাইল নম্বর এবং পাসওয়ার্ড দিন।');
       }
-      if (!captchaToken || !captchaCode) {
-        await loadCaptcha();
-        throw new Error('ক্যাপচা কোড লোড হয়নি। অনুগ্রহ করে ক্যাপচা রিফ্রেশ করে আবার চেষ্টা করুন।');
+      attemptPhone = normPhone;
+
+      const capCheck = verifyDeviceCaptcha(loginCaptchaInput, loginCaptchaCode);
+      if (!capCheck.valid) {
+        refreshLoginCaptcha();
+        throw new Error(capCheck.error || 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।');
       }
-      if (!captchaInput.trim()) {
-        throw new Error('ক্যাপচা কোডটি সঠিকভাবে লিখুন।');
+
+      const cooldownMs = getPhoneAuthCooldownMs('login', normPhone);
+      if (cooldownMs > 0) {
+        refreshLoginCaptcha();
+        throw new Error(
+          `পরপর ৫ বার ভুল পাসওয়ার্ড দেওয়ার কারণে এই নম্বরের লগইন বন্ধ আছে। ${formatAuthCooldownBn(cooldownMs)} পর আবার চেষ্টা করুন।`
+        );
       }
+
+      authGuardActive = true;
+      beginMemberAuthTransition();
 
       // Attempt Firebase Auth sign-in first so UID + Cloud Firestore recovery are ready
       let fbRes: {
@@ -412,10 +407,8 @@ export function AuthViews({
         {
           method: 'POST',
           body: JSON.stringify({
-            phone: loginPhone,
+            phone: normPhone,
             password: loginPassword,
-            captchaToken,
-            captchaAnswer: captchaInput,
             firebaseIdToken: fbRes.idToken || undefined,
             firestoreProfile: firestoreProfile || undefined,
             firestoreOrders: firestoreOrders.length > 0 ? firestoreOrders : undefined,
@@ -498,15 +491,14 @@ export function AuthViews({
         }
 
         if (!activeUid || !auth.currentUser) {
-          if (!res.token || !res.user || fbRes.deleted) {
-            throw new Error(
-              fbPostLoginErr || fbPreLoginErr
-                ? normalizeFirebaseAuthErrorMessage(fbPostLoginErr || fbPreLoginErr)
-                : 'আপনার অ্যাকাউন্ট সেশন যাচাই করা যায়নি। পাসওয়ার্ড ভুলে গেলে "পাসওয়ার্ড ভুলে গেছেন?" থেকে নতুন পাসওয়ার্ড সেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
-            );
-          }
-          // Express /api/auth/login succeeded (e.g. immediately after OTP password reset on Starter Tier without Admin SDK IAM).
-          // Fall through using Express bearer + HttpOnly session cookie without blocking member access.
+          // Single source of truth (Firestore-only): never open dashboard without an active Firebase Auth session,
+          // otherwise /api/me immediately returns 401 and bounces the member back to login.
+          const authErr = fbPostLoginErr || fbPreLoginErr;
+          throw new Error(
+            authErr
+              ? `${normalizeFirebaseAuthErrorMessage(authErr)}${authErr?.code ? ` (${authErr.code})` : ''}`
+              : 'Firebase লগইন সেশন তৈরি করা যায়নি। পাসওয়ার্ড ভুল হতে পারে বা অ্যাকাউন্ট সিঙ্ক হয়নি — "পাসওয়ার্ড ভুলে গেছেন?" থেকে নতুন পাসওয়ার্ড সেট করুন অথবা সাপোর্টে যোগাযোগ করুন।'
+          );
         } else {
           if (auth.currentUser.email) {
             cacheMemberAuthEmail(targetPhone, auth.currentUser.email);
@@ -596,8 +588,9 @@ export function AuthViews({
         }
       }
 
+      clearPhoneAuthFailures('login', normPhone);
       if (rememberPassword) {
-        saveMemberCreds(res.user.phone || loginPhone, loginPassword);
+        saveMemberCreds(res.user.phone || loginPhone, true);
         setHasSavedCreds(true);
       } else {
         clearSavedMemberCreds();
@@ -606,25 +599,53 @@ export function AuthViews({
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
-      await signOutFirebaseMember().catch(() => {});
-      setError(
-        normalizeFirebaseAuthErrorMessage(
-          err,
-          'লগইন সম্পন্ন করা যায়নি। অনুগ্রহ করে মোবাইল নম্বর, পাসওয়ার্ড ও ক্যাপচা যাচাই করে আবার চেষ্টা করুন।'
-        )
-      );
-      loadCaptcha();
+      if (authGuardActive) {
+        await signOutFirebaseMember().catch(() => {});
+      }
+      const errStatus = Number(err?.status || 0);
+      const errCode = String(err?.code || '');
+      const isWrongCredential =
+        errStatus === 401 ||
+        errCode === 'auth/wrong-password' ||
+        errCode === 'auth/invalid-credential' ||
+        errCode === 'auth/user-not-found';
+      if (attemptPhone && errStatus !== 429 && !err?.rateLimited && isWrongCredential) {
+        const rec = recordPhoneAuthFailure('login', attemptPhone);
+        if (rec.blockedMs > 0) {
+          setError(
+            `পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`
+          );
+        } else {
+          setError(
+            `${normalizeFirebaseAuthErrorMessage(err, 'মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।')} (আরও ${rec.remainingAttempts} বার চেষ্টা বাকি)`
+          );
+        }
+      } else {
+        setError(
+          normalizeFirebaseAuthErrorMessage(
+            err,
+            'লগইন সম্পন্ন করা যায়নি। অনুগ্রহ করে মোবাইল নম্বর ও পাসওয়ার্ড যাচাই করে আবার চেষ্টা করুন।'
+          )
+        );
+      }
     } finally {
+      if (authGuardActive) {
+        endMemberAuthTransition();
+      }
+      loginSubmittingRef.current = false;
       setLoading(false);
     }
   }
 
   async function handleRegister(e: React.FormEvent) {
     e.preventDefault();
+    if (registerSubmittingRef.current) return;
+    registerSubmittingRef.current = true;
     setError('');
     setSuccessMsg('');
     setLoading(true);
     let registrationGuardActive = false;
+    let regAttemptPhone = '';
     try {
       const cleanName = regName.trim();
       const cleanPhone = normalizeBdPhoneClient(regPhone);
@@ -650,6 +671,19 @@ export function AuthViews({
       if (!cleanPhone) {
         throw new Error('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।');
       }
+      regAttemptPhone = cleanPhone;
+      const capCheck = verifyDeviceCaptcha(regCaptchaInput, regCaptchaCode);
+      if (!capCheck.valid) {
+        refreshRegCaptcha();
+        throw new Error(capCheck.error || 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।');
+      }
+      const regCooldownMs = getPhoneAuthCooldownMs('register', cleanPhone);
+      if (regCooldownMs > 0) {
+        refreshRegCaptcha();
+        throw new Error(
+          `এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatAuthCooldownBn(regCooldownMs)} পর আবার চেষ্টা করুন।`
+        );
+      }
       if (!regPassword || regPassword.length < 6) {
         throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
       }
@@ -657,15 +691,7 @@ export function AuthViews({
         throw new Error('রেফার কোড দিতে হবে।');
       }
 
-      // Check duplicate mobile number BEFORE registering
-      const phoneCheck = await apiFetch<{ valid: boolean; exists: boolean; available?: boolean }>(
-        `/api/auth/check-phone/${encodeURIComponent(cleanPhone)}`,
-        {},
-        null
-      );
-      if (phoneCheck.exists || phoneCheck.available === false) {
-        throw new Error('এই মোবাইল নম্বরে ইতিমধ্যে অ্যাকাউন্ট আছে। একাধিক অ্যাকাউন্ট অনুমোদিত নয়।');
-      }
+      // Duplicate mobile check is performed safely inside /api/auth/register (no unauthenticated phone enumeration)
 
       // Authoritative Firestore registration: creates Auth user, validates phone_index & referrer,
       // writes members/{uid} (strictly 0 on create), claims Action 6 login bonus, verifies read-back,
@@ -728,16 +754,35 @@ export function AuthViews({
         // ignore storage errors
       }
 
-      saveMemberCreds(res.user.phone || cleanPhone);
-      setHasSavedCreds(true);
+      clearPhoneAuthFailures('register', cleanPhone);
+      if (rememberPassword) {
+        saveMemberCreds(res.user.phone || cleanPhone, true);
+        setHasSavedCreds(true);
+      } else {
+        clearSavedMemberCreds();
+        setHasSavedCreds(false);
+      }
       setCustomerToken(res.token);
       onAuthenticated(res.user, res.token);
     } catch (err: any) {
-      setError(normalizeFirebaseAuthErrorMessage(err, err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'));
+      const errStatus = Number(err?.status || 0);
+      if (regAttemptPhone && errStatus !== 429 && !err?.rateLimited && errStatus >= 400 && errStatus < 500) {
+        const rec = recordPhoneAuthFailure('register', regAttemptPhone);
+        if (rec.blockedMs > 0) {
+          setError(
+            `এই নম্বর দিয়ে বারবার নিবন্ধনের চেষ্টা করা হয়েছে। নিরাপত্তার জন্য ${formatAuthCooldownBn(rec.blockedMs)} পর আবার চেষ্টা করুন।`
+          );
+        } else {
+          setError(normalizeFirebaseAuthErrorMessage(err, err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'));
+        }
+      } else {
+        setError(normalizeFirebaseAuthErrorMessage(err, err?.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।'));
+      }
     } finally {
       if (registrationGuardActive) {
         endMemberRegistration();
       }
+      registerSubmittingRef.current = false;
       setLoading(false);
     }
   }
@@ -864,7 +909,14 @@ export function AuthViews({
 
           {/* LOGIN SCREEN */}
           {screen === 'login' && (
-            <form onSubmit={handleLogin} noValidate className="w-full space-y-3.5">
+            <form
+              method="post"
+              action="#"
+              autoComplete="on"
+              onSubmit={handleLogin}
+              noValidate
+              className="w-full space-y-3.5"
+            >
               {error && (
                 <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">
                   {localizeMessage(error, isBn)}
@@ -881,7 +933,11 @@ export function AuthViews({
                 <Smartphone className="w-5 h-5 text-slate-800 shrink-0" />
                 <span className="text-sm font-bold text-slate-800 shrink-0">+ 880</span>
                 <input
+                  id="fruvella-login-phone"
+                  name="username"
                   type="tel"
+                  inputMode="tel"
+                  autoComplete="username"
                   required
                   value={loginPhone}
                   onChange={(e) => setLoginPhone(e.target.value)}
@@ -894,7 +950,10 @@ export function AuthViews({
               <div className="flex items-center gap-2.5 bg-white rounded-full px-4 py-3 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
                 <Lock className="w-5 h-5 text-slate-800 shrink-0" />
                 <input
+                  id="fruvella-login-password"
+                  name="password"
                   type="password"
+                  autoComplete="current-password"
                   required
                   value={loginPassword}
                   onChange={(e) => setLoginPassword(e.target.value)}
@@ -903,59 +962,64 @@ export function AuthViews({
                 />
               </div>
 
-              {/* Captcha row */}
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-2 bg-white rounded-full pl-4 pr-2 py-2 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
-                  <ShieldCheck className="w-5 h-5 text-slate-800 shrink-0" />
-                  <input
-                    type="text"
-                    required
-                    value={captchaInput}
-                    onChange={(e) => setCaptchaInput(e.target.value)}
-                    placeholder={isBn ? 'ক্যাপচা কোড' : 'Verification code'}
-                    className="w-full bg-transparent text-sm font-mono-num text-slate-900 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={loadCaptcha}
-                    title={isBn ? 'নতুন কোড নিন' : 'Get new code'}
-                    className="relative shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-slate-50 via-white to-emerald-50 border border-slate-200 text-emerald-700 font-mono-num font-extrabold tracking-widest text-base select-none overflow-hidden"
-                  >
-                    {captchaCode ? (
-                      <span className="italic -skew-x-12 line-through decoration-rose-400/50">{captchaCode}</span>
-                    ) : captchaLoading ? (
-                      <span className="text-xs font-sans font-bold tracking-normal text-slate-500">
-                        {isBn ? 'লোড...' : 'Loading'}
-                      </span>
-                    ) : (
-                      <span className="text-xs font-sans font-bold tracking-normal text-[#C8102E]">
-                        {isBn ? 'রিফ্রেশ' : 'Retry'}
-                      </span>
-                    )}
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 text-[#C8102E] ${captchaLoading ? 'animate-spin' : ''}`}
-                    />
-                  </button>
-                </div>
-                {captchaError && !captchaCode && (
-                  <p className="text-[11px] font-semibold text-amber-200 bg-black/50 rounded-xl px-3 py-1.5">
-                    {localizeMessage(captchaError, isBn)}
-                  </p>
-                )}
+              {/* Device visual captcha row */}
+              <div className="flex items-center gap-2 bg-white rounded-full pl-4 pr-2 py-2 shadow-sm border border-slate-200 focus-within:ring-2 focus-within:ring-rose-300">
+                <ShieldCheck className="w-5 h-5 text-slate-800 shrink-0" />
+                <input
+                  id="fruvella-login-captcha"
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  required
+                  value={loginCaptchaInput}
+                  onChange={(e) => setLoginCaptchaInput(e.target.value)}
+                  placeholder={isBn ? 'ছবির কোড লিখুন' : 'Verification code'}
+                  className="w-full bg-transparent text-sm font-mono-num text-slate-900 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={refreshLoginCaptcha}
+                  title={isBn ? 'নতুন কোড নিন' : 'Get new code'}
+                  aria-label={isBn ? 'নতুন ক্যাপচা কোড নিন' : 'Refresh verification code'}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-50 hover:bg-emerald-50 border border-slate-200 transition-colors"
+                >
+                  <DeviceCaptchaGraphic code={loginCaptchaCode} />
+                  <RefreshCw className="w-3.5 h-3.5 text-[#C8102E]" />
+                </button>
               </div>
 
-              {/* Remember Password Option */}
-              <label className="flex items-center gap-2.5 px-2 pt-0.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={rememberPassword}
-                  onChange={(e) => setRememberPassword(e.target.checked)}
-                  className="w-4 h-4 rounded accent-emerald-600 cursor-pointer shrink-0"
-                />
-                <span className="text-xs sm:text-sm font-semibold text-white">
-                  {isBn ? 'পাসওয়ার্ড মনে রাখুন' : 'Remember password'}
-                </span>
-              </label>
+
+              {/* Remember password checkbox (phone stored locally; password handled by browser password manager) */}
+              <div className="space-y-1 px-2 pt-0.5">
+                <label
+                  htmlFor="fruvella-remember-password"
+                  className="inline-flex items-center gap-2.5 cursor-pointer select-none"
+                >
+                  <input
+                    id="fruvella-remember-password"
+                    type="checkbox"
+                    checked={rememberPassword}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setRememberPassword(next);
+                      if (!next) {
+                        clearSavedMemberCreds();
+                        setHasSavedCreds(false);
+                      }
+                    }}
+                    className="w-4 h-4 rounded border-white/60 accent-[#C8102E] cursor-pointer"
+                  />
+                  <span className="text-xs font-semibold text-white">
+                    {isBn ? 'পাসওয়ার্ড মনে রাখুন' : 'Remember password'}
+                  </span>
+                </label>
+                <p className="text-[11px] font-medium text-white/75 pl-6">
+                  {isBn
+                    ? 'টিক দিলে ফোন নম্বর মনে থাকবে ও ব্রাউজারের পাসওয়ার্ড ম্যানেজার পাসওয়ার্ড সংরক্ষণ করবে।'
+                    : 'Remembers your phone number; password is saved securely by your browser password manager.'}
+                </p>
+              </div>
 
               {/* Primary Login CTA button */}
               <button
@@ -1135,6 +1199,37 @@ export function AuthViews({
                       : 'Invalid referral code. Please enter a valid code.'}
                   </p>
                 )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isBn ? 'যাচাইকরণ কোড (ছবির কোড লিখুন)' : 'Verification Code'}
+                </label>
+                <div className="flex items-center gap-2 border border-slate-200 rounded-xl pl-3 pr-2 py-1.5 focus-within:border-emerald-600">
+                  <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <input
+                    id="fruvella-register-captcha"
+                    type="text"
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    required
+                    value={regCaptchaInput}
+                    onChange={(e) => setRegCaptchaInput(e.target.value)}
+                    placeholder={isBn ? 'ছবির কোড লিখুন' : 'Enter code shown'}
+                    className="w-full text-sm font-mono-num focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={refreshRegCaptcha}
+                    title={isBn ? 'নতুন কোড নিন' : 'Get new code'}
+                    aria-label={isBn ? 'নতুন ক্যাপচা কোড নিন' : 'Refresh verification code'}
+                    className="shrink-0 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-50 hover:bg-emerald-50 border border-slate-200 transition-colors"
+                  >
+                    <DeviceCaptchaGraphic code={regCaptchaCode} />
+                    <RefreshCw className="w-3.5 h-3.5 text-[#C8102E]" />
+                  </button>
+                </div>
               </div>
 
               <button

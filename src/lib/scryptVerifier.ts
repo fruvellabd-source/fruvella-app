@@ -134,107 +134,210 @@ export async function sha256Hex(text: string): Promise<string> {
   return sha256HexSync(text);
 }
 
-// Secret-free local visual captcha fallback (used ONLY when Express server is unreachable/sleeping)
-const LOCAL_CAPTCHA_TTL_MS = 5 * 60 * 1000;
-const localCaptchaStore = new Map<string, { code: string; exp: number }>();
-const localLoginFailState = { count: 0, blockedUntil: 0 };
+// Per-phone login & registration rate-limit / lockout (persisted in localStorage so page refresh
+// cannot bypass lockout even on static Firebase Hosting without Express).
+export const AUTH_LOCK_MAX_ATTEMPTS = 5;
+export const AUTH_LOCK_DURATION_MS = 10 * 60 * 1000;
+const AUTH_RATE_STORAGE_KEY = 'fruvella_auth_rate_v1';
 
-function pruneLocalCaptchas() {
+type AuthRateScope = 'login' | 'register';
+type AuthRateEntry = { count: number; blockedUntil: number; updatedAt: number };
+
+const memoryAuthRateStore = new Map<string, AuthRateEntry>();
+
+function toBnDigitsLocal(num: number): string {
+  const bn = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+  return String(Math.max(0, Math.floor(num))).replace(/\d/g, (d) => bn[Number(d)]);
+}
+
+export function formatAuthCooldownBn(remainingMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins > 0 && secs > 0) {
+    return `${toBnDigitsLocal(mins)} মিনিট ${toBnDigitsLocal(secs)} সেকেন্ড`;
+  }
+  if (mins > 0) {
+    return `${toBnDigitsLocal(mins)} মিনিট`;
+  }
+  return `${toBnDigitsLocal(secs)} সেকেন্ড`;
+}
+
+function getAuthRateKey(scope: AuthRateScope, phone: string): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  // Store only a SHA-256 hash of scope + normalized phone (never plaintext phone/password).
+  return sha256HexSync(`${scope}:${digits}`);
+}
+
+function readAuthRateMap(): Record<string, AuthRateEntry> {
   const now = Date.now();
-  for (const [k, v] of localCaptchaStore.entries()) {
-    if (v.exp < now) localCaptchaStore.delete(k);
+  const out: Record<string, AuthRateEntry> = {};
+  for (const [k, v] of memoryAuthRateStore.entries()) {
+    if (now - v.updatedAt < AUTH_LOCK_DURATION_MS || v.blockedUntil > now) {
+      out[k] = v;
+    } else {
+      memoryAuthRateStore.delete(k);
+    }
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(AUTH_RATE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, AuthRateEntry>;
+        if (parsed && typeof parsed === 'object') {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (!v || typeof v.count !== 'number' || typeof v.blockedUntil !== 'number') continue;
+            const updatedAt = typeof v.updatedAt === 'number' ? v.updatedAt : now;
+            if (now - updatedAt < AUTH_LOCK_DURATION_MS || v.blockedUntil > now) {
+              const mem = out[k];
+              if (!mem || v.blockedUntil > mem.blockedUntil || v.count > mem.count) {
+                out[k] = { count: v.count, blockedUntil: v.blockedUntil, updatedAt };
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return out;
+}
+
+function writeAuthRateMap(map: Record<string, AuthRateEntry>): void {
+  memoryAuthRateStore.clear();
+  for (const [k, v] of Object.entries(map)) {
+    memoryAuthRateStore.set(k, v);
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(AUTH_RATE_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
   }
 }
 
-export function getLocalLoginCooldownMs(): number {
-  const remaining = localLoginFailState.blockedUntil - Date.now();
-  return remaining > 0 ? remaining : 0;
-}
-
-export function recordLocalLoginFailure(): number {
-  if (Date.now() > localLoginFailState.blockedUntil && localLoginFailState.count >= 5) {
-    localLoginFailState.count = 0;
-  }
-  localLoginFailState.count += 1;
-  if (localLoginFailState.count >= 5) {
-    localLoginFailState.blockedUntil = Date.now() + 60 * 1000;
-    return 60 * 1000;
+export function getPhoneAuthCooldownMs(scope: AuthRateScope, phone: string): number {
+  if (!phone) return 0;
+  const key = getAuthRateKey(scope, phone);
+  const map = readAuthRateMap();
+  const entry = map[key];
+  if (!entry) return 0;
+  const remaining = entry.blockedUntil - Date.now();
+  if (remaining > 0) return remaining;
+  if (entry.blockedUntil > 0) {
+    delete map[key];
+    writeAuthRateMap(map);
   }
   return 0;
 }
 
-export function clearLocalLoginFailures(): void {
-  localLoginFailState.count = 0;
-  localLoginFailState.blockedUntil = 0;
+export function recordPhoneAuthFailure(
+  scope: AuthRateScope,
+  phone: string
+): { count: number; remainingAttempts: number; blockedMs: number } {
+  if (!phone) {
+    return { count: 0, remainingAttempts: AUTH_LOCK_MAX_ATTEMPTS, blockedMs: 0 };
+  }
+  const now = Date.now();
+  const key = getAuthRateKey(scope, phone);
+  const map = readAuthRateMap();
+  const prev = map[key];
+  const baseCount =
+    prev && prev.blockedUntil <= now && now - prev.updatedAt < AUTH_LOCK_DURATION_MS
+      ? prev.count
+      : 0;
+  const nextCount = baseCount + 1;
+  if (nextCount >= AUTH_LOCK_MAX_ATTEMPTS) {
+    const blockedUntil = now + AUTH_LOCK_DURATION_MS;
+    map[key] = { count: nextCount, blockedUntil, updatedAt: now };
+    writeAuthRateMap(map);
+    return { count: nextCount, remainingAttempts: 0, blockedMs: AUTH_LOCK_DURATION_MS };
+  }
+  map[key] = { count: nextCount, blockedUntil: 0, updatedAt: now };
+  writeAuthRateMap(map);
+  return {
+    count: nextCount,
+    remainingAttempts: AUTH_LOCK_MAX_ATTEMPTS - nextCount,
+    blockedMs: 0,
+  };
 }
 
-export function generateClientCaptchaSync(): { code: string; token: string } {
-  pruneLocalCaptchas();
-  let randNum = 0;
-  let nonce = '';
+export function clearPhoneAuthFailures(scope: AuthRateScope, phone: string): void {
+  if (!phone) return;
+  const key = getAuthRateKey(scope, phone);
+  const map = readAuthRateMap();
+  if (key in map) {
+    delete map[key];
+    writeAuthRateMap(map);
+  }
+}
+
+// Device-only visual captcha (100% client-generated: zero server dependency, zero expiry,
+// Bangla digit support, and case-insensitive matching).
+const CAPTCHA_DIGIT_CHARS = '23456789';
+const CAPTCHA_LETTER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+function randomIntBelow(max: number): number {
+  if (max <= 1) return 0;
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-      const arr = new Uint32Array(3);
+      const arr = new Uint32Array(1);
       crypto.getRandomValues(arr);
-      randNum = 1000 + (arr[0] % 9000);
-      nonce = `${arr[1].toString(36)}${arr[2].toString(36)}`;
+      return arr[0] % max;
     }
   } catch {
     // fallback below
   }
-  if (!randNum || !nonce) {
-    randNum = Math.floor(1000 + Math.random() * 9000);
-    nonce = `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
-  }
-  const code = String(randNum);
-  const token = `loc_${nonce}`;
-  localCaptchaStore.set(token, { code, exp: Date.now() + LOCAL_CAPTCHA_TTL_MS });
-  return { code, token };
+  return Math.floor(Math.random() * max);
 }
 
-export async function generateClientCaptcha(): Promise<{ code: string; token: string }> {
-  return generateClientCaptchaSync();
+export function generateDeviceCaptchaCode(previousCode?: string): string {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const chars = [
+      CAPTCHA_DIGIT_CHARS[randomIntBelow(CAPTCHA_DIGIT_CHARS.length)],
+      CAPTCHA_DIGIT_CHARS[randomIntBelow(CAPTCHA_DIGIT_CHARS.length)],
+      CAPTCHA_LETTER_CHARS[randomIntBelow(CAPTCHA_LETTER_CHARS.length)],
+      CAPTCHA_LETTER_CHARS[randomIntBelow(CAPTCHA_LETTER_CHARS.length)],
+    ];
+    for (let i = chars.length - 1; i > 0; i--) {
+      const j = randomIntBelow(i + 1);
+      [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    const candidate = chars.join('');
+    if (!previousCode || candidate !== previousCode) {
+      return candidate;
+    }
+  }
+  return '4K7M';
 }
 
-export async function verifyClientCaptcha(
-  answer: string,
-  token: string
-): Promise<{ valid: boolean; error?: string }> {
-  try {
-    pruneLocalCaptchas();
-    const cooldown = getLocalLoginCooldownMs();
-    if (cooldown > 0) {
-      return {
-        valid: false,
-        error: `অতিরিক্ত ভুল চেষ্টার কারণে সাময়িকভাবে ব্লক করা হয়েছে। ${Math.ceil(cooldown / 1000)} সেকেন্ড পর আবার চেষ্টা করুন।`,
-      };
-    }
-    const rawToken = String(token || '').trim();
-    if (!rawToken || !rawToken.startsWith('loc_')) {
-      return { valid: false, error: 'ক্যাপচা টোকেন অবৈধ বা সার্ভার সংযোগ বিচ্ছিন্ন। অনুগ্রহ করে ক্যাপচা রিফ্রেশ করুন।' };
-    }
-    const entry = localCaptchaStore.get(rawToken);
-    if (!entry) {
-      return { valid: false, error: 'এই ক্যাপচা কোড ইতিমধ্যে ব্যবহার হয়েছে বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে নতুন কোড নিন।' };
-    }
-    localCaptchaStore.delete(rawToken);
-    if (entry.exp < Date.now()) {
-      return { valid: false, error: 'ক্যাপচার মেয়াদ শেষ হয়েছে। অনুগ্রহ করে রিফ্রেশ করুন।' };
-    }
-    if (String(answer || '').trim() !== entry.code) {
-      const blockedMs = recordLocalLoginFailure();
-      if (blockedMs > 0) {
-        return {
-          valid: false,
-          error: 'বারবার ভুল ক্যাপচা দেওয়ার কারণে ৬০ সেকেন্ড অপেক্ষা করুন।',
-        };
-      }
-      return { valid: false, error: 'ক্যাপচা কোড সঠিক নয়।' };
-    }
-    clearLocalLoginFailures();
-    return { valid: true };
-  } catch {
-    return { valid: false, error: 'ক্যাপচা যাচাই ব্যর্থ হয়েছে।' };
-  }
+export function normalizeDeviceCaptchaInput(raw: string): string {
+  const bnDigits = '০১২৩৪৫৬৭৮৯';
+  return String(raw || '')
+    .trim()
+    .replace(/\s+/g, '')
+    .replace(/[০-৯]/g, (ch) => String(bnDigits.indexOf(ch)))
+    .toUpperCase();
 }
+
+export function verifyDeviceCaptcha(
+  input: string,
+  displayedCode: string
+): { valid: boolean; error?: string } {
+  const normalizedInput = normalizeDeviceCaptchaInput(input);
+  const normalizedExpected = normalizeDeviceCaptchaInput(displayedCode);
+  if (!normalizedInput) {
+    return { valid: false, error: 'ক্যাপচা কোডটি সঠিকভাবে লিখুন।' };
+  }
+  if (!normalizedExpected || normalizedInput !== normalizedExpected) {
+    return {
+      valid: false,
+      error: 'ক্যাপচা কোড সঠিক নয়। অনুগ্রহ করে নতুন কোডটি দেখে সঠিকভাবে লিখুন।',
+    };
+  }
+  return { valid: true };
+}
+
 
