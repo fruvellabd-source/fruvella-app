@@ -1893,12 +1893,18 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           } catch {
             // use SupportCenter defaults
           }
+          const memberSupportKey = String(
+            user.firebase_uid || user.member_code || user.phone || user.id || ''
+          ).trim();
           return (
             <div className="min-h-[82vh] bg-[#F4F5F7]">
               <SubPageHeader title={isBn ? 'গ্রাহক সেবা' : 'Customer Support'} onBack={() => setSubPage(null)} />
               <div className="p-3">
                 <SupportCenter
+                  key={memberSupportKey || 'member'}
                   mode="customer"
+                  memberKey={memberSupportKey}
+                  defaultPhone={user.phone || ''}
                   hidePasswordResetTab={true}
                   quickTopics={quickTopics}
                   appDownloadLink={settings.app_download_link}

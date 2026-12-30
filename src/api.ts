@@ -465,6 +465,7 @@ async function handleClientStreamingResponse(
             : undefined;
         emit('done', {
           ticket: result.ticket || { id: 1, status: 'ai_active' },
+          ...(result.persisted === false ? { persisted: false } : {}),
           ...(messages ? { messages } : {}),
           userMessage: result.userMessage,
           replyMessage: result.replyMessage,

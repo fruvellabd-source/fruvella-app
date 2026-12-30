@@ -372,10 +372,14 @@ function AppContent() {
                       }
                     : srvRes.user;
                   saveCachedMemberProfile(nextUser);
-                  setCustomerUser(nextUser);
                   if (srvRes.firebaseCustomToken) {
-                    signInWithCustomToken(auth, srvRes.firebaseCustomToken).catch(() => {});
+                    await Promise.race([
+                      signInWithCustomToken(auth, srvRes.firebaseCustomToken).catch(() => {}),
+                      new Promise<void>((r) => setTimeout(r, 3000)),
+                    ]);
                   }
+                  if (!mounted) return;
+                  setCustomerUser(nextUser);
                   return;
                 }
               } catch (srvErr: any) {
@@ -514,10 +518,14 @@ function AppContent() {
                   }
                 : cookieRes.user;
               saveCachedMemberProfile(nextUser);
-              setCustomerUser(nextUser);
               if (cookieRes.firebaseCustomToken) {
-                signInWithCustomToken(auth, cookieRes.firebaseCustomToken).catch(() => {});
+                await Promise.race([
+                  signInWithCustomToken(auth, cookieRes.firebaseCustomToken).catch(() => {}),
+                  new Promise<void>((r) => setTimeout(r, 3000)),
+                ]);
               }
+              if (!mounted) return;
+              setCustomerUser(nextUser);
               return;
             }
           } catch {
@@ -612,7 +620,9 @@ function AppContent() {
             Object.keys(window.localStorage).forEach((k) => {
               if (
                 k.startsWith('fruvella_support_cache_guest') ||
-                k.startsWith('fruvella_support_outbox_guest')
+                k.startsWith('fruvella_support_outbox_guest') ||
+                k === 'fruvella_support_cache_member_active' ||
+                k === 'fruvella_support_outbox_member_active'
               ) {
                 window.localStorage.removeItem(k);
               }

@@ -346,7 +346,10 @@ const OTHER_MEMBER_PATTERN =
   /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|সব\s*(?:মেম্বার|সদস্য)|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|পিন|pin|otp|ওটিপি|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
 
 const PERSONAL_DATA_PATTERN =
-  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|লেনদেন|পেন্ডিং|প্রাপ্ত(?:\s*টাকা)?|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|লেনদেন|পেন্ডিং|প্রাপ্ত\s*টাকা)\s*(?:কত|কয়টা|কয়টা|দেখাও|দেখব|বলো|বলুন|জানাও|জানান|চেক|কি|কী|হিস্ট্রি)|(?:অ্যাকাউন্ট|একাউন্ট)(?:ের)?\s*(?:তথ্য|ডিটেইলস|অবস্থা|স্ট্যাটাস|ব্যালেন্স|হিস্ট্রি)|^(?:ব্যালেন্স|ওয়ালেট|ওয়ালেট|পেন্ডিং\s*টাকা|প্রাপ্ত\s*টাকা|আমার\s*অ্যাকাউন্ট|আমার\s*লেনদেন|লেনদেন|transaction\s*history|my\s*transactions|pending\s*amount|received\s*amount)\s*[?!।.]*$|my\s*(?:balance|order|orders|wallet|recharge|withdraw|transactions?|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|orders|wallet|lenden|transaction|pending|account|info|recharge|withdraw))/i;
+  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|লেনদেন|পেন্ডিং|প্রাপ্ত(?:\s*টাকা)?|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|লেনদেন|পেন্ডিং|প্রাপ্ত\s*টাকা)\s*(?:(?:কত|কি|কী)(?=$|[\s?!।.,])|কয়টা|কয়টা|কোথায়|কোথায়|দেখাও|দেখব|বলো|বলুন|জানাও|জানান|চেক|হিস্ট্রি)|টাকা\s*(?:কেটেছে|কাটা\s*গেছে|কেটে\s*নিয়েছে|কেটে\s*নিয়েছে)|(?:অ্যাকাউন্ট|একাউন্ট)(?:ের)?\s*(?:তথ্য|ডিটেইলস|অবস্থা|স্ট্যাটাস|ব্যালেন্স|হিস্ট্রি)|^(?:ব্যালেন্স|ওয়ালেট|ওয়ালেট|পেন্ডিং\s*টাকা|প্রাপ্ত\s*টাকা|আমার\s*অ্যাকাউন্ট|আমার\s*লেনদেন|লেনদেন|transaction\s*history|my\s*transactions|pending\s*amount|received\s*amount)\s*[?!।.]*$|my\s*(?:balance|order|orders|wallet|recharge|withdraw|transactions?|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|orders|wallet|lenden|transaction|pending|account|info|recharge|withdraw))/i;
+
+const GENERAL_BYPASS_PROOF_PATTERN =
+  /(?:কীভাবে|কিভাবে|কেমনে|নিয়ম|নিয়ম|ডেলিভারি|delivery|দাম\s*কত|মূল্য\s*কত|price|কত\s*দিন|কতদিন|কতক্ষণ|সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হতে)|মেম্বার\s*(?:হব|হবো|হতে)|পেমেন্ট\s*(?:কীভাবে|কিভাবে|কেমনে)|how\s+(?:to|do|much|long))/i;
 
 const DOWNLOAD_LINK_PATTERN =
   /(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|টেলিগ্রাম|telegram|app\s*link|link\s*dao|লিংক\s*দাও)/i;
@@ -951,11 +954,15 @@ async function resolveFastPathSupportReplyInner(ctx: SupportAiContext): Promise<
   }
 
   // Rule 4 (<1ms): Personal data request for logged-in member → strict identity proof gate!
+  const isPersonalAccountQuery = PERSONAL_DATA_PATTERN.test(rawMsg);
+  const isGeneralQuestionBypass =
+    !isPersonalAccountQuery && GENERAL_BYPASS_PROOF_PATTERN.test(rawMsg);
   const wasWaitingForIdentityProof =
-    lastAiMsg.includes('পরিচয় যাচাই করতে হবে') ||
-    lastAiMsg.includes('রেজিস্টার করা ১১ সংখ্যার মোবাইল নাম্বার');
+    !isGeneralQuestionBypass &&
+    (lastAiMsg.includes('পরিচয় যাচাই করতে হবে') ||
+      lastAiMsg.includes('রেজিস্টার করা ১১ সংখ্যার মোবাইল নাম্বার'));
 
-  if (!ctx.isGuest && (PERSONAL_DATA_PATTERN.test(rawMsg) || wasWaitingForIdentityProof)) {
+  if (!ctx.isGuest && (isPersonalAccountQuery || wasWaitingForIdentityProof)) {
     const idStatus = evaluateMemberIdentityProof(ctx, rawMsg);
     if (idStatus === 'mismatch') {
       return {
@@ -1286,7 +1293,7 @@ ${telegramRuleBn}
 5. বিকাশ বা নগদের মার্চেন্ট/পেমেন্ট নম্বর কখনো সরাসরি বলবে না। কেউ নম্বর চাইলে তাকে অ্যাপের "রিচার্জ / টপ-আপ" পেজে গিয়ে চলতি নম্বর দেখতে বলবে।
 6. কখনোই কোনো রেফার কোড দিবে না। কেউ রেফার কোড চাইলে লিখবে: "${REFERRAL_AGENT_REPLY_BN}"
 7. লগইন ছাড়া বা পাসওয়ার্ড ভুলে গেলে (Forgot Password) AI কখনোই OTP দিবে না—Forgot Password OTP শুধুমাত্র অনুমোদিত অ্যাডমিন দিবেন।
-8. সাধারণ উত্তরের শুরুতে [OK] লিখবে। "কীভাবে করবো", "নিয়ম কী", "বিকাশে পেমেন্ট কীভাবে করবো", "সদস্য কীভাবে হবো" — এই ধরনের সাধারণ তথ্যের প্রশ্নে কখনোই [AGENT] লিখবে না, সরাসরি [OK] দিয়ে পরিষ্কার উত্তর দিবে। শুধু সদস্য মানুষ/এজেন্ট/প্রতিনিধির সাথে কথা বলতে চাইলে, জটিল অভিযোগ বা আসল সমস্যার কথা জানালে, অথবা তুমি সত্যিই উত্তর দিতে না পারলে (অজানা/নিশ্চিত না হলে) শুরুতে [AGENT] লিখবে এবং আমাদের কাস্টমার সাপোর্ট ডেস্কে কথা বলার পরামর্শ দিবে।
+8. সাধারণ উত্তরের শুরুতে [OK] লিখবে। "অর্ডার কিভাবে করবো", "ডেলিভারি কতদিন", "দাম কত", "নিয়ম কী", "বিকাশে পেমেন্ট কীভাবে করবো", "সদস্য কীভাবে হবো" — এই ধরনের সাধারণ তথ্যের প্রশ্নে কখনোই পরিচয় যাচাই (মোবাইল নম্বর/আইডি/নাম) বা [AGENT] ট্যাগ লিখবে না, সরাসরি [OK] দিয়ে পরিষ্কার উত্তর দিবে। শুধু নিজের ব্যক্তিগত অ্যাকাউন্টের তথ্য (ব্যালেন্স, আমার অর্ডার কোথায়, টাকা কেটেছে ইত্যাদি) চাইলেই পরিচয় যাচাই চাইবে। শুধু সদস্য মানুষ/এজেন্ট/প্রতিনিধির সাথে কথা বলতে চাইলে, জটিল অভিযোগ বা আসল সমস্যার কথা জানালে, অথবা তুমি সত্যিই উত্তর দিতে না পারলে (অজানা/নিশ্চিত না হলে) শুরুতে [AGENT] লিখবে এবং আমাদের কাস্টমার সাপোর্ট ডেস্কে কথা বলার পরামর্শ দিবে।
 তথ্য (লাইভ অ্যাডমিন সেটিংস):
 - ঘোষণা / বিজ্ঞপ্তি: ${liveAnnouncement}
 - অ্যাপ ডাউনলোড লিংক: ${liveAppLink}
@@ -1309,7 +1316,7 @@ ${memberLine}`;
 
 const PRODUCTS_QUESTION_PATTERN = /(ফল|ফলের|পণ্য|প্রোডাক্ট|ponno|ponyo|দাম|price|dam\b|মূল্য|ইউবারি|মেলন|আঙুর|আঙ্গুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|fruit\w*|product\w*)/i;
 const DAILY_PROFIT_PATTERN = /(দৈনিক\s*(?:লাভ|আয়|আয়|ইনকাম)|প্রতিদিন(?:ের)?\s*(?:লাভ|ইনকাম|আয়|আয়)|daily\s*(?:profit|return|income)|protidin(?:er)?\s*(?:lav|labh|income|taka|tk)|profit\s*(?:list|rate)|কত\s*(?:টাকা\s*)?(?:লাভ|লভ্যাংশ)|(?:lav|labh)\s*koto|লভ্যাংশ\s*কত)/i;
-const HOW_TO_BUY_PATTERN = /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|(?:kmne|kemne|kivabe|kibabe)\s*(?:kinbo|kine|kinmu|order)|order\s*(?:kmne|kemne|kivabe|korbo|krmu)|how\s*to\s*(?:buy|order))/i;
+const HOW_TO_BUY_PATTERN = /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|অর্ডার\s*(?:কীভাবে|কিভাবে|কেমনে|করার\s*(?:নিয়ম|নিয়ম|ধাপ))|(?:কীভাবে|কিভাবে|কেমনে)\s*অর্ডার|(?:kmne|kemne|kivabe|kibabe)\s*(?:kinbo|kine|kinmu|order)|order\s*(?:kmne|kemne|kivabe|korbo|krmu)|how\s*to\s*(?:buy|order))/i;
 const WITHDRAW_QUESTION_PATTERN = /(উইথড্র|উইথদ্র|উইড্র|উত্তোলন|উত্তলন|টাকা\s*তুল|টাকা\s*তোল|প্রত্যাহার|withdr[ao]w\w*|widraw\w*|uttol[oa]n|utol[oa]n|(?:taka|tk)\s*(?:tul\w*|tol\w*|tula)|tulbo\s*(?:kmne|kemne|kivabe|kibabe)|fee|ফি|চার্জ|charge|কখন\s*পাব|কতক্ষণ)/i;
 const MIN_TOPUP_QUESTION_PATTERN =
   /(সর্বনিম্ন|মিনিমাম|কমপক্ষে|sorbonimno|min(?:imum)?)\s*(?:.*?(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharg\w*|rechrge|richarj\w*|top[\s-]*up|topup|topap|deposit))|(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharg\w*|rechrge|richarj\w*|top[\s-]*up|topup|topap|deposit)\s*(?:.*?(?:সর্বনিম্ন|মিনিমাম|কমপক্ষে|কত\s*টাকা\s*থেকে|sorbonimno|min(?:imum)?))/i;

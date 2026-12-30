@@ -4505,49 +4505,113 @@ app.post('/api/orders', requireAuth, requireActiveMember, async (req: Authentica
 });
 
 app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: AuthenticatedRequest, res) => {
+  const rawOrderKey = decodeURIComponent(String(req.params.id || '')).trim();
+  if (!rawOrderKey) {
+    return res.status(400).json({ error: 'পণ্য সংগ্রহের আইডি সঠিক নয়।' });
+  }
+  const numericOrderId = /^\d+$/.test(rawOrderKey) ? Number(rawOrderKey) : null;
   const idemKey = extractIdempotencyKey(req);
-  const replay = getIdempotentReplay(`order_claim_${req.params.id}`, req.authUser!.id, idemKey);
+  const replay = getIdempotentReplay(`order_claim_${rawOrderKey}`, req.authUser!.id, idemKey);
   if (replay) return res.status(replay.statusCode).json(replay.payload);
 
   evaluateOrderWindows(req.authUser!.id);
-  const ord = db
-    .prepare(`SELECT * FROM orders WHERE id = ? AND user_id = ?`)
-    .get(Number(req.params.id), req.authUser!.id) as any;
+  const findOwnedOrder = () =>
+    (numericOrderId !== null
+      ? db
+          .prepare(`SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND user_id = ? LIMIT 1`)
+          .get(numericOrderId, rawOrderKey, req.authUser!.id)
+      : db
+          .prepare(`SELECT * FROM orders WHERE order_number = ? AND user_id = ? LIMIT 1`)
+          .get(rawOrderKey, req.authUser!.id)) as any;
 
-  if (!ord) {
+  const initialOrd = findOwnedOrder();
+  if (!initialOrd) {
     return res.status(404).json({ error: 'পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।' });
   }
-  const claimableLedger = db
-    .prepare(`SELECT * FROM daily_ledgers WHERE order_id = ? AND payment_status = 'claimable'`)
-    .get(ord.id) as any;
 
-  if (ord.status === 'completed' || (!claimableLedger && ord.status === 'waiting_24h')) {
-    return res.status(400).json({ error: 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।' });
-  }
-  if (new Date().toISOString() < ord.first_24h_ends_at || ord.status === 'waiting_24h') {
-    return res
-      .status(400)
-      .json({ error: '২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না। সময় শেষ হওয়া পর্যন্ত অপেক্ষা করুন।' });
-  }
-  if (ord.status !== 'claim_window_open') {
-    return res.status(400).json({ error: 'এই পণ্যটি বর্তমানে গ্রহণের উপযোগী অবস্থায় নেই।' });
-  }
-
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const payoutTx = generateUniqueCode('PAY');
-  const totalDays = Math.max(1, Number(ord.total_days || 1));
-  const nextDaysClaimed = Math.min(totalDays, Number(ord.days_claimed || 0) + 1);
-  const isFinalDay = nextDaysClaimed >= totalDays;
-  const firstHours = Number(getSetting('first_window_hours', '24')) || 24;
-  const secondHours = Number(getSetting('second_window_hours', '24')) || 24;
+  let ord: any = initialOrd;
+  let payoutTx = '';
+  let totalDays = 1;
+  let nextDaysClaimed = 1;
+  let isFinalDay = false;
+  let payoutAmt = 0;
 
   const trx = db.transaction(() => {
+    const lockedOrd = db
+      .prepare(`SELECT * FROM orders WHERE id = ? AND user_id = ?`)
+      .get(initialOrd.id, req.authUser!.id) as any;
+    if (!lockedOrd) {
+      throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
+    }
+    const claimableLedger = db
+      .prepare(`SELECT * FROM daily_ledgers WHERE order_id = ? AND payment_status = 'claimable'`)
+      .get(lockedOrd.id) as any;
+
+    if (
+      lockedOrd.status === 'completed' ||
+      (!claimableLedger && lockedOrd.status === 'waiting_24h')
+    ) {
+      throw Object.assign(new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 400 });
+    }
+    const now = new Date();
+    const nowIso = now.toISOString();
+    if (nowIso < lockedOrd.first_24h_ends_at || lockedOrd.status === 'waiting_24h') {
+      throw Object.assign(
+        new Error('২৪ ঘণ্টা পূর্ণ হওয়ার আগে কখনোই টাকা গ্রহণ করা যাবে না। সময় শেষ হওয়া পর্যন্ত অপেক্ষা করুন।'),
+        { status: 400 }
+      );
+    }
+    if (lockedOrd.status !== 'claim_window_open') {
+      throw Object.assign(new Error('এই পণ্যটি বর্তমানে গ্রহণের উপযোগী অবস্থায় নেই।'), { status: 400 });
+    }
+
+    totalDays = Math.max(1, Number(lockedOrd.total_days || 1));
+    const curDays = Math.max(0, Math.floor(Number(lockedOrd.days_claimed || 0)));
+    if (curDays >= totalDays) {
+      throw Object.assign(new Error('এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 400 });
+    }
+
+    payoutAmt = Number(lockedOrd.daily_payout_amount || 0);
+    if (!Number.isFinite(payoutAmt) || payoutAmt <= 0) {
+      throw Object.assign(new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।'), { status: 400 });
+    }
+
+    nextDaysClaimed = Math.min(totalDays, curDays + 1);
+    isFinalDay = nextDaysClaimed >= totalDays;
+    payoutTx = generateUniqueCode('PAY');
+    const firstHours = Number(getSetting('first_window_hours', '24')) || 24;
+    const secondHours = Number(getSetting('second_window_hours', '24')) || 24;
+
+    // Atomic state transition prevents double-claim even under concurrent requests
+    let orderUpdateRes: { changes: number };
+    if (isFinalDay) {
+      orderUpdateRes = db
+        .prepare(
+          `UPDATE orders
+           SET status = 'completed', days_claimed = ?, claimed_at = ?, payout_verified_at = ?, transaction_number = ?
+           WHERE id = ? AND user_id = ? AND status = 'claim_window_open' AND days_claimed = ?`
+        )
+        .run(nextDaysClaimed, nowIso, nowIso, payoutTx, lockedOrd.id, req.authUser!.id, curDays);
+    } else {
+      const nextFirstEnds = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
+      const nextSecondEnds = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
+      orderUpdateRes = db
+        .prepare(
+          `UPDATE orders
+           SET status = 'waiting_24h', days_claimed = ?, claimed_at = ?, transaction_number = ?,
+               first_24h_ends_at = ?, second_24h_ends_at = ?, expiry_notified = 0
+           WHERE id = ? AND user_id = ? AND status = 'claim_window_open' AND days_claimed = ?`
+        )
+        .run(nextDaysClaimed, nowIso, payoutTx, nextFirstEnds, nextSecondEnds, lockedOrd.id, req.authUser!.id, curDays);
+    }
+    if (orderUpdateRes.changes !== 1) {
+      throw Object.assign(new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 409 });
+    }
+
     const user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.authUser!.id) as any;
-    const payoutAmt = Number(ord.daily_payout_amount);
-    const newWallet = Math.round((Number(user.wallet_balance) + payoutAmt) * 100) / 100;
-    const newPending = Math.max(0, Math.round((Number(user.pending_amount) - payoutAmt) * 100) / 100);
-    const newReceived = Math.round((Number(user.received_amount) + payoutAmt) * 100) / 100;
+    const newWallet = Math.round((Number(user.wallet_balance || 0) + payoutAmt) * 100) / 100;
+    const newPending = Math.max(0, Math.round((Number(user.pending_amount || 0) - payoutAmt) * 100) / 100);
+    const newReceived = Math.round((Number(user.received_amount || 0) + payoutAmt) * 100) / 100;
 
     db.prepare(
       `UPDATE users SET wallet_balance = ?, pending_amount = ?, received_amount = ? WHERE id = ?`
@@ -4557,22 +4621,9 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
       `UPDATE daily_ledgers
        SET payment_status = 'received', claimed_at = ?, transaction_number = ?, notes = '২৪ ঘণ্টা পর সফলভাবে ওয়ালেটে গৃহীত ও নিষ্পত্তিকৃত'
        WHERE order_id = ? AND payment_status IN ('claimable', 'waiting')`
-    ).run(nowIso, payoutTx, ord.id);
+    ).run(nowIso, payoutTx, lockedOrd.id);
 
-    if (isFinalDay) {
-      db.prepare(
-        `UPDATE orders SET status = 'completed', days_claimed = ?, claimed_at = ?, payout_verified_at = ?, transaction_number = ? WHERE id = ?`
-      ).run(nextDaysClaimed, nowIso, nowIso, payoutTx, ord.id);
-    } else {
-      const nextFirstEnds = new Date(now.getTime() + firstHours * 3600 * 1000).toISOString();
-      const nextSecondEnds = new Date(now.getTime() + (firstHours + secondHours) * 3600 * 1000).toISOString();
-      db.prepare(
-        `UPDATE orders
-         SET status = 'waiting_24h', days_claimed = ?, claimed_at = ?, transaction_number = ?,
-             first_24h_ends_at = ?, second_24h_ends_at = ?, expiry_notified = 0
-         WHERE id = ?`
-      ).run(nextDaysClaimed, nowIso, payoutTx, nextFirstEnds, nextSecondEnds, ord.id);
-
+    if (!isFinalDay) {
       db.prepare(
         `INSERT INTO daily_ledgers (
           ledger_date, user_id, order_id, scheduled_amount, payment_status, transaction_number, notes, created_at
@@ -4580,10 +4631,10 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
       ).run(
         nowIso.slice(0, 10),
         user.id,
-        ord.id,
+        lockedOrd.id,
         payoutAmt,
         generateUniqueCode('DLG'),
-        `পণ্য সংগ্রহ #${ord.order_number} (দিন ${nextDaysClaimed + 1}/${totalDays}) — পরবর্তী ২৪ ঘণ্টা অপেক্ষমাণ`,
+        `পণ্য সংগ্রহ #${lockedOrd.order_number} (দিন ${nextDaysClaimed + 1}/${totalDays}) — পরবর্তী ২৪ ঘণ্টা অপেক্ষমাণ`,
         nowIso
       );
     }
@@ -4596,29 +4647,33 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
       user.id,
       payoutAmt,
       newWallet,
-      ord.order_number,
-      `পণ্য সংগ্রহ #${ord.order_number} (${ord.product_name_bn}) — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
+      lockedOrd.order_number,
+      `পণ্য সংগ্রহ #${lockedOrd.order_number} (${lockedOrd.product_name_bn}) — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
       nowIso
     );
 
     // Multi-tier (B, C, D) bonus distribution on each daily payout when basis = 'daily_return'
     const bonusBasis = getSetting('referral_bonus_basis', 'daily_return');
     if (user.referred_by_user_id && bonusBasis === 'daily_return') {
-      const prodRow = db.prepare(`SELECT * FROM products WHERE id = ?`).get(ord.product_id) as any;
+      const prodRow = db.prepare(`SELECT * FROM products WHERE id = ?`).get(lockedOrd.product_id) as any;
       distributeMultiTierReferralBonus({
         buyerUser: user,
         product: prodRow,
-        order: ord,
+        order: lockedOrd,
         baseAmount: payoutAmt,
         dayNumber: nextDaysClaimed,
         nowIso,
       });
     }
+    ord = lockedOrd;
   });
 
   try {
     trx();
   } catch (err: any) {
+    if (err?.status && err.status >= 400 && err.status < 500) {
+      return res.status(err.status).json({ error: err.message });
+    }
     logSystemError('server', 'order_claim', {
       userId: req.authUser?.id,
       message: err?.message || 'Order claim failed',
@@ -4632,14 +4687,14 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     ok: true,
     order: db.prepare(`SELECT * FROM orders WHERE id = ?`).get(ord.id),
     user: sanitizeUser(updatedClaimUser),
-    payoutAmt: Number(ord.daily_payout_amount),
+    payoutAmt,
     claimedDay: nextDaysClaimed,
     payoutTx,
     message: isFinalDay
-      ? `৳${ord.daily_payout_amount} সফলভাবে আপনার ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
-      : `৳${ord.daily_payout_amount} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।`,
+      ? `৳${payoutAmt} সফলভাবে আপনার ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
+      : `৳${payoutAmt} গৃহীত হয়েছে (${nextDaysClaimed}/${totalDays} দিন)। পরবর্তী অর্থ ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।`,
   };
-  saveIdempotencyResponse(`order_claim_${req.params.id}`, req.authUser!.id, idemKey, 200, payload);
+  saveIdempotencyResponse(`order_claim_${rawOrderKey}`, req.authUser!.id, idemKey, 200, payload);
   res.json(payload);
 });
 

@@ -23,13 +23,15 @@ import {
   formatDateTimeBn,
   getGuestSupportId,
   isFirebaseDirectMode,
+  isFirestoreAuthoritativePath,
   resolveApiUrl,
   SERVER_BUSY_BN,
   setGuestSupportId,
 } from '../api.ts';
 import { SupportMessage, SupportNavTarget, SupportTicket } from '../types.ts';
+import { onAuthStateChanged } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { auth, db } from '../firebase.ts';
+import { auth, authPersistenceReady, db } from '../firebase.ts';
 import { invalidateFirebaseReadCaches, warmSupportAiCaches } from '../lib/firebaseBackend.ts';
 import {
   ChatMediaItem,
@@ -49,7 +51,11 @@ import {
   withSupportFooter,
 } from '../lib/clientSupportAi.ts';
 import {
+  AGENT_HANDOFF_CANCELLED_BN,
+  AGENT_HANDOFF_DECLINED_BN,
+  AGENT_HANDOFF_DONE_BN,
   AGENT_WAIT_MS,
+  isHandoffCancel,
   isHandoffPromptMessage,
   normalizeTelegramUrl,
   resolveEffectiveTelegramUrl,
@@ -67,6 +73,7 @@ interface SupportCenterProps {
   telegramEnabled?: boolean;
   telegramGroupLink?: string;
   defaultPhone?: string;
+  memberKey?: string;
   onBackToLogin?: (prefillPhone?: string) => void;
   onNavigateSection?: (target: SupportNavTarget) => void;
 }
@@ -109,24 +116,34 @@ export function SupportCenter({
   telegramEnabled,
   telegramGroupLink,
   defaultPhone = '',
+  memberKey = '',
   onBackToLogin,
   onNavigateSection,
 }: SupportCenterProps) {
   const { isBn } = useLang();
   const isGuest = mode !== 'customer';
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [viewMode, setViewMode] = useState<SupportViewMode>(
     !hidePasswordResetTab && (initialSubMode === 'password' || mode === 'guest_reset')
       ? 'password'
       : 'chat'
   );
 
+  // Never share a single localStorage bucket across different member accounts.
+  const rawMemberScope = !isGuest
+    ? String(memberKey || authUid || defaultPhone || '').trim()
+    : '';
+  const safeMemberScope = rawMemberScope.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
   const threadKey = isGuest
     ? `guest_${getGuestSupportId() || 'default'}`
-    : `member_${defaultPhone || 'active'}`;
-  const cacheStorageKey = `fruvella_support_cache_${threadKey}`;
-  const outboxStorageKey = `fruvella_support_outbox_${threadKey}`;
+    : safeMemberScope
+    ? `member_${safeMemberScope}`
+    : '';
+  const cacheStorageKey = threadKey ? `fruvella_support_cache_${threadKey}` : null;
+  const outboxStorageKey = threadKey ? `fruvella_support_outbox_${threadKey}` : null;
 
-  function readLocalMessages(key: string): SupportMessage[] {
+  function readLocalMessages(key: string | null): SupportMessage[] {
+    if (!key) return [];
     try {
       const raw = window.localStorage.getItem(key);
       if (!raw) return [];
@@ -137,7 +154,8 @@ export function SupportCenter({
     }
   }
 
-  function writeLocalMessages(key: string, list: SupportMessage[]) {
+  function writeLocalMessages(key: string | null, list: SupportMessage[]) {
+    if (!key) return;
     try {
       window.localStorage.setItem(key, JSON.stringify(list.slice(-150)));
     } catch {
@@ -248,6 +266,10 @@ export function SupportCenter({
   const adminTypingExpiryRef = useRef<number | null>(null);
   const lastTicketUpdatedAtRef = useRef<string>('');
   const supportSnapshotActiveRef = useRef<boolean>(false);
+  const loadSeqRef = useRef<number>(0);
+  const prevThreadKeyRef = useRef<string>(threadKey);
+  const activeThreadKeyRef = useRef<string>(threadKey);
+  activeThreadKeyRef.current = threadKey;
 
   // Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP — Admin-only 3 min, never AI)
   const [resetStep, setResetStep] = useState<number>(2);
@@ -270,13 +292,30 @@ export function SupportCenter({
 
   async function loadTicket() {
     if (streamingRef.current || flushingOutboxRef.current) return;
+    const reqThreadKey = threadKey;
+    const reqCacheKey = cacheStorageKey;
+    const reqSeq = ++loadSeqRef.current;
+    if (!isGuest) {
+      await authPersistenceReady;
+      if (reqSeq !== loadSeqRef.current || activeThreadKeyRef.current !== reqThreadKey) return;
+      if (!auth.currentUser && (isFirebaseDirectMode() || isFirestoreAuthoritativePath('/api/support/ticket'))) {
+        return;
+      }
+    }
     try {
       const endpoint = isGuest ? '/api/support/guest/ticket' : '/api/support/ticket';
       const data = await apiFetch<{
         ticket: SupportTicket;
         messages: SupportMessage[];
       }>(endpoint, {}, isGuest ? null : undefined);
-      if (streamingRef.current || flushingOutboxRef.current) return;
+      if (
+        streamingRef.current ||
+        flushingOutboxRef.current ||
+        reqSeq !== loadSeqRef.current ||
+        activeThreadKeyRef.current !== reqThreadKey
+      ) {
+        return;
+      }
       if (data.ticket) {
         setTicket(data.ticket);
         if (isGuest || !auth.currentUser) {
@@ -289,22 +328,56 @@ export function SupportCenter({
         }
       }
       if (Array.isArray(data.messages) && data.messages.length > 0) {
+        const isSyntheticWelcomeOnly =
+          data.messages.length === 1 &&
+          !data.messages[0].doc_id &&
+          data.messages[0].sender_type === 'ai';
         const merged = mergeWithQueued(data.messages);
-        writeLocalMessages(cacheStorageKey, data.messages);
-        setMessages((prev) => {
-          const prevNonTemp = prev.filter((p) => p.id !== -999999);
-          // Never clobber an already confirmed conversation with a lone welcome greeting on sync race
-          if (merged.length <= 1 && prevNonTemp.length > 1) {
-            return mergeWithQueued(prevNonTemp.filter((p) => p.delivery_status !== 'queued'));
+        const sameThread = prevThreadKeyRef.current === reqThreadKey;
+        const cachedReal = sameThread
+          ? readLocalMessages(reqCacheKey).filter((m) => m.id !== -999999)
+          : [];
+        const latestCachedTs = cachedReal.reduce(
+          (max, m) => Math.max(max, Date.parse(String(m.created_at || '')) || 0),
+          0
+        );
+        const latestRemoteTs = data.messages.reduce(
+          (max, m) => Math.max(max, Date.parse(String(m.created_at || '')) || 0),
+          0
+        );
+        const isStaleUnhydratedFallback =
+          !isGuest &&
+          !auth.currentUser &&
+          sameThread &&
+          latestCachedTs > 0 &&
+          latestRemoteTs < latestCachedTs;
+        prevThreadKeyRef.current = reqThreadKey;
+        if (isStaleUnhydratedFallback) {
+          setMessages((prev) => {
+            const prevNonTemp = prev.filter((p) => p.id !== -999999);
+            const source = prevNonTemp.length > 0 ? prevNonTemp : cachedReal;
+            return mergeWithQueued(source.filter((p) => p.delivery_status !== 'queued'));
+          });
+        } else {
+          if (!(sameThread && isSyntheticWelcomeOnly && cachedReal.length > 1)) {
+            writeLocalMessages(reqCacheKey, data.messages);
           }
-          return merged;
-        });
+          setMessages((prev) => {
+            const prevNonTemp = prev.filter((p) => p.id !== -999999);
+            // Never clobber an already confirmed conversation of the SAME thread with a lone synthetic welcome greeting on sync race
+            if (sameThread && isSyntheticWelcomeOnly && merged.length <= 1 && prevNonTemp.length > 1) {
+              return mergeWithQueued(prevNonTemp.filter((p) => p.delivery_status !== 'queued'));
+            }
+            return merged;
+          });
+        }
       }
 
       if (!isGuest && (data.ticket?.unread_for_member || 0) > 0 && viewMode !== 'password') {
         apiFetch('/api/support/read', { method: 'POST' }, undefined).catch(() => {});
       }
     } catch (err: any) {
+      if (reqSeq !== loadSeqRef.current || activeThreadKeyRef.current !== reqThreadKey) return;
       // Preserve existing/cached messages silently when offline or transient failure; only show non-network errors
       if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
         const msg = String(err?.message || '');
@@ -390,6 +463,36 @@ export function SupportCenter({
   }
 
   useEffect(() => {
+    try {
+      window.localStorage.removeItem('fruvella_support_cache_member_active');
+      window.localStorage.removeItem('fruvella_support_outbox_member_active');
+    } catch {
+      // ignore storage errors
+    }
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      const nextUid = fbUser?.uid || null;
+      setAuthUid((prev) => (prev === nextUid ? prev : nextUid));
+      if (!isGuest && !nextUid && isFirebaseDirectMode()) {
+        setTicket(null);
+        setMessages([]);
+        lastTicketUpdatedAtRef.current = '';
+      }
+    });
+    return () => {
+      unsubAuth();
+    };
+  }, [isGuest]);
+
+  useEffect(() => {
+    if (prevThreadKeyRef.current !== threadKey) {
+      loadSeqRef.current += 1;
+      prevThreadKeyRef.current = threadKey;
+      lastTicketUpdatedAtRef.current = '';
+      setTicket(null);
+      setAdminTyping(false);
+      setError('');
+      setMessages(cacheStorageKey ? mergeWithQueued(readLocalMessages(cacheStorageKey)) : []);
+    }
     warmSupportAiCaches(isGuest);
     loadTicket();
     loadQuickTopics();
@@ -411,7 +514,7 @@ export function SupportCenter({
       clearInterval(timer);
       window.removeEventListener('online', onOnline);
     };
-  }, [isGuest]);
+  }, [isGuest, threadKey, cacheStorageKey, authUid]);
 
   // Live settings sync for Telegram/App link visibility when parent didn't pass props (e.g., Guest mode)
   useEffect(() => {
@@ -450,7 +553,7 @@ export function SupportCenter({
       setAdminTyping(false);
       return;
     }
-    const curUid = auth.currentUser?.uid || null;
+    const curUid = authUid || auth.currentUser?.uid || null;
     const guestId = isGuest ? getGuestSupportId() : null;
     const liveTicketDocId = isGuest
       ? guestId
@@ -518,7 +621,7 @@ export function SupportCenter({
       }
       unsubscribe();
     };
-  }, [isGuest, viewMode, ticket?.ticket_number]);
+  }, [isGuest, viewMode, ticket?.ticket_number, authUid]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -724,7 +827,20 @@ export function SupportCenter({
         (lastAiBeforeSend?.content?.includes(IMAGE_ACK_2_BN) ||
           lastAiBeforeSend?.content?.includes(IMAGE_ACK_1_BN))
     );
+    const isActiveHandoffCancel =
+      !isGuest &&
+      Boolean(
+        ticket?.agent_handoff_stage &&
+          ticket.agent_handoff_stage !== 'idle' &&
+          ticket.agent_handoff_stage !== 'transferred'
+      ) &&
+      isHandoffCancel(clean);
     setMessages((prev) => [...prev, optimisticMsg]);
+    if (isActiveHandoffCancel) {
+      setTicket((prev) =>
+        prev ? { ...prev, agent_handoff_stage: 'idle', agent_handoff_details: '' } : prev
+      );
+    }
     if (!mediaOverride) setPendingMedia(null);
     setSending(true);
     streamingRef.current = true;
@@ -859,9 +975,28 @@ export function SupportCenter({
                 if (typeof parsed.guestSessionId === 'string') {
                   setGuestSupportId(parsed.guestSessionId);
                 }
-                if (parsed.ticket) setTicket(parsed.ticket);
+                if (parsed.ticket) {
+                  setTicket(
+                    isActiveHandoffCancel
+                      ? { ...parsed.ticket, agent_handoff_stage: 'idle', agent_handoff_details: '' }
+                      : parsed.ticket
+                  );
+                }
+                if (parsed.persisted === false && parsed.userMessage) {
+                  const queuedUserMsg: SupportMessage = {
+                    ...parsed.userMessage,
+                    delivery_status: 'queued',
+                  };
+                  const existingOutbox = readLocalMessages(outboxStorageKey).filter(
+                    (m) => m.client_id !== queuedUserMsg.client_id
+                  );
+                  writeLocalMessages(outboxStorageKey, [...existingOutbox, queuedUserMsg]);
+                }
                 if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-                  writeLocalMessages(cacheStorageKey, parsed.messages);
+                  const safeToCache = parsed.messages.filter(
+                    (m: SupportMessage) => m.delivery_status !== 'queued'
+                  );
+                  writeLocalMessages(cacheStorageKey, safeToCache);
                   setMessages(mergeWithQueued(parsed.messages));
                 } else {
                   setMessages((prev) => {
@@ -907,6 +1042,8 @@ export function SupportCenter({
         const data = await apiFetch<{
           ticket: SupportTicket;
           messages: SupportMessage[];
+          persisted?: boolean;
+          userMessage?: SupportMessage;
         }>(
           fallbackEndpoint,
           {
@@ -915,9 +1052,28 @@ export function SupportCenter({
           },
           isGuest ? null : undefined
         );
-        if (data.ticket) setTicket(data.ticket);
+        if (data.ticket) {
+          setTicket(
+            isActiveHandoffCancel
+              ? { ...data.ticket, agent_handoff_stage: 'idle', agent_handoff_details: '' }
+              : data.ticket
+          );
+        }
+        if (data.persisted === false && data.userMessage) {
+          const queuedUserMsg: SupportMessage = {
+            ...data.userMessage,
+            delivery_status: 'queued',
+          };
+          const existingOutbox = readLocalMessages(outboxStorageKey).filter(
+            (m) => m.client_id !== queuedUserMsg.client_id
+          );
+          writeLocalMessages(outboxStorageKey, [...existingOutbox, queuedUserMsg]);
+        }
         if (Array.isArray(data.messages) && data.messages.length > 0) {
-          writeLocalMessages(cacheStorageKey, data.messages);
+          const safeToCache = data.messages.filter(
+            (m: SupportMessage) => m.delivery_status !== 'queued'
+          );
+          writeLocalMessages(cacheStorageKey, safeToCache);
           setMessages(mergeWithQueued(data.messages));
         }
       }
@@ -1780,23 +1936,37 @@ export function SupportCenter({
             </div>
           )}
 
-          {!isGuest && ticket?.agent_handoff_stage === 'awaiting_details' && !isAgentAccepted && !isAgentRequested && (
-            <div className="px-4 py-2 bg-amber-50 border-t border-amber-200 flex items-center justify-between gap-2 text-xs text-amber-950">
-              <span className="font-medium">
-                {isBn
-                  ? 'টিকিটের তথ্য লেখার ধাপ চালু আছে। সাধারণ চ্যাটে ফিরতে বাতিল চাপুন।'
-                  : 'Ticket details step is active. Press Cancel to return to normal chat.'}
-              </span>
-              <button
-                type="button"
-                onClick={() => sendChatMessage('বাতিল')}
-                disabled={sending}
-                className="px-3 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs shrink-0 disabled:opacity-60"
-              >
-                {isBn ? 'বাতিল' : 'Cancel'}
-              </button>
-            </div>
-          )}
+          {(() => {
+            const lastAiMsgContent =
+              [...messages].reverse().find((m) => m.sender_type === 'ai')?.content || '';
+            const showAwaitingDetailsBar =
+              !isGuest &&
+              ticket?.agent_handoff_stage === 'awaiting_details' &&
+              !isAgentAccepted &&
+              !isAgentRequested &&
+              !lastAiMsgContent.includes(AGENT_HANDOFF_CANCELLED_BN) &&
+              !lastAiMsgContent.includes(AGENT_HANDOFF_DECLINED_BN) &&
+              !lastAiMsgContent.includes(AGENT_HANDOFF_DONE_BN) &&
+              !lastAiMsgContent.includes('টিকিট তৈরি হয়েছে');
+            if (!showAwaitingDetailsBar) return null;
+            return (
+              <div className="px-4 py-2 bg-amber-50 border-t border-amber-200 flex items-center justify-between gap-2 text-xs text-amber-950">
+                <span className="font-medium">
+                  {isBn
+                    ? 'টিকিটের তথ্য লেখার ধাপ চালু আছে। সাধারণ চ্যাটে ফিরতে বাতিল চাপুন।'
+                    : 'Ticket details step is active. Press Cancel to return to normal chat.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => sendChatMessage('বাতিল')}
+                  disabled={sending}
+                  className="px-3 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs shrink-0 disabled:opacity-60"
+                >
+                  {isBn ? 'বাতিল' : 'Cancel'}
+                </button>
+              </div>
+            );
+          })()}
 
           <div className="p-3 sm:p-4 bg-white border-t border-slate-100">
             <form onSubmit={handleSend} className="flex items-center gap-2">

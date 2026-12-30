@@ -2499,6 +2499,8 @@ export async function handleFirebaseApiRequest(
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem('fruvella_guest_support_id');
+        window.localStorage.removeItem('fruvella_support_cache_member_active');
+        window.localStorage.removeItem('fruvella_support_outbox_member_active');
       }
     } catch {
       // ignore
@@ -4031,19 +4033,47 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
     const idOrNum = decodeURIComponent(cleanPath.split('/')[3] || '').trim();
-    const ordListSnap = await getDocs(collection(db, 'members', cur.uid, 'orders'));
-    const idxNum = Number(idOrNum);
-    const matchedDoc =
-      ordListSnap.docs.find(
-        (d) => d.id === idOrNum || String(d.data().order_number || '') === idOrNum || String(d.data().id || '') === idOrNum
-      ) ||
-      (Number.isInteger(idxNum) && idxNum >= 1 ? ordListSnap.docs[idxNum - 1] : undefined);
-    if (!matchedDoc) {
+    if (!idOrNum) throw Object.assign(new Error('পণ্য সংগ্রহের আইডি সঠিক নয়।'), { status: 400 });
+    const isNumericId = /^\d+$/.test(idOrNum);
+
+    // Search BOTH collections used by /api/me and fetchOrdersFromFirestoreDetailed
+    const [subSnapList, topSnapList] = await Promise.all([
+      getDocs(collection(db, 'members', cur.uid, 'orders')).catch(() => null),
+      getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid))).catch(() => null),
+    ]);
+    const matchesKey = (d: any) => {
+      const data = d.data() || {};
+      return (
+        d.id === idOrNum ||
+        String(data.order_number || '').trim() === idOrNum ||
+        (isNumericId && String(data.id || '').trim() === idOrNum)
+      );
+    };
+    const matchedSubDoc = subSnapList?.docs.find(matchesKey) || null;
+    const matchedTopDoc =
+      topSnapList?.docs.find((d) => String(d.data()?.uid || '') === cur.uid && matchesKey(d)) || null;
+    if (!matchedSubDoc && !matchedTopDoc) {
       throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
     }
 
-    const subOrderDocId = matchedDoc.id;
-    const orderNum = String(matchedDoc.data().order_number || subOrderDocId).trim() || subOrderDocId;
+    const primaryDoc = matchedSubDoc || matchedTopDoc!;
+    const primaryData = primaryDoc.data() || {};
+    const orderNum = String(primaryData.order_number || primaryDoc.id).trim() || primaryDoc.id;
+    const subOrderDocId = matchedSubDoc?.id || orderNum;
+    const globalOrderDocId = matchedTopDoc?.id || orderNum;
+    // Also check if global/sub doc matches by orderNum even if key matched the other collection
+    const siblingSubRef = matchedSubDoc
+      ? matchedSubDoc.ref
+      : subSnapList?.docs.find((d) => String(d.data()?.order_number || d.id).trim() === orderNum)?.ref ||
+        doc(db, 'members', cur.uid, 'orders', subOrderDocId);
+    const siblingTopRef = matchedTopDoc
+      ? matchedTopDoc.ref
+      : topSnapList?.docs.find(
+          (d) =>
+            String(d.data()?.uid || '') === cur.uid &&
+            String(d.data()?.order_number || d.id).trim() === orderNum
+        )?.ref || doc(db, 'orders', globalOrderDocId);
+
     const [liveSettings, clockOffsetMs] = await Promise.all([
       loadMergedAppSettings(),
       syncServerClockOffset(true).catch(() => 0),
@@ -4070,24 +4100,45 @@ export async function handleFirebaseApiRequest(
     try {
       await runTransaction(db, async (tx) => {
         const memRef = doc(db, 'members', cur.uid);
-        const ordRef = matchedDoc.ref;
-        const globalOrdRef = doc(db, 'orders', orderNum);
-        const [mSnap, oSnap, gSnap] = await Promise.all([tx.get(memRef), tx.get(ordRef), tx.get(globalOrdRef)]);
-        if (!oSnap.exists() || !mSnap.exists()) {
-          throw new Error('অর্ডার বা সদস্য পাওয়া যায়নি।');
+        const [mSnap, subSnap, gSnap] = await Promise.all([
+          tx.get(memRef),
+          tx.get(siblingSubRef),
+          tx.get(siblingTopRef),
+        ]);
+        if (!mSnap.exists() || (!subSnap.exists() && !gSnap.exists())) {
+          throw Object.assign(new Error('পণ্য সংগ্রহ খুঁজে পাওয়া যায়নি।'), { status: 404 });
         }
-        const oData = oSnap.data();
         const mData = mSnap.data();
+        const subData = subSnap.exists() ? (subSnap.data() as Record<string, any>) : null;
+        const gData = gSnap.exists() ? (gSnap.data() as Record<string, any>) : null;
+        // Strict owner verification across whichever copy exists
+        if (subData && subData.uid && String(subData.uid) !== cur.uid) {
+          throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
+        }
+        if (gData && String(gData.uid || '') !== cur.uid) {
+          throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
+        }
+        const oData: Record<string, any> = subData || gData!;
         const toSafeNonNeg = (v: unknown, fallback = 0): number => {
           const n = Number(v);
           return Number.isFinite(n) && n >= 0 ? n : fallback;
         };
-        if (['completed', 'cancelled', 'refunded', 'missed_window'].includes(String(oData.status))) {
+        const terminalStatuses = ['completed', 'cancelled', 'refunded', 'missed_window'];
+        const effectiveStatus =
+          (subData && terminalStatuses.includes(String(subData.status)))
+            ? String(subData.status)
+            : (gData && terminalStatuses.includes(String(gData.status)))
+            ? String(gData.status)
+            : String(oData.status || '');
+        if (terminalStatuses.includes(effectiveStatus)) {
           throw new Error('এই পণ্যটি ইতিমধ্যে সম্পন্ন বা বন্ধ রয়েছে।');
         }
 
         const totalDays = Math.max(1, Math.floor(toSafeNonNeg(oData.total_days, 1)));
-        const curDays = Math.max(0, Math.floor(toSafeNonNeg(oData.days_claimed, 0)));
+        const curDays = Math.max(
+          subData ? Math.floor(toSafeNonNeg(subData.days_claimed, 0)) : 0,
+          gData ? Math.floor(toSafeNonNeg(gData.days_claimed, 0)) : 0
+        );
         if (curDays >= totalDays) {
           throw new Error('এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
         }
@@ -4119,7 +4170,7 @@ export async function handleFirebaseApiRequest(
             : 0;
           const lastClaimedMs = oData.claimed_at ? new Date(oData.claimed_at).getTime() : 0;
           const isRecentClaim = lastClaimedMs > 0 && (effectiveNowMs - lastClaimedMs) < 60 * 1000;
-          if (isRecentClaim || oData.status === 'waiting_24h') {
+          if (isRecentClaim || effectiveStatus === 'waiting_24h') {
             throw new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।');
           }
           throw new Error(
@@ -4130,8 +4181,18 @@ export async function handleFirebaseApiRequest(
         }
 
         const nextDaysClaimed = Math.min(totalDays, curDays + 1);
+        const payoutTx = `PAY_${orderNum}_D${nextDaysClaimed}`;
+        const payoutTxRef = doc(db, 'transactions', payoutTx);
+        const existingTxSnap = await tx.get(payoutTxRef);
+        if (existingTxSnap.exists()) {
+          throw Object.assign(new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 409 });
+        }
+
         const isFinalDay = nextDaysClaimed >= totalDays;
         const payoutAmt = toSafeNonNeg(oData.daily_payout_amount, 0);
+        if (payoutAmt <= 0) {
+          throw new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।');
+        }
         const newWallet = Math.round((toSafeNonNeg(mData.wallet_balance, 0) + payoutAmt) * 100) / 100;
         const newPending = Math.max(0, Math.round((toSafeNonNeg(mData.pending_amount, 0) - payoutAmt) * 100) / 100);
         const newReceived = Math.round((toSafeNonNeg(mData.received_amount, 0) + payoutAmt) * 100) / 100;
@@ -4170,7 +4231,6 @@ export async function handleFirebaseApiRequest(
               updatedAt: serverTimestamp(),
             };
 
-        const payoutTx = `PAY_${subOrderDocId}_D${nextDaysClaimed}`;
         const txPayload: Record<string, any> = {
           tx_number: payoutTx,
           uid: cur.uid,
@@ -4178,7 +4238,7 @@ export async function handleFirebaseApiRequest(
           amount: payoutAmt,
           balance_after: newWallet,
           status: 'completed',
-          reference_id: subOrderDocId,
+          reference_id: orderNum,
           description_bn: `পণ্য সংগ্রহ #${orderNum} — দিন ${nextDaysClaimed}/${totalDays} অর্থ গ্রহণ`,
           created_at: nowIso,
           createdAt: serverTimestamp(),
@@ -4187,7 +4247,7 @@ export async function handleFirebaseApiRequest(
         claimDiagRef.current = {
           uid: cur.uid,
           subOrderDocId,
-          globalOrderId: orderNum,
+          globalOrderId: globalOrderDocId,
           mData,
           oData,
           memberUpdate,
@@ -4196,11 +4256,13 @@ export async function handleFirebaseApiRequest(
         };
 
         tx.update(memRef, memberUpdate);
-        tx.update(ordRef, nextOrderPatch);
-        if (gSnap.exists()) {
-          tx.update(globalOrdRef, nextOrderPatch);
+        if (subSnap.exists()) {
+          tx.update(siblingSubRef, nextOrderPatch);
         }
-        tx.set(doc(db, 'transactions', payoutTx), txPayload);
+        if (gSnap.exists()) {
+          tx.update(siblingTopRef, nextOrderPatch);
+        }
+        tx.set(payoutTxRef, txPayload);
 
         outcomeMsg = isFinalDay
           ? `৳${payoutAmt} সফলভাবে ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
@@ -4208,7 +4270,7 @@ export async function handleFirebaseApiRequest(
         claimedOrderRes = {
           ...oData,
           ...nextOrderPatch,
-          id: oData.id || subOrderDocId,
+          id: oData.id || orderNum,
           order_number: orderNum,
         } as OrderRecord;
         claimedPayoutAmt = payoutAmt;
@@ -4333,11 +4395,85 @@ export async function handleFirebaseApiRequest(
   const loadSortedSupportMessages = async (
     tktId: string,
     includeHidden = false
-  ): Promise<SupportMessage[]> => {
-    const mSnap = await getDocs(query(collection(db, 'support_tickets', tktId, 'messages'), orderBy('createdAt', 'desc'), limit(30))).catch(() =>
-      getDocs(query(collection(db, 'support_tickets', tktId, 'messages'), limit(30)))
-    );
-    const rows = mSnap.docs.map((d, idx) => {
+  ): Promise<{ messages: SupportMessage[]; ok: boolean }> => {
+    const isMemberThread = tktId.startsWith('tkt_mem_');
+    const msgLimit = isMemberThread ? 150 : 40;
+    const colRef = collection(db, 'support_tickets', tktId, 'messages');
+    let ok = false;
+    let usedOrderedQuery = false;
+    let docs: Array<any> = [];
+
+    // Primary query uses created_at (ISO string), which every message write includes,
+    // so legacy docs missing createdAt serverTimestamp are never silently excluded by Firestore orderBy.
+    const primarySnap = await getDocs(
+      query(colRef, orderBy('created_at', 'desc'), limit(msgLimit))
+    ).catch((err) => {
+      console.warn('[support-history] created_at query failed', {
+        ticketId: tktId,
+        code: err?.code,
+        message: String(err?.message || '').slice(0, 140),
+      });
+      return null;
+    });
+    if (primarySnap) {
+      ok = true;
+      usedOrderedQuery = true;
+      docs = primarySnap.docs;
+    } else {
+      const tsSnap = await getDocs(
+        query(colRef, orderBy('createdAt', 'desc'), limit(msgLimit))
+      ).catch((err) => {
+        console.warn('[support-history] createdAt fallback query failed', {
+          ticketId: tktId,
+          code: err?.code,
+          message: String(err?.message || '').slice(0, 140),
+        });
+        return null;
+      });
+      if (tsSnap) {
+        ok = true;
+        usedOrderedQuery = true;
+        docs = tsSnap.docs;
+      }
+    }
+
+    // If BOTH ordered queries failed (e.g. missing index) OR a member thread returned very few rows,
+    // paginate through the subcollection instead of stopping at the first 60 docs (which drops the newest messages).
+    if (!usedOrderedQuery || (isMemberThread && docs.length <= 2)) {
+      const pageSize = 200;
+      const maxPages = isMemberThread ? 5 : 2;
+      const byId = new Map<string, any>();
+      for (const d of docs) byId.set(d.id, d);
+      let cursor: any = null;
+      let scanOk = false;
+      for (let page = 0; page < maxPages; page++) {
+        const q = cursor
+          ? query(colRef, startAfter(cursor), limit(pageSize))
+          : query(colRef, limit(pageSize));
+        const pageSnap = await getDocs(q).catch((err) => {
+          console.warn('[support-history] unordered fallback page failed', {
+            ticketId: tktId,
+            page,
+            code: err?.code,
+            message: String(err?.message || '').slice(0, 140),
+          });
+          return null;
+        });
+        if (!pageSnap) break;
+        scanOk = true;
+        for (const d of pageSnap.docs) {
+          if (!byId.has(d.id)) byId.set(d.id, d);
+        }
+        if (pageSnap.docs.length < pageSize) break;
+        cursor = pageSnap.docs[pageSnap.docs.length - 1];
+      }
+      if (scanOk) {
+        ok = true;
+        docs = Array.from(byId.values());
+      }
+    }
+
+    const rows = docs.map((d, idx) => {
       const raw = d.data() as Record<string, any>;
       const iso =
         typeof raw.created_at === 'string' && raw.created_at
@@ -4365,9 +4501,48 @@ export async function handleFirebaseApiRequest(
       if (ta !== tb) return ta - tb;
       return Number(a.id || 0) - Number(b.id || 0);
     });
-    return includeHidden
+    const visible = includeHidden
       ? rows
       : rows.filter((m: any) => m.is_hidden !== 1 && m.is_hidden !== true);
+    // Always keep the NEWEST msgLimit messages in chronological (oldest -> newest) order
+    return { messages: visible.slice(-msgLimit), ok };
+  };
+
+  const logAndVerifySupportWrites = async (
+    tktId: string,
+    writes: Array<Promise<unknown>>,
+    retryUserMsg?: { ref: ReturnType<typeof doc>; payload: Record<string, any> }
+  ): Promise<boolean> => {
+    const results = await Promise.allSettled(writes);
+    let userMsgPersisted = true;
+    results.forEach((res, idx) => {
+      if (res.status === 'rejected') {
+        const err = res.reason as any;
+        console.warn('[support-persist] write rejected', {
+          ticketId: tktId,
+          writeIndex: idx,
+          code: err?.code,
+          message: String(err?.message || err || '').slice(0, 140),
+        });
+      }
+    });
+    if (retryUserMsg) {
+      const userWriteIdx = writes.findIndex((w: any) => w?.__isUserMsg === true);
+      if (userWriteIdx !== -1 && results[userWriteIdx]?.status === 'rejected') {
+        try {
+          await setDoc(retryUserMsg.ref, retryUserMsg.payload);
+          userMsgPersisted = true;
+        } catch (retryErr: any) {
+          userMsgPersisted = false;
+          console.warn('[support-persist] user message retry failed', {
+            ticketId: tktId,
+            code: retryErr?.code,
+            message: String(retryErr?.message || '').slice(0, 140),
+          });
+        }
+      }
+    }
+    return userMsgPersisted;
   };
 
   if (cleanPath === '/api/support/read' && method === 'POST') {
@@ -4403,24 +4578,33 @@ export async function handleFirebaseApiRequest(
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    const [snap, loadedMessages] = await Promise.all([
-      getDoc(doc(db, 'support_tickets', ticketId)),
+    const [snap, msgLoadRes] = await Promise.all([
+      getDoc(doc(db, 'support_tickets', ticketId)).catch((err) => {
+        console.warn('[support-ticket] getDoc failed', {
+          ticketId,
+          code: err?.code,
+          message: String(err?.message || '').slice(0, 140),
+        });
+        return null;
+      }),
       loadSortedSupportMessages(ticketId, false),
     ]);
-    if (snap.exists()) {
+    if (snap && snap.exists()) {
       const tData = snap.data() as Record<string, any>;
       ticket = { ...ticket, ...tData } as SupportTicket;
       _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: tData });
-    } else {
+    } else if (snap) {
       _supportTicketCache.set(ticketId, { ts: Date.now(), exists: false, data: {} });
     }
-    if (!isGuest && Number(ticket.unread_for_member || 0) > 0 && snap.exists()) {
+    if (!isGuest && Number(ticket.unread_for_member || 0) > 0 && snap?.exists()) {
       updateDoc(doc(db, 'support_tickets', ticketId), { unread_for_member: 0 }).catch(() => {});
       ticket.unread_for_member = 0;
     }
 
-    let messages = loadedMessages;
-    _supportMessagesCache.set(ticketId, { ts: Date.now(), data: loadedMessages });
+    let messages = msgLoadRes.messages;
+    if (msgLoadRes.ok) {
+      _supportMessagesCache.set(ticketId, { ts: Date.now(), data: msgLoadRes.messages });
+    }
     if (messages.length === 0) {
       messages = [
         {
@@ -4485,9 +4669,13 @@ export async function handleFirebaseApiRequest(
     const cachedTicket = _supportTicketCache.get(ticketId);
     const cachedMsgs = _supportMessagesCache.get(ticketId);
     const hasFreshTicket = Boolean(cachedTicket && Date.now() - cachedTicket.ts < SUPPORT_THREAD_CACHE_TTL_MS);
-    const hasFreshMsgs = Boolean(cachedMsgs && Date.now() - cachedMsgs.ts < SUPPORT_THREAD_CACHE_TTL_MS);
+    const hasFreshMsgs = Boolean(
+      cachedMsgs &&
+        cachedMsgs.data.length > 0 &&
+        Date.now() - cachedMsgs.ts < SUPPORT_THREAD_CACHE_TTL_MS
+    );
 
-    // Parallelize all support reads up front (hitting warm caches when available = ~0ms)
+    // Parallelize all support reads up front (hitting warm non-empty caches when available = ~0ms)
     const [
       memberProfile,
       ticketLookup,
@@ -4510,12 +4698,13 @@ export async function handleFirebaseApiRequest(
             .catch(() => ({ exists: Boolean(cachedTicket?.exists), data: cachedTicket?.data || {} })),
       hasFreshMsgs
         ? Promise.resolve(cachedMsgs!.data)
-        : loadSortedSupportMessages(ticketId, false)
-            .then((rows) => {
-              _supportMessagesCache.set(ticketId, { ts: Date.now(), data: rows });
-              return rows;
-            })
-            .catch(() => cachedMsgs?.data || []),
+        : loadSortedSupportMessages(ticketId, false).then((res) => {
+            if (res.ok) {
+              _supportMessagesCache.set(ticketId, { ts: Date.now(), data: res.messages });
+              return res.messages;
+            }
+            return cachedMsgs?.data || [];
+          }),
       cur && !isGuest
         ? loadSupportMemberStatsCached(cur.uid)
         : Promise.resolve({ activeOrdersCount: 0, claimableOrdersCount: 0, ownRechargesCount: 0, ownRechargesTotal: 0 }),
@@ -4615,15 +4804,20 @@ export async function handleFirebaseApiRequest(
       is_archived: 0,
       is_hidden: 0,
       delivery_status: 'sent',
-      created_at: nowIso,
+      created_at: new Date(msgTs).toISOString(),
     };
 
-    pendingWrites.push(
-      setDoc(doc(db, 'support_tickets', ticketId, 'messages', userMsgId), {
-        ...userMsg,
-        createdAt: serverTimestamp(),
-      })
-    );
+    const userMsgRef = doc(db, 'support_tickets', ticketId, 'messages', userMsgId);
+    const userMsgWritePayload = {
+      ...userMsg,
+      content: String(userMsg.content || '').slice(0, 4000),
+      createdAt: serverTimestamp(),
+    };
+    const userWritePromise = setDoc(userMsgRef, userMsgWritePayload) as Promise<unknown> & {
+      __isUserMsg?: boolean;
+    };
+    userWritePromise.__isUserMsg = true;
+    pendingWrites.push(userWritePromise);
 
     const priorMsgs = loadedPriorMsgs.filter(
       (m) => m.doc_id !== userMsgId && (!clientId || m.client_id !== String(clientId))
@@ -4697,17 +4891,24 @@ export async function handleFirebaseApiRequest(
       pendingWrites.push(
         setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
           ...aiMsgObj,
+          content: String(aiMsgObj.content || '').slice(0, 4000),
           createdAt: serverTimestamp(),
         })
       );
-      await Promise.allSettled(pendingWrites);
-      const fullMessages = [...priorMsgs, userMsg, aiMsgObj].slice(-40);
-      _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+      const userMsgPersisted = await logAndVerifySupportWrites(ticketId, pendingWrites, {
+        ref: userMsgRef,
+        payload: userMsgWritePayload,
+      });
+      const fullMessages = [...priorMsgs, userMsg, aiMsgObj].slice(isGuest ? -40 : -150);
+      if (userMsgPersisted) {
+        _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+      }
       return {
         ok: true,
+        ...(userMsgPersisted ? {} : { persisted: false }),
         ticket: ticketDocData,
         messages: fullMessages,
-        userMessage: userMsg,
+        userMessage: userMsgPersisted ? userMsg : { ...userMsg, delivery_status: 'queued' as const },
         replyMessage: aiMsgObj,
         replyMessages: [aiMsgObj],
         aiResult: {
@@ -4735,15 +4936,21 @@ export async function handleFirebaseApiRequest(
 
     // When live agent has joined/paused AI for this ticket, preserve message cleanly without AI auto-reply
     if (Number(ticketDocData.ai_paused || 0) === 1 || ticketDocData.status === 'agent_active') {
-      await Promise.allSettled(pendingWrites);
-      const fullMessages = [...priorMsgs, userMsg].slice(-40);
-      _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+      const userMsgPersisted = await logAndVerifySupportWrites(ticketId, pendingWrites, {
+        ref: userMsgRef,
+        payload: userMsgWritePayload,
+      });
+      const fullMessages = [...priorMsgs, userMsg].slice(isGuest ? -40 : -150);
+      if (userMsgPersisted) {
+        _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+      }
       return {
         ok: true,
+        ...(userMsgPersisted ? {} : { persisted: false }),
         aiSilent: true,
         ticket: ticketDocData,
         messages: fullMessages,
-        userMessage: userMsg,
+        userMessage: userMsgPersisted ? userMsg : { ...userMsg, delivery_status: 'queued' as const },
         ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
       };
     }
@@ -5263,6 +5470,7 @@ export async function handleFirebaseApiRequest(
       pendingWrites.push(
         setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
           ...aiMsgObj,
+          content: String(aiMsgObj.content || '').slice(0, 4000),
           createdAt: serverTimestamp(),
         })
       );
@@ -5282,18 +5490,24 @@ export async function handleFirebaseApiRequest(
       pendingWrites.push(setDoc(ticketRef, handoffStagePatch, { merge: true }).catch(() => {}));
     }
 
-    // Wait for all queued Firestore writes (ticket, userMsg, aiMsg) in parallel — zero redundant re-read!
-    await Promise.allSettled(pendingWrites);
+    // Wait for all queued Firestore writes (ticket, userMsg, aiMsg) in parallel and verify userMsg write
+    const userMsgPersisted = await logAndVerifySupportWrites(ticketId, pendingWrites, {
+      ref: userMsgRef,
+      payload: userMsgWritePayload,
+    });
 
     const lastAiMsg = createdAiMsgs[createdAiMsgs.length - 1];
-    const fullMessages = [...priorMsgs, userMsg, ...createdAiMsgs].slice(-40);
-    _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+    const fullMessages = [...priorMsgs, userMsg, ...createdAiMsgs].slice(isGuest ? -40 : -150);
+    if (userMsgPersisted) {
+      _supportMessagesCache.set(ticketId, { ts: Date.now(), data: fullMessages });
+    }
 
     return {
       ok: true,
+      ...(userMsgPersisted ? {} : { persisted: false }),
       ticket: ticketDocData,
       messages: fullMessages,
-      userMessage: userMsg,
+      userMessage: userMsgPersisted ? userMsg : { ...userMsg, delivery_status: 'queued' as const },
       replyMessage: lastAiMsg,
       replyMessages: createdAiMsgs,
       aiResult: {
@@ -5357,7 +5571,8 @@ export async function handleFirebaseApiRequest(
     });
 
     const tSnap = await getDoc(ticketRef);
-    const messages = await loadSortedSupportMessages(ticketId, false);
+    const msgRes = await loadSortedSupportMessages(ticketId, false);
+    const messages = msgRes.messages;
     return {
       ok: true,
       ticket: tSnap.data(),
@@ -5390,7 +5605,7 @@ export async function handleFirebaseApiRequest(
     if (!Number.isFinite(reqAtMs) || Date.now() - reqAtMs < AGENT_WAIT_MS - 1000) {
       return { ok: true, skipped: true };
     }
-    const existingMsgs = await loadSortedSupportMessages(ticketId, false).catch(() => []);
+    const existingMsgs = (await loadSortedSupportMessages(ticketId, false).catch(() => ({ messages: [], ok: false }))).messages;
     const hasAgentAfterReq = existingMsgs.some(
       (m) => m.sender_type === 'agent' && Date.parse(String(m.created_at || '')) >= reqAtMs
     );
@@ -5423,7 +5638,7 @@ export async function handleFirebaseApiRequest(
       createdAt: serverTimestamp(),
     });
     const updatedSnap = await getDoc(ticketRef);
-    const messages = await loadSortedSupportMessages(ticketId, false);
+    const messages = (await loadSortedSupportMessages(ticketId, false)).messages;
     return {
       ok: true,
       ticket: updatedSnap.data(),
@@ -5495,7 +5710,7 @@ export async function handleFirebaseApiRequest(
     }
 
     const tSnap = await getDoc(ticketRef);
-    const messages = await loadSortedSupportMessages(ticketId, false);
+    const messages = (await loadSortedSupportMessages(ticketId, false)).messages;
     return {
       ok: true,
       ticket: tSnap.data(),
@@ -5520,7 +5735,7 @@ export async function handleFirebaseApiRequest(
     if (Number(tData.ai_paused || 0) === 1 || tData.status === 'agent_requested') {
       return { ok: true, skipped: true };
     }
-    const existingMsgs = await loadSortedSupportMessages(ticketId, false).catch(() => []);
+    const existingMsgs = (await loadSortedSupportMessages(ticketId, false).catch(() => ({ messages: [], ok: false }))).messages;
     const hasMemberMsg = existingMsgs.some((m) => m.sender_type === 'member');
     const lastNonSys = [...existingMsgs].reverse().find((m) => m.sender_type !== 'system');
     if (
@@ -5564,7 +5779,7 @@ export async function handleFirebaseApiRequest(
       { merge: true }
     );
     const updatedSnap = await getDoc(ticketRef);
-    const messages = await loadSortedSupportMessages(ticketId, false);
+    const messages = (await loadSortedSupportMessages(ticketId, false)).messages;
     return {
       ok: true,
       ticket: updatedSnap.data(),
@@ -6120,7 +6335,7 @@ export async function handleFirebaseApiRequest(
     const tickets = await Promise.all(
       tSnap.docs.map(async (d, idx) => {
         const td = d.data();
-        const messages = await loadSortedSupportMessages(d.id, true).catch(() => []);
+        const messages = (await loadSortedSupportMessages(d.id, true).catch(() => ({ messages: [], ok: false }))).messages;
         const isGuestTicket = Boolean(td.is_guest || !td.uid || String(d.id).startsWith('tkt_guest_') || td.member_code === 'GUEST');
         return {
           id: d.id,
@@ -6296,7 +6511,7 @@ export async function handleFirebaseApiRequest(
       }).catch(() => {});
       _supportTicketCache.delete(ticketDocId);
       _supportMessagesCache.delete(ticketDocId);
-      const messages = await loadSortedSupportMessages(ticketDocId, true).catch(() => []);
+      const messages = (await loadSortedSupportMessages(ticketDocId, true).catch(() => ({ messages: [], ok: false }))).messages;
       return { ok: true, messages };
     }
   }
