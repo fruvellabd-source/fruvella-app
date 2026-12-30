@@ -9,6 +9,7 @@ import {
   saveCachedMemberProfile,
   setCustomerToken,
   setGuestSupportId,
+  setServerSessionActive,
 } from './api.ts';
 import { auth, authPersistenceReady } from './firebase.ts';
 import {
@@ -371,6 +372,7 @@ function AppContent() {
                         product_bonus_total: cachedProfile.product_bonus_total,
                       }
                     : srvRes.user;
+                  setServerSessionActive(true);
                   saveCachedMemberProfile(nextUser);
                   if (srvRes.firebaseCustomToken) {
                     await Promise.race([
@@ -517,6 +519,7 @@ function AppContent() {
                     product_bonus_total: cachedProfile.product_bonus_total,
                   }
                 : cookieRes.user;
+              setServerSessionActive(true);
               saveCachedMemberProfile(nextUser);
               if (cookieRes.firebaseCustomToken) {
                 await Promise.race([

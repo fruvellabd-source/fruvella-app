@@ -123,8 +123,19 @@ export function setGuestSupportId(id: string | null) {
   writeStored(GUEST_SUPPORT_KEY, id);
 }
 
+let serverSessionActive = false;
+
+export function setServerSessionActive(active: boolean) {
+  serverSessionActive = Boolean(active);
+}
+
 export function setCustomerToken(token: string | null) {
   memoryAuthToken = token;
+  if (!token || token.startsWith('fb_direct_')) {
+    serverSessionActive = false;
+  } else {
+    serverSessionActive = true;
+  }
 }
 
 export function getCustomerToken(): string | null {
@@ -301,6 +312,23 @@ function shouldUseFirebaseDirectNow(): boolean {
   return true;
 }
 
+function isMemberSupportRoute(rawUrl: string): boolean {
+  const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
+  if (cleanPath !== '/api/support' && !cleanPath.startsWith('/api/support/')) return false;
+  if (cleanPath === '/api/support/guest' || cleanPath.startsWith('/api/support/guest/')) return false;
+  if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
+  if (cleanPath === '/api/support/media' || cleanPath.startsWith('/api/support/media/')) return false;
+  return true;
+}
+
+export function isMemberSupportUsingServer(): boolean {
+  if (permanentStaticDirectMode) return false;
+  return Boolean(
+    serverSessionActive ||
+      (memoryAuthToken && !memoryAuthToken.startsWith('fb_direct_'))
+  );
+}
+
 export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   const cleanPath = String(rawUrl || '').split('?')[0].replace(/\/+$/, '');
   if (!cleanPath.startsWith('/api/')) return false;
@@ -311,6 +339,11 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
   if (cleanPath === '/api/weekly-salary/claim') return true;
   if (cleanPath === '/api/support/ai-vision' || cleanPath === '/api/support/ai-chat') return false;
   if (cleanPath === '/api/support/guest' || cleanPath.startsWith('/api/support/guest/')) return true;
+  if (isMemberSupportRoute(cleanPath)) {
+    // Single source of truth: server-authenticated sessions ALWAYS use Express SQLite
+    // (never flip between Firestore on fresh login and SQLite on refresh).
+    return !isMemberSupportUsingServer();
+  }
   if (
     useMemberFirestore &&
     (cleanPath === '/api/me' ||
@@ -326,9 +359,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
       cleanPath.startsWith('/api/orders/') ||
       cleanPath === '/api/target/status' ||
       cleanPath === '/api/target/claim' ||
-      cleanPath === '/api/notifications/read-all' ||
-      cleanPath === '/api/support' ||
-      cleanPath.startsWith('/api/support/'))
+      cleanPath === '/api/notifications/read-all')
   ) {
     return true;
   }
@@ -398,7 +429,8 @@ export async function apiStreamFetch(
     throw offlineErr;
   }
 
-  if (shouldUseFirebaseDirectNow() || isFirestoreAuthoritativePath(path)) {
+  const lockedToServerSupport = isMemberSupportRoute(path) && isMemberSupportUsingServer();
+  if (!lockedToServerSupport && (shouldUseFirebaseDirectNow() || isFirestoreAuthoritativePath(path))) {
     return handleClientStreamingResponse(path, { ...options, headers: builtHeaders }, tokenOverride);
   }
 
@@ -413,7 +445,10 @@ export async function apiStreamFetch(
       2
     );
   } catch (err: any) {
-    if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
+    if (
+      !lockedToServerSupport &&
+      (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError)
+    ) {
       cachedFirebaseDirectMode = true;
       lastDirectFallbackAt = Date.now();
       return handleClientStreamingResponse(path, { ...options, headers: builtHeaders }, tokenOverride);
@@ -520,7 +555,8 @@ export async function apiFetch<T = any>(
     return directRes as T;
   };
 
-  if (shouldUseFirebaseDirectNow() || isFirestoreAuthoritativePath(url)) {
+  const lockedToServerSupport = isMemberSupportRoute(url) && isMemberSupportUsingServer();
+  if (!lockedToServerSupport && (shouldUseFirebaseDirectNow() || isFirestoreAuthoritativePath(url))) {
     return runDirect();
   }
 
@@ -534,7 +570,10 @@ export async function apiFetch<T = any>(
     );
     cachedFirebaseDirectMode = false;
   } catch (err: any) {
-    if (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError) {
+    if (
+      !lockedToServerSupport &&
+      (err?.isBackendUnavailable || err?.status === 503 || err?.isNetworkError)
+    ) {
       cachedFirebaseDirectMode = true;
       lastDirectFallbackAt = Date.now();
       return runDirect();
@@ -551,7 +590,7 @@ export async function apiFetch<T = any>(
     } catch {
       jsonParseFailed = true;
       const trimmed = rawText.trim().toLowerCase();
-      if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+      if (!lockedToServerSupport && (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html'))) {
         permanentStaticDirectMode = true;
         cachedFirebaseDirectMode = true;
         lastDirectFallbackAt = Date.now();

@@ -24,6 +24,7 @@ import {
   getGuestSupportId,
   isFirebaseDirectMode,
   isFirestoreAuthoritativePath,
+  isMemberSupportUsingServer,
   resolveApiUrl,
   SERVER_BUSY_BN,
   setGuestSupportId,
@@ -295,7 +296,8 @@ export function SupportCenter({
     const reqThreadKey = threadKey;
     const reqCacheKey = cacheStorageKey;
     const reqSeq = ++loadSeqRef.current;
-    if (!isGuest) {
+    const useServerStore = !isGuest && isMemberSupportUsingServer();
+    if (!isGuest && !useServerStore) {
       await authPersistenceReady;
       if (reqSeq !== loadSeqRef.current || activeThreadKeyRef.current !== reqThreadKey) return;
       if (!auth.currentUser && (isFirebaseDirectMode() || isFirestoreAuthoritativePath('/api/support/ticket'))) {
@@ -318,7 +320,7 @@ export function SupportCenter({
       }
       if (data.ticket) {
         setTicket(data.ticket);
-        if (isGuest || !auth.currentUser) {
+        if (isGuest || useServerStore || !auth.currentUser) {
           const td = data.ticket as Record<string, any>;
           const typingFlag = Boolean(td.admin_typing);
           const typingAtMs = td.admin_typing_at ? Date.parse(String(td.admin_typing_at)) : 0;
@@ -347,6 +349,7 @@ export function SupportCenter({
         );
         const isStaleUnhydratedFallback =
           !isGuest &&
+          !useServerStore &&
           !auth.currentUser &&
           sameThread &&
           latestCachedTs > 0 &&
@@ -472,7 +475,7 @@ export function SupportCenter({
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       const nextUid = fbUser?.uid || null;
       setAuthUid((prev) => (prev === nextUid ? prev : nextUid));
-      if (!isGuest && !nextUid && isFirebaseDirectMode()) {
+      if (!isGuest && !nextUid && !isMemberSupportUsingServer() && isFirebaseDirectMode()) {
         setTicket(null);
         setMessages([]);
         lastTicketUpdatedAtRef.current = '';
@@ -548,9 +551,9 @@ export function SupportCenter({
   }, [telegramGroupLink, telegramEnabled, appDownloadLink]);
 
   useEffect(() => {
-    if (viewMode !== 'chat') {
+    if (viewMode !== 'chat' || (!isGuest && isMemberSupportUsingServer())) {
       supportSnapshotActiveRef.current = false;
-      setAdminTyping(false);
+      if (viewMode !== 'chat') setAdminTyping(false);
       return;
     }
     const curUid = authUid || auth.currentUser?.uid || null;
@@ -621,7 +624,7 @@ export function SupportCenter({
       }
       unsubscribe();
     };
-  }, [isGuest, viewMode, ticket?.ticket_number, authUid]);
+  }, [isGuest, viewMode, ticket?.ticket_number, authUid, threadKey]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });

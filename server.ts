@@ -5874,8 +5874,26 @@ app.post('/api/support/message', requireAuth, async (req: AuthenticatedRequest, 
         updatedTicket.ai_paused === 0,
     });
   } catch (err: any) {
-    return res.status(502).json({
-      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
+    console.error('[support/message] AI error after saving member message:', err?.message || err);
+    const fallbackNow = new Date().toISOString();
+    const fallbackReply =
+      'দুঃখিত, AI সহায়ক সাময়িকভাবে সাড়া দিচ্ছে না। আপনার বার্তাটি সংরক্ষিত হয়েছে — অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা এজেন্টের সাথে কথা বলুন।';
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 1, ?)`
+    ).run(ticket.id, fallbackReply, fallbackNow);
+    db.prepare(
+      `UPDATE support_tickets SET unanswered_repeat_count = unanswered_repeat_count + 1, updated_at = ? WHERE id = ?`
+    ).run(fallbackNow, ticket.id);
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id);
+    return res.json({
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: null,
+      showAgentRequestButton: updatedTicket.status === 'ai_active' && updatedTicket.ai_paused === 0,
     });
   }
 });
@@ -6180,8 +6198,27 @@ app.post('/api/support/message/stream', requireAuth, async (req: AuthenticatedRe
     });
     return res.end();
   } catch (err: any) {
-    sendEvent('error', {
-      error: err?.message || 'AI সহায়তা কেন্দ্র সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে এজেন্টের সাথে কথা বলুন।',
+    console.error('[support/message/stream] AI error after saving member message:', err?.message || err);
+    const fallbackNow = new Date().toISOString();
+    const fallbackReply =
+      'দুঃখিত, AI সহায়ক সাময়িকভাবে সাড়া দিচ্ছে না। আপনার বার্তাটি সংরক্ষিত হয়েছে — অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন অথবা এজেন্টের সাথে কথা বলুন।';
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_type, sender_name, content, is_unanswered_by_ai, created_at)
+       VALUES (?, 'ai', 'FRUVELLA AI সহায়ক', ?, 1, ?)`
+    ).run(ticket.id, fallbackReply, fallbackNow);
+    db.prepare(
+      `UPDATE support_tickets SET unanswered_repeat_count = unanswered_repeat_count + 1, updated_at = ? WHERE id = ?`
+    ).run(fallbackNow, ticket.id);
+    const updatedTicket = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticket.id) as any;
+    const messages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? AND COALESCE(is_hidden, 0) = 0 ORDER BY id ASC`)
+      .all(ticket.id);
+    sendEvent('delta', { text: fallbackReply });
+    sendEvent('done', {
+      ticket: updatedTicket,
+      messages,
+      suggestedAction: null,
+      showAgentRequestButton: updatedTicket.status === 'ai_active' && updatedTicket.ai_paused === 0,
     });
     return res.end();
   }
