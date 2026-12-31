@@ -4232,14 +4232,51 @@ export function AdminPortal({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                      <div className="p-3.5 rounded-2xl border border-slate-200 space-y-1.5 max-h-48 overflow-y-auto">
+                      <div className="p-3.5 rounded-2xl border border-slate-200 space-y-1.5 max-h-64 overflow-y-auto">
                         <h4 className="font-bold text-slate-900">
                           সদস্যের অর্ডার ({memberDetails.orders?.length || 0})
                         </h4>
+                        {memberDetails.member?.daily_claim_slot_ms ? (
+                          <div className="text-[11px] text-slate-600 bg-slate-50 rounded-lg px-2 py-1 border border-slate-200">
+                            একক সময়:{' '}
+                            <span className="font-mono-num font-bold text-slate-900">
+                              {formatDateTimeBn(new Date(Number(memberDetails.member.daily_claim_slot_ms)).toISOString(), true)}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2 py-1 border border-amber-200">
+                            একক সময় এখনো সেভ হয়নি
+                          </div>
+                        )}
                         {(memberDetails.orders || []).map((o: any) => (
-                          <div key={o.id} className="py-1 border-b border-slate-100">
-                            <span className="font-bold">{o.product_name_bn}</span> × {o.quantity} ·{' '}
-                            <span className="font-mono-num">{formatBdt(o.total_amount)}</span> ({o.status})
+                          <div key={o.order_number || o.id} className="py-1.5 border-b border-slate-100 space-y-0.5 text-[11px]">
+                            <div>
+                              <span className="font-bold text-slate-900">{o.product_name_bn}</span> × {o.quantity} ·{' '}
+                              <span className="font-mono-num">{formatBdt(o.total_amount)}</span> ({o.status})
+                            </div>
+                            <div className="text-slate-600 font-mono-num">
+                              #{o.order_number || o.id} · দিন: {Number(o.days_claimed || 0)}/{Number(o.total_days || 0)}
+                            </div>
+                            <div className="text-slate-600">
+                              পরের রিসিভ (সার্ভার):{' '}
+                              <span className="font-mono-num font-bold text-slate-900">
+                                {o.first_24h_ends_at ? formatDateTimeBn(String(o.first_24h_ends_at), true) : 'নেই'}
+                              </span>
+                            </div>
+                            <div className="text-slate-600">
+                              শেষ গ্রহণ:{' '}
+                              <span className="font-mono-num">
+                                {o.claimed_at ? formatDateTimeBn(String(o.claimed_at), true) : 'নেই'}
+                              </span>
+                              {o.payout_verified_at ? (
+                                <>
+                                  {' '}· যাচাই:{' '}
+                                  <span className="font-mono-num">
+                                    {formatDateTimeBn(String(o.payout_verified_at), true)}
+                                  </span>
+                                </>
+                              ) : null}
+                            </div>
                           </div>
                         ))}
                       </div>

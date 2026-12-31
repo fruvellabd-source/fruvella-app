@@ -3477,19 +3477,19 @@ export async function handleFirebaseApiRequest(
           nowMs: effectiveMeNowMs,
           firstHours: liveFirstHours,
         });
-        const displayFirstIso = new Date(canonicalFirstMs - clockOffsetMs).toISOString();
+        const displayFirstIso = new Date(canonicalFirstMs).toISOString();
         const storedSecondMs = od.second_24h_ends_at ? new Date(od.second_24h_ends_at).getTime() : NaN;
         const canonicalSecondMs = Number.isFinite(storedSecondMs)
           ? Math.max(storedSecondMs, canonicalFirstMs)
           : canonicalFirstMs + liveSecondHours * 3600 * 1000;
-        const displaySecondIso = new Date(canonicalSecondMs - clockOffsetMs).toISOString();
+        const displaySecondIso = new Date(canonicalSecondMs).toISOString();
         const rawStartMs = Number.isFinite(createdTsMs) ? createdTsMs : orderedAtMs;
         const canonicalTermEndMs =
           claimedDays >= totalDays && Number.isFinite(rawStartMs)
             ? rawStartMs + (totalDays * liveFirstHours + liveSecondHours) * 3600 * 1000
             : NaN;
         const displayTermEndIso = Number.isFinite(canonicalTermEndMs)
-          ? new Date(canonicalTermEndMs - clockOffsetMs).toISOString()
+          ? new Date(canonicalTermEndMs).toISOString()
           : undefined;
         const { __subDocId: _dropSub, __topDocId: _dropTop, ...cleanOd } = od;
         const finalStatus =
@@ -4920,7 +4920,7 @@ export async function handleFirebaseApiRequest(
           Math.max(Number.isFinite(claimMs) ? claimMs : preTxNowMs, preTxNowMs),
           firstHours
         );
-        const displayFirstIsoVal = new Date(nextSlotMsVal - clockOffsetMs).toISOString();
+        const displayFirstIsoVal = new Date(nextSlotMsVal).toISOString();
         const claimIsoVal = new Date(Number.isFinite(claimMs) ? claimMs : preTxNowMs).toISOString();
         const isDone = daysClaimedVal >= totalDaysVal;
         return {
@@ -4934,7 +4934,7 @@ export async function handleFirebaseApiRequest(
             days_claimed: daysClaimedVal,
             status: isDone ? 'completed' : 'waiting_24h',
             first_24h_ends_at: displayFirstIsoVal,
-            second_24h_ends_at: new Date(nextSlotMsVal + secondHours * 3600 * 1000 - clockOffsetMs).toISOString(),
+            second_24h_ends_at: new Date(nextSlotMsVal + secondHours * 3600 * 1000).toISOString(),
             claim_anchor_at: new Date(anchorMsVal).toISOString(),
             claim_anchor_ms: Math.round(anchorMsVal),
             claimed_at: claimIsoVal,
@@ -5231,8 +5231,8 @@ export async function handleFirebaseApiRequest(
             ...subOrderPatch,
             id: oData.id || orderNum,
             order_number: orderNum,
-            first_24h_ends_at: isFinalDay ? oData.first_24h_ends_at : new Date(guard.nextFirstEndsMs - clockOffsetMs).toISOString(),
-            second_24h_ends_at: isFinalDay ? oData.second_24h_ends_at : new Date(guard.nextSecondEndsMs - clockOffsetMs).toISOString(),
+            first_24h_ends_at: isFinalDay ? oData.first_24h_ends_at : new Date(guard.nextFirstEndsMs).toISOString(),
+            second_24h_ends_at: isFinalDay ? oData.second_24h_ends_at : new Date(guard.nextSecondEndsMs).toISOString(),
             claim_anchor_at: resolvedAnchorIso,
             claim_anchor_ms: resolvedAnchorMs,
             claimed_today: 1,
