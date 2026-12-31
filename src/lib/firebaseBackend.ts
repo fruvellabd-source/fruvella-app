@@ -3333,8 +3333,10 @@ export async function handleFirebaseApiRequest(
         const isTerminal = terminalOrderStatuses.has(String(od.status || ''));
         if (isTerminal || claimedDays >= totalDays) continue;
 
-        const candIds = Array.from(new Set([subDocId, orderNumStr].filter(Boolean)));
-        const dayNums = Array.from(new Set([claimedDays >= 1 ? claimedDays : 0, claimedDays + 1].filter((n) => n >= 1)));
+        const candIds = Array.from(new Set([subDocId, orderNumStr, String(od.id || '')].filter(Boolean)));
+        const dayNums = Array.from(
+          new Set([claimedDays >= 1 ? claimedDays : 0, claimedDays + 1, claimedDays + 2].filter((n) => n >= 1))
+        );
         for (const cid of candIds) {
           for (const dn of dayNums) {
             const txId = `PAY_${cid}_D${dn}`;
@@ -3347,18 +3349,28 @@ export async function handleFirebaseApiRequest(
                 const isoTs = parseFirestoreTimestampMs(td.created_at);
                 const bestMs = Number.isFinite(ts) ? ts : isoTs;
                 if (!Number.isFinite(bestMs) || bestMs <= 0) return;
-                const prevProbe = orderPayProbeMeta.get(orderNumStr) || { txMs: 0, paidNextDay: false, paidNextAmt: 0, txBdDay: '' };
-                const isNextDayPaid = dn === claimedDays + 1;
+                const prevProbe = orderPayProbeMeta.get(orderNumStr) ||
+                  orderPayProbeMeta.get(subDocId) ||
+                  (od.id ? orderPayProbeMeta.get(String(od.id)) : null) || {
+                    txMs: 0,
+                    paidNextDay: false,
+                    paidNextAmt: 0,
+                    txBdDay: '',
+                  };
+                const isNextDayPaid = dn === claimedDays + 1 || dn > claimedDays;
                 const txBd = toBangladeshDateKey(bestMs);
-                orderPayProbeMeta.set(orderNumStr, {
+                const updatedProbe = {
                   txMs: Math.max(prevProbe.txMs, bestMs),
                   paidNextDay: prevProbe.paidNextDay || isNextDayPaid,
                   paidNextAmt: isNextDayPaid ? Math.max(prevProbe.paidNextAmt, Number(td.amount || 0)) : prevProbe.paidNextAmt,
                   txBdDay: bestMs >= prevProbe.txMs ? txBd : prevProbe.txBdDay,
-                });
-                const prevMapMax = dailyPayoutLatestMsByOrder.get(orderNumStr) || 0;
-                if (bestMs > prevMapMax) {
-                  dailyPayoutLatestMsByOrder.set(orderNumStr, bestMs);
+                };
+                for (const k of [orderNumStr, subDocId, String(od.id || '')].filter(Boolean)) {
+                  orderPayProbeMeta.set(k, updatedProbe);
+                  const prevMapMax = dailyPayoutLatestMsByOrder.get(k) || 0;
+                  if (bestMs > prevMapMax) {
+                    dailyPayoutLatestMsByOrder.set(k, bestMs);
+                  }
                 }
                 if (
                   txBd === effectiveTodayBdDay &&
@@ -3385,7 +3397,9 @@ export async function handleFirebaseApiRequest(
         const subDocId = String(od.__subDocId || orderNumStr);
         const orderedAtMs = new Date(od.ordered_at || Date.now()).getTime();
         const rawClaimedDays = Math.max(0, Math.floor(Number(od.days_claimed || 0) || 0));
-        const probe = orderPayProbeMeta.get(orderNumStr);
+        const probe = orderPayProbeMeta.get(orderNumStr) ||
+          orderPayProbeMeta.get(subDocId) ||
+          (od.id ? orderPayProbeMeta.get(String(od.id)) : undefined);
         const totalDays = Math.max(1, Math.floor(Number(od.total_days || 1) || 1));
         const claimedDays = probe?.paidNextDay ? Math.min(totalDays, rawClaimedDays + 1) : rawClaimedDays;
         const storedFirstMs = od.first_24h_ends_at ? new Date(od.first_24h_ends_at).getTime() : NaN;
@@ -3418,6 +3432,7 @@ export async function handleFirebaseApiRequest(
           orderNumStr,
           orderedAtMs,
           totalDays,
+          rawClaimedDays,
           claimedDays,
           storedFirstMs,
           createdTsMs,
@@ -3446,6 +3461,12 @@ export async function handleFirebaseApiRequest(
       });
       if (isValidEpochSlotMs(memberUnifiedSlotMs)) {
         user.daily_claim_slot_ms = Math.round(memberUnifiedSlotMs);
+        if (!isValidEpochSlotMs(user.daily_claim_slot_ms)) {
+          void updateDoc(doc(db, 'members', cur.uid), {
+            daily_claim_slot_ms: Math.round(memberUnifiedSlotMs),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
 
       orders = preparedOrders.map((p) => {
@@ -3503,6 +3524,17 @@ export async function handleFirebaseApiRequest(
           : Number.isFinite(parseFirestoreTimestampMs(od.claimed_at))
             ? new Date(parseFirestoreTimestampMs(od.claimed_at)).toISOString()
             : null;
+        if (claimedTodayFlag && p.rawClaimedDays < claimedDays && od.__subDocId) {
+          void updateDoc(doc(db, 'members', cur.uid, 'orders', od.__subDocId), {
+            days_claimed: claimedDays,
+            status: finalStatus,
+            claimed_at: normalizedLastClaimIso || new Date(effectiveMeNowMs).toISOString(),
+            payout_verified_at: normalizedLastClaimIso || new Date(effectiveMeNowMs).toISOString(),
+            first_24h_ends_at: displayFirstIso,
+            second_24h_ends_at: displaySecondIso,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
         return {
           id: i + 1,
           user_id: user.id,
@@ -4948,11 +4980,9 @@ export async function handleFirebaseApiRequest(
       for (const hMs of historicalOrderTxMs) {
         if (preTxTodayBd && toBangladeshDateKey(hMs) === preTxTodayBd) {
           invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
-          return buildAlreadyClaimedResponse(
-            primaryData,
-            hMs,
-            Math.max(0, Math.floor(Number(primaryData.days_claimed || 0) || 0))
-          );
+          // Proceed into runTransaction so matchedExistingTx or guard can properly heal lagging order
+          // documents and save the member unified claim slot in Firestore!
+          break;
         }
       }
 

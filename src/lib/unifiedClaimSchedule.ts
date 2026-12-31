@@ -154,39 +154,10 @@ export function resolveMemberUnifiedSlotMs(opts: {
   });
   const pool = established.length > 0 ? established : active;
 
-  // Detect any unclaimed candidate that is already due/overdue right now
-  const overdueCandidates: Array<{ slotMs: number; anchorMs: number }> = [];
-  for (const o of pool) {
-    const claimedToday =
-      Boolean(o.claimedToday) ||
-      (o.daysClaimed >= 1 &&
-        Number.isFinite(o.latestClaimMs) &&
-        (o.latestClaimMs as number) > 0 &&
-        bdDateKey(o.latestClaimMs as number) === todayBd);
-    if (claimedToday) continue;
-
-    let dueMs: number;
-    if (Number.isFinite(o.firstEndsMs) && (o.firstEndsMs as number) > 0) {
-      dueMs = o.firstEndsMs as number;
-    } else if (o.daysClaimed >= 1 && Number.isFinite(o.latestClaimMs) && (o.latestClaimMs as number) > 0) {
-      dueMs = computeNextUnifiedSlotAfterClaimMs(o.anchorMs, o.latestClaimMs as number, hrs);
-    } else {
-      dueMs = o.anchorMs;
-    }
-    if (dueMs <= nowMs) {
-      overdueCandidates.push({ slotMs: dueMs, anchorMs: o.anchorMs });
-    }
-  }
-
-  if (overdueCandidates.length > 0) {
-    // Keep overdue orders immediately claimable; pick the overdue slot closest to nowMs
-    // (largest dueMs <= nowMs) so the unified time doesn't jump unnecessarily far back.
-    overdueCandidates.sort((a, b) => b.slotMs - a.slotMs);
-    return Math.round(overdueCandidates[0].slotMs);
-  }
-
-  // No order is overdue: pick the candidate whose NEXT upcoming occurrence from nowMs comes SOONEST!
+  // Pick the candidate whose NEXT upcoming occurrence from nowMs comes SOONEST!
   // Example at 18:00 BD: 23:00 BD -> today 23:00 (+5h) beats 01:00 BD -> tomorrow 01:00 (+7h).
+  // Note: We evaluate all orders in pool (without excluding claimedToday) so claiming an individual
+  // order NEVER causes the member's unified schedule anchor to drift dynamically!
   let bestSlotMs = Infinity;
   for (const o of pool) {
     const candidateMs = nextOccurrenceAtOrAfterMs(o.anchorMs, nowMs);
@@ -194,7 +165,7 @@ export function resolveMemberUnifiedSlotMs(opts: {
       bestSlotMs = candidateMs;
     }
   }
-  return Number.isFinite(bestSlotMs) ? Math.round(bestSlotMs) : null;
+  return Number.isFinite(bestSlotMs) ? Math.round(bestSlotMs) : Math.round(pool[0].anchorMs);
 }
 
 /**
