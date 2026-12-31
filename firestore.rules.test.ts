@@ -3252,6 +3252,13 @@ async function run() {
       const paDocId = `pa_${memberUid}_01755556666`;
 
       await seedExistingMember(testEnv, memberUid, '01755556666', 'FRV-PASEC1');
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), 'admins', adminUid), {
+          uid: adminUid,
+          email: 'admin.01777777770@auth.fruvella.app',
+          createdAt: serverTimestamp(),
+        });
+      });
 
       const memberDb = testEnv
         .authenticatedContext(memberUid, { email: 'member.01755556666@auth.fruvella.app' })
@@ -3314,6 +3321,13 @@ async function run() {
 
       await seedExistingMember(testEnv, memberUid, '01766667777', 'FRV-MEDSEC1');
       await seedExistingMember(testEnv, otherUid, '01766668888', 'FRV-MEDSEC2');
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), 'admins', adminUid), {
+          uid: adminUid,
+          email: 'admin.01777777770@auth.fruvella.app',
+          createdAt: serverTimestamp(),
+        });
+      });
 
       const guestDb = testEnv.unauthenticatedContext().firestore();
       const memberDb = testEnv

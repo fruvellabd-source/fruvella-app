@@ -199,37 +199,35 @@ service cloud.firestore {
     }
 
     function productMaxPerUser(prod) {
-      return ('max_per_user' in prod && prod.max_per_user is number && prod.max_per_user >= 1)
-        ? prod.max_per_user
-        : 1;
+      let m = prod.get('max_per_user', 1);
+      return (m is number && m >= 1) ? m : 1;
     }
 
     function safeExistingCounterCount(data) {
-      let v = (data is map) ? data.get('count', -1) : -1;
+      let v = (data is map) ? data.get('count', 0) : 0;
       return (v is number && v >= 0) ? int(v) : 0;
     }
 
     function orderMatchesCatalogProductNumbers(ord, prod, price, maxPerUser) {
       let qty = ord.quantity;
       let tot = ord.total_amount;
-      let days = ord.total_days;
-      let daily = ord.daily_payout_amount;
-      let cycleDays = ('cycle_days' in prod && prod.cycle_days is number && prod.cycle_days >= 1) ? prod.cycle_days : 1;
-      let dailyRet = ('daily_return' in prod && prod.daily_return is number && prod.daily_return >= 0) ? prod.daily_return : 0;
-      let uploadBonus = ('upload_bonus' in prod && prod.upload_bonus is number && prod.upload_bonus >= 0) ? prod.upload_bonus : 0;
+      let base = price * qty;
+      let cd = prod.get('cycle_days', 1);
+      let cycleDays = (cd is number && cd >= 1) ? cd : 1;
+      let dailyRet = nn(prod.get('daily_return', 0));
+      let uploadBonus = nn(prod.get('upload_bonus', 0));
       return ord.days_claimed == 0 &&
         ord.product_price == price &&
         qty >= 1 && qty <= maxPerUser &&
-        tot >= (price * qty) - 0.02 && tot <= (price * qty) + 0.02 &&
-        days >= 1 && days <= cycleDays &&
-        daily <= ((dailyRet > 0 ? dailyRet : price) * qty) + 0.02 &&
+        tot >= base - 0.02 && tot <= base + 0.02 &&
+        ord.total_days >= 1 && ord.total_days <= cycleDays &&
+        ord.daily_payout_amount <= ((dailyRet > 0 ? dailyRet : price) * qty) + 0.02 &&
         (!('product_bonus_amount' in ord) || ord.product_bonus_amount <= (uploadBonus * qty) + 0.02);
     }
 
     function orderMatchesCatalogProductTrustedOrd(ord, prod, maxPerUser) {
-      return prod is map &&
-        ('price' in prod && prod.price is number && prod.price >= 0) &&
-        orderMatchesCatalogProductNumbers(ord, prod, prod.price, maxPerUser);
+      let p = (prod is map) ? prod.get('price', -1) : -1;
+      return p is number && p >= 0 && orderMatchesCatalogProductNumbers(ord, prod, p, maxPerUser);
     }
 
     function orderMatchesCatalogProductWithMax(ord, prod, maxPerUser) {
@@ -264,30 +262,30 @@ service cloud.firestore {
       return v is number && v >= 0 && v <= 100000000;
     }
 
-    function safeNonNegNum(d, key) {
-      let v = (d is map) ? d.get(key, -1) : -1;
+    function nn(v) {
       return (v is number && v >= 0) ? v : 0;
     }
 
+    function safeNonNegNum(d, key) {
+      return nn(d.get(key, 0));
+    }
+
     function memberBaseActiveOk(ex, uid) {
-      return ex is map &&
-        ex.get('uid', uid) == uid &&
-        ex.get('role', 'member') == 'member';
+      return ex.get('uid', uid) == uid && ex.get('role', 'member') == 'member';
     }
 
     function memberCreatedAtBackfillOk(inc, ex, changed) {
       return !changed.hasAny(['createdAt']) ||
-        ((!(ex is map) || !(ex.get('createdAt', null) is timestamp)) &&
-          inc is map && inc.get('createdAt', null) == request.time);
+        (!(ex.get('createdAt', null) is timestamp) && inc.get('createdAt', null) == request.time);
     }
 
     function isLegacyUnsetOrZeroFlag(d, key) {
-      let v = (d is map) ? d.get(key, false) : false;
+      let v = d.get(key, false);
       return v == null || v == false || v == 0 || v == '';
     }
 
     function isLegacyActiveStatus(ex) {
-      let v = (ex is map) ? ex.get('status', 'active') : 'active';
+      let v = ex.get('status', 'active');
       return v == null || v == '' || v == 'active';
     }
 
@@ -297,38 +295,38 @@ service cloud.firestore {
         : (ord.daily_payout_amount * ord.total_days);
     }
 
-    function memberOrderCreateDeltaOkMap(inc, ex, uid, ord) {
-      let exTopup = safeNonNegNum(ex, 'topup_wallet_balance');
-      let exWallet = safeNonNegNum(ex, 'wallet_balance');
-      let exBonus = safeNonNegNum(ex, 'product_bonus_total');
-      let exPending = safeNonNegNum(ex, 'pending_amount');
+    function memberOrderCreateDeltaChecked(inc, ex, ord) {
+      let exTop = nn(ex.get('topup_wallet_balance', 0));
+      let exWal = nn(ex.get('wallet_balance', 0));
+      let exBon = nn(ex.get('product_bonus_total', 0));
+      let exPen = nn(ex.get('pending_amount', 0));
       let bonusAmt = ('product_bonus_amount' in ord && ord.product_bonus_amount is number) ? ord.product_bonus_amount : 0;
-      return 'uid' in ord && ord.uid == uid &&
-        'days_claimed' in ord && ord.days_claimed == 0 &&
-        'quantity' in ord && ord.quantity is number && ord.quantity >= 1 &&
-        'total_amount' in ord && ord.total_amount is number && ord.total_amount >= 0 &&
-        'daily_payout_amount' in ord && ord.daily_payout_amount is number && ord.daily_payout_amount >= 0 &&
-        'total_days' in ord && ord.total_days is number && ord.total_days >= 1 &&
-        bonusAmt >= 0 &&
-        memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord);
+      let slug = ord.get('product_slug', '');
+      let prodRef = isValidId(slug) ? /databases/$(database)/documents/products/$(slug) : null;
+      let pendingCap = (prodRef != null && exists(prodRef))
+        ? orderPendingCapFromProd(ord, get(prodRef).data)
+        : (ord.daily_payout_amount * ord.total_days);
+      let preSum = exTop + exWal - ord.total_amount + bonusAmt;
+      let postSum = inc.topup_wallet_balance + inc.wallet_balance;
+      return bonusAmt >= 0 &&
+        inc.product_bonus_total >= exBon &&
+        inc.product_bonus_total <= exBon + bonusAmt + 0.02 &&
+        inc.wallet_balance <= exWal + bonusAmt + 0.02 &&
+        postSum >= preSum - 0.02 &&
+        postSum <= preSum + 0.02 &&
+        inc.pending_amount >= exPen &&
+        inc.pending_amount <= exPen + pendingCap + 0.02;
     }
 
     function memberOrderCreateDeltaOk(inc, ex, uid, ord) {
-      return ord is map && memberOrderCreateDeltaOkMap(inc, ex, uid, ord);
-    }
-
-    function memberOrderCreateDeltaChecked(inc, exTopup, exWallet, exBonus, exPending, bonusAmt, ord) {
-      let hasSlug = ('product_slug' in ord && isValidId(ord.product_slug));
-      let pendingCap = (hasSlug && exists(/databases/$(database)/documents/products/$(ord.product_slug)))
-        ? orderPendingCapFromProd(ord, get(/databases/$(database)/documents/products/$(ord.product_slug)).data)
-        : (ord.daily_payout_amount * ord.total_days);
-      return inc.product_bonus_total >= exBonus &&
-        inc.product_bonus_total <= exBonus + bonusAmt + 0.02 &&
-        inc.wallet_balance <= exWallet + bonusAmt + 0.02 &&
-        (inc.topup_wallet_balance + inc.wallet_balance) >= (exTopup + exWallet - ord.total_amount + bonusAmt - 0.02) &&
-        (inc.topup_wallet_balance + inc.wallet_balance) <= (exTopup + exWallet - ord.total_amount + bonusAmt + 0.02) &&
-        inc.pending_amount >= exPending &&
-        inc.pending_amount <= exPending + pendingCap + 0.02;
+      return ord is map &&
+        ord.get('uid', null) == uid &&
+        ord.get('days_claimed', -1) == 0 &&
+        ord.get('quantity', 0) is number && ord.quantity >= 1 &&
+        ord.get('total_amount', -1) is number && ord.total_amount >= 0 &&
+        ord.get('daily_payout_amount', -1) is number && ord.daily_payout_amount >= 0 &&
+        ord.get('total_days', 0) is number && ord.total_days >= 1 &&
+        memberOrderCreateDeltaChecked(inc, ex, ord);
     }
 
     function memberOrderCreateWithRef(inc, ex, uid, orderNum) {
@@ -339,10 +337,9 @@ service cloud.firestore {
     }
 
     function memberOrderCreateActionOk(inc, ex, uid, changed) {
-      return memberBaseActiveOk(ex, uid) &&
-        !isUidDeleted(uid) &&
-        'last_order_num' in inc &&
-        isValidId(inc.last_order_num) &&
+      let lastOrd = inc.get('last_order_num', '');
+      return !isUidDeleted(uid) &&
+        isValidId(lastOrd) &&
         changed.hasOnly([
           'topup_wallet_balance',
           'wallet_balance',
@@ -358,28 +355,20 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         memberDailyClaimSlotUpdateOk(inc, ex, changed) &&
-        'topup_wallet_balance' in inc && isNonNegNum(inc.topup_wallet_balance) &&
-        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
-        'product_bonus_total' in inc && isNonNegNum(inc.product_bonus_total) &&
-        'pending_amount' in inc && isNonNegNum(inc.pending_amount) &&
-        inc.topup_wallet_balance <= safeNonNegNum(ex, 'topup_wallet_balance') &&
-        (!('received_amount' in changed) || safeNonNegNum(inc, 'received_amount') == safeNonNegNum(ex, 'received_amount')) &&
-        (!('referral_bonus_total' in changed) || safeNonNegNum(inc, 'referral_bonus_total') == safeNonNegNum(ex, 'referral_bonus_total')) &&
-        (
-          !('referral_bonus_awarded' in changed) ||
-          (isLegacyUnsetOrZeroFlag(ex, 'referral_bonus_awarded') && (inc.referral_bonus_awarded == true || inc.referral_bonus_awarded == 1))
-        ) &&
-        (
-          !('login_bonus_awarded' in changed) ||
-          (isLegacyUnsetOrZeroFlag(ex, 'login_bonus_awarded') &&
-            (!('login_bonus_awarded' in inc) || inc.login_bonus_awarded == false || inc.login_bonus_awarded == 0))
-        ) &&
-        memberCreatedAtBackfillOk(inc, ex, changed) &&
-        memberOrderCreateWithRef(inc, ex, uid, inc.last_order_num);
+        isNonNegNum(inc.get('topup_wallet_balance', -1)) &&
+        isNonNegNum(inc.get('wallet_balance', -1)) &&
+        isNonNegNum(inc.get('product_bonus_total', -1)) &&
+        isNonNegNum(inc.get('pending_amount', -1)) &&
+        inc.topup_wallet_balance <= nn(ex.get('topup_wallet_balance', 0)) &&
+        (!('received_amount' in changed) || nn(inc.get('received_amount', 0)) == nn(ex.get('received_amount', 0))) &&
+        (!('referral_bonus_total' in changed) || nn(inc.get('referral_bonus_total', 0)) == nn(ex.get('referral_bonus_total', 0))) &&
+        (!('referral_bonus_awarded' in changed) || (isLegacyUnsetOrZeroFlag(ex, 'referral_bonus_awarded') && (inc.referral_bonus_awarded == true || inc.referral_bonus_awarded == 1))) &&
+        (!('login_bonus_awarded' in changed) || (isLegacyUnsetOrZeroFlag(ex, 'login_bonus_awarded') && (!('login_bonus_awarded' in inc) || inc.login_bonus_awarded == false || inc.login_bonus_awarded == 0))) &&
+        memberOrderCreateWithRef(inc, ex, uid, lastOrd);
     }
 
     function safeOrderDaysClaimed(ord) {
-      let v = (ord is map) ? ord.get('days_claimed', -1) : -1;
+      let v = ord.get('days_claimed', 0);
       return (v is number && v >= 0) ? int(v) : 0;
     }
 
@@ -387,19 +376,15 @@ service cloud.firestore {
       let ordRef = /databases/$(database)/documents/members/$(uid)/orders/$(orderNum);
       return exists(ordRef) &&
         existsAfter(ordRef) &&
-        isValidDailyClaimDelta(
-          inc,
-          ex,
-          get(ordRef).data,
-          getAfter(ordRef).data,
-          orderNum
-        );
+        get(ordRef).data is map &&
+        getAfter(ordRef).data is map &&
+        isValidDailyClaimDelta(inc, ex, get(ordRef).data, getAfter(ordRef).data, orderNum);
     }
 
     function memberDailyClaimActionOk(inc, ex, uid, changed) {
-      return memberBaseActiveOk(ex, uid) &&
-        !isUidDeleted(uid) &&
-        memberCreatedAtBackfillOk(inc, ex, changed) &&
+      let claimOrd = inc.get('last_claim_order_num', '');
+      return !isUidDeleted(uid) &&
+        isValidId(claimOrd) &&
         changed.hasOnly([
           'wallet_balance',
           'pending_amount',
@@ -410,12 +395,10 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         memberDailyClaimSlotUpdateOk(inc, ex, changed) &&
-        'last_claim_order_num' in inc &&
-        isValidId(inc.last_claim_order_num) &&
-        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
-        'received_amount' in inc && isNonNegNum(inc.received_amount) &&
-        'pending_amount' in inc && isNonNegNum(inc.pending_amount) &&
-        memberDailyClaimWithRef(inc, ex, uid, inc.last_claim_order_num);
+        isNonNegNum(inc.get('wallet_balance', -1)) &&
+        isNonNegNum(inc.get('received_amount', -1)) &&
+        isNonNegNum(inc.get('pending_amount', -1)) &&
+        memberDailyClaimWithRef(inc, ex, uid, claimOrd);
     }
 
     function memberProductCounterRef(uid, slug) {
@@ -500,12 +483,8 @@ service cloud.firestore {
     }
 
     function claimWindowHoursFromCfg(cfg) {
-      return (
-        'first_window_hours' in cfg &&
-        cfg.first_window_hours is number &&
-        cfg.first_window_hours >= 1 &&
-        cfg.first_window_hours <= 168
-      ) ? int(cfg.first_window_hours) : 24;
+      let h = cfg.get('first_window_hours', 24);
+      return (h is number && h >= 1 && h <= 168) ? int(h) : 24;
     }
 
     function claimWindowHours() {
@@ -519,35 +498,25 @@ service cloud.firestore {
 
     function prevOrderClaimTs(ord, claimed, orderNumber) {
       let prevTxRef = /databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(claimed)));
-      return (
-        claimed >= 1 &&
-        exists(prevTxRef) &&
-        get(prevTxRef).data is map &&
-        'createdAt' in get(prevTxRef).data &&
-        get(prevTxRef).data.createdAt is timestamp
-      )
-        ? get(prevTxRef).data.createdAt
-        : (('updatedAt' in ord && ord.updatedAt is timestamp) ? ord.updatedAt : null);
+      let pData = (claimed >= 1 && exists(prevTxRef)) ? get(prevTxRef).data : null;
+      let pTs = (pData is map) ? pData.get('createdAt', null) : null;
+      return (pTs is timestamp)
+        ? pTs
+        : ((ord.get('updatedAt', null) is timestamp) ? ord.updatedAt : null);
     }
 
     function memberDailyClaimSlotUpdateOk(inc, ex, changed) {
+      let slot = inc.get('daily_claim_slot_ms', 0);
       return !('daily_claim_slot_ms' in changed) || (
         !('daily_claim_slot_ms' in ex)
-          ? (inc.daily_claim_slot_ms is int && inc.daily_claim_slot_ms >= 1577836800000 && inc.daily_claim_slot_ms <= 4102444800000)
-          : (inc.daily_claim_slot_ms == ex.daily_claim_slot_ms)
+          ? (slot is int && slot >= 1577836800000 && slot <= 4102444800000)
+          : (slot == ex.daily_claim_slot_ms)
       );
     }
 
     function validMemberSlotMsFromMap(m) {
-      return (
-        m is map &&
-        'daily_claim_slot_ms' in m &&
-        m.daily_claim_slot_ms is int &&
-        m.daily_claim_slot_ms >= 1577836800000 &&
-        m.daily_claim_slot_ms <= 4102444800000
-      )
-        ? m.daily_claim_slot_ms
-        : 0;
+      let s = (m is map) ? m.get('daily_claim_slot_ms', 0) : 0;
+      return (s is int && s >= 1577836800000 && s <= 4102444800000) ? s : 0;
     }
 
     function memberUnifiedSlotMsAfter(uid) {
@@ -557,62 +526,56 @@ service cloud.firestore {
         : (exists(memRef) ? validMemberSlotMsFromMap(get(memRef).data) : 0);
     }
 
-    function orderFixedSlotAfterPrevOk(ord, claimed, prevTs, hrs, unifiedMs) {
+    function orderFixedSlotAfterPrevOk(ord, claimed, prevTs, prevDay, hrs, unifiedMs) {
       let hasUnified = unifiedMs >= 1577836800000 && unifiedMs <= 4102444800000;
-      let hasExplicitAnchor = ('claim_anchor_ms' in ord && ord.claim_anchor_ms is int && ord.claim_anchor_ms > 0);
-      let anchorRefMs = hasUnified ? unifiedMs : (hasExplicitAnchor ? ord.claim_anchor_ms : ord.createdAt.toMillis());
-      let nextAnchorMs = (bdDayOfTs(prevTs) + 1) * 86400000 + ((anchorRefMs + 21600000) % 86400000) - 21600000;
+      let expAnchor = ord.get('claim_anchor_ms', 0);
+      let anchorRefMs = hasUnified ? unifiedMs : ((expAnchor is int && expAnchor > 0) ? expAnchor : ord.createdAt.toMillis());
+      let nextAnchorMs = (prevDay + 1) * 86400000 + ((anchorRefMs + 21600000) % 86400000) - 21600000;
       return (hrs != 24)
         ? (request.time >= prevTs + duration.value(hrs, 'h'))
         : hasUnified
           ? (request.time.toMillis() >= nextAnchorMs)
           : (
               request.time >= ord.createdAt + duration.value(int(claimed + 1) * hrs, 'h') &&
-              (
-                request.time >= prevTs + duration.value(hrs, 'h') ||
-                request.time.toMillis() >= nextAnchorMs
-              )
+              (request.time >= prevTs + duration.value(hrs, 'h') || request.time.toMillis() >= nextAnchorMs)
             );
     }
 
     function orderClaimWindowElapsed(ord, orderNumber, unifiedMs) {
       let claimed = safeOrderDaysClaimed(ord);
       let hrs = claimWindowHours();
-      let hasCreatedTs = ('createdAt' in ord && ord.createdAt is timestamp);
+      let hasCreatedTs = ord.get('createdAt', null) is timestamp;
       let prevTs = claimed >= 1 ? prevOrderClaimTs(ord, claimed, orderNumber) : null;
+      let prevDay = prevTs != null ? bdDayOfTs(prevTs) : 0;
       return claimed == 0
         ? (!hasCreatedTs || request.time >= ord.createdAt + duration.value(hrs, 'h'))
         : (
             prevTs != null &&
-            bdDayOfTs(request.time) > bdDayOfTs(prevTs) &&
-            (!hasCreatedTs || orderFixedSlotAfterPrevOk(ord, claimed, prevTs, hrs, unifiedMs))
+            bdDayOfTs(request.time) > prevDay &&
+            (!hasCreatedTs || orderFixedSlotAfterPrevOk(ord, claimed, prevTs, prevDay, hrs, unifiedMs))
           );
     }
 
     function isValidDailyClaimDelta(inc, ex, preOrd, postOrd, orderNumber) {
       let preDays = safeOrderDaysClaimed(preOrd);
-      let payout = safeNonNegNum(preOrd, 'daily_payout_amount');
-      let exWallet = safeNonNegNum(ex, 'wallet_balance');
-      let exPending = safeNonNegNum(ex, 'pending_amount');
-      let exReceived = safeNonNegNum(ex, 'received_amount');
-      return preOrd is map &&
-        postOrd is map &&
-        'status' in preOrd &&
-        preOrd.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-        'total_days' in preOrd && preOrd.total_days is number && preOrd.total_days >= 1 &&
-        preDays < preOrd.total_days &&
-        'days_claimed' in postOrd &&
-        postOrd.days_claimed is int &&
+      let payout = nn(preOrd.get('daily_payout_amount', 0));
+      let exWal = nn(ex.get('wallet_balance', 0));
+      let exPen = nn(ex.get('pending_amount', 0));
+      let exRec = nn(ex.get('received_amount', 0));
+      let totDays = preOrd.get('total_days', 0);
+      return preOrd.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+        totDays is number && totDays >= 1 &&
+        preDays < totDays &&
+        postOrd.get('days_claimed', -1) is int &&
         postOrd.days_claimed == preDays + 1 &&
-        'updatedAt' in postOrd &&
-        postOrd.updatedAt == request.time &&
-        inc.wallet_balance >= exWallet + payout - 0.02 &&
-        inc.wallet_balance <= exWallet + payout + 0.02 &&
-        inc.received_amount >= exReceived + payout - 0.02 &&
-        inc.received_amount <= exReceived + payout + 0.02 &&
-        inc.pending_amount <= exPending &&
-        inc.pending_amount >= exPending - payout - 0.02 &&
-        orderClaimWindowElapsed(preOrd, orderNumber, validMemberSlotMsFromMap(inc));
+        postOrd.get('updatedAt', null) == request.time &&
+        inc.wallet_balance >= exWal + payout - 0.02 &&
+        inc.wallet_balance <= exWal + payout + 0.02 &&
+        inc.received_amount >= exRec + payout - 0.02 &&
+        inc.received_amount <= exRec + payout + 0.02 &&
+        inc.pending_amount <= exPen &&
+        inc.pending_amount >= exPen - payout - 0.02 &&
+        orderClaimWindowElapsed(preOrd, orderNumber, inc.get('daily_claim_slot_ms', 0));
     }
 
     function isValidWeeklySalaryClaimDoc(data, claimId, uid) {
@@ -688,13 +651,12 @@ service cloud.firestore {
     }
 
     function memberTargetClaimActionOk(inc, ex, uid, changed) {
-      return memberBaseActiveOk(ex, uid) &&
-        isLegacyActiveStatus(ex) &&
+      let cid = inc.get('last_target_claim_id', '');
+      return isLegacyActiveStatus(ex) &&
         changed.hasOnly(['wallet_balance', 'last_target_claim_id', 'updatedAt']) &&
-        ('last_target_claim_id' in inc) &&
-        isValidId(inc.last_target_claim_id) &&
-        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
-        memberTargetClaimWithRef(inc, ex, uid, inc.last_target_claim_id);
+        isValidId(cid) &&
+        isNonNegNum(inc.get('wallet_balance', -1)) &&
+        memberTargetClaimWithRef(inc, ex, uid, cid);
     }
 
     function memberLoginBonusCfgOk(inc, ex, cfg) {
@@ -714,8 +676,7 @@ service cloud.firestore {
     function memberLoginBonusActionOk(inc, ex, uid, changed) {
       let cfgRef = /databases/$(database)/documents/public_config/app_settings;
       let flag = inc.get('login_bonus_awarded', null);
-      return memberBaseActiveOk(ex, uid) &&
-        isLegacyActiveStatus(ex) &&
+      return isLegacyActiveStatus(ex) &&
         changed.hasOnly(['wallet_balance', 'login_bonus_awarded', 'updatedAt']) &&
         isLegacyUnsetOrZeroFlag(ex, 'login_bonus_awarded') &&
         (flag == true || flag == 1) &&
@@ -741,15 +702,7 @@ service cloud.firestore {
     }
 
     function memberProfileOrDecreaseActionOk(inc, ex, uid, changed) {
-      return memberBaseActiveOk(ex, uid) &&
-        changed.hasOnly([
-          'name',
-          'referral_bonus_awarded',
-          'is_migrated',
-          'legacy_member_id',
-          'migration_verified',
-          'updatedAt'
-        ]) &&
+      return changed.hasOnly(['name', 'referral_bonus_awarded', 'is_migrated', 'legacy_member_id', 'migration_verified', 'updatedAt']) &&
         optStrFieldOk(inc, changed, 'name', 2, 120) &&
         (!changed.hasAny(['referral_bonus_awarded']) || (isLegacyUnsetOrZeroFlag(ex, 'referral_bonus_awarded') && optFlagFieldOk(inc, changed, 'referral_bonus_awarded'))) &&
         optFlagFieldOk(inc, changed, 'is_migrated') &&
@@ -812,20 +765,13 @@ service cloud.firestore {
     }
 
     function memberWithdrawActionOk(inc, ex, uid, changed) {
-      return memberBaseActiveOk(ex, uid) &&
-        isLegacyActiveStatus(ex) &&
+      let reqNum = inc.get('last_withdraw_req_num', '');
+      return isLegacyActiveStatus(ex) &&
         !isUidDeleted(uid) &&
-        changed.hasOnly([
-          'wallet_balance',
-          'last_withdraw_req_num',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        memberCreatedAtBackfillOk(inc, ex, changed) &&
-        'last_withdraw_req_num' in inc &&
-        isValidId(inc.last_withdraw_req_num) &&
-        'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
-        memberWithdrawWithRef(inc, ex, uid, inc.last_withdraw_req_num);
+        changed.hasOnly(['wallet_balance', 'last_withdraw_req_num', 'createdAt', 'updatedAt']) &&
+        isValidId(reqNum) &&
+        isNonNegNum(inc.get('wallet_balance', -1)) &&
+        memberWithdrawWithRef(inc, ex, uid, reqNum);
     }
 
     function memberOwnerUpdateRoute(inc, ex, uid, changed) {
@@ -839,21 +785,22 @@ service cloud.firestore {
               ? memberTargetClaimActionOk(inc, ex, uid, changed)
               : changed.hasAny(['login_bonus_awarded'])
                 ? memberLoginBonusActionOk(inc, ex, uid, changed)
-                : changed.hasAny(['last_claim_order_num'])
+                : (changed.hasAny(['last_claim_order_num']) || ('last_claim_order_num' in inc && changed.hasAny(['wallet_balance', 'received_amount', 'pending_amount'])))
                   ? memberDailyClaimActionOk(inc, ex, uid, changed)
-                  : (
-                      ('last_claim_order_num' in inc &&
-                        changed.hasOnly(['wallet_balance', 'pending_amount', 'received_amount', 'last_claim_order_num', 'daily_claim_slot_ms', 'createdAt', 'updatedAt']))
-                        ? memberDailyClaimActionOk(inc, ex, uid, changed)
-                        : memberProfileOrDecreaseActionOk(inc, ex, uid, changed)
-                    );
+                  : memberProfileOrDecreaseActionOk(inc, ex, uid, changed);
+    }
+
+    function memberOwnerUpdateOkChecked(inc, ex, uid, changed) {
+      return inc.get('updatedAt', null) == request.time &&
+        memberBaseActiveOk(ex, uid) &&
+        memberCreatedAtBackfillOk(inc, ex, changed) &&
+        memberOwnerUpdateRoute(inc, ex, uid, changed);
     }
 
     function memberOwnerUpdateOkMap(inc, ex, uid) {
       return inc is map &&
         ex is map &&
-        inc.get('updatedAt', null) == request.time &&
-        memberOwnerUpdateRoute(inc, ex, uid, inc.diff(ex).affectedKeys());
+        memberOwnerUpdateOkChecked(inc, ex, uid, inc.diff(ex).affectedKeys());
     }
 
     function memberOwnerUpdateOk(uid) {
@@ -1234,42 +1181,38 @@ service cloud.firestore {
 
     function isValidOrderClaimUpdate(inc, ex, uid, orderNumber) {
       let exDays = safeOrderDaysClaimed(ex);
+      let exCreated = ex.get('createdAt', null);
+      let hasCreated = exCreated is timestamp;
+      let totDays = ex.get('total_days', 0);
+      let payAmt = ex.get('daily_payout_amount', -1);
+      let nextDays = inc.get('days_claimed', -1);
+      let nextStatus = inc.get('status', '');
       return docHasUid(ex, uid) &&
         docHasUid(inc, uid) &&
-        (!('order_number' in ex) || ('order_number' in inc && ex.order_number == inc.order_number)) &&
-        (!('createdAt' in ex) || !(ex.createdAt is timestamp) || ('createdAt' in inc && inc.createdAt == ex.createdAt)) &&
-        'updatedAt' in inc && inc.updatedAt == request.time &&
-        ('status' in ex) &&
-        ex.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
-        ('status' in inc) &&
-        inc.status in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
-        ('total_days' in ex) && ex.total_days is number && ex.total_days >= 1 && ex.total_days <= 3650 &&
-        ('daily_payout_amount' in ex) && ex.daily_payout_amount is number && ex.daily_payout_amount >= 0 &&
-        exDays < ex.total_days &&
-        ('days_claimed' in inc) && inc.days_claimed is int &&
-        inc.days_claimed == exDays + 1 &&
-        (inc.days_claimed < ex.total_days || inc.status == 'completed') &&
+        (!('order_number' in ex) || inc.get('order_number', null) == ex.order_number) &&
+        (!hasCreated || inc.get('createdAt', null) == exCreated) &&
+        inc.get('updatedAt', null) == request.time &&
+        ex.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
+        nextStatus in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+        totDays is number && totDays >= 1 && totDays <= 3650 &&
+        payAmt is number && payAmt >= 0 &&
+        exDays < totDays &&
+        nextDays is int && nextDays == exDays + 1 &&
+        (nextDays < totDays || nextStatus == 'completed') &&
         (!('claimed_at' in inc) || inc.claimed_at == null || (inc.claimed_at is string && inc.claimed_at.size() <= 64)) &&
         (!('payout_verified_at' in inc) || inc.payout_verified_at == null || (inc.payout_verified_at is string && inc.payout_verified_at.size() <= 64)) &&
         (!('first_24h_ends_at' in inc) || (inc.first_24h_ends_at is string && inc.first_24h_ends_at.size() <= 64)) &&
         (!('second_24h_ends_at' in inc) || (inc.second_24h_ends_at is string && inc.second_24h_ends_at.size() <= 64)) &&
         (!('claim_anchor_at' in ex)
           ? (!('claim_anchor_at' in inc) || (inc.claim_anchor_at is string && inc.claim_anchor_at.size() <= 64))
-          : ('claim_anchor_at' in inc && inc.claim_anchor_at == ex.claim_anchor_at)) &&
+          : inc.get('claim_anchor_at', null) == ex.claim_anchor_at) &&
         (!('claim_anchor_ms' in ex)
-          ? (!('claim_anchor_ms' in inc) || (inc.claim_anchor_ms is int && inc.claim_anchor_ms >= 1577836800000 && inc.claim_anchor_ms <= 4102444800000 && (!('createdAt' in ex) || !(ex.createdAt is timestamp) || inc.claim_anchor_ms >= ex.createdAt.toMillis())))
-          : ('claim_anchor_ms' in inc && inc.claim_anchor_ms == ex.claim_anchor_ms)) &&
+          ? (!('claim_anchor_ms' in inc) || (inc.claim_anchor_ms is int && inc.claim_anchor_ms >= 1577836800000 && inc.claim_anchor_ms <= 4102444800000 && (!hasCreated || inc.claim_anchor_ms >= exCreated.toMillis())))
+          : inc.get('claim_anchor_ms', null) == ex.claim_anchor_ms) &&
         orderClaimWindowElapsed(ex, orderNumber, memberUnifiedSlotMsAfter(uid)) &&
         inc.diff(ex).affectedKeys().hasOnly([
-          'days_claimed',
-          'status',
-          'claimed_at',
-          'payout_verified_at',
-          'first_24h_ends_at',
-          'second_24h_ends_at',
-          'claim_anchor_at',
-          'claim_anchor_ms',
-          'updatedAt'
+          'days_claimed', 'status', 'claimed_at', 'payout_verified_at',
+          'first_24h_ends_at', 'second_24h_ends_at', 'claim_anchor_at', 'claim_anchor_ms', 'updatedAt'
         ]);
     }
 
@@ -2520,7 +2463,7 @@ service cloud.firestore {
         isValidPhone(incoming().get('account_number', '')) &&
         incoming().get('approval_status', '') in ['pending', 'pending_admin']
       );
-      allow update: if resource != null && request.auth != null && request.resource != null && resource.data is map && request.resource.data is map && isAdmin();
+      allow update: if resource != null && hasIncomingMap() && isAdmin();
       allow delete: if isAdmin();
     }
 
