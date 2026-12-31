@@ -884,6 +884,8 @@ export function MyProductsView({
   secondWindowHours = 24,
   unifiedClaimSlotMs = null,
   busy,
+  ordersLoaded = true,
+  ordersSyncing = false,
   claimingOrderIds,
   feedback,
   onClaimOrder,
@@ -899,6 +901,8 @@ export function MyProductsView({
   secondWindowHours?: number;
   unifiedClaimSlotMs?: number | null;
   busy?: boolean;
+  ordersLoaded?: boolean;
+  ordersSyncing?: boolean;
   claimingOrderIds?: Array<string | number>;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
   onClaimOrder: (orderId: number | string) => void;
@@ -1016,7 +1020,14 @@ export function MyProductsView({
           </button>
         </div>
 
-        {filtered.length === 0 ? (
+        {!ordersLoaded ? (
+          <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center space-y-2.5">
+            <Loader2 className="w-6 h-6 animate-spin text-[#C8102E] mx-auto" />
+            <p className="text-sm font-bold text-slate-700">
+              {isBn ? 'সার্ভার থেকে পণ্যের অবস্থা যাচাই হচ্ছে...' : 'Checking product status from server...'}
+            </p>
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center space-y-3">
             <p className="text-sm text-slate-600">
               {isBn ? 'এই বিভাগে এখনো কোনো পণ্য নেই।' : 'No products in this tab yet.'}
@@ -1151,6 +1162,18 @@ export function MyProductsView({
                     claimedDays < totalDays &&
                     (() => {
                       if (claimView.mode === 'claim') {
+                        if (ordersSyncing) {
+                          return (
+                            <button
+                              type="button"
+                              disabled
+                              className="w-full py-2 px-2 rounded-full bg-slate-400/90 text-white font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
+                            >
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>{isBn ? 'অবস্থা যাচাই হচ্ছে...' : 'Checking status...'}</span>
+                            </button>
+                          );
+                        }
                         const isClaimingThis = Boolean(
                           claimingOrderIds &&
                             (claimingOrderIds.includes(ord.id) ||

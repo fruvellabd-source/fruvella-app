@@ -3422,8 +3422,10 @@ async function run() {
         })
         .firestore();
 
-      await assertFails(getDoc(doc(unlistedHardcodedEmailDb, 'admin_audit_logs', 'any_log')));
+      await assertFails(getDoc(doc(unlistedHardcodedEmailDb, 'audit_logs', 'any_log')));
+      await assertFails(getDocs(collection(unlistedHardcodedEmailDb, 'admins')));
       await assertSucceeds(getDocs(collection(listedUnverifiedDb, 'admins')));
+      await assertSucceeds(getDoc(doc(listedUnverifiedDb, 'audit_logs', 'any_log')));
     });
 
     await check('SEC_AUDIT_2_CHAT_SENDER_TYPE', 'Members and guests cannot spoof ai/system sender_type; only user is allowed', async () => {

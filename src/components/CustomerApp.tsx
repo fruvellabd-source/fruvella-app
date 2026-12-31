@@ -211,6 +211,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [supportUnreadCount, setSupportUnreadCount] = useState(0);
   const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
   const [retryingProfile, setRetryingProfile] = useState(false);
+  const [ordersHydrated, setOrdersHydrated] = useState(false);
+  const [ordersSyncing, setOrdersSyncing] = useState(true);
+  const serverClockOffsetMsRef = useRef<number>(0);
+  const loadMeSeqRef = useRef<number>(0);
 
   const [nowMs, setNowMs] = useState(Date.now());
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -463,12 +467,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   }, [loadActiveTopupNumbers]);
 
   const loadMe = useCallback(async (fresh = false) => {
+    const reqSeq = ++loadMeSeqRef.current;
+    setOrdersSyncing(true);
     const retryDelays = [350, 800];
     let lastErr: any = null;
+    try {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await authPersistenceReady;
         const data = await apiFetch<any>(fresh || attempt > 0 ? '/api/me?fresh=1' : '/api/me');
+        if (reqSeq !== loadMeSeqRef.current) return;
+        const nextOffsetMs =
+          typeof data.serverClockOffsetMs === 'number' && Number.isFinite(data.serverClockOffsetMs)
+            ? data.serverClockOffsetMs
+            : typeof data.serverNow === 'string' && Number.isFinite(Date.parse(data.serverNow))
+              ? Date.parse(data.serverNow) - Date.now()
+              : serverClockOffsetMsRef.current;
+        serverClockOffsetMsRef.current = nextOffsetMs;
+        const serverSyncedNowMs = Date.now() + nextOffsetMs;
+        setNowMs(serverSyncedNowMs);
         let effectiveUser: UserProfile = data.user;
         let effectiveOrders: OrderRecord[] = data.orders || [];
         let effectiveTopups: TopupRequest[] = data.topups || [];
@@ -586,6 +603,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           setOrders(reconciledOrders);
           setProductPurchaseCounts(data.productPurchaseCounts || {});
           setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
+          setOrdersHydrated(true);
         }
         setDailyLedgers(data.dailyLedgers || []);
         setTransactions(effectiveTransactions);
@@ -669,6 +687,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     // Never silently log out on slow/failed Firestore reads: surface the real error with Retry + Logout.
     const errMsg = String(lastErr?.message || 'প্রোফাইল লোড করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।').trim();
     setProfileLoadError(errMsg);
+    } finally {
+      if (reqSeq === loadMeSeqRef.current) {
+        setOrdersSyncing(false);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -795,7 +818,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       }
     });
     loadLiveConfig();
-    loadMe();
+    loadMe(true);
     const refreshAll = () => {
       loadLiveConfig();
       loadMe(true);
@@ -900,9 +923,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
   useEffect(() => {
     if (subPage !== 'my_products') return;
-    setNowMs(Date.now());
+    setNowMs(Date.now() + serverClockOffsetMsRef.current);
     const tick = setInterval(() => {
-      setNowMs(Date.now());
+      setNowMs(Date.now() + serverClockOffsetMsRef.current);
     }, 1000);
     return () => clearInterval(tick);
   }, [subPage, orders.length]);
@@ -1017,7 +1040,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     const targetOrd = orders.find(
       (o) => String(o.id) === key || String(o.order_number || '') === key
     );
-    const todayBdKey = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+    const effectiveClickNowMs = Date.now() + serverClockOffsetMsRef.current;
+    const todayBdKey = new Date(effectiveClickNowMs + 6 * 3600 * 1000).toISOString().slice(0, 10);
     const lastClaimStr = String(
       targetOrd?.last_claimed_at || targetOrd?.claimed_at || targetOrd?.payout_verified_at || ''
     );
@@ -1125,7 +1149,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       );
 
       const payout = Number(res.payoutAmt || 0);
-      const claimNowMs = Date.now();
+      const claimNowMs = Date.now() + serverClockOffsetMsRef.current;
       const updatedOrd: OrderRecord | undefined = res.order
         ? {
             ...res.order,
@@ -2147,6 +2171,8 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             secondWindowHours={Number(settings.second_window_hours || '24') || 24}
             unifiedClaimSlotMs={user.daily_claim_slot_ms ?? null}
             busy={busy}
+            ordersLoaded={ordersHydrated}
+            ordersSyncing={ordersSyncing}
             claimingOrderIds={claimingOrderIds}
             feedback={
               actionFeedback && (actionFeedback.scope === 'order' || actionFeedback.scope === 'claim')

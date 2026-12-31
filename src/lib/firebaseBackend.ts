@@ -3273,8 +3273,14 @@ export async function handleFirebaseApiRequest(
           const nextDays = Number(od.days_claimed || 0);
           const prevTerminal = terminalOrderStatuses.has(String(prev.status || ''));
           const nextTerminal = terminalOrderStatuses.has(String(od.status || ''));
-          const prevClaimMs = parseFirestoreTimestampMs(prev.claimed_at);
-          const nextClaimMs = parseFirestoreTimestampMs(od.claimed_at);
+          const prevClaimMs = Math.max(
+            Number.isFinite(parseFirestoreTimestampMs(prev.claimed_at)) ? parseFirestoreTimestampMs(prev.claimed_at) : 0,
+            Number.isFinite(parseFirestoreTimestampMs(prev.payout_verified_at)) ? parseFirestoreTimestampMs(prev.payout_verified_at) : 0
+          ) || NaN;
+          const nextClaimMs = Math.max(
+            Number.isFinite(parseFirestoreTimestampMs(od.claimed_at)) ? parseFirestoreTimestampMs(od.claimed_at) : 0,
+            Number.isFinite(parseFirestoreTimestampMs(od.payout_verified_at)) ? parseFirestoreTimestampMs(od.payout_verified_at) : 0
+          ) || NaN;
           const pickNext =
             nextDays > prevDays ||
             (nextTerminal && !prevTerminal) ||
@@ -3294,7 +3300,12 @@ export async function handleFirebaseApiRequest(
             days_claimed: Math.max(prevDays, nextDays),
             ...(mergedAnchorMs > 0 ? { claim_anchor_ms: mergedAnchorMs } : {}),
             ...(mergedAnchorAt ? { claim_anchor_at: mergedAnchorAt } : {}),
-            ...(latestClaimMsForMerge > 0 ? { claimed_at: new Date(latestClaimMsForMerge).toISOString() } : {}),
+            ...(latestClaimMsForMerge > 0
+              ? {
+                  claimed_at: new Date(latestClaimMsForMerge).toISOString(),
+                  payout_verified_at: new Date(latestClaimMsForMerge).toISOString(),
+                }
+              : {}),
             status: nextTerminal ? od.status : prevTerminal ? prev.status : (pickNext ? od.status : prev.status),
           });
         }
@@ -3388,7 +3399,10 @@ export async function handleFirebaseApiRequest(
         ].filter((ms) => Number.isFinite(ms) && ms > 0);
         const latestClaimMs = claimMsCandidates.length > 0 ? Math.max(...claimMsCandidates) : NaN;
         const claimedTodayFlag =
-          Number.isFinite(latestClaimMs) && effectiveTodayBdDay !== '' && toBangladeshDateKey(latestClaimMs) === effectiveTodayBdDay;
+          (Boolean(probe?.txBdDay) && effectiveTodayBdDay !== '' && probe?.txBdDay === effectiveTodayBdDay) ||
+          (Number.isFinite(latestClaimMs) &&
+            effectiveTodayBdDay !== '' &&
+            toBangladeshDateKey(latestClaimMs) === effectiveTodayBdDay);
         const orderAnchorMs = computeFixedClaimAnchorMs({
           claimAnchorMs: od.claim_anchor_ms,
           claimAnchorAt: od.claim_anchor_at,
@@ -3693,7 +3707,8 @@ export async function handleFirebaseApiRequest(
       productPurchaseCountsBySlug,
       ordersFetchFailed,
       supportUnreadCount: 0,
-      serverNow: new Date().toISOString(),
+      serverNow: new Date(Date.now() + clockOffsetMs).toISOString(),
+      serverClockOffsetMs: Math.round(clockOffsetMs),
     };
     if (!ordersFetchFailed) {
       _meCache.set(cur.uid, { ts: Date.now(), data: mePayload });
@@ -4734,11 +4749,14 @@ export async function handleFirebaseApiRequest(
     claimWorkPromise = (async () => {
       const isNumericId = /^\d+$/.test(idOrNum);
 
-      // Search BOTH collections used by /api/me and fetchOrdersFromFirestoreDetailed + existing member daily_payout txs
+      // Search BOTH collections used by /api/me and fetchOrdersFromFirestoreDetailed + existing member daily_payout txs (server-first!)
+      const subOrdersQuery = collection(db, 'members', cur.uid, 'orders');
+      const topOrdersQuery = query(collection(db, 'orders'), where('uid', '==', cur.uid));
+      const memberTxQuery = query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(250));
       const [subSnapList, topSnapList, memberTxSnap] = await Promise.all([
-        getDocs(collection(db, 'members', cur.uid, 'orders')).catch(() => null),
-        getDocs(query(collection(db, 'orders'), where('uid', '==', cur.uid))).catch(() => null),
-        getDocs(query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(250))).catch(() => null),
+        getDocsFromServer(subOrdersQuery).catch(() => getDocs(subOrdersQuery)).catch(() => null),
+        getDocsFromServer(topOrdersQuery).catch(() => getDocs(topOrdersQuery)).catch(() => null),
+        getDocsFromServer(memberTxQuery).catch(() => getDocs(memberTxQuery)).catch(() => null),
       ]);
       const matchesKey = (d: any) => {
         const data = d.data() || {};
@@ -5137,6 +5155,7 @@ export async function handleFirebaseApiRequest(
                   status: 'waiting_24h',
                   days_claimed: nextDaysClaimed,
                   claimed_at: nowIso,
+                  payout_verified_at: nowIso,
                   first_24h_ends_at: new Date(guard.nextFirstEndsMs).toISOString(),
                   second_24h_ends_at: new Date(guard.nextSecondEndsMs).toISOString(),
                   updatedAt: serverTimestamp(),

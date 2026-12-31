@@ -803,7 +803,7 @@ export function subscribeMemberLiveCollections(
       } else {
         if (!sawInitialServer) {
           sawInitialServer = true;
-          if (!sawInitialLocal || Date.now() - startedAt < 2500) {
+          if (!sawInitialLocal) {
             sawInitialLocal = true;
             return false;
           }
