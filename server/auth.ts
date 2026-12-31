@@ -231,6 +231,26 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
+export function signGuestSupportToken(guestSessionId: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`guest_support:${guestSessionId}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+export function verifyGuestSupportToken(guestSessionId: string, token: string): boolean {
+  if (!guestSessionId || !token || typeof token !== 'string') return false;
+  try {
+    const expected = signGuestSupportToken(guestSessionId);
+    const a = Buffer.from(token.trim());
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
 export function parseCookie(req: Request, name: string): string {
   const cookieHeader = req.headers.cookie || '';
   for (const part of cookieHeader.split(';')) {

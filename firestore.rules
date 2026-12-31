@@ -40,19 +40,6 @@ service cloud.firestore {
       return phone is string && phone.size() >= 11 && phone.size() <= 15 && phone.matches('^01[0-9]{9}$');
     }
 
-    function isVerifiedOwnerAdminEmail() {
-      return isSignedIn() &&
-        request.auth.token is map &&
-        request.auth.token.get('email', '') == 'fruvella.bd@gmail.com' &&
-        request.auth.token.get('email_verified', false) == true;
-    }
-
-    function isHardcodedRealAdminEmail() {
-      return isSignedIn() &&
-        request.auth.token is map &&
-        request.auth.token.get('email', '') == 'admin.01777777770@auth.fruvella.app';
-    }
-
     function docHasUid(data, uid) {
       return data is map && data.get('uid', null) == uid;
     }
@@ -65,26 +52,16 @@ service cloud.firestore {
       return existsAfter(ref) ? docHasUid(getAfter(ref).data, uid) : false;
     }
 
-    function isPrimaryAdminUid(uid) {
-      return refHasUid(/databases/$(database)/documents/admin_registry/primary_v2, uid);
-    }
-
     function isAdminNoIdCheck(authUid) {
-      return isVerifiedOwnerAdminEmail() ||
-        isHardcodedRealAdminEmail() ||
-        (isValidId(authUid)
-          ? (exists(/databases/$(database)/documents/admins/$(authUid)) || isPrimaryAdminUid(authUid))
-          : false);
+      return isSignedIn() &&
+        isValidId(authUid) &&
+        exists(/databases/$(database)/documents/admins/$(authUid));
     }
 
     function isAdmin() {
-      return isSignedIn() && (
-        isVerifiedOwnerAdminEmail() ||
-        isHardcodedRealAdminEmail() ||
-        (isValidId(request.auth.uid)
-          ? (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) || isPrimaryAdminUid(request.auth.uid))
-          : false)
-      );
+      return isSignedIn() &&
+        isValidId(request.auth.uid) &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
     function deletedUidDocId(uid) {
@@ -127,12 +104,13 @@ service cloud.firestore {
         (!('last_claim_order_num' in d) || isValidId(d.last_claim_order_num)) &&
         (!('last_withdraw_req_num' in d) || isValidId(d.last_withdraw_req_num)) &&
         (!('last_weekly_claim_id' in d) || isValidId(d.last_weekly_claim_id)) &&
-        (!('last_target_claim_id' in d) || isValidId(d.last_target_claim_id));
+        (!('last_target_claim_id' in d) || isValidId(d.last_target_claim_id)) &&
+        (!('daily_claim_slot_ms' in d) || (d.daily_claim_slot_ms is int && d.daily_claim_slot_ms >= 1577836800000 && d.daily_claim_slot_ms <= 4102444800000));
     }
 
     function isValidMemberCreateKeys(ks) {
       return ks.size() >= 16 &&
-        ks.size() <= 33 &&
+        ks.size() <= 34 &&
         ks.hasAll([
           'uid',
           'member_code',
@@ -183,6 +161,7 @@ service cloud.firestore {
           'last_withdraw_req_num',
           'last_weekly_claim_id',
           'last_target_claim_id',
+          'daily_claim_slot_ms',
           'createdAt',
           'updatedAt'
         ]);
@@ -372,10 +351,13 @@ service cloud.firestore {
           'received_amount',
           'referral_bonus_total',
           'login_bonus_awarded',
+          'referral_bonus_awarded',
           'createdAt',
           'last_order_num',
+          'daily_claim_slot_ms',
           'updatedAt'
         ]) &&
+        memberDailyClaimSlotUpdateOk(inc, ex, changed) &&
         'topup_wallet_balance' in inc && isNonNegNum(inc.topup_wallet_balance) &&
         'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
         'product_bonus_total' in inc && isNonNegNum(inc.product_bonus_total) &&
@@ -383,6 +365,10 @@ service cloud.firestore {
         inc.topup_wallet_balance <= safeNonNegNum(ex, 'topup_wallet_balance') &&
         (!('received_amount' in changed) || safeNonNegNum(inc, 'received_amount') == safeNonNegNum(ex, 'received_amount')) &&
         (!('referral_bonus_total' in changed) || safeNonNegNum(inc, 'referral_bonus_total') == safeNonNegNum(ex, 'referral_bonus_total')) &&
+        (
+          !('referral_bonus_awarded' in changed) ||
+          (isLegacyUnsetOrZeroFlag(ex, 'referral_bonus_awarded') && (inc.referral_bonus_awarded == true || inc.referral_bonus_awarded == 1))
+        ) &&
         (
           !('login_bonus_awarded' in changed) ||
           (isLegacyUnsetOrZeroFlag(ex, 'login_bonus_awarded') &&
@@ -405,7 +391,8 @@ service cloud.firestore {
           inc,
           ex,
           get(ordRef).data,
-          getAfter(ordRef).data
+          getAfter(ordRef).data,
+          orderNum
         );
     }
 
@@ -418,9 +405,11 @@ service cloud.firestore {
           'pending_amount',
           'received_amount',
           'last_claim_order_num',
+          'daily_claim_slot_ms',
           'createdAt',
           'updatedAt'
         ]) &&
+        memberDailyClaimSlotUpdateOk(inc, ex, changed) &&
         'last_claim_order_num' in inc &&
         isValidId(inc.last_claim_order_num) &&
         'wallet_balance' in inc && isNonNegNum(inc.wallet_balance) &&
@@ -524,19 +513,83 @@ service cloud.firestore {
       return exists(cfgRef) ? claimWindowHoursFromCfg(get(cfgRef).data) : 24;
     }
 
-    function orderClaimWindowElapsed(ord) {
-      let claimed = safeOrderDaysClaimed(ord);
-      let hrs = claimWindowHours();
-      let createdOk = (!('createdAt' in ord && ord.createdAt is timestamp) && claimed == 0) ||
-        ('createdAt' in ord && ord.createdAt is timestamp &&
-          request.time >= ord.createdAt + duration.value(int(claimed + 1) * hrs, 'h'));
-      let updatedCooldownOk = claimed == 0 ||
-        ('updatedAt' in ord && ord.updatedAt is timestamp &&
-          request.time >= ord.updatedAt + duration.value(hrs, 'h'));
-      return createdOk && updatedCooldownOk;
+    function bdDayOfTs(ts) {
+      return int((ts.toMillis() + 21600000) / 86400000);
     }
 
-    function isValidDailyClaimDelta(inc, ex, preOrd, postOrd) {
+    function prevOrderClaimTs(ord, claimed, orderNumber) {
+      let prevTxRef = /databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(claimed)));
+      return (
+        claimed >= 1 &&
+        exists(prevTxRef) &&
+        get(prevTxRef).data is map &&
+        'createdAt' in get(prevTxRef).data &&
+        get(prevTxRef).data.createdAt is timestamp
+      )
+        ? get(prevTxRef).data.createdAt
+        : (('updatedAt' in ord && ord.updatedAt is timestamp) ? ord.updatedAt : null);
+    }
+
+    function memberDailyClaimSlotUpdateOk(inc, ex, changed) {
+      return !('daily_claim_slot_ms' in changed) || (
+        !('daily_claim_slot_ms' in ex)
+          ? (inc.daily_claim_slot_ms is int && inc.daily_claim_slot_ms >= 1577836800000 && inc.daily_claim_slot_ms <= 4102444800000)
+          : (inc.daily_claim_slot_ms == ex.daily_claim_slot_ms)
+      );
+    }
+
+    function validMemberSlotMsFromMap(m) {
+      return (
+        m is map &&
+        'daily_claim_slot_ms' in m &&
+        m.daily_claim_slot_ms is int &&
+        m.daily_claim_slot_ms >= 1577836800000 &&
+        m.daily_claim_slot_ms <= 4102444800000
+      )
+        ? m.daily_claim_slot_ms
+        : 0;
+    }
+
+    function memberUnifiedSlotMsAfter(uid) {
+      let memRef = /databases/$(database)/documents/members/$(uid);
+      return existsAfter(memRef)
+        ? validMemberSlotMsFromMap(getAfter(memRef).data)
+        : (exists(memRef) ? validMemberSlotMsFromMap(get(memRef).data) : 0);
+    }
+
+    function orderFixedSlotAfterPrevOk(ord, claimed, prevTs, hrs, unifiedMs) {
+      let hasUnified = unifiedMs >= 1577836800000 && unifiedMs <= 4102444800000;
+      let hasExplicitAnchor = ('claim_anchor_ms' in ord && ord.claim_anchor_ms is int && ord.claim_anchor_ms > 0);
+      let anchorRefMs = hasUnified ? unifiedMs : (hasExplicitAnchor ? ord.claim_anchor_ms : ord.createdAt.toMillis());
+      let nextAnchorMs = (bdDayOfTs(prevTs) + 1) * 86400000 + ((anchorRefMs + 21600000) % 86400000) - 21600000;
+      return (hrs != 24)
+        ? (request.time >= prevTs + duration.value(hrs, 'h'))
+        : hasUnified
+          ? (request.time.toMillis() >= nextAnchorMs)
+          : (
+              request.time >= ord.createdAt + duration.value(int(claimed + 1) * hrs, 'h') &&
+              (
+                request.time >= prevTs + duration.value(hrs, 'h') ||
+                request.time.toMillis() >= nextAnchorMs
+              )
+            );
+    }
+
+    function orderClaimWindowElapsed(ord, orderNumber, unifiedMs) {
+      let claimed = safeOrderDaysClaimed(ord);
+      let hrs = claimWindowHours();
+      let hasCreatedTs = ('createdAt' in ord && ord.createdAt is timestamp);
+      let prevTs = claimed >= 1 ? prevOrderClaimTs(ord, claimed, orderNumber) : null;
+      return claimed == 0
+        ? (!hasCreatedTs || request.time >= ord.createdAt + duration.value(hrs, 'h'))
+        : (
+            prevTs != null &&
+            bdDayOfTs(request.time) > bdDayOfTs(prevTs) &&
+            (!hasCreatedTs || orderFixedSlotAfterPrevOk(ord, claimed, prevTs, hrs, unifiedMs))
+          );
+    }
+
+    function isValidDailyClaimDelta(inc, ex, preOrd, postOrd, orderNumber) {
       let preDays = safeOrderDaysClaimed(preOrd);
       let payout = safeNonNegNum(preOrd, 'daily_payout_amount');
       let exWallet = safeNonNegNum(ex, 'wallet_balance');
@@ -553,13 +606,13 @@ service cloud.firestore {
         postOrd.days_claimed == preDays + 1 &&
         'updatedAt' in postOrd &&
         postOrd.updatedAt == request.time &&
-        inc.wallet_balance >= exWallet &&
+        inc.wallet_balance >= exWallet + payout - 0.02 &&
         inc.wallet_balance <= exWallet + payout + 0.02 &&
-        inc.received_amount >= exReceived &&
+        inc.received_amount >= exReceived + payout - 0.02 &&
         inc.received_amount <= exReceived + payout + 0.02 &&
         inc.pending_amount <= exPending &&
         inc.pending_amount >= exPending - payout - 0.02 &&
-        orderClaimWindowElapsed(preOrd);
+        orderClaimWindowElapsed(preOrd, orderNumber, validMemberSlotMsFromMap(inc));
     }
 
     function isValidWeeklySalaryClaimDoc(data, claimId, uid) {
@@ -691,13 +744,6 @@ service cloud.firestore {
       return memberBaseActiveOk(ex, uid) &&
         changed.hasOnly([
           'name',
-          'suspension_reason',
-          'wallet_balance',
-          'topup_wallet_balance',
-          'pending_amount',
-          'received_amount',
-          'referral_bonus_total',
-          'product_bonus_total',
           'referral_bonus_awarded',
           'is_migrated',
           'legacy_member_id',
@@ -705,13 +751,6 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         optStrFieldOk(inc, changed, 'name', 2, 120) &&
-        optStrFieldOk(inc, changed, 'suspension_reason', 0, 300) &&
-        optNumNoIncreaseOk(inc, ex, changed, 'wallet_balance') &&
-        optNumNoIncreaseOk(inc, ex, changed, 'topup_wallet_balance') &&
-        optNumNoIncreaseOk(inc, ex, changed, 'pending_amount') &&
-        optNumNoIncreaseOk(inc, ex, changed, 'received_amount') &&
-        optNumNoIncreaseOk(inc, ex, changed, 'referral_bonus_total') &&
-        optNumNoIncreaseOk(inc, ex, changed, 'product_bonus_total') &&
         (!changed.hasAny(['referral_bonus_awarded']) || (isLegacyUnsetOrZeroFlag(ex, 'referral_bonus_awarded') && optFlagFieldOk(inc, changed, 'referral_bonus_awarded'))) &&
         optFlagFieldOk(inc, changed, 'is_migrated') &&
         optStrFieldOk(inc, changed, 'legacy_member_id', 0, 64) &&
@@ -804,7 +843,7 @@ service cloud.firestore {
                   ? memberDailyClaimActionOk(inc, ex, uid, changed)
                   : (
                       ('last_claim_order_num' in inc &&
-                        changed.hasOnly(['wallet_balance', 'pending_amount', 'received_amount', 'last_claim_order_num', 'createdAt', 'updatedAt']))
+                        changed.hasOnly(['wallet_balance', 'pending_amount', 'received_amount', 'last_claim_order_num', 'daily_claim_slot_ms', 'createdAt', 'updatedAt']))
                         ? memberDailyClaimActionOk(inc, ex, uid, changed)
                         : memberProfileOrDecreaseActionOk(inc, ex, uid, changed)
                     );
@@ -1214,7 +1253,13 @@ service cloud.firestore {
         (!('payout_verified_at' in inc) || inc.payout_verified_at == null || (inc.payout_verified_at is string && inc.payout_verified_at.size() <= 64)) &&
         (!('first_24h_ends_at' in inc) || (inc.first_24h_ends_at is string && inc.first_24h_ends_at.size() <= 64)) &&
         (!('second_24h_ends_at' in inc) || (inc.second_24h_ends_at is string && inc.second_24h_ends_at.size() <= 64)) &&
-        orderClaimWindowElapsed(ex) &&
+        (!('claim_anchor_at' in ex)
+          ? (!('claim_anchor_at' in inc) || (inc.claim_anchor_at is string && inc.claim_anchor_at.size() <= 64))
+          : ('claim_anchor_at' in inc && inc.claim_anchor_at == ex.claim_anchor_at)) &&
+        (!('claim_anchor_ms' in ex)
+          ? (!('claim_anchor_ms' in inc) || (inc.claim_anchor_ms is int && inc.claim_anchor_ms >= 1577836800000 && inc.claim_anchor_ms <= 4102444800000 && (!('createdAt' in ex) || !(ex.createdAt is timestamp) || inc.claim_anchor_ms >= ex.createdAt.toMillis())))
+          : ('claim_anchor_ms' in inc && inc.claim_anchor_ms == ex.claim_anchor_ms)) &&
+        orderClaimWindowElapsed(ex, orderNumber, memberUnifiedSlotMsAfter(uid)) &&
         inc.diff(ex).affectedKeys().hasOnly([
           'days_claimed',
           'status',
@@ -1222,6 +1267,8 @@ service cloud.firestore {
           'payout_verified_at',
           'first_24h_ends_at',
           'second_24h_ends_at',
+          'claim_anchor_at',
+          'claim_anchor_ms',
           'updatedAt'
         ]);
     }
@@ -1314,8 +1361,8 @@ service cloud.firestore {
           'product_price', 'quantity', 'total_amount', 'daily_payout_amount', 'total_days', 'days_claimed',
           'product_bonus_amount', 'bonus_eligible', 'method', 'payment_method', 'channel', 'trx_id',
           'sender_number', 'target_number', 'wallet_number', 'receiver_number', 'payment_status',
-          'status', 'ordered_at', 'first_24h_ends_at', 'second_24h_ends_at', 'claimed_at',
-          'payout_verified_at', 'createdAt', 'updatedAt'
+          'status', 'ordered_at', 'first_24h_ends_at', 'second_24h_ends_at', 'claim_anchor_at',
+          'claim_anchor_ms', 'claimed_at', 'payout_verified_at', 'createdAt', 'updatedAt'
         ]);
     }
 
@@ -1336,6 +1383,8 @@ service cloud.firestore {
         (!('receiver_number' in data) || data.receiver_number == null || data.receiver_number is string) &&
         (!('first_24h_ends_at' in data) || data.first_24h_ends_at is string) &&
         (!('second_24h_ends_at' in data) || data.second_24h_ends_at is string) &&
+        (!('claim_anchor_at' in data) || (data.claim_anchor_at is string && data.claim_anchor_at.size() <= 64)) &&
+        (!('claim_anchor_ms' in data) || (data.claim_anchor_ms is int && data.claim_anchor_ms >= 1577836800000 && data.claim_anchor_ms <= 4102444800000)) &&
         (!('claimed_at' in data) || data.claimed_at == null || data.claimed_at is string) &&
         (!('payout_verified_at' in data) || data.payout_verified_at == null || data.payout_verified_at is string);
     }
@@ -1409,7 +1458,13 @@ service cloud.firestore {
             ? (inc.get('uid', '') == authUid && isValidLoginBonusTx(txNumber, inc, authUid))
             : txType == 'referral_bonus'
               ? (txNumber == ('RFB_FIRST_' + authUid) && isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(authUid)))
-              : false;
+              : txType == 'order_purchase'
+                ? (inc.get('uid', '') == authUid && inc.get('amount', 0) < 0 && isValidTxCommon(txNumber, inc))
+                : txType in ['product_bonus', 'team_target_bonus', 'target_bonus', 'admin_credit']
+                  ? (inc.get('uid', '') == authUid && inc.get('amount', 0) > 0 && isValidTxCommon(txNumber, inc))
+                  : txType == 'admin_debit'
+                    ? (inc.get('uid', '') == authUid && inc.get('amount', 0) < 0 && isValidTxCommon(txNumber, inc))
+                    : false;
     }
 
     function canCreateTransaction(txNumber, inc, authUid) {
@@ -1711,18 +1766,13 @@ service cloud.firestore {
         isValidAdminDoc(incoming(), uid) &&
         incoming().createdAt == request.time && (
           isAdmin() ||
-          (isOwner(uid) && isHardcodedRealAdminEmail()) ||
           (
             isOwner(uid) &&
-            isVerifiedOwnerAdminEmail() &&
             !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
             !exists(/databases/$(database)/documents/admin_registry/primary_v2)
           )
         );
-      allow update: if isValidId(uid) && (
-        isAdmin() ||
-        (isOwner(uid) && isHardcodedRealAdminEmail())
-      );
+      allow update: if isValidId(uid) && isAdmin();
       allow delete: if isValidId(uid) && isAdmin();
     }
 
@@ -1745,13 +1795,11 @@ service cloud.firestore {
       allow get: if true;
       allow list: if false;
       allow create: if isSignedIn() &&
-        (isVerifiedOwnerAdminEmail() || isHardcodedRealAdminEmail()) &&
         isValidAdminLock(incoming()) &&
         incoming().lockedAt == request.time &&
         (
-          (!exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
-           !exists(/databases/$(database)/documents/admin_registry/primary_v2)) ||
-          isHardcodedRealAdminEmail()
+          !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
+          !exists(/databases/$(database)/documents/admin_registry/primary_v2)
         );
       allow update, delete: if false;
     }
@@ -1763,7 +1811,6 @@ service cloud.firestore {
       );
       allow list: if false;
       allow create: if isSignedIn() &&
-        (isVerifiedOwnerAdminEmail() || isHardcodedRealAdminEmail()) &&
         isValidAdminPrimary(incoming()) &&
         incoming().uid == request.auth.uid &&
         request.auth.token is map &&
@@ -1771,20 +1818,15 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          (!exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
-           !exists(/databases/$(database)/documents/admin_registry/primary_v2)) ||
-          isHardcodedRealAdminEmail()
+          !exists(/databases/$(database)/documents/admin_registry/lock_v2) &&
+          !exists(/databases/$(database)/documents/admin_registry/primary_v2)
         );
       allow update: if resource != null &&
         request.auth != null &&
         request.resource != null &&
         resource.data is map &&
         request.resource.data is map &&
-        (
-          isAdmin() ||
-          isHardcodedRealAdminEmail() ||
-          isVerifiedOwnerAdminEmail()
-        ) &&
+        isAdmin() &&
         isValidAdminPrimary(request.resource.data) &&
         request.resource.data.get('role', null) == resource.data.get('role', null) &&
         request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null) &&
@@ -2382,7 +2424,9 @@ service cloud.firestore {
            existing().get('userId', null) == request.auth.uid) &&
           existing().get('used_at', null) == null &&
           existing().get('revoked_at', null) == null &&
-          (!('failed_attempts' in incoming()) || (incoming().get('failed_attempts', -1) is number && incoming().get('failed_attempts', -1) >= 0 && incoming().get('failed_attempts', -1) <= 3)) &&
+          existing().get('failed_attempts', 0) < 3 &&
+          incoming().get('failed_attempts', 0) >= existing().get('failed_attempts', 0) &&
+          incoming().get('failed_attempts', 0) <= 3 &&
           incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
         ) ||
         isAdmin()
@@ -2397,7 +2441,21 @@ service cloud.firestore {
         isOwner(limitId)
       );
       allow list: if isAdmin();
-      allow create, update: if isValidId(limitId) && isSignedIn() && (
+      allow create: if isValidId(limitId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          hasIncomingMap() &&
+          isOwner(limitId) &&
+          incoming().get('uid', null) == request.auth.uid &&
+          incoming().keys().hasAll(['uid', 'consecutive_failures', 'updatedAt']) &&
+          incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          incoming().consecutive_failures == 1 &&
+          (!('phone' in incoming()) || incoming().phone == null || isValidPhone(incoming().phone)) &&
+          (!('blocked_until' in incoming()) || incoming().blocked_until == null) &&
+          incoming().updatedAt == request.time
+        )
+      );
+      allow update: if isValidId(limitId) && isSignedIn() && (
         isAdmin() ||
         (
           hasIncomingMap() &&
@@ -2406,10 +2464,12 @@ service cloud.firestore {
           incoming().keys().hasAll(['uid', 'consecutive_failures', 'updatedAt']) &&
           incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'updated_at', 'updatedAt']) &&
           incoming().consecutive_failures is number &&
-          incoming().consecutive_failures >= 0 &&
-          incoming().consecutive_failures <= 3 &&
+          (
+            (incoming().consecutive_failures == existing().get('consecutive_failures', 0) + 1 && incoming().consecutive_failures <= 3) ||
+            (incoming().consecutive_failures == 0 && existing().get('blocked_until', null) == null)
+          ) &&
           (!('phone' in incoming()) || incoming().phone == null || isValidPhone(incoming().phone)) &&
-          (!('blocked_until' in incoming()) || incoming().blocked_until == null || (incoming().blocked_until is string && incoming().blocked_until.size() <= 64)) &&
+          (existing().get('blocked_until', null) == null || incoming().get('blocked_until', null) == existing().get('blocked_until', null)) &&
           incoming().updatedAt == request.time
         )
       );
@@ -2639,10 +2699,21 @@ service cloud.firestore {
 
     // --- Collection: /support_tickets/{ticketId} (Zero permanent delete; Archive/Hide only) ---
     match /support_tickets/{ticketId} {
+      function isValidGuestTicketId(id) {
+        return id.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}_[a-zA-Z0-9_\\-]{16,64}$');
+      }
+      function guestTicketDataMatchesId(d, id) {
+        return d is map &&
+          d.get('uid', 'invalid') == null &&
+          d.get('guest_session_id', null) is string &&
+          d.get('guest_token', null) is string &&
+          d.guest_token.size() >= 16 &&
+          id == ('tkt_guest_' + d.guest_session_id + '_' + d.guest_token);
+      }
       allow get: if isValidId(ticketId) && (
         isAdmin() ||
         (isSignedIn() && (resource == null ? ticketId == ('tkt_mem_' + request.auth.uid) : docHasUid(resource.data, request.auth.uid))) ||
-        (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') && (resource == null || resource.data.get('uid', 'invalid') == null))
+        (isValidGuestTicketId(ticketId) && (resource == null || guestTicketDataMatchesId(resource.data, ticketId)))
       );
       allow list: if isAdmin() || (
         isSignedIn() && resource != null && resource.data.uid == request.auth.uid
@@ -2650,12 +2721,7 @@ service cloud.firestore {
       allow create: if isValidId(ticketId) && (
         isAdmin() ||
         (isSignedIn() && docHasUid(incoming(), request.auth.uid) && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-        (
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') &&
-          incoming().get('uid', 'invalid') == null &&
-          incoming().get('guest_session_id', null) is string &&
-          ticketId == ('tkt_guest_' + incoming().get('guest_session_id', ''))
-        )
+        (isValidGuestTicketId(ticketId) && guestTicketDataMatchesId(incoming(), ticketId))
       );
       allow update: if resource != null && request.resource != null && isValidId(ticketId) && resource.data is map && request.resource.data is map && (
         (
@@ -2664,10 +2730,11 @@ service cloud.firestore {
           request.resource.data.get('uid', null) == resource.data.get('uid', null)
         ) ||
         (
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') &&
-          resource.data.get('uid', 'invalid') == null &&
+          isValidGuestTicketId(ticketId) &&
+          guestTicketDataMatchesId(resource.data, ticketId) &&
           request.resource.data.get('uid', 'invalid') == null &&
-          request.resource.data.get('guest_session_id', null) == resource.data.get('guest_session_id', null)
+          request.resource.data.get('guest_token', '') == resource.data.guest_token &&
+          request.resource.data.get('guest_session_id', '') == resource.data.guest_session_id
         ) ||
         isAdmin()
       );
@@ -2675,10 +2742,9 @@ service cloud.firestore {
 
       // Subcollection: /support_tickets/{ticketId}/messages/{msgId}
       match /messages/{msgId} {
-        function isValidClientSupportMsg(d, allowedSenders) {
+        function isValidClientSupportMsg(d) {
           return d is map &&
-            d.get('sender_type', '') in allowedSenders &&
-            d.get('sender_type', '') != 'agent' &&
+            d.get('sender_type', '') == 'user' &&
             d.get('sender_id', '') != 'ADMIN' &&
             !('is_archived' in d) &&
             !('is_hidden' in d) &&
@@ -2686,20 +2752,33 @@ service cloud.firestore {
             !('archived_by' in d) &&
             (!('content' in d) || (d.content is string && d.content.size() <= 4000));
         }
+        function parentGuestTicketVerified(tId) {
+          let parentExists = exists(/databases/$(database)/documents/support_tickets/$(tId));
+          return isValidGuestTicketId(tId) && (
+            !parentExists ||
+            guestTicketDataMatchesId(get(/databases/$(database)/documents/support_tickets/$(tId)).data, tId)
+          );
+        }
+        function parentGuestTicketMatchesIncomingToken(tId, d) {
+          return isValidGuestTicketId(tId) &&
+            exists(/databases/$(database)/documents/support_tickets/$(tId)) &&
+            guestTicketDataMatchesId(get(/databases/$(database)/documents/support_tickets/$(tId)).data, tId) &&
+            d.get('guest_token', '') == get(/databases/$(database)/documents/support_tickets/$(tId)).data.guest_token;
+        }
         allow get: if isValidId(ticketId) && isValidId(msgId) && (
           isAdmin() ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$')
+          parentGuestTicketVerified(ticketId)
         );
         allow list: if isValidId(ticketId) && (
           isAdmin() ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
-          ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$')
+          parentGuestTicketVerified(ticketId)
         );
         allow create: if isValidId(ticketId) && isValidId(msgId) && (
           isAdmin() ||
-          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid) && isValidClientSupportMsg(incoming(), ['member', 'ai', 'system'])) ||
-          (ticketId.matches('^tkt_guest_[a-zA-Z0-9_\\-]{20,64}$') && isValidClientSupportMsg(incoming(), ['member', 'guest', 'ai', 'system']))
+          (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid) && isValidClientSupportMsg(incoming())) ||
+          (parentGuestTicketMatchesIncomingToken(ticketId, incoming()) && isValidClientSupportMsg(incoming()))
         );
         allow update: if resource != null &&
           request.resource != null &&
@@ -2738,7 +2817,7 @@ service cloud.firestore {
             (isAdmin() &&
               d.uid == request.auth.uid &&
               (d.ticketId.matches('^tkt_mem_[a-zA-Z0-9_-]+$') ||
-                d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_-]{8,64}$')))
+                d.ticketId.matches('^tkt_guest_[a-zA-Z0-9_-]{8,128}$')))
           );
       }
       function canCreateSupportMedia(mediaId) {

@@ -37,6 +37,7 @@ import {
   X,
   Loader2,
   AlertCircle,
+  Wallet,
 } from 'lucide-react';
 import {
   DEFAULT_PRODUCT_GROUP_NAME,
@@ -116,6 +117,7 @@ import {
   auditAndRecoverMembersFromFirestoreByAdmin,
   auditOrderRuleReadinessByAdmin,
   auditAndFixDoubleDailyClaimsByAdmin,
+  auditAndFixMissingDailyPayoutCreditsByAdmin,
   checkCurrentAdminRegistrationStatus,
   safelyRegisterCurrentAdminBeforeRollout,
   syncTargetEligibilityByAdmin,
@@ -124,6 +126,7 @@ import {
   getAdminDiagnosticDetails,
   type AdminRegistrationStatus,
   type DoubleClaimAuditResult,
+  type MissingPayoutCreditAuditResult,
   type FirestoreSyncResult,
   type OrderRuleAuditResult,
 } from '../lib/firebaseAdminSync.ts';
@@ -137,7 +140,7 @@ import {
   subscribeAppSettingsFromFirestore,
 } from '../lib/firebaseCatalogSync.ts';
 import { syncMaintenanceModeToFirestore } from '../lib/firebaseMaintenance.ts';
-import { normalizeBdPhoneClient } from '../lib/firebaseMemberSync.ts';
+import { normalizeBdPhoneClient, normalizeFirebaseAuthErrorMessage } from '../lib/firebaseMemberSync.ts';
 import { ChatMediaItem } from '../lib/firebaseMedia';
 
 type AdminTab =
@@ -440,6 +443,8 @@ export function AdminPortal({
   const [orderAuditResult, setOrderAuditResult] = useState<OrderRuleAuditResult | null>(null);
   const [doubleClaimAuditBusy, setDoubleClaimAuditBusy] = useState(false);
   const [doubleClaimAuditResult, setDoubleClaimAuditResult] = useState<DoubleClaimAuditResult | null>(null);
+  const [missingPayoutAuditBusy, setMissingPayoutAuditBusy] = useState(false);
+  const [missingPayoutAuditResult, setMissingPayoutAuditResult] = useState<MissingPayoutCreditAuditResult | null>(null);
   const [newChannelNumber, setNewChannelNumber] = useState<{
     bkash: string;
     nagad: string;
@@ -1226,32 +1231,35 @@ export function AdminPortal({
         let firestorePaymentChannels: any = undefined;
         let firestoreAppSettings: any = undefined;
         let firestoreProducts: any = undefined;
-        let fbNeedsEnroll = false;
         try {
           const fbSign = await signInFirebaseAdmin(cleanPhone, passcode);
-          fbNeedsEnroll = fbSign.needsEnroll;
-          if (fbSign.idToken && fbSign.uid) {
-            firebaseIdToken = fbSign.idToken;
-            try {
-              await lockPrimaryAdminInFirestore(fbSign.uid, cleanPhone, toAdminAuthEmail(cleanPhone));
-            } catch (syncErr: any) {
-              console.warn('[Admin Login Firestore Sync]', syncErr);
-            }
-            const [primaryDoc, channelsDoc, appSettingsDoc, productsDocs] = await Promise.all([
-              fetchAdminPrimaryFromFirestore(fbSign.uid).catch(() => null),
-              fetchPaymentChannelsFromFirestore().catch(() => null),
-              fetchAppSettingsFromFirestore().catch(() => null),
-              fetchProductsFromFirestore().catch(() => []),
-            ]);
-            if (primaryDoc) firestoreAdminPrimary = primaryDoc;
-            if (channelsDoc) firestorePaymentChannels = channelsDoc;
-            if (appSettingsDoc) firestoreAppSettings = appSettingsDoc;
-            if (Array.isArray(productsDocs) && productsDocs.length > 0) {
-              firestoreProducts = productsDocs;
-            }
+          if (!fbSign?.idToken || !fbSign?.uid) {
+            setAuthError('Firebase অ্যাডমিন সাইন-ইন সম্পন্ন হয়নি। অনুগ্রহ করে মোবাইল নম্বর ও পাসওয়ার্ড যাচাই করে আবার চেষ্টা করুন।');
+            setBusy(false);
+            return;
           }
-        } catch {
-          // Proceed with server verification even if client Firebase token was reset via Secret Recovery Code
+          firebaseIdToken = fbSign.idToken;
+          try {
+            await lockPrimaryAdminInFirestore(fbSign.uid, cleanPhone, toAdminAuthEmail(cleanPhone));
+          } catch (syncErr: any) {
+            console.warn('[Admin Login Firestore Sync]', syncErr);
+          }
+          const [primaryDoc, channelsDoc, appSettingsDoc, productsDocs] = await Promise.all([
+            fetchAdminPrimaryFromFirestore(fbSign.uid).catch(() => null),
+            fetchPaymentChannelsFromFirestore().catch(() => null),
+            fetchAppSettingsFromFirestore().catch(() => null),
+            fetchProductsFromFirestore().catch(() => []),
+          ]);
+          if (primaryDoc) firestoreAdminPrimary = primaryDoc;
+          if (channelsDoc) firestorePaymentChannels = channelsDoc;
+          if (appSettingsDoc) firestoreAppSettings = appSettingsDoc;
+          if (Array.isArray(productsDocs) && productsDocs.length > 0) {
+            firestoreProducts = productsDocs;
+          }
+        } catch (signInErr: any) {
+          setAuthError(normalizeFirebaseAuthErrorMessage(signInErr, 'অ্যাডমিন মোবাইল নম্বর অথবা পাসওয়ার্ড সঠিক নয়।'));
+          setBusy(false);
+          return;
         }
 
         const res = await apiFetch<{ token: string; adminUser?: any }>(
@@ -1270,31 +1278,6 @@ export function AdminPortal({
           },
           null
         );
-
-        // If Email/Password provider is enabled later and root admin isn't locked in Firestore yet, auto-enroll & lock
-        if (!firebaseIdToken && fbNeedsEnroll && res.adminUser?.id === 0) {
-          try {
-            const fsLock = await checkAdminLockInFirestore();
-            if (!fsLock.locked) {
-              const fbReg = await registerFirebaseAdmin(cleanPhone, passcode);
-              await lockPrimaryAdminInFirestore(fbReg.uid, cleanPhone, fbReg.email);
-              await apiFetch(
-                '/api/admin/login',
-                {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    phone: cleanPhone,
-                    passcode,
-                    firebaseIdToken: fbReg.idToken,
-                  }),
-                },
-                null
-              ).catch(() => {});
-            }
-          } catch {
-            // Non-blocking if Email/Password is still disabled in Firebase Console
-          }
-        }
 
         setAdminToken(res.token);
         setAuthed(true);
@@ -2824,6 +2807,39 @@ export function AdminPortal({
                     {authed && (
                       <button
                         type="button"
+                        disabled={missingPayoutAuditBusy}
+                        onClick={async () => {
+                          setMissingPayoutAuditBusy(true);
+                          try {
+                            const res = await auditAndFixMissingDailyPayoutCreditsByAdmin({ apply: false });
+                            setMissingPayoutAuditResult(res);
+                            if (!res.ok) {
+                              notify(res.error || 'বকেয়া আয় যাচাই ব্যর্থ হয়েছে।', 'err');
+                            } else if (res.missingCount === 0) {
+                              notify(
+                                `কোনো বকেয়া দৈনিক আয় পাওয়া যায়নি (${res.scannedMembers} সদস্য, ${res.scannedPayoutTxs} টি রিসিভ যাচাইকৃত)।`,
+                                'ok'
+                              );
+                            } else {
+                              notify(
+                                `বকেয়া আয় শনাক্ত: ${res.missingCount} জন সদস্যের মোট ৳${res.totalMissingAmount} (বাকি যুক্ত: ${res.pendingCreditCount} জন)।`,
+                                'err'
+                              );
+                            }
+                          } finally {
+                            setMissingPayoutAuditBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        title="যেসব সদস্যের daily_payout লেনদেন হয়েছে কিন্তু ব্যালেন্স/প্রাপ্ত আয়ে যোগ হয়নি, তাদের নিরাপদে খুঁজুন ও এক ক্লিকে যোগ করুন (দ্বিগুণ হবে না)"
+                      >
+                        <Wallet className="w-3.5 h-3.5" />
+                        {missingPayoutAuditBusy ? 'স্ক্যান চলছে…' : 'বকেয়া আয় যাচাই ও যোগ'}
+                      </button>
+                    )}
+                    {authed && (
+                      <button
+                        type="button"
                         onClick={() => {
                           setWipeAllOpen((prev) => !prev);
                           setWipeAllConfirmText('');
@@ -3014,6 +3030,104 @@ export function AdminPortal({
                                 </div>
                               ))}
                             </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {missingPayoutAuditResult && (
+                  <div className="p-3 sm:p-4 rounded-2xl bg-emerald-50/70 border border-emerald-300 space-y-3 text-xs min-w-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <p className="font-bold text-slate-900 break-words">
+                          বকেয়া দৈনিক আয় যাচাই (যাদের রিসিভ লেনদেন হয়েছে কিন্তু ব্যালেন্সে যোগ হয়নি)
+                        </p>
+                        <p className="text-[11px] text-slate-700 break-words">
+                          যাচাই: {missingPayoutAuditResult.scannedMembers} সদস্য · {missingPayoutAuditResult.scannedPayoutTxs} রিসিভ লেনদেন — বকেয়া:{' '}
+                          <strong className="text-emerald-900">{missingPayoutAuditResult.missingCount} জন</strong> (মোট{' '}
+                          <strong className="text-emerald-900">৳{missingPayoutAuditResult.totalMissingAmount}</strong>)
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {missingPayoutAuditResult.ok && missingPayoutAuditResult.pendingCreditCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={missingPayoutAuditBusy}
+                            onClick={async () => {
+                              setMissingPayoutAuditBusy(true);
+                              try {
+                                const res = await auditAndFixMissingDailyPayoutCreditsByAdmin({ apply: true });
+                                setMissingPayoutAuditResult(res);
+                                if (!res.ok) {
+                                  notify(res.error || 'বকেয়া আয় যুক্ত করতে ব্যর্থ হয়েছে।', 'err');
+                                } else {
+                                  notify(
+                                    `${res.appliedCount} জন সদস্যকে মোট ৳${res.appliedAmount} নিরাপদে যুক্ত করা হয়েছে (দ্বিগুণ ছাড়া)।`,
+                                    'ok'
+                                  );
+                                  await loadData(true);
+                                }
+                              } finally {
+                                setMissingPayoutAuditBusy(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[11px] font-bold"
+                          >
+                            {missingPayoutAuditBusy
+                              ? 'যুক্ত হচ্ছে…'
+                              : `বকেয়া ৳${missingPayoutAuditResult.totalMissingAmount} যোগ করুন (দ্বিগুণ হবে না)`}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setMissingPayoutAuditResult(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-[11px] font-bold"
+                        >
+                          বন্ধ করুন
+                        </button>
+                      </div>
+                    </div>
+                    {!missingPayoutAuditResult.ok ? (
+                      <p className="text-red-700 font-bold break-words">{missingPayoutAuditResult.error}</p>
+                    ) : missingPayoutAuditResult.items.length === 0 ? (
+                      <p className="text-emerald-800 font-bold">
+                        সব সদস্যের দৈনিক আয়ের লেনদেন প্রাপ্ত আয় ও ব্যালেন্সের সাথে মিলছে।
+                      </p>
+                    ) : (
+                      <div className="max-h-[28rem] overflow-y-auto space-y-2 pr-1">
+                        {missingPayoutAuditResult.items.map((item) => (
+                          <div
+                            key={item.uid}
+                            className="p-2.5 rounded-xl bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <p className="font-bold text-slate-900">
+                                {item.memberName}{' '}
+                                <span className="font-mono text-emerald-800">({item.memberPhone})</span>
+                              </p>
+                              <p className="text-slate-600">
+                                লেনদেন: {item.payoutTxCount}টি (মোট ৳{item.txPayoutTotal}
+                                {item.doubleClaimAdjTotal > 0 ? ` − সমন্বয় ৳${item.doubleClaimAdjTotal}` : ''}) · প্রাপ্ত: ৳
+                                {item.currentReceived} · বর্তমান ব্যালেন্স: ৳{item.currentWallet}
+                              </p>
+                              {item.flatBalanceTxNumbers.length > 0 && (
+                                <p className="text-[10px] text-amber-800 font-mono break-all">
+                                  অপরিবর্তিত balance_after: {item.flatBalanceTxNumbers.join(', ')}
+                                </p>
+                              )}
+                            </div>
+                            <span
+                              className={`px-2 py-1 rounded-md font-bold shrink-0 ${
+                                item.alreadyCredited
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-amber-100 text-amber-900'
+                              }`}
+                            >
+                              {item.alreadyCredited
+                                ? `✓ যুক্ত হয়েছে (৳${item.missingAmount})`
+                                : `বকেয়া: ৳${item.missingAmount}`}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -6513,7 +6627,7 @@ export function AdminPortal({
                           if (msg.sender_type === 'ai' && Number(msg.is_unanswered_by_ai || 0) === 1) {
                             let prevMemberText = '';
                             for (let j = idx - 1; j >= 0; j--) {
-                              if (msgs[j].sender_type === 'member') {
+                              if (msgs[j].sender_type === 'member' || msgs[j].sender_type === 'user') {
                                 prevMemberText = String(msgs[j].content || '').trim();
                                 break;
                               }

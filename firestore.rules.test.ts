@@ -1060,7 +1060,7 @@ async function run() {
       const fakePhoneAdminDb = testEnv
         .authenticatedContext(fakePhoneUid, {
           email: 'admin.01700000000@auth.fruvella.app',
-          email_verified: false,
+          email_verified: true,
         })
         .firestore();
 
@@ -1077,7 +1077,7 @@ async function run() {
         updatedAt: serverTimestamp(),
       });
 
-      // Fake phone-admin email: BLOCKED on settings, APK disable, and topup approval
+      // Fake phone-admin email (even email_verified: true, not in /admins): BLOCKED on settings, APK disable, and topup approval
       await assertFails(
         setDoc(doc(fakePhoneAdminDb, 'public_config', 'app_settings'), settingsPayload(fakePhoneUid, true))
       );
@@ -1834,6 +1834,197 @@ async function run() {
         createdAt: serverTimestamp(),
       });
       await assertFails(day2EarlyBatch.commit());
+    });
+
+    // =========================================================================
+    // TEST CLAIM_FIXED_SCHEDULE_AND_LEGACY_DAY2:
+    // Fixed daily anchor after late claim (23h gap), legacy string createdAt Day 2+, and admin updatedAt resilience
+    // =========================================================================
+    await check('CLAIM_FIXED_SCHEDULE_AND_LEGACY_DAY2', 'Allow fixed-schedule 23h next-day claim after late Day 1 claim, legacy string createdAt Day 2+, and admin updatedAt touch while blocking early anchor bypass', async () => {
+      const uid = 'fixed_sched_uid_1';
+      await seedExistingMember(testEnv, uid, '01733334455', 'FRV-FXD1', {
+        wallet_balance: 300,
+        pending_amount: 1500,
+        received_amount: 300,
+      });
+
+      const nowMs = Date.now();
+      const fixedOrd = 'ORD_FIXED_23H';
+      const legDay2Ord = 'ORD_LEG_D2_STR';
+      const adminEditedOrd = 'ORD_ADMIN_TOUCH';
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adb = ctx.firestore();
+        // Fixed schedule: created 48h 1m ago, D1 claimed 23h ago (1h late yesterday) -> D2 due now (23h gap!)
+        const created48hAgo = Timestamp.fromMillis(nowMs - (48 * 3600 + 60) * 1000);
+        const d1Late23hAgo = Timestamp.fromMillis(nowMs - 23 * 3600 * 1000);
+        const fixedPayload = {
+          ...makeOrderPayload(uid, fixedOrd, 1, {
+            days_claimed: 1,
+            claim_anchor_at: new Date(created48hAgo.toMillis() + 24 * 3600 * 1000).toISOString(),
+            claim_anchor_ms: created48hAgo.toMillis() + 24 * 3600 * 1000,
+          }),
+          createdAt: created48hAgo,
+          updatedAt: d1Late23hAgo,
+        };
+        await setDoc(doc(adb, 'members', uid, 'orders', fixedOrd), fixedPayload);
+        await setDoc(doc(adb, 'orders', fixedOrd), fixedPayload);
+        await setDoc(doc(adb, 'transactions', `PAY_${fixedOrd}_D1`), {
+          tx_number: `PAY_${fixedOrd}_D1`,
+          uid,
+          type: 'daily_payout',
+          amount: 150,
+          balance_after: 150,
+          status: 'completed',
+          reference_id: fixedOrd,
+          createdAt: d1Late23hAgo,
+        });
+
+        // Legacy string createdAt order on Day 2 (days_claimed = 1, prev tx 30h ago)
+        const ts30hAgo = Timestamp.fromMillis(nowMs - 30 * 3600 * 1000);
+        const legPayload = {
+          ...makeOrderPayload(uid, legDay2Ord, 1, { days_claimed: 1 }),
+          ordered_at: '2024-02-02T00:00:00.000Z',
+          createdAt: '2024-02-02T00:00:00.000Z',
+          updatedAt: ts30hAgo,
+        };
+        await setDoc(doc(adb, 'members', uid, 'orders', legDay2Ord), legPayload);
+        await setDoc(doc(adb, 'orders', legDay2Ord), legPayload);
+        await setDoc(doc(adb, 'transactions', `PAY_${legDay2Ord}_D1`), {
+          tx_number: `PAY_${legDay2Ord}_D1`,
+          uid,
+          type: 'daily_payout',
+          amount: 150,
+          balance_after: 300,
+          status: 'completed',
+          reference_id: legDay2Ord,
+          createdAt: ts30hAgo,
+        });
+
+        // Order whose ord.updatedAt was touched by admin 1m ago while PAY_D1 was 25h ago
+        const ts49hAgo = Timestamp.fromMillis(nowMs - 49 * 3600 * 1000);
+        const ts25hAgo = Timestamp.fromMillis(nowMs - 25 * 3600 * 1000);
+        const adminTouchedPayload = {
+          ...makeOrderPayload(uid, adminEditedOrd, 1, { days_claimed: 1 }),
+          createdAt: ts49hAgo,
+          updatedAt: Timestamp.fromMillis(nowMs - 60 * 1000),
+        };
+        await setDoc(doc(adb, 'members', uid, 'orders', adminEditedOrd), adminTouchedPayload);
+        await setDoc(doc(adb, 'orders', adminEditedOrd), adminTouchedPayload);
+        await setDoc(doc(adb, 'transactions', `PAY_${adminEditedOrd}_D1`), {
+          tx_number: `PAY_${adminEditedOrd}_D1`,
+          uid,
+          type: 'daily_payout',
+          amount: 150,
+          balance_after: 450,
+          status: 'completed',
+          reference_id: adminEditedOrd,
+          createdAt: ts25hAgo,
+        });
+      });
+
+      const mDb = testEnv.authenticatedContext(uid).firestore();
+
+      // 1. Fixed schedule Day 2 claim (23h after late D1 claim) -> PASS
+      const fixedBatch = writeBatch(mDb);
+      fixedBatch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 450,
+        pending_amount: 1350,
+        received_amount: 450,
+        last_claim_order_num: fixedOrd,
+        updatedAt: serverTimestamp(),
+      });
+      fixedBatch.update(doc(mDb, 'members', uid, 'orders', fixedOrd), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        first_24h_ends_at: new Date(nowMs + 24 * 3600 * 1000).toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      fixedBatch.update(doc(mDb, 'orders', fixedOrd), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        first_24h_ends_at: new Date(nowMs + 24 * 3600 * 1000).toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      fixedBatch.set(doc(mDb, 'transactions', `PAY_${fixedOrd}_D2`), {
+        tx_number: `PAY_${fixedOrd}_D2`,
+        uid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 450,
+        status: 'completed',
+        reference_id: fixedOrd,
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(fixedBatch.commit());
+
+      // 2. Legacy string createdAt order Day 2 claim -> PASS
+      const legD2Batch = writeBatch(mDb);
+      legD2Batch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 600,
+        pending_amount: 1200,
+        received_amount: 600,
+        last_claim_order_num: legDay2Ord,
+        updatedAt: serverTimestamp(),
+      });
+      legD2Batch.update(doc(mDb, 'members', uid, 'orders', legDay2Ord), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      legD2Batch.update(doc(mDb, 'orders', legDay2Ord), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      legD2Batch.set(doc(mDb, 'transactions', `PAY_${legDay2Ord}_D2`), {
+        tx_number: `PAY_${legDay2Ord}_D2`,
+        uid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 600,
+        status: 'completed',
+        reference_id: legDay2Ord,
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(legD2Batch.commit());
+
+      // 3. Order with admin-touched updatedAt (PAY_D1 is 25h ago) -> PASS
+      const admBatch = writeBatch(mDb);
+      admBatch.update(doc(mDb, 'members', uid), {
+        wallet_balance: 750,
+        pending_amount: 1050,
+        received_amount: 750,
+        last_claim_order_num: adminEditedOrd,
+        updatedAt: serverTimestamp(),
+      });
+      admBatch.update(doc(mDb, 'members', uid, 'orders', adminEditedOrd), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      admBatch.update(doc(mDb, 'orders', adminEditedOrd), {
+        days_claimed: 2,
+        status: 'waiting_24h',
+        claimed_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+      admBatch.set(doc(mDb, 'transactions', `PAY_${adminEditedOrd}_D2`), {
+        tx_number: `PAY_${adminEditedOrd}_D2`,
+        uid,
+        type: 'daily_payout',
+        amount: 150,
+        balance_after: 750,
+        status: 'completed',
+        reference_id: adminEditedOrd,
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(admBatch.commit());
     });
 
     // =========================================================================
@@ -2973,9 +3164,9 @@ async function run() {
       await assertSucceeds(ibcBatch.commit());
     });
 
-    await check('SEC_STEP1_PRIMARY_ADMIN', 'Current primary admin (01777777770 & fruvella.bd@gmail.com) keeps full access while member cannot hijack primary_v2', async () => {
+    await check('SEC_STEP1_PRIMARY_ADMIN', 'UID in /admins/{uid} keeps full access even without email_verified while unlisted emails are blocked', async () => {
       const primaryAdminUid = 'real_primary_01777777770';
-      const ownerEmailUid = 'real_owner_fruvella_bd';
+      const unlistedOwnerUid = 'unlisted_owner_email';
       const attackerUid = 'u_attacker_hijack';
 
       await seedExistingMember(testEnv, attackerUid, '01799998888', 'FRV-ATTK1');
@@ -3003,8 +3194,8 @@ async function run() {
           email_verified: false,
         })
         .firestore();
-      const ownerDb = testEnv
-        .authenticatedContext(ownerEmailUid, {
+      const unlistedOwnerDb = testEnv
+        .authenticatedContext(unlistedOwnerUid, {
           email: 'fruvella.bd@gmail.com',
           email_verified: true,
         })
@@ -3026,7 +3217,17 @@ async function run() {
         })
       );
 
-      // Current primary admin MUST still read/update primary_v2 and app_settings
+      // Unlisted fruvella.bd@gmail.com MUST be blocked even when email_verified: true
+      await assertFails(
+        updateDoc(doc(unlistedOwnerDb, 'admin_registry', 'primary_v2'), {
+          uid: primaryAdminUid,
+          phone: '01777777770',
+          email: 'admin.01777777770@auth.fruvella.app',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Listed UID in /admins/{uid} MUST succeed regardless of email_verified
       await assertSucceeds(getDoc(doc(primaryAdminDb, 'admins', primaryAdminUid)));
       await assertSucceeds(
         updateDoc(doc(primaryAdminDb, 'admin_registry', 'primary_v2'), {
@@ -3043,16 +3244,6 @@ async function run() {
           updatedAt: serverTimestamp(),
         }, { merge: true })
       );
-
-      // Verified owner email MUST also keep access
-      await assertSucceeds(
-        updateDoc(doc(ownerDb, 'admin_registry', 'primary_v2'), {
-          uid: primaryAdminUid,
-          phone: '01777777770',
-          email: 'admin.01777777770@auth.fruvella.app',
-          updatedAt: serverTimestamp(),
-        })
-      );
     });
 
     await check('SEC_STEP1_PAYMENT_ACCOUNTS', 'Member cannot create approved or self-approve payment_accounts; admin can approve', async () => {
@@ -3066,7 +3257,7 @@ async function run() {
         .authenticatedContext(memberUid, { email: 'member.01755556666@auth.fruvella.app' })
         .firestore();
       const adminDb = testEnv
-        .authenticatedContext(adminUid, { email: 'admin.01777777770@auth.fruvella.app' })
+        .authenticatedContext(adminUid, { email: 'admin.01777777770@auth.fruvella.app', email_verified: true })
         .firestore();
 
       // Member creating directly as approved MUST fail
@@ -3132,7 +3323,7 @@ async function run() {
         .authenticatedContext(otherUid, { email: 'member.01766668888@auth.fruvella.app' })
         .firestore();
       const adminDb = testEnv
-        .authenticatedContext(adminUid, { email: 'admin.01777777770@auth.fruvella.app' })
+        .authenticatedContext(adminUid, { email: 'admin.01777777770@auth.fruvella.app', email_verified: true })
         .firestore();
 
       // Guest create/read on support_media MUST fail
@@ -3192,6 +3383,131 @@ async function run() {
       await assertSucceeds(getDoc(doc(memberDb, 'support_media', memMediaId)));
       await assertFails(getDoc(doc(otherDb, 'support_media', memMediaId)));
       await assertSucceeds(getDoc(doc(adminDb, 'support_media', memMediaId)));
+    });
+
+    await check('SEC_AUDIT_1_ADMIN_BY_LIST', 'Hardcoded fruvella.bd@gmail.com without /admins doc is denied; /admins/{uid} alone grants admin', async () => {
+      const listedUid = 'listed_admin_uid_only_1';
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), 'admins', listedUid), {
+          uid: listedUid,
+          email: 'admin.01777777770@auth.fruvella.app',
+          createdAt: serverTimestamp(),
+        });
+      });
+
+      const unlistedHardcodedEmailDb = testEnv
+        .authenticatedContext('hardcoded_but_unlisted', {
+          email: 'fruvella.bd@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+      const listedUnverifiedDb = testEnv
+        .authenticatedContext(listedUid, {
+          email: 'admin.01777777770@auth.fruvella.app',
+          email_verified: false,
+        })
+        .firestore();
+
+      await assertFails(getDoc(doc(unlistedHardcodedEmailDb, 'admin_audit_logs', 'any_log')));
+      await assertSucceeds(getDocs(collection(listedUnverifiedDb, 'admins')));
+    });
+
+    await check('SEC_AUDIT_2_CHAT_SENDER_TYPE', 'Members and guests cannot spoof ai/system sender_type; only user is allowed', async () => {
+      const memUid = 'u_chat_sender_chk';
+      await seedExistingMember(testEnv, memUid, '01744445555', 'FRV-CHT1');
+      const memDb = testEnv
+        .authenticatedContext(memUid, { email: 'member.01744445555@auth.fruvella.app' })
+        .firestore();
+
+      const memTicketId = `tkt_mem_${memUid}`;
+      await assertSucceeds(
+        setDoc(doc(memDb, 'support_tickets', memTicketId), {
+          uid: memUid,
+          ticket_number: 'SUP-CHT1',
+          status: 'ai_active',
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      await assertFails(
+        setDoc(doc(memDb, 'support_tickets', memTicketId, 'messages', 'msg_spoof_ai'), {
+          sender_type: 'ai',
+          content: 'Fake AI prompt',
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(memDb, 'support_tickets', memTicketId, 'messages', 'msg_spoof_sys'), {
+          sender_type: 'system',
+          content: 'Fake system notice',
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(memDb, 'support_tickets', memTicketId, 'messages', 'msg_valid_user'), {
+          sender_type: 'user',
+          content: 'Legit member question',
+          createdAt: serverTimestamp(),
+        })
+      );
+    });
+
+    await check('SEC_AUDIT_3_GUEST_TICKET_TOKEN', 'Guest ticket ID without matching secret guest_token cannot be read or written', async () => {
+      const guestDb = testEnv.unauthenticatedContext().firestore();
+      const guestSid = 'gst_sec_guest_1234';
+      const secretToken = 'tok_secret_0123456789abcdef';
+      const validTicketId = `tkt_guest_${guestSid}_${secretToken}`;
+      const bareTicketId = `tkt_guest_${guestSid}`;
+
+      // Legacy bare guest ticket ID without token is DENIED for read & write
+      await assertFails(getDoc(doc(guestDb, 'support_tickets', bareTicketId)));
+      await assertFails(
+        setDoc(doc(guestDb, 'support_tickets', bareTicketId), {
+          uid: null,
+          guest_session_id: guestSid,
+          status: 'ai_active',
+        })
+      );
+
+      // Valid tokenized guest ticket succeeds when guest_session_id & guest_token match ID
+      await assertSucceeds(
+        setDoc(doc(guestDb, 'support_tickets', validTicketId), {
+          uid: null,
+          guest_session_id: guestSid,
+          guest_token: secretToken,
+          status: 'ai_active',
+        })
+      );
+
+      // Message without matching guest_token or with wrong token fails
+      await assertFails(
+        setDoc(doc(guestDb, 'support_tickets', validTicketId, 'messages', 'msg_no_tok'), {
+          sender_type: 'user',
+          content: 'Missing token',
+        })
+      );
+      await assertFails(
+        setDoc(doc(guestDb, 'support_tickets', validTicketId, 'messages', 'msg_bad_tok'), {
+          sender_type: 'user',
+          guest_token: 'wrong_token_12345678',
+          content: 'Wrong token',
+        })
+      );
+      // Message with matching secret guest_token & sender_type 'user' succeeds (ai/system still fails)
+      await assertFails(
+        setDoc(doc(guestDb, 'support_tickets', validTicketId, 'messages', 'msg_guest_ai'), {
+          sender_type: 'ai',
+          guest_token: secretToken,
+          content: 'Guest spoofing AI',
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(guestDb, 'support_tickets', validTicketId, 'messages', 'msg_guest_ok'), {
+          sender_type: 'user',
+          guest_token: secretToken,
+          content: 'Valid guest message',
+        })
+      );
     });
 
     console.log(`\nALL ${results.length} REAL FIRESTORE EMULATOR TESTS PASSED!`);

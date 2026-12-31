@@ -45,6 +45,8 @@ import {
   deleteFirebaseAuthUsers,
   isTrustedOriginUrl,
   verifySessionToken,
+  signGuestSupportToken,
+  verifyGuestSupportToken,
   syncFirebaseMemberPasswordAdmin,
   createFirebaseMemberCustomToken,
   syncOrderToFirestoreAdmin,
@@ -4753,12 +4755,6 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
           { status: 409 }
         );
       }
-      if (nowMs < ms + firstIntervalMs) {
-        throw Object.assign(
-          new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে। পরবর্তী টাকা ২৪ ঘণ্টা পর গ্রহণ করতে পারবেন।'),
-          { status: 409 }
-        );
-      }
     }
 
     const claimableLedger = db
@@ -4807,12 +4803,17 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
         )
         .run(nextDaysClaimed, nowIso, nowIso, payoutTx, lockedOrd.id, req.authUser!.id, curDays);
     } else {
+      const orderedMs = lockedOrd.ordered_at ? Date.parse(String(lockedOrd.ordered_at)) : NaN;
       const prevEndsMs = lockedOrd.first_24h_ends_at ? Date.parse(String(lockedOrd.first_24h_ends_at)) : NaN;
-      let nextEndsMs = Math.max(
-        nowMs + firstIntervalMs,
-        Number.isFinite(prevEndsMs) ? prevEndsMs + firstIntervalMs : nowMs + firstIntervalMs
-      );
-      while (nextEndsMs <= nowMs + 60_000) {
+      let nextEndsMs = Number.isFinite(prevEndsMs)
+        ? prevEndsMs
+        : Number.isFinite(orderedMs)
+          ? orderedMs + firstIntervalMs
+          : nowMs + firstIntervalMs;
+      if (nextEndsMs <= nowMs) {
+        nextEndsMs += Math.floor((nowMs - nextEndsMs) / firstIntervalMs) * firstIntervalMs;
+      }
+      while (nextEndsMs <= nowMs || bdDateKey(nextEndsMs) <= todayBdKey) {
         nextEndsMs += firstIntervalMs;
       }
       const nextFirstEnds = new Date(nextEndsMs).toISOString();
@@ -4999,10 +5000,10 @@ async function resolveSupportMediaCaller(req: express.Request): Promise<SupportM
     const fbDecoded = await verifyFirebaseIdToken(bearer);
     if (fbDecoded?.uid) {
       const fbEmail = String(fbDecoded.email || '').trim().toLowerCase();
-      const isKnownAdminEmail =
-        fbEmail === 'admin.01777777770@auth.fruvella.app' ||
-        (fbEmail === 'fruvella.bd@gmail.com' && fbDecoded.email_verified === true);
-      if (isKnownAdminEmail) {
+      const configuredAdminUid = getSetting('admin_firebase_uid', '').trim();
+      const isConfiguredRootAdmin =
+        Boolean(configuredAdminUid) && fbDecoded.uid === configuredAdminUid;
+      if (isConfiguredRootAdmin) {
         const admRow = db
           .prepare(`SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
           .get() as { id: number } | undefined;
@@ -5013,7 +5014,11 @@ async function resolveSupportMediaCaller(req: express.Request): Promise<SupportM
         .get(fbDecoded.uid) as { id: number; role: string; status?: string } | undefined;
       if (uByUid && uByUid.status !== 'deleted') {
         const role: 'admin' | 'agent' | 'member' =
-          uByUid.role === 'admin' ? 'admin' : uByUid.role === 'agent' ? 'agent' : 'member';
+          uByUid.role === 'admin'
+            ? 'admin'
+            : uByUid.role === 'agent'
+            ? 'agent'
+            : 'member';
         return { id: uByUid.id, role, firebaseUid: fbDecoded.uid };
       }
       const emailPhoneMatch = fbEmail.match(/^member\.(01[3-9]\d{8})@auth\.fruvella\.app$/);
@@ -5023,7 +5028,11 @@ async function resolveSupportMediaCaller(req: express.Request): Promise<SupportM
           .get(emailPhoneMatch[1]) as { id: number; role: string; status?: string } | undefined;
         if (uByPhone && uByPhone.status !== 'deleted') {
           const role: 'admin' | 'agent' | 'member' =
-            uByPhone.role === 'admin' ? 'admin' : uByPhone.role === 'agent' ? 'agent' : 'member';
+            uByPhone.role === 'admin'
+              ? 'admin'
+              : uByPhone.role === 'agent'
+              ? 'agent'
+              : 'member';
           return { id: uByPhone.id, role, firebaseUid: fbDecoded.uid };
         }
       }
@@ -6626,16 +6635,26 @@ app.post('/api/support/idle-promo', requireAuth, (req: AuthenticatedRequest, res
 // Pre-login Guest Customer Support (AI + Live Agent) right below Login
 function getOrCreateGuestSupportSessionId(req: express.Request, res: express.Response): string {
   const fromCookie = parseCookie(req, 'fruvella_guest_support');
+  const fromCookieToken = parseCookie(req, 'fruvella_guest_token');
   const fromHeader = String(req.headers['x-guest-support-id'] || '').trim();
+  const fromHeaderToken = String(req.headers['x-guest-support-token'] || '').trim();
   const candidate = fromCookie || fromHeader;
-  if (candidate && /^[a-zA-Z0-9_-]{12,64}$/.test(candidate)) {
+  const candidateToken = fromCookie ? fromCookieToken : fromHeaderToken;
+  if (
+    candidate &&
+    /^[a-zA-Z0-9_-]{12,64}$/.test(candidate) &&
+    verifyGuestSupportToken(candidate, candidateToken)
+  ) {
     if (!fromCookie) {
       setSessionCookie(res, 'fruvella_guest_support', candidate, 60 * 60 * 24 * 7);
+      setSessionCookie(res, 'fruvella_guest_token', candidateToken, 60 * 60 * 24 * 7);
     }
     return candidate;
   }
   const fresh = `gst_${crypto.randomBytes(12).toString('hex')}`;
+  const freshToken = signGuestSupportToken(fresh);
   setSessionCookie(res, 'fruvella_guest_support', fresh, 60 * 60 * 24 * 7);
+  setSessionCookie(res, 'fruvella_guest_token', freshToken, 60 * 60 * 24 * 7);
   return fresh;
 }
 
@@ -6681,6 +6700,7 @@ app.get('/api/support/guest/ticket', (req, res) => {
 
   res.json({
     guestSessionId: sid,
+    guestSupportToken: signGuestSupportToken(sid),
     ticket: {
       ...ticket,
       queue_position: queueMeta.queuePosition,

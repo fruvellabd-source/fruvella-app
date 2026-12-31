@@ -27,6 +27,7 @@ export interface UserProfile {
   agent_duty?: string | null;
   agent_permissions?: string | null;
   admin_permissions?: string | null;
+  daily_claim_slot_ms?: number | null;
   created_at: string;
 }
 
@@ -88,6 +89,8 @@ export interface OrderRecord {
   ordered_at: string;
   first_24h_ends_at: string;
   second_24h_ends_at: string;
+  claim_anchor_at?: string | null;
+  claim_anchor_ms?: number | null;
   term_ends_at?: string;
   claimed_at?: string | null;
   last_claimed_at?: string | null;
@@ -277,7 +280,7 @@ export type SupportNavTarget =
 export interface SupportMessage {
   id: number;
   ticket_id: number;
-  sender_type: 'member' | 'ai' | 'agent' | 'system';
+  sender_type: 'member' | 'ai' | 'agent' | 'system' | 'user';
   sender_id?: number | null;
   sender_name: string;
   content: string;

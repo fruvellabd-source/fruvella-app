@@ -57,36 +57,41 @@ export function toAdminAuthEmail(phone: string): string {
   return `admin.${norm}@auth.fruvella.app`;
 }
 
+const _verifiedAdminUids = new Set<string>();
+
 export function isFirebaseAdminSessionEmail(email?: string | null): boolean {
   if (!email) return false;
   const e = email.trim().toLowerCase();
-  return e === 'fruvella.bd@gmail.com' || /^admin\.01\d{9}@auth\.fruvella\.app$/.test(e);
+  if (e.startsWith('member.') && e.endsWith('@auth.fruvella.app')) return false;
+  if (/^admin\.01\d{9}@auth\.fruvella\.app$/.test(e)) return true;
+  const cur = auth.currentUser;
+  if (
+    cur?.uid &&
+    cur.email?.trim().toLowerCase() === e &&
+    _verifiedAdminUids.has(cur.uid)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * Mirrors firestore.rules isAdmin(): strictly checks verified owner email
- * OR membership in /admins/{uid} OR exact match with /admin_registry/primary_v2.uid.
- * Never trusts arbitrary admin.<phone>@auth.fruvella.app emails.
+ * Mirrors firestore.rules isAdmin(): strictly checks membership in /admins/{uid}.
  */
 export async function verifyRegisteredAdminInFirestore(
   user?: { uid: string; email?: string | null; emailVerified?: boolean } | null
 ): Promise<boolean> {
   const target = user ?? auth.currentUser;
   if (!target?.uid) return false;
-  const emailLower = String(target.email || '').trim().toLowerCase();
-  if (emailLower === 'fruvella.bd@gmail.com' && target.emailVerified === true) {
-    return true;
-  }
   try {
-    const [admSnap, primarySnap] = await Promise.all([
-      getDoc(doc(db, 'admins', target.uid)).catch(() => null),
-      getDoc(doc(db, 'admin_registry', 'primary_v2')).catch(() => null),
-    ]);
-    if (admSnap?.exists()) return true;
-    if (primarySnap?.exists() && String(primarySnap.data()?.uid || '') === target.uid) {
-      return true;
+    const admSnap = await getDoc(doc(db, 'admins', target.uid)).catch(() => null);
+    const isReg = Boolean(admSnap?.exists());
+    if (isReg) {
+      _verifiedAdminUids.add(target.uid);
+    } else {
+      _verifiedAdminUids.delete(target.uid);
     }
-    return false;
+    return isReg;
   } catch {
     return false;
   }
@@ -193,7 +198,7 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
   }
 
   const emailLower = String(user.email || '').trim().toLowerCase();
-  const isVerifiedOwnerEmail = emailLower === 'fruvella.bd@gmail.com' && user.emailVerified === true;
+  const isVerifiedOwnerEmail = user.emailVerified === true;
   const emailPhoneDigits = extractPhoneDigitsFromAdminEmail(user.email);
   const authMode: 'phone' | 'email' | 'other' = emailPhoneDigits
     ? 'phone'
@@ -241,24 +246,21 @@ export async function checkCurrentAdminRegistrationStatus(): Promise<AdminRegist
     checkError = err?.message || 'যাচাই করতে সমস্যা হয়েছে।';
   }
 
-  const isHardcodedAdmin = emailPhoneDigits === '01777777770' || emailLower === 'admin.01777777770@auth.fruvella.app';
-  const isRegisteredForNewRules = isVerifiedOwnerEmail || isHardcodedAdmin || inAdminsCollection || matchesPrimaryUid;
+  const isRegisteredForNewRules = inAdminsCollection;
   let canSelfRegisterCase: AdminRegistrationStatus['canSelfRegisterCase'] = 'none';
 
   if (!isRegisteredForNewRules) {
-    if (isHardcodedAdmin || primaryPhoneDigits === '01777777770') {
-      canSelfRegisterCase = 'add_admin_doc_same_uid';
-    } else if (primaryExists && !matchesPrimaryUid) {
+    if (primaryExists && !matchesPrimaryUid) {
       canSelfRegisterCase = 'blocked_other_admin';
     } else if (!primaryExists && locked) {
       canSelfRegisterCase = 'blocked_other_admin';
     } else if (!primaryExists && !lockExists) {
       canSelfRegisterCase = 'bootstrap_unlocked';
-    }
-  } else if (!inAdminsCollection || !matchesPrimaryUid) {
-    if (isHardcodedAdmin || matchesPrimaryUid || primaryPhoneDigits === '01777777770') {
+    } else if (matchesPrimaryUid) {
       canSelfRegisterCase = 'add_admin_doc_same_uid';
     }
+  } else if (!matchesPrimaryUid) {
+    canSelfRegisterCase = 'none';
   }
 
   const maskedPhone = maskPhoneToLast3(primaryPhoneDigits || emailPhoneDigits);
@@ -359,7 +361,7 @@ export async function safelyRegisterCurrentAdminBeforeRollout(params?: {
       return {
         ok: false,
         error:
-          'বর্তমান Firestore Rules এই অ্যাকাউন্টকে নিবন্ধন করার অনুমতি দেয়নি। লাইভে নতুন Rules তোলার আগে Firebase Console বা ভেরিফায়েড fruvella.bd@gmail.com থেকে UID যোগ করুন।',
+          'বর্তমান Firestore Rules এই অ্যাকাউন্টকে নিবন্ধন করার অনুমতি দেয়নি। Firebase Console থেকে /admins/{uid} ডকুমেন্ট তৈরি করুন।',
       };
     }
     return { ok: false, error: err?.message || 'অ্যাডমিন নিবন্ধন সম্পন্ন হয়নি।' };
@@ -428,25 +430,16 @@ export async function rollbackFirebaseAdminRegistration(
 export async function signInFirebaseAdmin(
   phone: string,
   password: string
-): Promise<{ uid: string | null; idToken: string | null; needsEnroll: boolean }> {
+): Promise<{ uid: string; idToken: string; needsEnroll: boolean }> {
   await authPersistenceReady;
   const cleanPhone = normalizeBdPhoneClient(phone) || phone.trim();
   const email = toAdminAuthEmail(cleanPhone);
-  try {
-    const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password));
-    const idToken = await cred.user.getIdToken();
-    return { uid: cred.user.uid, idToken, needsEnroll: false };
-  } catch (err: any) {
-    const code = String(err?.code || '');
-    if (
-      code === 'auth/user-not-found' ||
-      code === 'auth/invalid-credential' ||
-      code === 'auth/wrong-password'
-    ) {
-      return { uid: null, idToken: null, needsEnroll: true };
-    }
-    throw err;
+  const cred = await withAuthPersistenceRetry(() => signInWithEmailAndPassword(auth, email, password));
+  const idToken = await cred.user.getIdToken();
+  if (!idToken || !cred.user.uid) {
+    throw new Error('Firebase অ্যাডমিন সাইন-ইন টোকেন পাওয়া যায়নি।');
   }
+  return { uid: cred.user.uid, idToken, needsEnroll: false };
 }
 
 export async function lockPrimaryAdminInFirestore(
@@ -462,11 +455,6 @@ export async function lockPrimaryAdminInFirestore(
   const primaryRef = doc(db, 'admin_registry', 'primary_v2');
   const adminRef = doc(db, 'admins', uid);
 
-  const isAuthorizedOwner =
-    cleanPhone === '01777777770' ||
-    email === 'admin.01777777770@auth.fruvella.app' ||
-    email === 'fruvella.bd@gmail.com';
-
   try {
     const [existingLock, existingPrimary] = await Promise.all([
       getDoc(lockRef),
@@ -478,9 +466,7 @@ export async function lockPrimaryAdminInFirestore(
         const pData = existingPrimary.data();
         const matchesExisting =
           pData.uid === uid ||
-          pData.phone === cleanPhone ||
-          pData.phone === '01777777770' ||
-          isAuthorizedOwner;
+          (Boolean(cleanPhone) && pData.phone === cleanPhone);
 
         if (!matchesExisting) {
           throw new Error('অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে নিবন্ধিত রয়েছে।');
@@ -503,6 +489,7 @@ export async function lockPrimaryAdminInFirestore(
           }, { merge: true });
         }
         await batch.commit();
+        _verifiedAdminUids.add(uid);
         recordAdminDiagnosticSuccess('admins/' + uid);
         return;
       }
@@ -512,9 +499,7 @@ export async function lockPrimaryAdminInFirestore(
       const pData = existingPrimary.data();
       const matchesExisting =
         pData.uid === uid ||
-        pData.phone === cleanPhone ||
-        pData.phone === '01777777770' ||
-        isAuthorizedOwner;
+        (Boolean(cleanPhone) && pData.phone === cleanPhone);
 
       if (!matchesExisting) {
         throw new Error('অন্য একটি অ্যাকাউন্ট ইতিমধ্যে প্রধান অ্যাডমিন হিসেবে নিবন্ধিত রয়েছে।');
@@ -1765,6 +1750,7 @@ export async function syncOrderMutationToFirestoreByAdmin(params: {
   try {
     const batch = writeBatch(db);
     const oRef = doc(db, 'members', uid, 'orders', orderNum);
+    const gRef = doc(db, 'orders', orderNum);
     if (params.orderFields) {
       const sanitized: Record<string, any> = { updatedAt: serverTimestamp() };
       if (params.orderFields.status) sanitized.status = params.orderFields.status;
@@ -1775,7 +1761,19 @@ export async function syncOrderMutationToFirestoreByAdmin(params: {
       if (params.orderFields.payout_verified_at !== undefined) {
         sanitized.payout_verified_at = params.orderFields.payout_verified_at;
       }
-      batch.update(oRef, sanitized);
+      if (params.orderFields.first_24h_ends_at !== undefined) {
+        sanitized.first_24h_ends_at = params.orderFields.first_24h_ends_at;
+      }
+      if (params.orderFields.second_24h_ends_at !== undefined) {
+        sanitized.second_24h_ends_at = params.orderFields.second_24h_ends_at;
+      }
+      const [oSnap, gSnap] = await Promise.all([getDoc(oRef), getDoc(gRef)]);
+      if (oSnap.exists()) {
+        batch.update(oRef, sanitized);
+      }
+      if (gSnap.exists()) {
+        batch.update(gRef, sanitized);
+      }
     }
     if (params.memberBalances) {
       const mRef = doc(db, 'members', uid);
@@ -2489,7 +2487,7 @@ export async function auditAndRecoverMembersFromFirestoreByAdmin(options?: {
                 uid,
                 order_number: item.orderNum,
                 updatedAt: serverTimestamp(),
-                createdAt: item.data.createdAt || serverTimestamp(),
+                createdAt: item.data.createdAt || item.data.ordered_at || serverTimestamp(),
               });
               restoredForMember++;
               missingSubOrdersRestored++;
@@ -3690,10 +3688,24 @@ export async function auditAndFixDoubleDailyClaimsByAdmin(
           if (ordData) {
             const firstKeptIso = anom.txDetails[0]?.timestampIso || nowIso;
             const firstKeptMs = Date.parse(firstKeptIso);
-            const restoredNextWindowIso = Number.isFinite(firstKeptMs)
-              ? new Date(Math.max(Date.now() + 3600 * 1000, firstKeptMs + 24 * 3600 * 1000)).toISOString()
-              : new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-            const restoredSecondWindowIso = new Date(Date.parse(restoredNextWindowIso) + 24 * 3600 * 1000).toISOString();
+            const anchorCandidates = [
+              Number(ordData.claim_anchor_ms || 0),
+              ordData.claim_anchor_at ? Date.parse(String(ordData.claim_anchor_at)) : NaN,
+              ordData.first_24h_ends_at ? Date.parse(String(ordData.first_24h_ends_at)) : NaN,
+              ordData.ordered_at ? Date.parse(String(ordData.ordered_at)) + 24 * 3600 * 1000 : NaN,
+            ].filter((v) => Number.isFinite(v) && v >= 1577836800000);
+            const anchorMs = anchorCandidates.length > 0 ? anchorCandidates[0] : (Number.isFinite(firstKeptMs) ? firstKeptMs + 24 * 3600 * 1000 : Date.now() + 24 * 3600 * 1000);
+            const refClaimMs = Number.isFinite(firstKeptMs) ? firstKeptMs : Date.now();
+            const bdDayOf = (ms: number) => Math.floor((ms + 6 * 3600 * 1000) / 86_400_000);
+            let slotMs = anchorMs;
+            if (slotMs <= refClaimMs) {
+              slotMs += Math.floor((refClaimMs - slotMs) / (24 * 3600 * 1000)) * 24 * 3600 * 1000;
+            }
+            while (slotMs <= refClaimMs || bdDayOf(slotMs) <= bdDayOf(refClaimMs)) {
+              slotMs += 24 * 3600 * 1000;
+            }
+            const restoredNextWindowIso = new Date(slotMs).toISOString();
+            const restoredSecondWindowIso = new Date(slotMs + 24 * 3600 * 1000).toISOString();
 
             const ordPatch: Record<string, any> = {
               days_claimed: nextDaysClaimed,
@@ -3786,6 +3798,338 @@ export async function auditAndFixDoubleDailyClaimsByAdmin(
       appliedCount: 0,
       appliedExcessAmount: 0,
       anomalies: [],
+    };
+  }
+}
+
+export interface MissingPayoutCreditTxInput {
+  txNumber: string;
+  uid: string;
+  orderNumber: string;
+  amount: number;
+  balanceAfter: number | null;
+  tsMs: number;
+}
+
+export interface MissingPayoutCreditMemberInput {
+  uid: string;
+  memberName: string;
+  memberPhone: string;
+  walletBalance: number;
+  receivedAmount: number;
+}
+
+export interface MissingPayoutCreditAdjustmentInput {
+  txNumber: string;
+  uid: string;
+  amount: number;
+}
+
+export interface MissingPayoutCreditItem {
+  uid: string;
+  memberName: string;
+  memberPhone: string;
+  payoutTxCount: number;
+  txPayoutTotal: number;
+  doubleClaimAdjTotal: number;
+  expectedReceived: number;
+  currentReceived: number;
+  currentWallet: number;
+  missingAmount: number;
+  flatBalanceTxNumbers: string[];
+  fixTxId: string;
+  alreadyCredited: boolean;
+  creditedNow?: boolean;
+}
+
+export interface MissingPayoutCreditAuditResult {
+  ok: boolean;
+  error?: string;
+  scannedMembers: number;
+  scannedPayoutTxs: number;
+  missingCount: number;
+  pendingCreditCount: number;
+  totalMissingAmount: number;
+  appliedCount: number;
+  appliedAmount: number;
+  items: MissingPayoutCreditItem[];
+}
+
+export function detectMissingDailyPayoutCredits(params: {
+  members: MissingPayoutCreditMemberInput[];
+  payoutTxs: MissingPayoutCreditTxInput[];
+  doubleClaimAdjustments: MissingPayoutCreditAdjustmentInput[];
+  existingFixTxIds: Set<string>;
+  flatBalanceTxNumbersByUid?: Map<string, string[]>;
+}): MissingPayoutCreditItem[] {
+  const round2Local = (n: number) => Math.round(n * 100) / 100;
+  const payoutsByUid = new Map<string, { count: number; total: number }>();
+  for (const tx of params.payoutTxs) {
+    if (!tx.uid || !Number.isFinite(tx.amount) || tx.amount <= 0) continue;
+    const prev = payoutsByUid.get(tx.uid) || { count: 0, total: 0 };
+    payoutsByUid.set(tx.uid, {
+      count: prev.count + 1,
+      total: round2Local(prev.total + tx.amount),
+    });
+  }
+  const adjByUid = new Map<string, number>();
+  for (const adj of params.doubleClaimAdjustments) {
+    if (!adj.uid || !Number.isFinite(adj.amount)) continue;
+    const prev = adjByUid.get(adj.uid) || 0;
+    adjByUid.set(adj.uid, round2Local(prev + Math.abs(adj.amount)));
+  }
+
+  const items: MissingPayoutCreditItem[] = [];
+  for (const m of params.members) {
+    const pInfo = payoutsByUid.get(m.uid);
+    if (!pInfo || pInfo.count === 0 || pInfo.total <= 0) continue;
+    const adjTotal = adjByUid.get(m.uid) || 0;
+    const expectedReceived = Math.max(0, round2Local(pInfo.total - adjTotal));
+    const curReceived = Math.max(0, round2Local(Number(m.receivedAmount || 0)));
+    const curWallet = Math.max(0, round2Local(Number(m.walletBalance || 0)));
+    const missingAmount = round2Local(expectedReceived - curReceived);
+    if (missingAmount < 0.01) continue;
+
+    const fixTxId = sanitizeFirestoreIdAdmin(`PAYFIX_${m.uid}_${Math.round(expectedReceived * 100)}`);
+    items.push({
+      uid: m.uid,
+      memberName: m.memberName || 'অজানা সদস্য',
+      memberPhone: m.memberPhone || '—',
+      payoutTxCount: pInfo.count,
+      txPayoutTotal: pInfo.total,
+      doubleClaimAdjTotal: adjTotal,
+      expectedReceived,
+      currentReceived: curReceived,
+      currentWallet: curWallet,
+      missingAmount,
+      flatBalanceTxNumbers: params.flatBalanceTxNumbersByUid?.get(m.uid) || [],
+      fixTxId,
+      alreadyCredited: params.existingFixTxIds.has(fixTxId),
+    });
+  }
+
+  return items.sort((a, b) => b.missingAmount - a.missingAmount);
+}
+
+/**
+ * Live Firestore audit & idempotent credit tool for daily_payout transactions
+ * that were recorded without being added to member received_amount/wallet_balance.
+ * Uses deterministic PAYFIX_{uid}_{expectedCents} transaction IDs inside runTransaction
+ * so already-credited members can never be double-paid.
+ */
+export async function auditAndFixMissingDailyPayoutCreditsByAdmin(options?: {
+  apply?: boolean;
+}): Promise<MissingPayoutCreditAuditResult> {
+  const apply = Boolean(options?.apply);
+  const adminUser = auth.currentUser;
+  if (!adminUser) {
+    return {
+      ok: false,
+      error: 'অ্যাডমিন হিসেবে লগইন করুন।',
+      scannedMembers: 0,
+      scannedPayoutTxs: 0,
+      missingCount: 0,
+      pendingCreditCount: 0,
+      totalMissingAmount: 0,
+      appliedCount: 0,
+      appliedAmount: 0,
+      items: [],
+    };
+  }
+
+  try {
+    const [membersSnap, dailyPayoutSnap, adjSnap, fixSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(2000))),
+      getDocs(query(collection(db, 'transactions'), where('type', '==', 'daily_payout'), limit(5000))),
+      getDocs(query(collection(db, 'transactions'), where('type', '==', 'double_claim_adjustment'), limit(2000))).catch(() => null),
+      getDocs(query(collection(db, 'transactions'), where('type', '==', 'daily_payout_fix'), limit(2000))).catch(() => null),
+    ]);
+
+    const members: MissingPayoutCreditMemberInput[] = membersSnap.docs.map((d) => {
+      const m = d.data() as Record<string, any>;
+      return {
+        uid: d.id,
+        memberName: String(m.name || 'অজানা সদস্য'),
+        memberPhone: String(m.phone || '—'),
+        walletBalance: Number(m.wallet_balance || 0),
+        receivedAmount: Number(m.received_amount || 0),
+      };
+    });
+
+    const payoutTxs: MissingPayoutCreditTxInput[] = [];
+    for (const td of dailyPayoutSnap.docs) {
+      const d = td.data() as Record<string, any>;
+      if (String(d.status || '') !== 'completed') continue;
+      const uid = String(d.uid || '').trim();
+      const amount = Number(d.amount || 0);
+      if (!uid || !Number.isFinite(amount) || amount <= 0) continue;
+      const ms1 = parseTsMsAdmin(d.createdAt);
+      const ms2 = parseTsMsAdmin(d.created_at);
+      const tsMs = Number.isFinite(ms1) ? ms1 : ms2;
+      payoutTxs.push({
+        txNumber: String(d.tx_number || td.id),
+        uid,
+        orderNumber: String(d.reference_id || ''),
+        amount,
+        balanceAfter:
+          d.balance_after === null || d.balance_after === undefined || !Number.isFinite(Number(d.balance_after))
+            ? null
+            : Number(d.balance_after),
+        tsMs: Number.isFinite(tsMs) ? tsMs : 0,
+      });
+    }
+
+    const doubleClaimAdjustments: MissingPayoutCreditAdjustmentInput[] = [];
+    if (adjSnap) {
+      for (const ad of adjSnap.docs) {
+        const d = ad.data() as Record<string, any>;
+        const uid = String(d.uid || '').trim();
+        const amount = Number(d.amount || 0);
+        if (!uid || !Number.isFinite(amount)) continue;
+        doubleClaimAdjustments.push({
+          txNumber: String(d.tx_number || ad.id),
+          uid,
+          amount,
+        });
+      }
+    }
+
+    const existingFixTxIds = new Set<string>();
+    if (fixSnap) {
+      for (const fd of fixSnap.docs) {
+        existingFixTxIds.add(fd.id);
+      }
+    }
+
+    // Extra evidence: check sequential daily_payout transactions where balance_after did not increase
+    const flatBalanceTxNumbersByUid = new Map<string, string[]>();
+    const byUidSorted = new Map<string, MissingPayoutCreditTxInput[]>();
+    for (const p of payoutTxs) {
+      const list = byUidSorted.get(p.uid) || [];
+      list.push(p);
+      byUidSorted.set(p.uid, list);
+    }
+    for (const [uid, list] of byUidSorted.entries()) {
+      list.sort((a, b) => a.tsMs - b.tsMs);
+      const flats: string[] = [];
+      for (let i = 1; i < list.length; i++) {
+        const prev = list[i - 1];
+        const cur = list[i];
+        if (prev.balanceAfter !== null && cur.balanceAfter !== null && cur.balanceAfter <= prev.balanceAfter + 0.01) {
+          flats.push(cur.txNumber);
+        }
+      }
+      if (flats.length > 0) flatBalanceTxNumbersByUid.set(uid, flats);
+    }
+
+    const items = detectMissingDailyPayoutCredits({
+      members,
+      payoutTxs,
+      doubleClaimAdjustments,
+      existingFixTxIds,
+      flatBalanceTxNumbersByUid,
+    });
+
+    let appliedCount = 0;
+    let appliedAmount = 0;
+    const round2Local = (n: number) => Math.round(n * 100) / 100;
+
+    if (apply) {
+      for (const item of items) {
+        if (item.alreadyCredited || item.missingAmount < 0.01) continue;
+        const memRef = doc(db, 'members', item.uid);
+        const fixTxRef = doc(db, 'transactions', item.fixTxId);
+        const nowIso = new Date().toISOString();
+
+        const txApplied = await runTransaction(db, async (tx) => {
+          const [fixDocSnap, memSnap] = await Promise.all([tx.get(fixTxRef), tx.get(memRef)]);
+          if (fixDocSnap.exists() || !memSnap.exists()) return 0;
+
+          const mData = memSnap.data() as Record<string, any>;
+          const curWallet = Math.max(0, round2Local(Number(mData.wallet_balance || 0)));
+          const curReceived = Math.max(0, round2Local(Number(mData.received_amount || 0)));
+          const gap = round2Local(item.expectedReceived - curReceived);
+          if (gap < 0.01) return 0;
+
+          const nextWallet = round2Local(curWallet + gap);
+          const nextReceived = round2Local(curReceived + gap);
+
+          tx.update(memRef, {
+            wallet_balance: nextWallet,
+            received_amount: nextReceived,
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.set(fixTxRef, {
+            tx_number: item.fixTxId,
+            uid: item.uid,
+            type: 'daily_payout_fix',
+            amount: gap,
+            balance_after: nextWallet,
+            status: 'completed',
+            reference_id: item.uid,
+            description_bn: `বকেয়া দৈনিক আয় সমন্বয়: লেনদেন অনুযায়ী প্রাপ্য ৳${item.expectedReceived} হলেও প্রাপ্ত ৳${curReceived} থাকায় বাকি ৳${gap} ওয়ালেটে যুক্ত করা হয়েছে।`,
+            created_at: nowIso,
+            createdAt: serverTimestamp(),
+          });
+
+          const auditId = sanitizeFirestoreIdAdmin(`AUD_${item.fixTxId}`);
+          tx.set(doc(db, 'audit_logs', auditId), {
+            action: 'credit_missing_daily_payout',
+            actor_uid: adminUser.uid,
+            target_uid: item.uid,
+            tx_payout_total: item.txPayoutTotal,
+            double_claim_adj_total: item.doubleClaimAdjTotal,
+            expected_received: item.expectedReceived,
+            received_before: curReceived,
+            received_after: nextReceived,
+            wallet_before: curWallet,
+            wallet_after: nextWallet,
+            credited_amount: gap,
+            flat_balance_txs: item.flatBalanceTxNumbers,
+            created_at: nowIso,
+            createdAt: serverTimestamp(),
+          });
+
+          return gap;
+        });
+
+        if (txApplied > 0) {
+          item.creditedNow = true;
+          item.alreadyCredited = true;
+          appliedCount++;
+          appliedAmount = round2Local(appliedAmount + txApplied);
+        }
+      }
+    }
+
+    const totalMissingAmount = round2Local(items.reduce((s, x) => s + x.missingAmount, 0));
+    const pendingCreditCount = items.filter((x) => !x.alreadyCredited).length;
+
+    return {
+      ok: true,
+      scannedMembers: membersSnap.size,
+      scannedPayoutTxs: dailyPayoutSnap.size,
+      missingCount: items.length,
+      pendingCreditCount,
+      totalMissingAmount,
+      appliedCount,
+      appliedAmount,
+      items,
+    };
+  } catch (err: any) {
+    console.error('[FRUVELLA Missing Payout Credit Audit Error]', err);
+    return {
+      ok: false,
+      error: err?.message || 'বকেয়া আয় যাচাই ব্যর্থ হয়েছে।',
+      scannedMembers: 0,
+      scannedPayoutTxs: 0,
+      missingCount: 0,
+      pendingCreditCount: 0,
+      totalMissingAmount: 0,
+      appliedCount: 0,
+      appliedAmount: 0,
+      items: [],
     };
   }
 }

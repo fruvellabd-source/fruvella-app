@@ -34,6 +34,10 @@ import {
 } from 'lucide-react';
 import { onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
 import {
+  computeNextUnifiedSlotAfterClaimMs,
+  isValidEpochSlotMs,
+} from '../lib/unifiedClaimSchedule.ts';
+import {
   apiFetch,
   fetchServerSessionMe,
   formatBdt,
@@ -272,7 +276,37 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const [aiOtpBusy, setAiOtpBusy] = useState(false);
   const [claimingOrderIds, setClaimingOrderIds] = useState<string[]>([]);
   const claimingOrderIdsRef = useRef<Set<string>>(new Set());
+  const recentlyClaimedOrdersRef = useRef<
+    Map<
+      string,
+      {
+        claimedDay: number;
+        claimedAtIso: string;
+        nextFirstEndsIso: string;
+        status: string;
+        claimAnchorAt?: string | null;
+        claimAnchorMs?: number | null;
+        savedAtMs: number;
+      }
+    >
+  >(new Map());
   const inFlightActionRef = useRef(false);
+  const computeOptimisticNextSlotIso = useCallback(
+    (ord: OrderRecord | undefined, refNowMs: number): string => {
+      const firstHrs = Math.max(1, Number(settings.first_window_hours || '24') || 24);
+      const intervalMs = firstHrs * 3600 * 1000;
+      const anchorCandidates = [
+        isValidEpochSlotMs(user.daily_claim_slot_ms) ? Number(user.daily_claim_slot_ms) : NaN,
+        Number(ord?.claim_anchor_ms || 0),
+        ord?.claim_anchor_at ? Date.parse(String(ord.claim_anchor_at)) : NaN,
+        ord?.first_24h_ends_at ? Date.parse(String(ord.first_24h_ends_at)) : NaN,
+        ord?.ordered_at ? Date.parse(String(ord.ordered_at)) + intervalMs : NaN,
+      ].filter((v) => Number.isFinite(v) && v > 0);
+      const anchorMs = anchorCandidates.length > 0 ? anchorCandidates[0] : refNowMs + intervalMs;
+      return new Date(computeNextUnifiedSlotAfterClaimMs(anchorMs, refNowMs, firstHrs)).toISOString();
+    },
+    [settings.first_window_hours, user.daily_claim_slot_ms]
+  );
   const toastTimerRef = useRef<number | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{
     scope: 'order' | 'topup' | 'withdraw' | 'target' | 'claim' | 'payment_account' | 'password' | 'timed_bonus';
@@ -312,6 +346,13 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const firestoreHasSettingsRef = useRef(false);
   const lastReconcileAtRef = useRef<number>(0);
   const timedBonusOverlayRef = useRef<{ amount: number; tx?: TransactionRecord } | null>(null);
+  const recentClaimBalanceRef = useRef<{
+    walletBalance: number;
+    receivedAmount: number;
+    pendingAmount: number | null;
+    txNumber?: string;
+    savedAtMs: number;
+  } | null>(null);
 
   const loadActiveTopupNumbers = useCallback(async (rotate = false) => {
     const normType = (v: unknown): MerchantAccountType =>
@@ -464,13 +505,85 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           }
         }
 
+        if (recentClaimBalanceRef.current) {
+          const claimFloor = recentClaimBalanceRef.current;
+          const nowFloorCheckMs = Date.now();
+          const txConfirmed = Boolean(
+            claimFloor.txNumber &&
+              effectiveTransactions.some((t) => String(t.tx_number || '') === claimFloor.txNumber)
+          );
+          const balancesCaughtUp =
+            Number(effectiveUser.wallet_balance || 0) >= claimFloor.walletBalance - 0.01 &&
+            Number(effectiveUser.received_amount || 0) >= claimFloor.receivedAmount - 0.01;
+          if (txConfirmed || balancesCaughtUp || nowFloorCheckMs - claimFloor.savedAtMs >= 30_000) {
+            recentClaimBalanceRef.current = null;
+          } else {
+            effectiveUser = {
+              ...effectiveUser,
+              wallet_balance: Math.max(Number(effectiveUser.wallet_balance || 0), claimFloor.walletBalance),
+              received_amount: Math.max(Number(effectiveUser.received_amount || 0), claimFloor.receivedAmount),
+              pending_amount:
+                claimFloor.pendingAmount !== null
+                  ? Math.min(Number(effectiveUser.pending_amount || 0), claimFloor.pendingAmount)
+                  : effectiveUser.pending_amount,
+            };
+          }
+        }
+
         setProfileLoadError(null);
         setUser(effectiveUser);
         saveCachedMemberProfile(effectiveUser);
         setPaymentAccounts(effectivePayAccounts);
         setPaymentChangeRequests(data.paymentChangeRequests || []);
         if (!data.ordersFetchFailed) {
-          setOrders(effectiveOrders);
+          const nowCheckMs = Date.now();
+          for (const [k, rec] of recentlyClaimedOrdersRef.current.entries()) {
+            if (nowCheckMs - rec.savedAtMs >= 45_000) {
+              recentlyClaimedOrdersRef.current.delete(k);
+            }
+          }
+          const reconciledOrders = effectiveOrders.map((o) => {
+            const idKey = String(o.id);
+            const numKey = o.order_number ? String(o.order_number) : '';
+            const rec =
+              recentlyClaimedOrdersRef.current.get(idKey) ||
+              (numKey ? recentlyClaimedOrdersRef.current.get(numKey) : undefined);
+            if (!rec) return o;
+            const serverDays = Math.max(0, Number(o.days_claimed || 0));
+            const serverIsDone = o.status === 'completed' || serverDays >= Math.max(1, Number(o.total_days || 1));
+            const serverClaimedToday = Boolean(o.claimed_today);
+            if (serverClaimedToday && serverDays >= rec.claimedDay) {
+              recentlyClaimedOrdersRef.current.delete(idKey);
+              if (numKey) recentlyClaimedOrdersRef.current.delete(numKey);
+              return o;
+            }
+            if (serverIsDone) {
+              recentlyClaimedOrdersRef.current.delete(idKey);
+              if (numKey) recentlyClaimedOrdersRef.current.delete(numKey);
+              return o;
+            }
+            const nextStatus: 'completed' | 'waiting_24h' =
+              rec.status === 'completed' ? 'completed' : 'waiting_24h';
+            const serverFirstMs = o.first_24h_ends_at ? Date.parse(String(o.first_24h_ends_at)) : NaN;
+            const mergedFirstEnds =
+              nextStatus === 'completed'
+                ? o.first_24h_ends_at
+                : Number.isFinite(serverFirstMs) && serverFirstMs > nowCheckMs
+                  ? o.first_24h_ends_at
+                  : rec.nextFirstEndsIso;
+            return {
+              ...o,
+              days_claimed: Math.max(serverDays, rec.claimedDay),
+              status: nextStatus,
+              claimed_today: 1,
+              claimed_at: o.claimed_at || rec.claimedAtIso,
+              last_claimed_at: o.last_claimed_at || rec.claimedAtIso,
+              first_24h_ends_at: mergedFirstEnds,
+              ...(rec.claimAnchorAt && !o.claim_anchor_at ? { claim_anchor_at: rec.claimAnchorAt } : {}),
+              ...(rec.claimAnchorMs && !o.claim_anchor_ms ? { claim_anchor_ms: rec.claimAnchorMs } : {}),
+            };
+          });
+          setOrders(reconciledOrders);
           setProductPurchaseCounts(data.productPurchaseCounts || {});
           setProductPurchaseCountsBySlug(data.productPurchaseCountsBySlug || {});
         }
@@ -627,15 +740,35 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           nextUid,
           (fbMember) => {
             setUser((prev) => {
+              const claimFloor = recentClaimBalanceRef.current;
+              let nextWallet = fbMember.wallet_balance;
+              let nextReceived = fbMember.received_amount;
+              let nextPending = fbMember.pending_amount;
+              if (claimFloor) {
+                const nowMsSnap = Date.now();
+                if (
+                  (nextWallet >= claimFloor.walletBalance - 0.01 &&
+                    nextReceived >= claimFloor.receivedAmount - 0.01) ||
+                  nowMsSnap - claimFloor.savedAtMs >= 30_000
+                ) {
+                  recentClaimBalanceRef.current = null;
+                } else {
+                  nextWallet = Math.max(nextWallet, claimFloor.walletBalance);
+                  nextReceived = Math.max(nextReceived, claimFloor.receivedAmount);
+                  if (claimFloor.pendingAmount !== null) {
+                    nextPending = Math.min(nextPending, claimFloor.pendingAmount);
+                  }
+                }
+              }
               const nextUser = {
                 ...prev,
                 name: fbMember.name || prev.name,
                 status: fbMember.status,
                 suspension_reason: fbMember.suspension_reason ?? prev.suspension_reason,
-                wallet_balance: fbMember.wallet_balance,
+                wallet_balance: nextWallet,
                 topup_wallet_balance: fbMember.topup_wallet_balance,
-                pending_amount: fbMember.pending_amount,
-                received_amount: fbMember.received_amount,
+                pending_amount: nextPending,
+                received_amount: nextReceived,
                 referral_bonus_total: fbMember.referral_bonus_total,
                 product_bonus_total: fbMember.product_bonus_total,
                 login_bonus_awarded: fbMember.login_bonus_awarded ? 1 : 0,
@@ -769,12 +902,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     if (subPage !== 'my_products') return;
     setNowMs(Date.now());
     const tick = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        setNowMs(Date.now());
-      }
+      setNowMs(Date.now());
     }, 1000);
     return () => clearInterval(tick);
-  }, [subPage]);
+  }, [subPage, orders.length]);
 
   function copyValue(val: string) {
     navigator.clipboard?.writeText(val).catch(() => {});
@@ -896,12 +1027,75 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       (Number(targetOrd?.days_claimed || 0) > 0 &&
         Number.isFinite(lastClaimMs) &&
         new Date(lastClaimMs + 6 * 3600 * 1000).toISOString().slice(0, 10) === todayBdKey);
+
+    const markOrderAlreadyClaimedLocally = (
+      ordHint: OrderRecord | undefined,
+      claimNowMs: number,
+      serverOrd?: OrderRecord
+    ) => {
+      const nowIso = new Date(claimNowMs).toISOString();
+      const base = serverOrd || ordHint;
+      const totalDays = Math.max(1, Number(base?.total_days || (base as any)?.cycle_days || 1));
+      const claimedDay = Math.max(
+        Number(ordHint?.days_claimed || 0),
+        Number(serverOrd?.days_claimed || 0),
+        1
+      );
+      const isDone = serverOrd?.status === 'completed' || claimedDay >= totalDays;
+      const fallbackNextIso = computeOptimisticNextSlotIso(base, claimNowMs);
+      const serverFirstMs = serverOrd?.first_24h_ends_at ? Date.parse(String(serverOrd.first_24h_ends_at)) : NaN;
+      const nextEndsIso = isDone
+        ? (serverOrd?.first_24h_ends_at || ordHint?.first_24h_ends_at || fallbackNextIso)
+        : Number.isFinite(serverFirstMs) && serverFirstMs > claimNowMs
+          ? String(serverOrd!.first_24h_ends_at)
+          : fallbackNextIso;
+      const nextStatus: 'completed' | 'waiting_24h' = isDone ? 'completed' : 'waiting_24h';
+      const resolvedClaimIso = String(serverOrd?.last_claimed_at || serverOrd?.claimed_at || nowIso);
+
+      const lockEntry = {
+        claimedDay,
+        claimedAtIso: resolvedClaimIso,
+        nextFirstEndsIso: nextEndsIso,
+        status: nextStatus,
+        claimAnchorAt: serverOrd?.claim_anchor_at ?? ordHint?.claim_anchor_at ?? null,
+        claimAnchorMs: serverOrd?.claim_anchor_ms ?? ordHint?.claim_anchor_ms ?? null,
+        savedAtMs: claimNowMs,
+      };
+      recentlyClaimedOrdersRef.current.set(key, lockEntry);
+      if (ordHint?.id !== undefined) recentlyClaimedOrdersRef.current.set(String(ordHint.id), lockEntry);
+      if (ordHint?.order_number) recentlyClaimedOrdersRef.current.set(String(ordHint.order_number), lockEntry);
+      if (serverOrd?.id !== undefined) recentlyClaimedOrdersRef.current.set(String(serverOrd.id), lockEntry);
+      if (serverOrd?.order_number) recentlyClaimedOrdersRef.current.set(String(serverOrd.order_number), lockEntry);
+
+      setOrders((prev) =>
+        prev.map((o) =>
+          String(o.id) === key ||
+          String(o.order_number || '') === key ||
+          (serverOrd && (o.id === serverOrd.id || (serverOrd.order_number && o.order_number === serverOrd.order_number)))
+            ? {
+                ...o,
+                ...(serverOrd || {}),
+                days_claimed: Math.max(Number(o.days_claimed || 0), claimedDay),
+                status: nextStatus,
+                claimed_today: 1,
+                claimed_at: serverOrd?.claimed_at || o.claimed_at || resolvedClaimIso,
+                last_claimed_at: resolvedClaimIso,
+                first_24h_ends_at: nextEndsIso,
+              }
+            : o
+        )
+      );
+      setNowMs(claimNowMs);
+    };
+
     if (claimedSameBdDay) {
+      markOrderAlreadyClaimedLocally(targetOrd, Date.now());
       const msg = isBn
-        ? 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।'
-        : 'This order has already been claimed today. A second claim on the same day is blocked.';
-      setActionFeedback({ scope: 'claim', type: 'err', text: msg });
-      showToast('err', msg);
+        ? 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই গ্রহণ করা হয়েছে।'
+        : 'This order has already been claimed today.';
+      setActionFeedback({ scope: 'claim', type: 'ok', text: msg });
+      showToast('ok', msg);
+      void loadMe(true).catch(() => {});
       return;
     }
 
@@ -914,10 +1108,15 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       const res = await withActionTimeout(
         apiFetch<{
           ok?: boolean;
+          alreadyClaimed?: boolean;
           message: string;
           order?: OrderRecord;
           payoutAmt?: number;
           claimedDay?: number;
+          wallet_balance?: number;
+          received_amount?: number;
+          pending_amount?: number;
+          tx_number?: string;
         }>(`/api/orders/${encodeURIComponent(key)}/claim`, {
           method: 'POST',
           body: JSON.stringify({ clientRequestId }),
@@ -926,62 +1125,82 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       );
 
       const payout = Number(res.payoutAmt || 0);
-      const nextEndsIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-      const nowIso = new Date().toISOString();
+      const claimNowMs = Date.now();
+      const updatedOrd: OrderRecord | undefined = res.order
+        ? {
+            ...res.order,
+            days_claimed: Math.max(
+              Number(res.order.days_claimed || 0),
+              Number(res.claimedDay || 0),
+              Number(targetOrd?.days_claimed || 0) + (res.alreadyClaimed ? 0 : 1)
+            ),
+          }
+        : undefined;
+      markOrderAlreadyClaimedLocally(targetOrd, claimNowMs, updatedOrd);
 
-      if (res.order) {
-        const updatedOrd = res.order;
-        setOrders((prev) =>
-          prev.map((o) =>
-            o.id === updatedOrd.id ||
-            o.order_number === updatedOrd.order_number ||
-            String(o.id) === key ||
-            o.order_number === key
-              ? { ...o, ...updatedOrd, claimed_today: 1, last_claimed_at: updatedOrd.last_claimed_at || updatedOrd.claimed_at || nowIso }
-              : o
-          )
-        );
-      } else {
-        setOrders((prev) =>
-          prev.map((o) => {
-            if (String(o.id) === key || o.order_number === key) {
-              const nextDays = Number(o.days_claimed || 0) + 1;
-              const totalDays = Number(o.total_days || (o as any).cycle_days || 1);
-              return {
-                ...o,
-                days_claimed: nextDays,
-                status: nextDays >= totalDays ? 'completed' : 'waiting_24h',
-                first_24h_ends_at: nextDays >= totalDays ? o.first_24h_ends_at : nextEndsIso,
-                claimed_at: nowIso,
-                last_claimed_at: nowIso,
-                claimed_today: 1,
-              };
-            }
-            return o;
-          })
-        );
-      }
-
-      if (payout > 0) {
-        setUser((prev) => ({
-          ...prev,
-          wallet_balance: Math.round((Number(prev.wallet_balance || 0) + payout) * 100) / 100,
-          received_amount: Math.round((Number(prev.received_amount || 0) + payout) * 100) / 100,
-        }));
+      if (!res.alreadyClaimed && payout > 0) {
+        const hasAuthWallet = typeof res.wallet_balance === 'number' && Number.isFinite(res.wallet_balance);
+        const hasAuthReceived = typeof res.received_amount === 'number' && Number.isFinite(res.received_amount);
+        const hasAuthPending = typeof res.pending_amount === 'number' && Number.isFinite(res.pending_amount);
+        setUser((prev) => {
+          const nextWallet = hasAuthWallet
+            ? Number(res.wallet_balance)
+            : Math.round((Number(prev.wallet_balance || 0) + payout) * 100) / 100;
+          const nextReceived = hasAuthReceived
+            ? Number(res.received_amount)
+            : Math.round((Number(prev.received_amount || 0) + payout) * 100) / 100;
+          const nextPending = hasAuthPending
+            ? Number(res.pending_amount)
+            : Math.max(0, Math.round((Number(prev.pending_amount || 0) - payout) * 100) / 100);
+          recentClaimBalanceRef.current = {
+            walletBalance: nextWallet,
+            receivedAmount: nextReceived,
+            pendingAmount: nextPending,
+            txNumber: res.tx_number,
+            savedAtMs: claimNowMs,
+          };
+          const nextUser = {
+            ...prev,
+            wallet_balance: nextWallet,
+            received_amount: nextReceived,
+            pending_amount: nextPending,
+          };
+          saveCachedMemberProfile(nextUser);
+          return nextUser;
+        });
         setTodayReceived((prev) => Math.round((prev + payout) * 100) / 100);
       }
 
-      const okMsg = isBn
-        ? `সফল হয়েছে — ${res.message || 'দৈনিক আয় যুক্ত হয়েছে।'}`
-        : `Success — ${localizeMessage(res.message || 'Daily income added to your wallet.', false)}`;
+      const okMsg = res.alreadyClaimed
+        ? isBn
+          ? res.message || 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই গ্রহণ করা হয়েছে।'
+          : localizeMessage(res.message || 'This order has already been claimed today.', false)
+        : isBn
+          ? `সফল হয়েছে — ${res.message || 'দৈনিক আয় যুক্ত হয়েছে।'}`
+          : `Success — ${localizeMessage(res.message || 'Daily income added to your wallet.', false)}`;
       setActionFeedback({ scope: 'claim', type: 'ok', text: okMsg });
       showToast('ok', okMsg);
       await loadMe(true).catch(() => {});
     } catch (err: any) {
       console.error('[FRUVELLA Claim Order Error]', err);
-      await loadMe(true).catch(() => {});
       const rawCode = err?.code ? String(err.code) : '';
       const rawMsg = String(err?.message || '').trim();
+      const isAlreadyClaimedErr =
+        err?.status === 409 ||
+        /আজকের তারিখে|ইতিমধ্যেই রিসিভ|ইতিমধ্যে গ্রহণ করা হয়েছে|ইতিমধ্যেই গ্রহণ করা হয়েছে|already been claimed|already claimed/i.test(
+          rawMsg
+        );
+      if (isAlreadyClaimedErr) {
+        markOrderAlreadyClaimedLocally(targetOrd, Date.now());
+        const okMsg = isBn
+          ? 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই গ্রহণ করা হয়েছে।'
+          : 'This order has already been claimed today.';
+        setActionFeedback({ scope: 'claim', type: 'ok', text: okMsg });
+        showToast('ok', okMsg);
+        await loadMe(true).catch(() => {});
+        return;
+      }
+      await loadMe(true).catch(() => {});
       const baseMsg = rawCode && rawMsg && !rawMsg.includes(rawCode) ? `[${rawCode}] ${rawMsg}` : rawMsg || (rawCode ? `[${rawCode}]` : '');
       const errMsg = baseMsg
         ? isBn
@@ -1926,6 +2145,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             nowMs={nowMs}
             firstWindowHours={Number(settings.first_window_hours || '24') || 24}
             secondWindowHours={Number(settings.second_window_hours || '24') || 24}
+            unifiedClaimSlotMs={user.daily_claim_slot_ms ?? null}
             busy={busy}
             claimingOrderIds={claimingOrderIds}
             feedback={

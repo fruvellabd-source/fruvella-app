@@ -213,7 +213,7 @@ export function SupportCenter({
         !remoteList.some(
           (r) =>
             (q.client_id && r.client_id === q.client_id) ||
-            (r.sender_type === 'member' &&
+            ((r.sender_type === 'member' || r.sender_type === 'user') &&
               r.content === q.content &&
               Math.abs(Date.parse(r.created_at) - Date.parse(q.created_at)) < 120000)
         )
@@ -803,7 +803,7 @@ export function SupportCenter({
       id: -Date.now(),
       client_id: clientMsgId,
       ticket_id: ticket?.id || 0,
-      sender_type: 'member',
+      sender_type: 'user',
       sender_name: isGuest
         ? isBn
           ? 'অতিথি (লগইন ছাড়া)'
@@ -1209,7 +1209,7 @@ export function SupportCenter({
       return clearIdleTimer;
     }
 
-    const hasMemberMsg = messages.some((m) => m.sender_type === 'member');
+    const hasMemberMsg = messages.some((m) => m.sender_type === 'member' || m.sender_type === 'user');
     const lastNonSys = [...messages].reverse().find((m) => m.sender_type !== 'system');
     if (
       !hasMemberMsg ||
@@ -1634,7 +1634,7 @@ export function SupportCenter({
                   </div>
                 );
               }
-              const isMember = m.sender_type === 'member';
+              const isMember = m.sender_type === 'member' || m.sender_type === 'user';
               const isAgent = m.sender_type === 'agent' || (m as any).migrated_sender_type === 'agent';
               const badgeText = isMember ? 'Member' : isAgent ? 'Agent Support' : 'AI Support';
               const msgContent = String(m.content || '');

@@ -588,7 +588,7 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                     >
                       <span className="text-[11px] text-slate-500 mb-0.5">
                         <span className="font-bold mr-1">
-                          [{isAgentSender ? 'Agent Support' : m.sender_type === 'member' ? 'Member' : 'AI Support'}]
+                          [{isAgentSender ? 'Agent Support' : (m.sender_type === 'member' || m.sender_type === 'user') ? 'Member' : 'AI Support'}]
                         </span>
                         {m.sender_name} · {formatDateTimeBn(m.created_at)}
                       </span>
@@ -596,7 +596,7 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                         className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm whitespace-pre-wrap space-y-2 ${
                           isAgentSender
                             ? 'bg-orange-500 text-white'
-                            : m.sender_type === 'member'
+                            : (m.sender_type === 'member' || m.sender_type === 'user')
                             ? 'bg-white border border-slate-200 text-slate-900'
                             : 'bg-emerald-50 border border-emerald-200 text-emerald-950'
                         }`}

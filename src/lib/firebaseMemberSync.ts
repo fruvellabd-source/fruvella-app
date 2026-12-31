@@ -1997,6 +1997,14 @@ export async function syncCustomerOrderToFirestore(
       if (ord.second_24h_ends_at) {
         orderPayload.second_24h_ends_at = String(ord.second_24h_ends_at).slice(0, 64);
       }
+      if (ord.claim_anchor_at || ord.first_24h_ends_at) {
+        const anchorStr = String(ord.claim_anchor_at || ord.first_24h_ends_at).slice(0, 64);
+        orderPayload.claim_anchor_at = anchorStr;
+        const parsedMs = Number(ord.claim_anchor_ms || Date.parse(anchorStr));
+        if (Number.isFinite(parsedMs) && parsedMs >= 1577836800000) {
+          orderPayload.claim_anchor_ms = Math.round(parsedMs);
+        }
+      }
 
       tx.set(ordRef, orderPayload);
       tx.set(globalOrdRef, orderPayload);
@@ -2185,6 +2193,10 @@ export async function syncCustomerOrderClaimToFirestore(
             claimed_at: String(ord.claimed_at || nowIso).slice(0, 64),
             ...(ord.first_24h_ends_at ? { first_24h_ends_at: String(ord.first_24h_ends_at).slice(0, 64) } : {}),
             ...(ord.second_24h_ends_at ? { second_24h_ends_at: String(ord.second_24h_ends_at).slice(0, 64) } : {}),
+            ...(ord.claim_anchor_at ? { claim_anchor_at: String(ord.claim_anchor_at).slice(0, 64) } : {}),
+            ...(Number.isFinite(Number(ord.claim_anchor_ms)) && Number(ord.claim_anchor_ms) >= 1577836800000
+              ? { claim_anchor_ms: Math.round(Number(ord.claim_anchor_ms)) }
+              : {}),
             updatedAt: serverTimestamp(),
           };
 

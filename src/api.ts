@@ -114,6 +114,7 @@ for (const legacyKey of LEGACY_TOKEN_KEYS) {
 }
 
 const GUEST_SUPPORT_KEY = 'fruvella_guest_support_id';
+const GUEST_TOKEN_KEY = 'fruvella_guest_token';
 
 export function getGuestSupportId(): string | null {
   return readStored(GUEST_SUPPORT_KEY);
@@ -121,6 +122,14 @@ export function getGuestSupportId(): string | null {
 
 export function setGuestSupportId(id: string | null) {
   writeStored(GUEST_SUPPORT_KEY, id);
+}
+
+export function getGuestSupportToken(): string | null {
+  return readStored(GUEST_TOKEN_KEY);
+}
+
+export function setGuestSupportToken(token: string | null) {
+  writeStored(GUEST_TOKEN_KEY, token);
 }
 
 let serverSessionActive = false;
@@ -193,10 +202,12 @@ function buildApiHeaders(
 ): Record<string, string> {
   const token = tokenOverride !== undefined ? tokenOverride : memoryAuthToken;
   const guestId = getGuestSupportId();
+  const guestToken = getGuestSupportToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'FRUVELLA',
     ...(guestId ? { 'X-Guest-Support-Id': guestId } : {}),
+    ...(guestToken ? { 'X-Guest-Support-Token': guestToken } : {}),
     ...((options.headers as Record<string, string>) || {}),
   };
   if (token) {
@@ -484,6 +495,9 @@ async function handleClientStreamingResponse(
         if (result && typeof result.guestSessionId === 'string') {
           setGuestSupportId(result.guestSessionId);
         }
+        if (result && typeof result.guestSupportToken === 'string') {
+          setGuestSupportToken(result.guestSupportToken);
+        }
 
         const fullText = result.replyMessage?.content || result.aiResult?.replyBn || '';
         if (fullText && fullText !== lastDelta) {
@@ -549,6 +563,9 @@ export async function apiFetch<T = any>(
     if (directRes && typeof directRes.guestSessionId === 'string') {
       setGuestSupportId(directRes.guestSessionId);
     }
+    if (directRes && typeof directRes.guestSupportToken === 'string') {
+      setGuestSupportToken(directRes.guestSupportToken);
+    }
     return directRes as T;
   };
 
@@ -601,6 +618,9 @@ export async function apiFetch<T = any>(
 
   if (data && typeof data.guestSessionId === 'string') {
     setGuestSupportId(data.guestSessionId);
+  }
+  if (data && typeof data.guestSupportToken === 'string') {
+    setGuestSupportToken(data.guestSupportToken);
   }
   if (!res.ok || jsonParseFailed) {
     const fallbackMessage =
@@ -912,13 +932,20 @@ export function formatDateTimeBn(iso: string | undefined | null, isBn = true): s
 }
 
 export function formatCountdown(targetIso: string, nowMs: number): string {
-  const rawDiff = new Date(targetIso).getTime() - nowMs;
-  if (!Number.isFinite(rawDiff) || rawDiff <= 0) return '00:00:00';
-  const MAX_24H_MS = 24 * 3600 * 1000;
-  const diff = Math.min(rawDiff, MAX_24H_MS);
+  const diff = new Date(targetIso).getTime() - nowMs;
+  if (!Number.isFinite(diff) || diff <= 0) return '00:00:00';
   const totalSec = Math.floor(diff / 1000);
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatHoursMinutesParts(diffMs: number): { hours: number; minutes: number } {
+  const safeMs = Number.isFinite(diffMs) && diffMs > 0 ? diffMs : 0;
+  const totalMinutes = Math.floor(safeMs / 60_000);
+  return {
+    hours: Math.floor(totalMinutes / 60),
+    minutes: totalMinutes % 60,
+  };
 }

@@ -461,7 +461,7 @@ function evaluateMemberIdentityProof(ctx: ClientSupportAiContext, rawMsg: string
   if (msgCode && ownCode && msgCode !== ownCode) return 'mismatch';
 
   const prevMemberMsgs = ctx.conversationHistory
-    .filter((m) => m.sender_type === 'member')
+    .filter((m) => m.sender_type === 'member' || m.sender_type === 'user')
     .slice(-4)
     .map((m) => m.content)
     .join(' ');
@@ -496,7 +496,7 @@ const OTHER_MEMBER_DETAILS_PATTERN =
 
 function buildSimpleReExplanation(ctx: ClientSupportAiContext): string {
   const prevTopicMsgs = ctx.conversationHistory
-    .filter((m) => m.sender_type === 'member' && m.content.trim() && !DECLINE_HANDOFF_PATTERN.test(m.content.trim()))
+    .filter((m) => (m.sender_type === 'member' || m.sender_type === 'user') && m.content.trim() && !DECLINE_HANDOFF_PATTERN.test(m.content.trim()))
     .slice(-2)
     .map((m) => m.content)
     .join(' ');
@@ -771,7 +771,7 @@ async function generateClientSupportReplyInner(
     }
 
     const prevMemberMsgs = ctx.conversationHistory
-      .filter((m) => m.sender_type === 'member')
+      .filter((m) => m.sender_type === 'member' || m.sender_type === 'user')
       .slice(-3)
       .map((m) => m.content)
       .join(' ');
@@ -1057,7 +1057,7 @@ async function generateClientSupportReplyInner(
 
   // Rule 8: Same unresolved issue repeated -> offer representative with হ্যাঁ/না; first confusion re-explains simply
   const lastMemberMsg =
-    [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'member')?.content?.trim() || '';
+    [...ctx.conversationHistory].reverse().find((m) => m.sender_type === 'member' || m.sender_type === 'user')?.content?.trim() || '';
   const isRepeatedSameQuestion =
     Boolean(lastMemberMsg) &&
     rawMsg.length >= 6 &&

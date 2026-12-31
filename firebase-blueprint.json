@@ -30,6 +30,7 @@
         "last_withdraw_req_num": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_weekly_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_target_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "daily_claim_slot_ms": { "type": "integer", "description": "Member-level unified daily claim anchor timestamp (Bangladesh UTC+6 time-of-day). Immutable once set by member." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -113,6 +114,8 @@
         "ordered_at": { "type": "string", "maxLength": 64 },
         "first_24h_ends_at": { "type": "string", "maxLength": 64 },
         "second_24h_ends_at": { "type": "string", "maxLength": 64 },
+        "claim_anchor_at": { "type": "string", "maxLength": 64 },
+        "claim_anchor_ms": { "type": "integer" },
         "claimed_at": { "type": "string", "maxLength": 64 },
         "payout_verified_at": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
