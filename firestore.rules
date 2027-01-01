@@ -492,13 +492,12 @@ service cloud.firestore {
       return exists(cfgRef) ? claimWindowHoursFromCfg(get(cfgRef).data) : 24;
     }
 
-    function bdDayOfTs(ts) {
-      return int((ts.toMillis() + 21600000) / 86400000);
-    }
-
-    function prevOrderClaimTs(ord, claimed, orderNumber) {
-      let prevTxRef = /databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(claimed)));
-      let pData = (claimed >= 1 && exists(prevTxRef)) ? get(prevTxRef).data : null;
+    function prevOrderClaimTs(ord, prevD, claimed, orderNumber) {
+      let prevTxRef = /databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(prevD)));
+      let claimedTxRef = /databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(claimed)));
+      let pData = (prevD >= 1 && exists(prevTxRef))
+        ? get(prevTxRef).data
+        : ((claimed >= 1 && prevD != claimed && exists(claimedTxRef)) ? get(claimedTxRef).data : null);
       let pTs = (pData is map) ? pData.get('createdAt', null) : null;
       return (pTs is timestamp)
         ? pTs
@@ -507,57 +506,35 @@ service cloud.firestore {
 
     function memberDailyClaimSlotUpdateOk(inc, ex, changed) {
       let slot = inc.get('daily_claim_slot_ms', 0);
+      let exSlot = ex.get('daily_claim_slot_ms', null);
       return !('daily_claim_slot_ms' in changed) || (
-        !('daily_claim_slot_ms' in ex)
+        (exSlot == null || exSlot == 0)
           ? (slot is int && slot >= 1577836800000 && slot <= 4102444800000)
-          : (slot == ex.daily_claim_slot_ms)
+          : (slot == exSlot)
       );
     }
 
-    function validMemberSlotMsFromMap(m) {
-      let s = (m is map) ? m.get('daily_claim_slot_ms', 0) : 0;
-      return (s is int && s >= 1577836800000 && s <= 4102444800000) ? s : 0;
-    }
-
-    function memberUnifiedSlotMsAfter(uid) {
-      let memRef = /databases/$(database)/documents/members/$(uid);
-      return existsAfter(memRef)
-        ? validMemberSlotMsFromMap(getAfter(memRef).data)
-        : (exists(memRef) ? validMemberSlotMsFromMap(get(memRef).data) : 0);
-    }
-
-    function orderFixedSlotAfterPrevOk(ord, claimed, prevTs, prevDay, hrs, unifiedMs) {
-      let hasUnified = unifiedMs >= 1577836800000 && unifiedMs <= 4102444800000;
-      let expAnchor = ord.get('claim_anchor_ms', 0);
-      let anchorRefMs = hasUnified ? unifiedMs : ((expAnchor is int && expAnchor > 0) ? expAnchor : ord.createdAt.toMillis());
-      let nextAnchorMs = (prevDay + 1) * 86400000 + ((anchorRefMs + 21600000) % 86400000) - 21600000;
-      return (hrs != 24)
-        ? (request.time >= prevTs + duration.value(hrs, 'h'))
-        : hasUnified
-          ? (request.time.toMillis() >= nextAnchorMs)
-          : (
-              request.time >= ord.createdAt + duration.value(int(claimed + 1) * hrs, 'h') &&
-              (request.time >= prevTs + duration.value(hrs, 'h') || request.time.toMillis() >= nextAnchorMs)
-            );
-    }
-
-    function orderClaimWindowElapsed(ord, orderNumber, unifiedMs) {
+    function orderClaimWindowElapsed(ord, postDays, orderNumber) {
       let claimed = safeOrderDaysClaimed(ord);
       let hrs = claimWindowHours();
+      let cycleMs = hrs * 3600000;
       let hasCreatedTs = ord.get('createdAt', null) is timestamp;
-      let prevTs = claimed >= 1 ? prevOrderClaimTs(ord, claimed, orderNumber) : null;
-      let prevDay = prevTs != null ? bdDayOfTs(prevTs) : 0;
-      return claimed == 0
-        ? (!hasCreatedTs || request.time >= ord.createdAt + duration.value(hrs, 'h'))
-        : (
-            prevTs != null &&
-            bdDayOfTs(request.time) > prevDay &&
-            (!hasCreatedTs || orderFixedSlotAfterPrevOk(ord, claimed, prevTs, prevDay, hrs, unifiedMs))
-          );
+      let prevTs = postDays >= 2 ? prevOrderClaimTs(ord, postDays - 1, claimed, orderNumber) : null;
+      let baseMs = hasCreatedTs ? ord.createdAt.toMillis() : 0;
+      let nowCycle = hasCreatedTs ? int((request.time.toMillis() - baseMs) / cycleMs) : 0;
+      let prevCycle = (hasCreatedTs && prevTs != null) ? int((prevTs.toMillis() - baseMs) / cycleMs) : -1;
+      return hasCreatedTs
+        ? (
+            request.time.toMillis() >= baseMs + postDays * cycleMs &&
+            nowCycle >= 1 &&
+            (postDays <= 1 || prevTs == null || nowCycle > prevCycle)
+          )
+        : (postDays <= 1 || prevTs == null || request.time.toMillis() >= prevTs.toMillis() + cycleMs);
     }
 
     function isValidDailyClaimDelta(inc, ex, preOrd, postOrd, orderNumber) {
       let preDays = safeOrderDaysClaimed(preOrd);
+      let postDays = postOrd.get('days_claimed', -1);
       let payout = nn(preOrd.get('daily_payout_amount', 0));
       let exWal = nn(ex.get('wallet_balance', 0));
       let exPen = nn(ex.get('pending_amount', 0));
@@ -566,8 +543,13 @@ service cloud.firestore {
       return preOrd.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
         totDays is number && totDays >= 1 &&
         preDays < totDays &&
-        postOrd.get('days_claimed', -1) is int &&
-        postOrd.days_claimed == preDays + 1 &&
+        postDays is int &&
+        postDays >= preDays + 1 &&
+        postDays <= totDays &&
+        (
+          postDays == preDays + 1 ||
+          exists(/databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(postDays - 1))))
+        ) &&
         postOrd.get('updatedAt', null) == request.time &&
         inc.wallet_balance >= exWal + payout - 0.02 &&
         inc.wallet_balance <= exWal + payout + 0.02 &&
@@ -575,7 +557,7 @@ service cloud.firestore {
         inc.received_amount <= exRec + payout + 0.02 &&
         inc.pending_amount <= exPen &&
         inc.pending_amount >= exPen - payout - 0.02 &&
-        orderClaimWindowElapsed(preOrd, orderNumber, inc.get('daily_claim_slot_ms', 0));
+        orderClaimWindowElapsed(preOrd, postDays, orderNumber);
     }
 
     function isValidWeeklySalaryClaimDoc(data, claimId, uid) {
@@ -1044,6 +1026,7 @@ service cloud.firestore {
 
     function isValidDailyPayoutTxDelta(txNumber, inc, preOrd, postOrd) {
       let preDays = safeOrderDaysClaimed(preOrd);
+      let postDays = (postOrd is map) ? postOrd.get('days_claimed', -1) : -1;
       let payout = safeNonNegNum(preOrd, 'daily_payout_amount');
       return preOrd is map &&
         postOrd is map &&
@@ -1051,10 +1034,14 @@ service cloud.firestore {
         preDays < preOrd.total_days &&
         inc.amount >= payout - 0.01 &&
         inc.amount <= payout + 0.01 &&
-        'days_claimed' in postOrd &&
-        postOrd.days_claimed is int &&
-        postOrd.days_claimed == preDays + 1 &&
-        txNumber == ('PAY_' + inc.reference_id + '_D' + string(postOrd.days_claimed));
+        postDays is int &&
+        postDays >= preDays + 1 &&
+        postDays <= preOrd.total_days &&
+        (
+          postDays == preDays + 1 ||
+          exists(/databases/$(database)/documents/transactions/$(('PAY_' + inc.reference_id + '_D' + string(postDays - 1))))
+        ) &&
+        txNumber == ('PAY_' + inc.reference_id + '_D' + string(postDays));
     }
 
     function isValidDailyPayoutTxWithRef(txNumber, inc, uid, refId) {
@@ -1197,7 +1184,13 @@ service cloud.firestore {
         totDays is number && totDays >= 1 && totDays <= 3650 &&
         payAmt is number && payAmt >= 0 &&
         exDays < totDays &&
-        nextDays is int && nextDays == exDays + 1 &&
+        nextDays is int &&
+        nextDays >= exDays + 1 &&
+        nextDays <= totDays &&
+        (
+          nextDays == exDays + 1 ||
+          exists(/databases/$(database)/documents/transactions/$(('PAY_' + orderNumber + '_D' + string(nextDays - 1))))
+        ) &&
         (nextDays < totDays || nextStatus == 'completed') &&
         (!('claimed_at' in inc) || inc.claimed_at == null || (inc.claimed_at is string && inc.claimed_at.size() <= 64)) &&
         (!('payout_verified_at' in inc) || inc.payout_verified_at == null || (inc.payout_verified_at is string && inc.payout_verified_at.size() <= 64)) &&
@@ -1209,7 +1202,7 @@ service cloud.firestore {
         (!('claim_anchor_ms' in ex)
           ? (!('claim_anchor_ms' in inc) || (inc.claim_anchor_ms is int && inc.claim_anchor_ms >= 1577836800000 && inc.claim_anchor_ms <= 4102444800000 && (!hasCreated || inc.claim_anchor_ms >= exCreated.toMillis())))
           : inc.get('claim_anchor_ms', null) == ex.claim_anchor_ms) &&
-        orderClaimWindowElapsed(ex, orderNumber, memberUnifiedSlotMsAfter(uid)) &&
+        orderClaimWindowElapsed(ex, nextDays, orderNumber) &&
         inc.diff(ex).affectedKeys().hasOnly([
           'days_claimed', 'status', 'claimed_at', 'payout_verified_at',
           'first_24h_ends_at', 'second_24h_ends_at', 'claim_anchor_at', 'claim_anchor_ms', 'updatedAt'

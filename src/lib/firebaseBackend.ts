@@ -32,9 +32,12 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type { MerchantAccountType, MerchantEntry, OrderRecord, Product, SupportMessage, SupportNavTarget, SupportTicket, TopupRequest, UserProfile, WithdrawRequest } from '../types.ts';
 import {
   computeNextUnifiedSlotAfterClaimMs,
+  computeOrderDayUnlockMs,
   computeOrderUnifiedTargetMs,
+  evaluateFixedCycleSchedule,
   isValidEpochSlotMs,
   resolveMemberUnifiedSlotMs,
+  resolveOrderPurchaseBaseMs,
   type UnifiedSlotOrderCandidate,
 } from './unifiedClaimSchedule.ts';
 import {
@@ -921,25 +924,36 @@ export function evaluateOrderDailyClaimWindow(input: ClaimGuardEvaluationInput):
     : null;
   const anchorMs = unifiedSlotMs ?? orderAnchorMs;
 
-  const claimedToday =
-    Number.isFinite(latestClaimMs) &&
-    Boolean(todayBdKey) &&
-    toBangladeshDateKey(latestClaimMs) === todayBdKey;
-
-  const effectiveFirstEndsMs = computeOrderUnifiedTargetMs({
-    unifiedSlotMs,
-    orderAnchorMs,
-    storedFirstMs: input.storedFirstMs,
+  const nextDay = Math.max(1, input.curDays + 1);
+  const purchaseBaseMs = resolveOrderPurchaseBaseMs({
     orderedAtMs: input.orderedAtMs,
     createdTsMs: input.createdTsMs,
-    daysClaimed: input.curDays,
-    latestClaimMs,
-    claimedToday,
-    nowMs: input.nowMs,
+    storedFirstMs: input.storedFirstMs,
+    fallbackAnchorMs: orderAnchorMs,
     firstHours,
   });
-
-  const nextFirstEndsMs = computeNextUnifiedSlotAfterClaimMs(anchorMs, input.nowMs, firstHours);
+  const cycleEval = evaluateFixedCycleSchedule({
+    purchaseMs: purchaseBaseMs,
+    latestClaimMs,
+    nowMs: input.nowMs,
+    daysClaimed: input.curDays,
+    totalDays: input.totalDays,
+    firstHours,
+  });
+  const effectiveFirstEndsMs =
+    Number.isFinite(purchaseBaseMs) && purchaseBaseMs > 0
+      ? Math.round(purchaseBaseMs + nextDay * firstHours * 3600 * 1000)
+      : computeOrderDayUnlockMs({
+          orderedAtMs: input.orderedAtMs,
+          createdTsMs: input.createdTsMs,
+          storedFirstMs: input.storedFirstMs,
+          fallbackAnchorMs: orderAnchorMs,
+          dayNumber: nextDay,
+          firstHours,
+        });
+  const nextFirstEndsMs = Number.isFinite(cycleEval.nextCycleAfterClaimMs)
+    ? cycleEval.nextCycleAfterClaimMs
+    : computeNextUnifiedSlotAfterClaimMs(anchorMs, input.nowMs, firstHours);
   const nextSecondEndsMs = nextFirstEndsMs + secondIntervalMs;
 
   if (terminalStatuses.includes(input.status)) {
@@ -955,7 +969,7 @@ export function evaluateOrderDailyClaimWindow(input: ClaimGuardEvaluationInput):
       todayBdKey,
     };
   }
-  if (input.curDays >= input.totalDays) {
+  if (input.curDays >= input.totalDays || cycleEval.blockReasonKind === 'completed') {
     return {
       allowed: false,
       statusCode: 400,
@@ -972,7 +986,7 @@ export function evaluateOrderDailyClaimWindow(input: ClaimGuardEvaluationInput):
     return {
       allowed: false,
       statusCode: 409,
-      reason: 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।',
+      reason: `এই দিনের (D${nextDay}) টাকা ইতিমধ্যেই গ্রহণ করা হয়েছে। একই দিনের টাকা দুইবার নেওয়া যাবে না।`,
       anchorMs,
       effectiveFirstEndsMs,
       latestClaimMs,
@@ -981,51 +995,36 @@ export function evaluateOrderDailyClaimWindow(input: ClaimGuardEvaluationInput):
       todayBdKey,
     };
   }
-  if (Number.isFinite(latestClaimMs) && todayBdKey && toBangladeshDateKey(latestClaimMs) === todayBdKey) {
-    return {
-      allowed: false,
-      statusCode: 409,
-      reason: 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।',
-      anchorMs,
-      effectiveFirstEndsMs,
-      latestClaimMs,
-      nextFirstEndsMs,
-      nextSecondEndsMs,
-      todayBdKey,
-    };
-  }
-  if (!Number.isFinite(effectiveFirstEndsMs) || input.nowMs < effectiveFirstEndsMs) {
-    const waitSec = Number.isFinite(effectiveFirstEndsMs)
-      ? Math.max(1, Math.ceil((effectiveFirstEndsMs - input.nowMs) / 1000))
+  if (!cycleEval.canClaim) {
+    const targetWaitMs = cycleEval.nextUnlockMs;
+    const waitSec = Number.isFinite(targetWaitMs)
+      ? Math.max(1, Math.ceil((targetWaitMs - input.nowMs) / 1000))
       : 0;
-    const isRecentClaim = Number.isFinite(latestClaimMs) && input.nowMs - latestClaimMs < 60_000;
-    if (isRecentClaim) {
+    const hh = String(Math.floor(waitSec / 3600)).padStart(2, '0');
+    const mm = String(Math.floor((waitSec % 3600) / 60)).padStart(2, '0');
+    const ss = String(waitSec % 60).padStart(2, '0');
+    if (cycleEval.blockReasonKind === 'already_claimed_cycle') {
       return {
         allowed: false,
         statusCode: 409,
-        reason: 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।',
+        reason: `প্রতি ২৪ ঘণ্টার চক্রে একবারই রিসিভ করা যাবে। পরবর্তী রিসিভের বাকি সময়: ${hh}:${mm}:${ss}`,
         anchorMs,
-        effectiveFirstEndsMs,
+        effectiveFirstEndsMs: targetWaitMs,
         latestClaimMs,
-        nextFirstEndsMs,
-        nextSecondEndsMs,
+        nextFirstEndsMs: targetWaitMs,
+        nextSecondEndsMs: targetWaitMs + secondIntervalMs,
         todayBdKey,
       };
     }
-    const waitHours = Math.floor(waitSec / 3600);
-    const waitMins = Math.floor((waitSec % 3600) / 60);
     return {
       allowed: false,
       statusCode: 400,
-      reason:
-        waitSec > 0 && waitSec <= 300
-          ? `নির্ধারিত সময় পূর্ণ হতে আর মাত্র ${waitSec} সেকেন্ড বাকি আছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।`
-          : `নির্ধারিত রিসিভ সময় এখনো আসেনি (${waitHours} ঘণ্টা ${waitMins} মিনিট বাকি)।`,
+      reason: `২৪ ঘণ্টার সময় এখনো পূর্ণ হয়নি — বাকি সময়: ${hh}:${mm}:${ss}`,
       anchorMs,
-      effectiveFirstEndsMs,
+      effectiveFirstEndsMs: targetWaitMs,
       latestClaimMs,
-      nextFirstEndsMs,
-      nextSecondEndsMs,
+      nextFirstEndsMs: targetWaitMs,
+      nextSecondEndsMs: targetWaitMs + secondIntervalMs,
       todayBdKey,
     };
   }
@@ -3318,8 +3317,8 @@ export async function handleFirebaseApiRequest(
       const effectiveYestBdDay = toBangladeshDateKey(effectiveMeNowMs - 86400 * 1000);
 
       // Direct deterministic PAY_{id}_D{days} / D{days+1} lookup per active order so >250 transactions
-      // or lagging days_claimed/claimed_at can NEVER cause a paid order to show a red Claim button.
-      const orderPayProbeMeta = new Map<string, { txMs: number; paidNextDay: boolean; paidNextAmt: number; txBdDay: string }>();
+      // or lagging days_claimed/claimed_at can NEVER cause a paid order to show a wrong Claim/Timer state.
+      const orderPayProbeMeta = new Map<string, { txMs: number; paidNextDay: boolean; maxPaidDay: number; paidNextAmt: number; txBdDay: string }>();
       const readTxDoc = (txId: string) => {
         const ref = doc(db, 'transactions', txId);
         return (forceMeRefresh ? getDocFromServer(ref).catch(() => getDoc(ref)) : getDoc(ref)).catch(() => null);
@@ -3335,7 +3334,7 @@ export async function handleFirebaseApiRequest(
 
         const candIds = Array.from(new Set([subDocId, orderNumStr, String(od.id || '')].filter(Boolean)));
         const dayNums = Array.from(
-          new Set([claimedDays >= 1 ? claimedDays : 0, claimedDays + 1, claimedDays + 2].filter((n) => n >= 1))
+          new Set([claimedDays >= 1 ? claimedDays : 0, claimedDays + 1, claimedDays + 2].filter((n) => n >= 1 && n <= totalDays))
         );
         for (const cid of candIds) {
           for (const dn of dayNums) {
@@ -3344,7 +3343,13 @@ export async function handleFirebaseApiRequest(
               readTxDoc(txId).then((snap) => {
                 if (!snap || !snap.exists()) return;
                 const td = snap.data() as Record<string, any>;
-                if (String(td.uid || '') !== cur.uid || String(td.status || '') !== 'completed') return;
+                if (
+                  String(td.uid || '') !== cur.uid ||
+                  String(td.status || '') !== 'completed' ||
+                  String(td.type || '') !== 'daily_payout'
+                ) {
+                  return;
+                }
                 const ts = parseFirestoreTimestampMs(td.createdAt);
                 const isoTs = parseFirestoreTimestampMs(td.created_at);
                 const bestMs = Number.isFinite(ts) ? ts : isoTs;
@@ -3354,14 +3359,16 @@ export async function handleFirebaseApiRequest(
                   (od.id ? orderPayProbeMeta.get(String(od.id)) : null) || {
                     txMs: 0,
                     paidNextDay: false,
+                    maxPaidDay: 0,
                     paidNextAmt: 0,
                     txBdDay: '',
                   };
-                const isNextDayPaid = dn === claimedDays + 1 || dn > claimedDays;
+                const isNextDayPaid = dn === claimedDays + 1;
                 const txBd = toBangladeshDateKey(bestMs);
                 const updatedProbe = {
                   txMs: Math.max(prevProbe.txMs, bestMs),
                   paidNextDay: prevProbe.paidNextDay || isNextDayPaid,
+                  maxPaidDay: Math.max(prevProbe.maxPaidDay, dn),
                   paidNextAmt: isNextDayPaid ? Math.max(prevProbe.paidNextAmt, Number(td.amount || 0)) : prevProbe.paidNextAmt,
                   txBdDay: bestMs >= prevProbe.txMs ? txBd : prevProbe.txBdDay,
                 };
@@ -3401,22 +3408,25 @@ export async function handleFirebaseApiRequest(
           orderPayProbeMeta.get(subDocId) ||
           (od.id ? orderPayProbeMeta.get(String(od.id)) : undefined);
         const totalDays = Math.max(1, Math.floor(Number(od.total_days || 1) || 1));
-        const claimedDays = probe?.paidNextDay ? Math.min(totalDays, rawClaimedDays + 1) : rawClaimedDays;
+        const claimedDays = Math.min(
+          totalDays,
+          Math.max(rawClaimedDays, probe?.maxPaidDay || 0, probe?.paidNextDay ? rawClaimedDays + 1 : 0)
+        );
         const storedFirstMs = od.first_24h_ends_at ? new Date(od.first_24h_ends_at).getTime() : NaN;
         const createdTsMs = typeof od.createdAt?.toDate === 'function' ? od.createdAt.toDate().getTime() : NaN;
-        const claimMsCandidates = [
-          parseFirestoreTimestampMs(od.claimed_at),
-          parseFirestoreTimestampMs(od.payout_verified_at),
+        // Strictly use real completed daily_payout transaction timestamps to determine claimedToday!
+        const payoutTxMsCandidates = [
           dailyPayoutLatestMsByOrder.get(orderNumStr) || NaN,
           dailyPayoutLatestMsByOrder.get(subDocId) || NaN,
           probe?.txMs || NaN,
         ].filter((ms) => Number.isFinite(ms) && ms > 0);
-        const latestClaimMs = claimMsCandidates.length > 0 ? Math.max(...claimMsCandidates) : NaN;
+        const latestDailyPayoutMs = payoutTxMsCandidates.length > 0 ? Math.max(...payoutTxMsCandidates) : NaN;
+        const latestClaimMs = Number.isFinite(latestDailyPayoutMs) ? latestDailyPayoutMs : NaN;
         const claimedTodayFlag =
           (Boolean(probe?.txBdDay) && effectiveTodayBdDay !== '' && probe?.txBdDay === effectiveTodayBdDay) ||
-          (Number.isFinite(latestClaimMs) &&
+          (Number.isFinite(latestDailyPayoutMs) &&
             effectiveTodayBdDay !== '' &&
-            toBangladeshDateKey(latestClaimMs) === effectiveTodayBdDay);
+            toBangladeshDateKey(latestDailyPayoutMs) === effectiveTodayBdDay);
         const orderAnchorMs = computeFixedClaimAnchorMs({
           claimAnchorMs: od.claim_anchor_ms,
           claimAnchorAt: od.claim_anchor_at,
@@ -3486,25 +3496,29 @@ export async function handleFirebaseApiRequest(
         const effectiveAnchorMs = isValidEpochSlotMs(memberUnifiedSlotMs)
           ? Math.round(memberUnifiedSlotMs)
           : orderAnchorMs;
-        const canonicalFirstMs = computeOrderUnifiedTargetMs({
-          unifiedSlotMs: memberUnifiedSlotMs,
-          orderAnchorMs,
-          storedFirstMs,
+        const purchaseBaseMs = resolveOrderPurchaseBaseMs({
           orderedAtMs,
           createdTsMs,
-          daysClaimed: claimedDays,
-          latestClaimMs,
-          claimedToday: claimedTodayFlag,
-          nowMs: effectiveMeNowMs,
+          storedFirstMs,
+          fallbackAnchorMs: orderAnchorMs,
           firstHours: liveFirstHours,
         });
+        const cycleSchedule = evaluateFixedCycleSchedule({
+          purchaseMs: purchaseBaseMs,
+          latestClaimMs,
+          nowMs: effectiveMeNowMs,
+          daysClaimed: claimedDays,
+          totalDays,
+          firstHours: liveFirstHours,
+        });
+        const canonicalFirstMs = cycleSchedule.nextUnlockMs;
         const displayFirstIso = new Date(canonicalFirstMs).toISOString();
         const storedSecondMs = od.second_24h_ends_at ? new Date(od.second_24h_ends_at).getTime() : NaN;
         const canonicalSecondMs = Number.isFinite(storedSecondMs)
           ? Math.max(storedSecondMs, canonicalFirstMs)
           : canonicalFirstMs + liveSecondHours * 3600 * 1000;
         const displaySecondIso = new Date(canonicalSecondMs).toISOString();
-        const rawStartMs = Number.isFinite(createdTsMs) ? createdTsMs : orderedAtMs;
+        const rawStartMs = Number.isFinite(purchaseBaseMs) ? purchaseBaseMs : orderedAtMs;
         const canonicalTermEndMs =
           claimedDays >= totalDays && Number.isFinite(rawStartMs)
             ? rawStartMs + (totalDays * liveFirstHours + liveSecondHours) * 3600 * 1000
@@ -3516,25 +3530,16 @@ export async function handleFirebaseApiRequest(
         const finalStatus =
           claimedDays >= totalDays && !terminalOrderStatuses.has(String(od.status || ''))
             ? 'completed'
-            : claimedTodayFlag && claimedDays < totalDays && !terminalOrderStatuses.has(String(od.status || ''))
-              ? 'waiting_24h'
+            : !terminalOrderStatuses.has(String(od.status || ''))
+              ? cycleSchedule.canClaim
+                ? 'claim_window_open'
+                : 'waiting_24h'
               : od.status;
         const normalizedLastClaimIso = Number.isFinite(latestClaimMs)
           ? new Date(latestClaimMs).toISOString()
           : Number.isFinite(parseFirestoreTimestampMs(od.claimed_at))
             ? new Date(parseFirestoreTimestampMs(od.claimed_at)).toISOString()
             : null;
-        if (claimedTodayFlag && p.rawClaimedDays < claimedDays && od.__subDocId) {
-          void updateDoc(doc(db, 'members', cur.uid, 'orders', od.__subDocId), {
-            days_claimed: claimedDays,
-            status: finalStatus,
-            claimed_at: normalizedLastClaimIso || new Date(effectiveMeNowMs).toISOString(),
-            payout_verified_at: normalizedLastClaimIso || new Date(effectiveMeNowMs).toISOString(),
-            first_24h_ends_at: displayFirstIso,
-            second_24h_ends_at: displaySecondIso,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
-        }
         return {
           id: i + 1,
           user_id: user.id,
@@ -3548,7 +3553,10 @@ export async function handleFirebaseApiRequest(
           second_24h_ends_at: displaySecondIso,
           claim_anchor_at: new Date(effectiveAnchorMs).toISOString(),
           claim_anchor_ms: Math.round(effectiveAnchorMs),
-          claimed_today: claimedTodayFlag ? 1 : 0,
+          ...(Number.isFinite(purchaseBaseMs) && purchaseBaseMs > 0
+            ? { effective_purchase_ms: purchaseBaseMs }
+            : {}),
+          claimed_today: cycleSchedule.blockReasonKind === 'already_claimed_cycle' ? 1 : 0,
           claimed_at: normalizedLastClaimIso || (typeof od.claimed_at === 'string' ? od.claimed_at : null),
           last_claimed_at: normalizedLastClaimIso,
           ...(displayTermEndIso ? { term_ends_at: displayTermEndIso } : { term_ends_at: undefined }),
@@ -4781,10 +4789,10 @@ export async function handleFirebaseApiRequest(
     claimWorkPromise = (async () => {
       const isNumericId = /^\d+$/.test(idOrNum);
 
-      // Search BOTH collections used by /api/me and fetchOrdersFromFirestoreDetailed + existing member daily_payout txs (server-first!)
+      // Search BOTH collections used by /api/me + member transactions (limit 1000)
       const subOrdersQuery = collection(db, 'members', cur.uid, 'orders');
       const topOrdersQuery = query(collection(db, 'orders'), where('uid', '==', cur.uid));
-      const memberTxQuery = query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(250));
+      const memberTxQuery = query(collection(db, 'transactions'), where('uid', '==', cur.uid), limit(1000));
       const [subSnapList, topSnapList, memberTxSnap] = await Promise.all([
         getDocsFromServer(subOrdersQuery).catch(() => getDocs(subOrdersQuery)).catch(() => null),
         getDocsFromServer(topOrdersQuery).catch(() => getDocs(topOrdersQuery)).catch(() => null),
@@ -4841,43 +4849,109 @@ export async function handleFirebaseApiRequest(
       const firstHours = Number.isFinite(rawFirstHours) && rawFirstHours >= 1 && rawFirstHours <= 168 ? Math.floor(rawFirstHours) : 24;
       const secondHours = Number(liveSettings.second_window_hours || '24') || 24;
 
-      // Track latest completed daily_payout timestamp per order for unified slot resolution
+      const extractStrictDailyPayoutD = (txIdOrNum: string): number | null => {
+        const s = String(txIdOrNum || '').trim();
+        const m = s.match(/_D(\d+)$/i);
+        if (!m) return null;
+        const n = Number(m[1]);
+        return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+      };
+      const primaryTotalDays = Math.max(1, Math.floor(Number(primaryData.total_days || 1) || 1));
+
+      // Rule #1 & Rule #2: Strictly inspect ONLY completed daily_payout transactions for THIS order.
       const payoutLatestByOrderKey = new Map<string, number>();
-      const historicalOrderTxMs: number[] = [];
+      const claimedDNumbers = new Set<number>();
+      const seenTxIds = new Set<string>();
+      const historicalOrderTxs: Array<{
+        id: string;
+        type: string;
+        reference_id: string;
+        amount: number;
+        ms: number;
+        rawDate: unknown;
+      }> = [];
+
+      const recordOrderDailyPayoutTx = (txId: string, tData: Record<string, any>, isCanonicalProbe = false) => {
+        if (seenTxIds.has(txId)) return;
+        const typeStr = String(tData.type || '').trim();
+        const statusStr = String(tData.status || '').trim();
+        const refIdStr = String(tData.reference_id || '').trim();
+        const txNumStr = String(tData.tx_number || txId).trim();
+        const dNum = extractStrictDailyPayoutD(txNumStr) ?? extractStrictDailyPayoutD(txId);
+        const matchesOrd =
+          isCanonicalProbe ||
+          refIdStr === orderNum ||
+          refIdStr === subOrderDocId ||
+          (isNumericId && refIdStr === idOrNum) ||
+          txNumStr.startsWith(`PAY_${orderNum}_D`) ||
+          txNumStr.startsWith(`PAY_${subOrderDocId}_D`);
+        if (typeStr !== 'daily_payout' && !isCanonicalProbe) return;
+        if (matchesOrd && dNum && dNum >= 1 && (statusStr === 'completed' || isCanonicalProbe)) {
+          claimedDNumbers.add(dNum);
+        }
+        if (typeStr !== 'daily_payout' || statusStr !== 'completed') return;
+        seenTxIds.add(txId);
+        const ts = parseFirestoreTimestampMs(tData.createdAt);
+        const isoTs = parseFirestoreTimestampMs(tData.created_at);
+        const best = Number.isFinite(ts) ? ts : isoTs;
+        if (Number.isFinite(best)) {
+          if (refIdStr) {
+            const prev = payoutLatestByOrderKey.get(refIdStr) || 0;
+            if (best > prev) payoutLatestByOrderKey.set(refIdStr, best);
+          }
+          const txMatch = txNumStr.match(/^PAY_(.+)_D(\d+)$/i);
+          if (txMatch && txMatch[1]) {
+            const prev = payoutLatestByOrderKey.get(txMatch[1]) || 0;
+            if (best > prev) payoutLatestByOrderKey.set(txMatch[1], best);
+          }
+          if (matchesOrd) {
+            historicalOrderTxs.push({
+              id: txId,
+              type: typeStr,
+              reference_id: refIdStr || orderNum,
+              amount: Number(tData.amount || 0),
+              ms: best,
+              rawDate: tData.createdAt ?? tData.created_at ?? new Date(best).toISOString(),
+            });
+          }
+        }
+      };
+
       if (memberTxSnap) {
         for (const td of memberTxSnap.docs) {
-          const tData = td.data() as Record<string, any>;
-          const refIdStr = String(tData.reference_id || '').trim();
-          const txNumStr = String(tData.tx_number || td.id).trim();
-          if (
-            String(tData.type || '') === 'daily_payout' &&
-            String(tData.status || '') === 'completed'
-          ) {
-            const ts = parseFirestoreTimestampMs(tData.createdAt);
-            const isoTs = parseFirestoreTimestampMs(tData.created_at);
-            const best = Number.isFinite(ts) ? ts : isoTs;
-            if (Number.isFinite(best)) {
-              if (refIdStr) {
-                const prev = payoutLatestByOrderKey.get(refIdStr) || 0;
-                if (best > prev) payoutLatestByOrderKey.set(refIdStr, best);
-              }
-              const txMatch = txNumStr.match(/^PAY_(.+)_D(\d+)$/);
-              if (txMatch && txMatch[1]) {
-                const prev = payoutLatestByOrderKey.get(txMatch[1]) || 0;
-                if (best > prev) payoutLatestByOrderKey.set(txMatch[1], best);
-              }
-              const matchesOrd =
-                refIdStr === orderNum ||
-                refIdStr === subOrderDocId ||
-                txNumStr.startsWith(`PAY_${orderNum}_D`) ||
-                txNumStr.startsWith(`PAY_${subOrderDocId}_D`);
-              if (matchesOrd) {
-                historicalOrderTxMs.push(best);
-              }
-            }
+          recordOrderDailyPayoutTx(td.id, td.data() as Record<string, any>, false);
+        }
+      }
+
+      // Gapless deterministic probe of PAY_{subOrderDocId}_D{d} (and PAY_{orderNum}_D{d})
+      // so missing docs beyond limit(1000) or stale days_claimed can NEVER hide existing D1..Dk payouts!
+      const candidateOrderPrefixes = Array.from(new Set([subOrderDocId, orderNum].filter(Boolean)));
+      for (let d = 1; d <= primaryTotalDays; d++) {
+        if (claimedDNumbers.has(d)) continue;
+        const snaps = await Promise.all(
+          candidateOrderPrefixes.map((prefix) => {
+            const txId = `PAY_${prefix}_D${d}`;
+            return getDocFromServer(doc(db, 'transactions', txId))
+              .catch(() => getDoc(doc(db, 'transactions', txId)))
+              .catch(() => null);
+          })
+        );
+        let foundAnyForDay = false;
+        for (const s of snaps) {
+          if (s && s.exists()) {
+            foundAnyForDay = true;
+            recordOrderDailyPayoutTx(s.id, s.data() as Record<string, any>, true);
+          }
+        }
+        if (!foundAnyForDay) {
+          const higherClaimedExists = Array.from(claimedDNumbers).some((existingD) => existingD > d);
+          if (!higherClaimedExists) {
+            break;
           }
         }
       }
+
+      const historicalOrderTxMs = historicalOrderTxs.map((t) => t.ms);
       const preTxNowMs = Date.now() + clockOffsetMs;
       const preTxTodayBd = toBangladeshDateKey(preTxNowMs);
       const computePreTxUnifiedCandidates = (overrideNowMs: number): UnifiedSlotOrderCandidate[] => {
@@ -4888,13 +4962,11 @@ export async function handleFirebaseApiRequest(
           const orderedAtMsVal = new Date(od.ordered_at || overrideNowMs).getTime();
           const storedFirstMsVal = parseFirestoreTimestampMs(od.first_24h_ends_at);
           const createdTsMsVal = parseFirestoreTimestampMs(od.createdAt);
-          const claimMsList = [
-            parseFirestoreTimestampMs(od.claimed_at),
-            parseFirestoreTimestampMs(od.payout_verified_at),
+          const payoutOnlyList = [
             payoutLatestByOrderKey.get(oNum) || NaN,
             payoutLatestByOrderKey.get(d.id) || NaN,
           ].filter((ms) => Number.isFinite(ms) && ms > 0);
-          const latestMs = claimMsList.length > 0 ? Math.max(...claimMsList) : NaN;
+          const latestPayoutMs = payoutOnlyList.length > 0 ? Math.max(...payoutOnlyList) : NaN;
           const anchorMsVal = computeFixedClaimAnchorMs({
             claimAnchorMs: od.claim_anchor_ms,
             claimAnchorAt: od.claim_anchor_at,
@@ -4912,87 +4984,38 @@ export async function handleFirebaseApiRequest(
             firstEndsMs: storedFirstMsVal,
             orderedAtMs: orderedAtMsVal,
             createdTsMs: createdTsMsVal,
-            latestClaimMs: latestMs,
+            latestClaimMs: latestPayoutMs,
             claimedToday:
-              Number.isFinite(latestMs) && toBangladeshDateKey(latestMs) === toBangladeshDateKey(overrideNowMs),
+              Number.isFinite(latestPayoutMs) && toBangladeshDateKey(latestPayoutMs) === toBangladeshDateKey(overrideNowMs),
           };
         });
       };
-      const buildAlreadyClaimedResponse = (
+      const buildAlreadyClaimedMsg = (
         baseOrd: Record<string, any>,
-        claimMs: number,
-        daysClaimedVal: number,
-        unifiedSlotOverride?: number | null,
-        existingTxNumber?: string | null
+        matchedTx: { id: string; type: string; reference_id: string; amount: number; rawDate: unknown },
+        dayNum?: number
       ) => {
-        const storedFirstMsVal = parseFirestoreTimestampMs(baseOrd.first_24h_ends_at);
-        const orderedAtMsVal = new Date(baseOrd.ordered_at || preTxNowMs).getTime();
-        const createdTsMsVal = parseFirestoreTimestampMs(baseOrd.createdAt);
-        const orderAnchorMsVal = computeFixedClaimAnchorMs({
-          claimAnchorMs: baseOrd.claim_anchor_ms,
-          claimAnchorAt: baseOrd.claim_anchor_at,
-          storedFirstMs: storedFirstMsVal,
-          orderedAtMs: orderedAtMsVal,
-          createdTsMs: createdTsMsVal,
-          firstHours,
-          fallbackNowMs: preTxNowMs,
-        });
-        const resolvedUnifiedVal = isValidEpochSlotMs(unifiedSlotOverride)
-          ? Math.round(Number(unifiedSlotOverride))
-          : resolveMemberUnifiedSlotMs({
-              savedMemberSlotMs: null,
-              orders: computePreTxUnifiedCandidates(preTxNowMs),
-              nowMs: preTxNowMs,
-              firstHours,
-            });
-        const anchorMsVal = isValidEpochSlotMs(resolvedUnifiedVal) ? resolvedUnifiedVal : orderAnchorMsVal;
-        const totalDaysVal = Math.max(1, Math.floor(Number(baseOrd.total_days || 1) || 1));
-        const nextSlotMsVal = computeNextUnifiedSlotAfterClaimMs(
-          anchorMsVal,
-          Math.max(Number.isFinite(claimMs) ? claimMs : preTxNowMs, preTxNowMs),
-          firstHours
-        );
-        const displayFirstIsoVal = new Date(nextSlotMsVal).toISOString();
-        const claimIsoVal = new Date(Number.isFinite(claimMs) ? claimMs : preTxNowMs).toISOString();
-        const isDone = daysClaimedVal >= totalDaysVal;
-        return {
-          ok: true,
-          alreadyClaimed: true,
-          message: 'আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই গ্রহণ করা হয়েছে। নতুন করে কোনো টাকা যোগ হয়নি।',
-          order: {
-            ...baseOrd,
-            id: baseOrd.id || orderNum,
-            order_number: orderNum,
-            days_claimed: daysClaimedVal,
-            status: isDone ? 'completed' : 'waiting_24h',
-            first_24h_ends_at: displayFirstIsoVal,
-            second_24h_ends_at: new Date(nextSlotMsVal + secondHours * 3600 * 1000).toISOString(),
-            claim_anchor_at: new Date(anchorMsVal).toISOString(),
-            claim_anchor_ms: Math.round(anchorMsVal),
-            claimed_at: claimIsoVal,
-            last_claimed_at: claimIsoVal,
-            claimed_today: 1,
-          } as OrderRecord,
-          payoutAmt: 0,
-          tx_number: existingTxNumber || undefined,
-        };
+        const rawDateStr =
+          matchedTx.rawDate && typeof (matchedTx.rawDate as any)?.toDate === 'function'
+            ? (matchedTx.rawDate as any).toDate().toISOString()
+            : typeof (matchedTx.rawDate as any)?.seconds === 'number'
+              ? `Timestamp(seconds=${(matchedTx.rawDate as any).seconds})`
+              : String(matchedTx.rawDate || '');
+        const dayLabel = dayNum ? `দিন ${dayNum} (D${dayNum})` : 'এই দিন';
+        return `${dayLabel}-এর টাকা ইতিমধ্যেই গ্রহণ করা হয়েছে। [মিলিত ট্রানজেকশন: id=${matchedTx.id}, type=${matchedTx.type}, ref=${matchedTx.reference_id || baseOrd.order_number || orderNum}, amt=${matchedTx.amount}, date=${rawDateStr}]`;
       };
-      for (const hMs of historicalOrderTxMs) {
-        if (preTxTodayBd && toBangladeshDateKey(hMs) === preTxTodayBd) {
-          invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
-          // Proceed into runTransaction so matchedExistingTx or guard can properly heal lagging order
-          // documents and save the member unified claim slot in Firestore!
-          break;
-        }
-      }
+      // Note: Do NOT block by calendar date — unlock strictly follows purchaseMs + day * 24h,
+      // and duplicate payouts for the same day D{n} are blocked atomically inside runTransaction.
 
-      let outcomeMsg = 'দৈনিক লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যুক্ত হয়েছে।';
-      let alreadyClaimedResPayload: any = null;
+      let outcomeMsg = 'দৈনিক লভ্যাংশ সফলভাবে আপনার ব্যালেন্সে যোগ হয়েছে।';
       const claimDiagRef: {
         current: {
           uid: string;
           subOrderDocId: string;
           globalOrderId: string;
+          nextDaysClaimed: number;
+          payoutTx: string;
+          shouldUpdateGlobal: boolean;
           mData: Record<string, any>;
           oData: Record<string, any>;
           subData: Record<string, any> | null;
@@ -5004,6 +5027,7 @@ export async function handleFirebaseApiRequest(
       } = { current: null };
       let claimedOrderRes: OrderRecord | null = null;
       let claimedPayoutAmt = 0;
+      let claimedDayRes = 0;
       let claimedWalletAfter: number | null = null;
       let claimedReceivedAfter: number | null = null;
       let claimedPendingAfter: number | null = null;
@@ -5035,7 +5059,6 @@ export async function handleFirebaseApiRequest(
           if (gData && String(gData.uid || '') !== cur.uid) {
             throw Object.assign(new Error('অন্য সদস্যের পণ্য গ্রহণ করা যাবে না।'), { status: 403 });
           }
-          // subSnap is canonical for Firestore Security Rules (memberDailyClaimWithRef + isValidDailyPayoutTxWithRef)
           const oData: Record<string, any> = subData;
           const toSafeNonNeg = (v: unknown, fallback = 0): number => {
             const n = Number(v);
@@ -5047,14 +5070,25 @@ export async function handleFirebaseApiRequest(
             : String(oData.status || '');
 
           const totalDays = Math.max(1, Math.floor(toSafeNonNeg(oData.total_days, 1)));
-          const subDays = Math.floor(toSafeNonNeg(subData.days_claimed, 0));
-          const gDays = gData ? Math.floor(toSafeNonNeg(gData.days_claimed, 0)) : subDays;
-          const curDays = subDays;
+          // Rule #2 & #3: Compute smallest missing D strictly from daily_payout transaction IDs (never days_claimed count or elapsed date).
+          let nextDaysClaimed = -1;
+          for (let d = 1; d <= totalDays; d++) {
+            if (!claimedDNumbers.has(d)) {
+              nextDaysClaimed = d;
+              break;
+            }
+          }
+          if (nextDaysClaimed === -1 || nextDaysClaimed > totalDays) {
+            throw Object.assign(
+              new Error(`এই অর্ডারের সব ${totalDays} দিনের লভ্যাংশ ইতিমধ্যেই গ্রহণ করা হয়েছে।`),
+              { status: 400, code: 'all-days-claimed' }
+            );
+          }
+          const curDays = Math.max(0, nextDaysClaimed - 1);
           const canonicalOrderRefId = subOrderDocId;
-          const nextDaysClaimed = Math.min(totalDays, curDays + 1);
           const payoutTx = `PAY_${canonicalOrderRefId}_D${nextDaysClaimed}`;
           const payoutTxRef = doc(db, 'transactions', payoutTx);
-          const prevTxRef = curDays >= 1 ? doc(db, 'transactions', `PAY_${canonicalOrderRefId}_D${curDays}`) : null;
+          const prevTxRef = nextDaysClaimed > 1 ? doc(db, 'transactions', `PAY_${canonicalOrderRefId}_D${nextDaysClaimed - 1}`) : null;
 
           // Read deterministic payout lock AND alternate/previous day payout inside the atomic transaction
           const altPayoutTxRef =
@@ -5078,13 +5112,8 @@ export async function handleFirebaseApiRequest(
               : orderedAtMs + firstHours * 3600 * 1000;
           const createdTsMs = parseFirestoreTimestampMs(subData.createdAt);
 
-          const claimTimestamps: number[] = [
-            ...historicalOrderTxMs,
-            parseFirestoreTimestampMs(subData.claimed_at),
-            parseFirestoreTimestampMs(gData?.claimed_at),
-            parseFirestoreTimestampMs(subData.payout_verified_at),
-            parseFirestoreTimestampMs(gData?.payout_verified_at),
-          ];
+          // Strictly include ONLY daily_payout transaction timestamps (never stale order claimed_at strings)
+          const claimTimestamps: number[] = [...historicalOrderTxMs];
           if (prevTxSnap?.exists()) {
             const ptd = prevTxSnap.data() as Record<string, any>;
             claimTimestamps.push(parseFirestoreTimestampMs(ptd.createdAt));
@@ -5100,14 +5129,18 @@ export async function handleFirebaseApiRequest(
             const ets = parseFirestoreTimestampMs(etd.createdAt);
             const eiso = parseFirestoreTimestampMs(etd.created_at);
             const bestEts = Number.isFinite(ets) ? ets : eiso;
-            alreadyClaimedResPayload = buildAlreadyClaimedResponse(
-              subData,
-              Number.isFinite(bestEts) ? bestEts : effectiveNowMs,
-              Math.min(totalDays, nextDaysClaimed),
-              null,
-              matchedExistingTx.id
+            throw Object.assign(
+              new Error(
+                buildAlreadyClaimedMsg(subData, {
+                  id: matchedExistingTx.id,
+                  type: String(etd.type || 'daily_payout'),
+                  reference_id: String(etd.reference_id || orderNum),
+                  amount: Number(etd.amount || 0),
+                  rawDate: etd.createdAt ?? etd.created_at ?? (Number.isFinite(bestEts) ? new Date(bestEts).toISOString() : ''),
+                })
+              ),
+              { status: 409, code: 'already-claimed-tx-exists' }
             );
-            return;
           }
 
           const txUnifiedCandidates = computePreTxUnifiedCandidates(effectiveNowMs);
@@ -5136,24 +5169,16 @@ export async function handleFirebaseApiRequest(
             txExistsForNextDay: false,
           });
           if (!guard.allowed) {
-            if (guard.statusCode === 409) {
-              alreadyClaimedResPayload = buildAlreadyClaimedResponse(
-                subData,
-                Number.isFinite(guard.latestClaimMs) ? guard.latestClaimMs : effectiveNowMs,
-                curDays,
-                resolvedUnifiedSlotMs
-              );
-              return;
-            }
             throw Object.assign(new Error(guard.reason || 'এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), {
               status: guard.statusCode || 400,
+              code: guard.statusCode === 409 ? 'already-claimed-today' : 'claim-window-blocked',
             });
           }
 
           const isFinalDay = nextDaysClaimed >= totalDays;
           const payoutAmt = toSafeNonNeg(oData.daily_payout_amount, 0);
           if (payoutAmt <= 0) {
-            throw new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।');
+            throw Object.assign(new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।'), { status: 400 });
           }
           const newWallet = Math.round((toSafeNonNeg(mData.wallet_balance, 0) + payoutAmt) * 100) / 100;
           const newPending = Math.max(0, Math.round((toSafeNonNeg(mData.pending_amount, 0) - payoutAmt) * 100) / 100);
@@ -5216,10 +5241,30 @@ export async function handleFirebaseApiRequest(
             createdAt: serverTimestamp(),
           };
 
+          const claimableStatuses = ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'];
+          const gDaysRaw = gData ? Math.floor(toSafeNonNeg(gData.days_claimed, 0)) : -1;
+          const gCreatedMs = gData ? parseFirestoreTimestampMs(gData.createdAt) : NaN;
+          const gFreshOk =
+            !gData ||
+            !Number.isFinite(gCreatedMs) ||
+            nextDaysClaimed >= 2 ||
+            effectiveNowMs >= gCreatedMs + firstHours * 3600 * 1000;
+          const shouldUpdateGlobal = Boolean(
+            gData &&
+              String(gData.uid || '') === cur.uid &&
+              siblingTopRef.id === canonicalOrderRefId &&
+              gDaysRaw < nextDaysClaimed &&
+              claimableStatuses.includes(String(gData.status || '')) &&
+              gFreshOk
+          );
+
           claimDiagRef.current = {
             uid: cur.uid,
             subOrderDocId,
             globalOrderId: globalOrderDocId,
+            nextDaysClaimed,
+            payoutTx,
+            shouldUpdateGlobal,
             mData,
             oData,
             subData,
@@ -5232,30 +5277,21 @@ export async function handleFirebaseApiRequest(
           tx.update(memRef, memberUpdate);
           tx.update(siblingSubRef, subOrderPatch);
 
-          const claimableStatuses = ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'];
-          const gCreatedMs = gData ? parseFirestoreTimestampMs(gData.createdAt) : NaN;
-          const gFreshOk =
-            !gData ||
-            !Number.isFinite(gCreatedMs) ||
-            (curDays === 0
-              ? effectiveNowMs >= gCreatedMs + firstHours * 3600 * 1000
-              : isValidEpochSlotMs(resolvedUnifiedSlotMs) ||
-                effectiveNowMs >= gCreatedMs + (curDays + 1) * firstHours * 3600 * 1000);
-          const shouldUpdateGlobal = Boolean(
-            gData &&
-              String(gData.uid || '') === cur.uid &&
-              gDays === curDays &&
-              claimableStatuses.includes(String(gData.status || '')) &&
-              gFreshOk
-          );
           if (shouldUpdateGlobal && gData) {
             tx.update(siblingTopRef, buildOrderPatch(gData));
           }
           tx.set(payoutTxRef, txPayload);
 
           outcomeMsg = isFinalDay
-            ? `৳${payoutAmt} সফলভাবে ওয়ালেটে গ্রহণ করা হয়েছে! পণ্যের সব দিন সম্পন্ন হয়েছে।`
-            : `৳${payoutAmt} সফলভাবে ওয়ালেটে যুক্ত হয়েছে!`;
+            ? `৳${payoutAmt} সফলভাবে ওয়ালেটে যোগ হয়েছে! নতুন ব্যালেন্স: ৳${newWallet} (সব দিন সম্পন্ন)`
+            : `৳${payoutAmt} সফলভাবে ওয়ালেটে যোগ হয়েছে! নতুন ব্যালেন্স: ৳${newWallet}`;
+          const orderPurchaseMs = resolveOrderPurchaseBaseMs({
+            orderedAtMs,
+            createdTsMs,
+            storedFirstMs,
+            fallbackAnchorMs: resolvedAnchorMs,
+            firstHours,
+          });
           claimedOrderRes = {
             ...oData,
             ...subOrderPatch,
@@ -5265,10 +5301,14 @@ export async function handleFirebaseApiRequest(
             second_24h_ends_at: isFinalDay ? oData.second_24h_ends_at : new Date(guard.nextSecondEndsMs).toISOString(),
             claim_anchor_at: resolvedAnchorIso,
             claim_anchor_ms: resolvedAnchorMs,
+            ...(Number.isFinite(orderPurchaseMs) && orderPurchaseMs > 0
+              ? { effective_purchase_ms: orderPurchaseMs }
+              : {}),
             claimed_today: 1,
             last_claimed_at: nowIso,
           } as OrderRecord;
           claimedPayoutAmt = payoutAmt;
+          claimedDayRes = nextDaysClaimed;
           claimedWalletAfter = newWallet;
           claimedReceivedAfter = newReceived;
           claimedPendingAfter = newPending;
@@ -5278,25 +5318,28 @@ export async function handleFirebaseApiRequest(
         const errCode = err?.code ? String(err.code) : '';
         let diagDetail = '';
         if (errCode === 'permission-denied' && claimDiagRef.current) {
-          const { uid: dUid, subOrderDocId: dSubId, mData: exM, oData: exO, subData: dSub, gData: dTop } = claimDiagRef.current;
+          const {
+            uid: dUid,
+            subOrderDocId: dSubId,
+            nextDaysClaimed: dNextD,
+            payoutTx: dPayTx,
+            shouldUpdateGlobal: dUpdGlobal,
+            mData: exM,
+            oData: exO,
+            subData: dSub,
+            gData: dTop,
+          } = claimDiagRef.current;
           const fails: string[] = [];
           if (exO.uid !== dUid) fails.push(`order.uid (${String(exO.uid)}) != auth.uid (${dUid})`);
           if (!['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'].includes(String(exO.status))) {
             fails.push(`order.status (${String(exO.status)}) invalid`);
           }
           if (dSub && dTop && Number(dSub.days_claimed || 0) !== Number(dTop.days_claimed || 0)) {
-            fails.push(`sub/top days mismatch (${Number(dSub.days_claimed || 0)} vs ${Number(dTop.days_claimed || 0)})`);
-          }
-          const exCreatedMs = typeof exO.createdAt?.toDate === 'function' ? exO.createdAt.toDate().getTime() : NaN;
-          if (Number.isFinite(exCreatedMs)) {
-            const curDaysNum = Math.max(0, Math.floor(Number(exO.days_claimed || 0) || 0));
-            const neededMs = exCreatedMs + (curDaysNum + 1) * firstHours * 3600 * 1000;
-            if (Date.now() + clockOffsetMs < neededMs) {
-              fails.push(`createdAt window not elapsed (deltaMs=${Math.round(Date.now() + clockOffsetMs - neededMs)})`);
-            }
+            fails.push(`sub/top days (${Number(dSub.days_claimed || 0)} vs ${Number(dTop.days_claimed || 0)})`);
           }
           if (exM.uid !== dUid) fails.push(`member.uid (${String(exM.uid)}) != auth.uid`);
-          diagDetail = fails.length ? fails.join('; ') : `subOrder=${dSubId} (rules check failed)`;
+          fails.push(`sub=${dSubId}, preDays=${Number(exO.days_claimed || 0)}, nextD=${dNextD}, tx=${dPayTx}, topSync=${dUpdGlobal}`);
+          diagDetail = fails.join('; ');
           console.error('[FRUVELLA Claim Rule Diagnostic]', diagDetail);
         }
         logErrorToFirestore({
@@ -5320,14 +5363,13 @@ export async function handleFirebaseApiRequest(
       }
 
       invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
-      if (alreadyClaimedResPayload) {
-        return alreadyClaimedResPayload;
-      }
       return {
         ok: true,
+        status: 200,
         message: outcomeMsg,
         order: claimedOrderRes || undefined,
         payoutAmt: claimedPayoutAmt || undefined,
+        claimedDay: claimedDayRes || undefined,
         wallet_balance: claimedWalletAfter ?? undefined,
         received_amount: claimedReceivedAfter ?? undefined,
         pending_amount: claimedPendingAfter ?? undefined,

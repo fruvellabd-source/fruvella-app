@@ -932,13 +932,23 @@ export function formatDateTimeBn(iso: string | undefined | null, isBn = true): s
 }
 
 export function formatCountdown(targetIso: string, nowMs: number): string {
-  const diff = new Date(targetIso).getTime() - nowMs;
+  const targetMs = new Date(targetIso).getTime();
+  const diff = targetMs - nowMs;
   if (!Number.isFinite(diff) || diff <= 0) return '00:00:00';
   const totalSec = Math.floor(diff / 1000);
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatOverdueElapsed(overdueMs: number): string {
+  const safeMs = Number.isFinite(overdueMs) && overdueMs > 0 ? overdueMs : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `+${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export function formatHoursMinutesParts(diffMs: number): { hours: number; minutes: number } {

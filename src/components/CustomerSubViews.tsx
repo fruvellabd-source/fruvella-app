@@ -32,11 +32,10 @@ import {
 import { compressImageToDataUrl } from '../lib/firebaseMedia.tsx';
 import { formatBdt, formatCountdown, formatDateTimeBn } from '../api.ts';
 import {
-  bdDateKey,
-  computeNextUnifiedSlotAfterClaimMs,
-  computeOrderUnifiedTargetMs,
+  evaluateFixedCycleSchedule,
   isValidEpochSlotMs,
   resolveMemberUnifiedSlotMs,
+  resolveOrderPurchaseBaseMs,
 } from '../lib/unifiedClaimSchedule.ts';
 import {
   fetchRemoteApkStatus,
@@ -764,7 +763,7 @@ export function resolveOrderClaimViewState(
   ord: OrderRecord,
   nowMs: number,
   firstWindowHours = 24,
-  unifiedSlotMs?: number | null
+  _unifiedSlotMs?: number | null
 ):
   | {
       mode: 'claim';
@@ -775,99 +774,73 @@ export function resolveOrderClaimViewState(
     }
   | { mode: 'timer'; timerTargetIso: string; timerTargetMs: number; waitDiffMs: number }
   | { mode: 'none' } {
-  const intervalMs = Math.max(1, Number(firstWindowHours) || 24) * 3600 * 1000;
   const claimedDays = Math.max(0, Number(ord.days_claimed || 0));
-  const firstEndsMs = ord.first_24h_ends_at ? Date.parse(String(ord.first_24h_ends_at)) : NaN;
-  const orderedAtMs = ord.ordered_at ? Date.parse(String(ord.ordered_at)) : NaN;
-  const todayBdKey = bdDateKey(nowMs);
-  const lastClaimIso = String(
-    ord.last_claimed_at || ord.claimed_at || ord.payout_verified_at || ''
-  );
-  const lastClaimMs = lastClaimIso ? Date.parse(lastClaimIso) : NaN;
-  const claimedSameBdDay =
-    Boolean(ord.claimed_today) ||
-    (claimedDays > 0 &&
-      Number.isFinite(lastClaimMs) &&
-      lastClaimMs > 0 &&
-      bdDateKey(lastClaimMs) === todayBdKey);
+  const totalDays = Math.max(1, Number(ord.total_days || 1));
+  const terminalStatuses = ['completed', 'cancelled', 'refunded', 'missed_window'];
+  if (terminalStatuses.includes(String(ord.status || '')) || claimedDays >= totalDays) {
+    return { mode: 'none' };
+  }
 
   const claimableOrdStatus = ['waiting_24h', 'claim_window_open', 'pending', 'claim_pending_payout'].includes(
     String(ord.status || '')
   );
+  if (!claimableOrdStatus) {
+    return { mode: 'none' };
+  }
 
+  const firstEndsMs = ord.first_24h_ends_at ? Date.parse(String(ord.first_24h_ends_at)) : NaN;
+  const orderedAtMs = ord.ordered_at ? Date.parse(String(ord.ordered_at)) : NaN;
+  const lastClaimMs = ord.last_claimed_at ? Date.parse(String(ord.last_claimed_at)) : NaN;
   const orderAnchorCandidates = [
     Number(ord.claim_anchor_ms || 0),
     ord.claim_anchor_at ? Date.parse(String(ord.claim_anchor_at)) : NaN,
     firstEndsMs,
-    Number.isFinite(orderedAtMs) ? orderedAtMs + intervalMs : NaN,
   ].filter((v) => Number.isFinite(v) && v > 0);
-  const orderAnchorMs = orderAnchorCandidates.length > 0 ? orderAnchorCandidates[0] : nowMs + intervalMs;
-  const effectiveUnifiedMs = isValidEpochSlotMs(unifiedSlotMs) ? Math.round(Number(unifiedSlotMs)) : null;
+  const fallbackAnchorMs = orderAnchorCandidates.length > 0 ? orderAnchorCandidates[0] : NaN;
 
-  // Strict mutual exclusion: if claimed today, NEVER render the Claim button; always show next unified-slot countdown.
-  if (claimedSameBdDay) {
-    const anchorMs = effectiveUnifiedMs ?? orderAnchorMs;
-    const refAfter = Math.max(
-      Number.isFinite(lastClaimMs) && lastClaimMs > 0 ? lastClaimMs : nowMs,
-      nowMs
-    );
-    const targetMs = computeNextUnifiedSlotAfterClaimMs(anchorMs, refAfter, firstWindowHours);
-    return {
-      mode: 'timer',
-      timerTargetIso: new Date(targetMs).toISOString(),
-      timerTargetMs: targetMs,
-      waitDiffMs: Math.max(0, targetMs - nowMs),
-    };
-  }
+  const purchaseMs = resolveOrderPurchaseBaseMs({
+    effectivePurchaseMs: (ord as any).effective_purchase_ms,
+    orderedAtMs,
+    storedFirstMs: firstEndsMs,
+    fallbackAnchorMs,
+    firstHours: firstWindowHours,
+  });
 
-  // Compute target due timestamp honoring Day-0 24h wait and Day-1+ unified member slot
-  const targetDueMs =
-    effectiveUnifiedMs !== null || Number.isFinite(firstEndsMs) || Number.isFinite(orderedAtMs)
-      ? computeOrderUnifiedTargetMs({
-          unifiedSlotMs: effectiveUnifiedMs,
-          orderAnchorMs,
-          storedFirstMs: firstEndsMs,
-          orderedAtMs,
-          createdTsMs: NaN,
-          daysClaimed: claimedDays,
-          latestClaimMs: Number.isFinite(lastClaimMs) ? lastClaimMs : NaN,
-          claimedToday: false,
-          nowMs,
-          firstHours: firstWindowHours,
-        })
-      : NaN;
+  const cycleSchedule = evaluateFixedCycleSchedule({
+    purchaseMs,
+    latestClaimMs: lastClaimMs,
+    nowMs,
+    daysClaimed: claimedDays,
+    totalDays,
+    firstHours: firstWindowHours,
+  });
 
-  const isReadyToClaim = Number.isFinite(targetDueMs)
-    ? claimableOrdStatus && nowMs >= targetDueMs
-    : ord.status === 'claim_window_open';
-
-  if (isReadyToClaim) {
-    const hasOverdueClock = Number.isFinite(targetDueMs) && nowMs >= targetDueMs;
-    const anchorMs = effectiveUnifiedMs ?? orderAnchorMs;
-    const nextCycleTargetMs = computeNextUnifiedSlotAfterClaimMs(
-      anchorMs,
-      nowMs,
-      firstWindowHours
-    );
+  if (cycleSchedule.canClaim) {
+    // Active 24h cycle: member sees ONLY "গ্রহণ করুন" while the next cycle boundary ticks silently inside.
     return {
       mode: 'claim',
-      hasOverdueClock,
-      overdueMs: hasOverdueClock ? Math.max(0, nowMs - targetDueMs) : 0,
-      nextCycleTargetIso: new Date(nextCycleTargetMs).toISOString(),
-      nextCycleTargetMs,
+      hasOverdueClock: false,
+      overdueMs: 0,
+      nextCycleTargetIso: new Date(cycleSchedule.nextUnlockMs).toISOString(),
+      nextCycleTargetMs: cycleSchedule.nextUnlockMs,
     };
   }
 
+  let targetWaitMs = cycleSchedule.nextUnlockMs;
   if (
-    (ord.status === 'waiting_24h' || claimableOrdStatus) &&
-    Number.isFinite(targetDueMs) &&
-    targetDueMs > nowMs
+    Number.isFinite(firstEndsMs) &&
+    firstEndsMs > nowMs &&
+    Math.abs(firstEndsMs - targetWaitMs) <= 300_000
   ) {
+    targetWaitMs = firstEndsMs;
+  }
+
+  if (Number.isFinite(targetWaitMs) && targetWaitMs > nowMs) {
     return {
       mode: 'timer',
-      timerTargetIso: new Date(targetDueMs).toISOString(),
-      timerTargetMs: targetDueMs,
-      waitDiffMs: Math.max(0, targetDueMs - nowMs),
+      timerTargetIso: new Date(targetWaitMs).toISOString(),
+      timerTargetMs: targetWaitMs,
+      waitDiffMs: Math.max(0, targetWaitMs - nowMs),
     };
   }
 
@@ -888,6 +861,7 @@ export function MyProductsView({
   ordersSyncing = false,
   claimingOrderIds,
   feedback,
+  orderClaimResults,
   onClaimOrder,
   onGoToProducts,
   onBack,
@@ -905,6 +879,7 @@ export function MyProductsView({
   ordersSyncing?: boolean;
   claimingOrderIds?: Array<string | number>;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
+  orderClaimResults?: Record<string, { type: 'ok' | 'err'; text: string; statusCode?: string | number }>;
   onClaimOrder: (orderId: number | string) => void;
   onGoToProducts: () => void;
   onBack: () => void;
@@ -936,7 +911,7 @@ export function MyProductsView({
             : Number.isFinite(orderedAtMs)
               ? orderedAtMs + intervalMs
               : NaN;
-      const lastIso = String(o.last_claimed_at || o.claimed_at || o.payout_verified_at || '');
+      const lastIso = String(o.last_claimed_at || '');
       const lastMs = lastIso ? Date.parse(lastIso) : NaN;
       return {
         status: String(o.status || ''),
@@ -991,7 +966,7 @@ export function MyProductsView({
             ) : (
               <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
             )}
-            <span>{localizeMessage(feedback.text, isBn)}</span>
+            <span>{isBn ? feedback.text : localizeMessage(feedback.text, false)}</span>
           </div>
         )}
         {/* Two Pill Filter Tabs matching screenshot */}
@@ -1064,6 +1039,9 @@ export function MyProductsView({
               const earnedSoFar = Math.round(claimedDays * ord.daily_payout_amount * 100) / 100;
               const totalExpected = Math.round(totalDays * ord.daily_payout_amount * 100) / 100;
               const expired = isOrderExpired(ord);
+              const ordResult =
+                orderClaimResults?.[String(ord.id)] ||
+                (ord.order_number ? orderClaimResults?.[String(ord.order_number)] : undefined);
 
               return (
                 <div
@@ -1146,17 +1124,29 @@ export function MyProductsView({
                             {formatBdt(earnedSoFar)}
                           </span>
                         </div>
-                        {claimView.mode === 'claim' && claimedDays < totalDays && (
-                          <div className="flex justify-between">
-                            <span className="text-slate-600">{isBn ? 'পরবর্তী সময়' : 'Next Timer'}</span>
-                            <span className="font-bold font-mono-num text-[#C8102E]">
-                              {firstLeft}
-                            </span>
-                          </div>
-                        )}
                       </div>
                     )}
                   </div>
+
+                  {ordResult && (
+                    <div
+                      role="status"
+                      className={`p-2.5 rounded-xl border text-[11px] sm:text-xs font-bold flex items-start gap-2 break-words ${
+                        ordResult.type === 'ok'
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                          : 'bg-red-50 border-red-300 text-[#C8102E]'
+                      }`}
+                    >
+                      {ordResult.type === 'ok' ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-[#C8102E] shrink-0 mt-0.5" />
+                      )}
+                      <span className="leading-relaxed">
+                        {isBn ? ordResult.text : localizeMessage(ordResult.text, false)}
+                      </span>
+                    </div>
+                  )}
 
                   {!expired &&
                     claimedDays < totalDays &&

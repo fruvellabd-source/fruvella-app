@@ -4723,38 +4723,72 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
     const firstIntervalMs = firstHours * 3600 * 1000;
 
     // Same-day Bangladesh calendar date lock across orders, daily_ledgers, and transactions
-    const candidateClaimMs: number[] = [];
+    const candidateClaimMs: Array<{ id: string; type: string; reference_id: string; amount: number; date: string; ms: number }> = [];
     if (lockedOrd.claimed_at) {
       const ms = Date.parse(String(lockedOrd.claimed_at));
-      if (Number.isFinite(ms)) candidateClaimMs.push(ms);
+      if (Number.isFinite(ms)) {
+        candidateClaimMs.push({
+          id: lockedOrd.transaction_number || String(lockedOrd.id),
+          type: 'daily_payout',
+          reference_id: lockedOrd.order_number,
+          amount: Number(lockedOrd.daily_payout_amount || 0),
+          date: String(lockedOrd.claimed_at),
+          ms,
+        });
+      }
     }
     const recentTxRows = db
       .prepare(
-        `SELECT created_at FROM transactions
+        `SELECT id, tx_number, type, reference_id, amount, created_at FROM transactions
          WHERE user_id = ? AND type = 'daily_payout' AND status = 'completed' AND reference_id = ?`
       )
-      .all(req.authUser!.id, lockedOrd.order_number) as Array<{ created_at?: string }>;
+      .all(req.authUser!.id, lockedOrd.order_number) as Array<any>;
     for (const r of recentTxRows) {
       const ms = r.created_at ? Date.parse(String(r.created_at)) : NaN;
-      if (Number.isFinite(ms)) candidateClaimMs.push(ms);
+      if (Number.isFinite(ms)) {
+        candidateClaimMs.push({
+          id: r.tx_number || `TX_${r.id}`,
+          type: r.type || 'daily_payout',
+          reference_id: r.reference_id || lockedOrd.order_number,
+          amount: Number(r.amount || 0),
+          date: String(r.created_at),
+          ms,
+        });
+      }
     }
     const receivedLedgerRows = db
       .prepare(
-        `SELECT claimed_at FROM daily_ledgers
+        `SELECT id, transaction_number, scheduled_amount, claimed_at FROM daily_ledgers
          WHERE order_id = ? AND payment_status = 'received' AND claimed_at IS NOT NULL`
       )
-      .all(lockedOrd.id) as Array<{ claimed_at?: string }>;
+      .all(lockedOrd.id) as Array<any>;
     for (const r of receivedLedgerRows) {
       const ms = r.claimed_at ? Date.parse(String(r.claimed_at)) : NaN;
-      if (Number.isFinite(ms)) candidateClaimMs.push(ms);
-    }
-    for (const ms of candidateClaimMs) {
-      if (bdDateKey(ms) === todayBdKey) {
-        throw Object.assign(
-          new Error('আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। একই দিনে দ্বিতীয়বার রিসিভ করা যাবে না।'),
-          { status: 409 }
-        );
+      if (Number.isFinite(ms)) {
+        candidateClaimMs.push({
+          id: r.transaction_number || `LEDGER_${r.id}`,
+          type: 'daily_payout',
+          reference_id: lockedOrd.order_number,
+          amount: Number(r.scheduled_amount || lockedOrd.daily_payout_amount || 0),
+          date: String(r.claimed_at),
+          ms,
+        });
       }
+    }
+    let matchedTodayTx: any = null;
+    for (const c of candidateClaimMs) {
+      if (bdDateKey(c.ms) === todayBdKey) {
+        matchedTodayTx = c;
+        break;
+      }
+    }
+    if (matchedTodayTx) {
+      throw Object.assign(
+        new Error(
+          `আজকের তারিখে এই অর্ডারের টাকা ইতিমধ্যেই রিসিভ করা হয়েছে। [মিলিত ট্রানজেকশন: id=${matchedTodayTx.id}, type=${matchedTodayTx.type}, ref=${matchedTodayTx.reference_id}, amt=${matchedTodayTx.amount}, date=${matchedTodayTx.date}]`
+        ),
+        { status: 409 }
+      );
     }
 
     const claimableLedger = db
@@ -4777,20 +4811,54 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
       throw Object.assign(new Error('এই পণ্যটি বর্তমানে গ্রহণের উপযোগী অবস্থায় নেই।'), { status: 400 });
     }
 
-    totalDays = Math.max(1, Number(lockedOrd.total_days || 1));
-    const curDays = Math.max(0, Math.floor(Number(lockedOrd.days_claimed || 0)));
-    if (curDays >= totalDays) {
-      throw Object.assign(new Error('এই পণ্যের সব দিনের লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 400 });
-    }
-
     payoutAmt = Number(lockedOrd.daily_payout_amount || 0);
     if (!Number.isFinite(payoutAmt) || payoutAmt <= 0) {
       throw Object.assign(new Error('এই পণ্যের দৈনিক আয়ের পরিমাণ সঠিক নয়।'), { status: 400 });
     }
 
-    nextDaysClaimed = Math.min(totalDays, curDays + 1);
+    totalDays = Math.max(1, Number(lockedOrd.total_days || 1));
+    const claimedDNumbers = new Set<number>();
+    const extractDNumber = (str: string) => {
+      if (!str) return null;
+      const m = String(str).match(/_D(\d+)|\bD(\d+)/i);
+      if (m) {
+        const n = Number(m[1] || m[2]);
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      return null;
+    };
+    if (lockedOrd.transaction_number) {
+      const dn = extractDNumber(lockedOrd.transaction_number);
+      if (dn) claimedDNumbers.add(dn);
+    }
+    for (const r of recentTxRows) {
+      const dn = extractDNumber(r.tx_number || r.id || r.reference_id || '');
+      if (dn) claimedDNumbers.add(dn);
+    }
+    for (const r of receivedLedgerRows) {
+      const dn = extractDNumber(r.transaction_number || '');
+      if (dn) claimedDNumbers.add(dn);
+    }
+    const allOrderTxs = db.prepare(
+      `SELECT tx_number, reference_id FROM transactions WHERE user_id = ? AND type = 'daily_payout' AND (reference_id = ? OR reference_id = ?)`
+    ).all(req.authUser!.id, lockedOrd.order_number, String(lockedOrd.id)) as Array<any>;
+    for (const t of allOrderTxs) {
+      const dn = extractDNumber(t.tx_number || t.reference_id || '');
+      if (dn) claimedDNumbers.add(dn);
+    }
+
+    nextDaysClaimed = 1;
+    for (let d = 1; d <= totalDays + 1; d++) {
+      if (!claimedDNumbers.has(d)) {
+        nextDaysClaimed = d;
+        break;
+      }
+    }
+    if (nextDaysClaimed > totalDays) {
+      nextDaysClaimed = totalDays;
+    }
     isFinalDay = nextDaysClaimed >= totalDays;
-    payoutTx = generateUniqueCode('PAY');
+    payoutTx = `PAY_${lockedOrd.order_number}_D${nextDaysClaimed}`;
 
     // Atomic state transition prevents double-claim even under concurrent requests
     let orderUpdateRes: { changes: number };
@@ -4799,9 +4867,9 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
         .prepare(
           `UPDATE orders
            SET status = 'completed', days_claimed = ?, claimed_at = ?, payout_verified_at = ?, transaction_number = ?
-           WHERE id = ? AND user_id = ? AND status = 'claim_window_open' AND days_claimed = ?`
+           WHERE id = ? AND user_id = ? AND status = 'claim_window_open'`
         )
-        .run(nextDaysClaimed, nowIso, nowIso, payoutTx, lockedOrd.id, req.authUser!.id, curDays);
+        .run(nextDaysClaimed, nowIso, nowIso, payoutTx, lockedOrd.id, req.authUser!.id);
     } else {
       const orderedMs = lockedOrd.ordered_at ? Date.parse(String(lockedOrd.ordered_at)) : NaN;
       const prevEndsMs = lockedOrd.first_24h_ends_at ? Date.parse(String(lockedOrd.first_24h_ends_at)) : NaN;
@@ -4823,9 +4891,9 @@ app.post('/api/orders/:id/claim', requireAuth, requireActiveMember, (req: Authen
           `UPDATE orders
            SET status = 'waiting_24h', days_claimed = ?, claimed_at = ?, transaction_number = ?,
                first_24h_ends_at = ?, second_24h_ends_at = ?, expiry_notified = 0
-           WHERE id = ? AND user_id = ? AND status = 'claim_window_open' AND days_claimed = ?`
+           WHERE id = ? AND user_id = ? AND status = 'claim_window_open'`
         )
-        .run(nextDaysClaimed, nowIso, payoutTx, nextFirstEnds, nextSecondEnds, lockedOrd.id, req.authUser!.id, curDays);
+        .run(nextDaysClaimed, nowIso, payoutTx, nextFirstEnds, nextSecondEnds, lockedOrd.id, req.authUser!.id);
     }
     if (orderUpdateRes.changes !== 1) {
       throw Object.assign(new Error('এই লভ্যাংশ ইতিমধ্যে গ্রহণ করা হয়েছে।'), { status: 409 });
