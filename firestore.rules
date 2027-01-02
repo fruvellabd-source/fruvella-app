@@ -282,7 +282,10 @@ service cloud.firestore {
 
     function isMemberDocActive(uid) {
       let memRef = /databases/$(database)/documents/members/$(uid);
-      return exists(memRef) && isLegacyActiveStatus(get(memRef).data);
+      return isValidId(uid) &&
+        exists(memRef) &&
+        get(memRef).data is map &&
+        isLegacyActiveStatus(get(memRef).data);
     }
 
     function memberCreatedAtBackfillOk(inc, ex, changed) {
@@ -296,7 +299,7 @@ service cloud.firestore {
     }
 
     function isLegacyActiveStatus(ex) {
-      let v = ex.get('status', 'active');
+      let v = (ex is map) ? ex.get('status', 'active') : 'suspended';
       return v == null || v == '' || v == 'active';
     }
 
@@ -726,7 +729,7 @@ service cloud.firestore {
         'min_withdraw' in cfg &&
         cfg.min_withdraw is number &&
         cfg.min_withdraw >= 1
-      ) ? cfg.min_withdraw : -1;
+      ) ? cfg.min_withdraw : 1;
     }
 
     function withdrawMaxAmount(cfg, hasCfg) {
@@ -736,7 +739,7 @@ service cloud.firestore {
         'max_withdraw' in cfg &&
         cfg.max_withdraw is number &&
         cfg.max_withdraw >= 1
-      ) ? cfg.max_withdraw : -1;
+      ) ? cfg.max_withdraw : 100000000;
     }
 
     function memberWithdrawDeltaOk(inc, ex, uid, reqNum, wAfter, txAfter) {
@@ -2465,7 +2468,7 @@ service cloud.firestore {
         let cfg = hasCfg ? get(cfgRef).data : null;
         let minTop = (hasCfg && cfg is map && 'min_topup' in cfg && cfg.min_topup is number && cfg.min_topup >= 1)
           ? cfg.min_topup
-          : -1;
+          : 1;
         return d.get('uid', null) == uid &&
           d.get('request_number', null) == reqNum &&
           d.get('status', '') == 'pending' &&
@@ -2496,23 +2499,25 @@ service cloud.firestore {
             'createdAt',
             'updatedAt'
           ]) &&
-          (!('payment_method' in d) || d.payment_method == null || (d.payment_method is string && d.payment_method.size() <= 40)) &&
-          (!('channel' in d) || d.channel in ['bkash', 'nagad']) &&
-          (!('target_number' in d) || d.target_number == null || (d.target_number is string && d.target_number.size() <= 24)) &&
-          (!('wallet_number' in d) || d.wallet_number == null || (d.wallet_number is string && d.wallet_number.size() <= 24)) &&
-          (!('receiver_number' in d) || d.receiver_number == null || (d.receiver_number is string && d.receiver_number.size() <= 24)) &&
-          (!('sender_number' in d) || d.sender_number == null || (d.sender_number is string && d.sender_number.size() <= 24)) &&
-          (!('payment_status' in d) || d.payment_status == null || (d.payment_status is string && d.payment_status.size() <= 40)) &&
-          d.trx_id is string && d.trx_id.size() >= 4 && d.trx_id.size() <= 80 &&
+          (!('member_code' in d) || d.get('member_code', null) == null || (d.get('member_code', null) is string && d.get('member_code', '').size() <= 40)) &&
+          (!('payment_method' in d) || d.get('payment_method', null) == null || (d.get('payment_method', null) is string && d.get('payment_method', '').size() <= 40)) &&
+          (!('channel' in d) || (d.get('channel', null) is string && d.get('channel', '') in ['bkash', 'nagad'])) &&
+          (!('target_number' in d) || d.get('target_number', null) == null || (d.get('target_number', null) is string && d.get('target_number', '').size() <= 24)) &&
+          (!('wallet_number' in d) || d.get('wallet_number', null) == null || (d.get('wallet_number', null) is string && d.get('wallet_number', '').size() <= 24)) &&
+          (!('receiver_number' in d) || d.get('receiver_number', null) == null || (d.get('receiver_number', null) is string && d.get('receiver_number', '').size() <= 24)) &&
+          (!('sender_number' in d) || d.get('sender_number', null) == null || (d.get('sender_number', null) is string && d.get('sender_number', '').size() <= 24)) &&
+          (!('payment_status' in d) || d.get('payment_status', null) == null || (d.get('payment_status', null) is string && d.get('payment_status', '').size() <= 40)) &&
+          'trx_id' in d && d.get('trx_id', null) is string && d.get('trx_id', '').size() >= 4 && d.get('trx_id', '').size() <= 80 &&
           (
             'screenshot_url' in d &&
-            d.screenshot_url is string &&
-            d.screenshot_url.size() >= 30 &&
-            d.screenshot_url.size() <= 700000 &&
-            d.screenshot_url.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+            d.get('screenshot_url', null) is string &&
+            d.get('screenshot_url', '').size() >= 30 &&
+            d.get('screenshot_url', '').size() <= 700000 &&
+            d.get('screenshot_url', '').matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
           ) &&
-          (!('created_at' in d) || (d.created_at is string && d.created_at.size() <= 64)) &&
-          (!('updatedAt' in d) || d.updatedAt == request.time) &&
+          (!('created_at' in d) || (d.get('created_at', null) is string && d.get('created_at', '').size() <= 64)) &&
+          (!('updatedAt' in d) || d.get('updatedAt', null) == request.time) &&
+          isValidId(uid) &&
           !isUidDeleted(uid) &&
           isMemberDocActive(uid) &&
           !exists(/databases/$(database)/documents/topup_requests/$(reqNum));
@@ -2525,15 +2530,23 @@ service cloud.firestore {
       function canUpdateTopupMap(inc, ex, uid) {
         return inc is map &&
           ex is map &&
+          isValidId(uid) &&
           ex.get('status', '') == 'pending' &&
+          'uid' in ex &&
+          ex.get('uid', null) is string &&
           inc.get('uid', null) == ex.get('uid', null) &&
+          'amount' in ex &&
+          ex.get('amount', null) is number &&
           inc.get('amount', null) == ex.get('amount', null) && (
             (
               ex.get('uid', null) == uid &&
               isMemberDocActive(uid) &&
               inc.get('status', '') == 'pending' &&
               inc.get('request_number', null) == ex.get('request_number', null) &&
-              inc.get('trx_id', null) is string && inc.get('trx_id', '').size() >= 4 && inc.get('trx_id', '').size() <= 80 &&
+              'trx_id' in inc &&
+              inc.get('trx_id', null) is string &&
+              inc.get('trx_id', '').size() >= 4 &&
+              inc.get('trx_id', '').size() <= 80 &&
               (!('sender_number' in inc) || inc.get('sender_number', null) == null || (inc.get('sender_number', null) is string && inc.get('sender_number', '').size() <= 24)) &&
               inc.get('updatedAt', null) == request.time &&
               inc.diff(ex).affectedKeys().hasOnly(['trx_id', 'sender_number', 'updatedAt'])
@@ -2549,15 +2562,22 @@ service cloud.firestore {
       function canUpdateTopup(uid) {
         return resource != null &&
           request.resource != null &&
+          resource.data is map &&
+          request.resource.data is map &&
           canUpdateTopupMap(request.resource.data, resource.data, uid);
       }
-      allow create: if request.auth != null &&
+      allow create: if isSignedIn() &&
         request.resource != null &&
+        request.resource.data is map &&
+        isValidId(request.auth.uid) &&
         isValidId(reqNum) &&
         isValidTopupCreate(reqNum, request.auth.uid);
       allow update: if resource != null &&
-        request.auth != null &&
+        resource.data is map &&
+        isSignedIn() &&
         request.resource != null &&
+        request.resource.data is map &&
+        isValidId(request.auth.uid) &&
         isValidId(reqNum) &&
         canUpdateTopup(request.auth.uid);
       allow delete: if isAdmin();
@@ -3375,7 +3395,7 @@ service cloud.firestore {
       match /messages/{msgId} {
         function isValidClientSupportMsg(d) {
           return d is map &&
-            d.get('sender_type', '') in ['user', 'ai', 'system'] &&
+            d.get('sender_type', '') == 'user' &&
             d.get('sender_id', '') != 'ADMIN' &&
             (!('doc_id' in d) || d.doc_id == msgId) &&
             (!('is_archived' in d) || d.is_archived == 0 || d.is_archived == false) &&
