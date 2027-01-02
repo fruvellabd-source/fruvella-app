@@ -18,7 +18,10 @@ import {
   AGENT_RESOLVED_NOTICE_BN,
   AI_IDENTITY_EXT_PATTERN,
   AI_IDENTITY_REPLY_BN,
+  buildBalanceMissingClarificationBn,
   buildNewUserGuideBn,
+  CLARIFY_RECHARGE_OR_WITHDRAW_BN,
+  classifySupportMoneyIntent,
   extractGreetingPrefixAndRemainder,
   GUEST_LOGIN_REQUIRED_BN,
   isPoliticsOrWorldNewsQuery,
@@ -29,6 +32,8 @@ import {
   resolveCasualAddaReply,
   resolveEffectiveTelegramUrl,
   resolveNavTargetFromTopicOrQuery,
+  SHARED_RECHARGE_INTENT_PATTERN,
+  SHARED_WITHDRAW_EXPLICIT_PATTERN,
   type SharedSupportNavTarget,
   STANDARD_RESTRICTED_REFUSAL_BN,
   stripTelegramFromTextWhenClosed,
@@ -64,6 +69,18 @@ export interface ClientSupportAiContext {
   claimableOrdersCount: number;
   ownRechargesCount?: number;
   ownRechargesTotal?: number;
+  ownTopupsPendingCount?: number;
+  ownTopupsRejectedCount?: number;
+  ownTopupsLatestSummary?: string;
+  ownWithdrawsCount?: number;
+  ownWithdrawsPendingCount?: number;
+  ownWithdrawsApprovedTotal?: number;
+  ownWithdrawsLatestSummary?: string;
+  ownRecentOrdersSummary?: string;
+  teamCountB?: number;
+  teamCountC?: number;
+  teamCountD?: number;
+  teamTotalCount?: number;
   productsSummary: string;
   referralBonusAmount: string;
   productBonusAmount: string;
@@ -71,6 +88,7 @@ export interface ClientSupportAiContext {
   withdrawFeePercent?: string;
   withdrawTimeLabel?: string;
   minWithdrawAmount?: string;
+  maxWithdrawAmount?: string;
   minTopupAmount?: string;
   targetDays?: string;
   targetRechargeAmount?: string;
@@ -112,7 +130,7 @@ export interface ClientSupportAiResult {
   otpIssued?: boolean;
 }
 
-export const APP_DOWNLOAD_URL = 'https://tinyurl.com/fruvella-app3';
+export const APP_DOWNLOAD_URL = 'https://fruvella.xyz/download/client';
 export const REFERRAL_AGENT_REPLY_BN =
   'রেফার কোডের জন্য আপনার এজেন্টের সাথে যোগাযোগ করে রেফার কোড নিন।';
 export const IMAGE_ACK_1_BN =
@@ -123,7 +141,7 @@ export const APP_TELEGRAM_LINKS_BLOCK_BN = '📱 অ্যাপ ডাউনল
 export const APP_ONLY_PROMO_BN = 'আমাদের অ্যাপটি ডাউনলোড করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।';
 export const APP_TELEGRAM_PROMO_BN = 'আমাদের অ্যাপটি ডাউনলোড করুন এবং টেলিগ্রাম গ্রুপে জয়েন করুন, তাহলে সব নতুন খবর সবার আগে পাবেন।';
 export const PAYMENT_NUMBER_LIVE_NOTICE_BN =
-  'নিরাপত্তার জন্য বিকাশ বা নগদ নম্বর এখানে সরাসরি দেওয়া হয় না। অনুগ্রহ করে অ্যাপের "রিচার্জ / টপ-আপ" পেজে গিয়ে চলতি নম্বরটি দেখে টাকা পাঠান।';
+  'নিরাপত্তার জন্য বিকাশ বা নগদ নম্বর এখানে সরাসরি দেওয়া হয় না। অনুগ্রহ করে অ্যাপের "রিচার্জ" পেজে গিয়ে চলতি নম্বরটি দেখে টাকা পাঠান।';
 
 export function isValidHttpLink(raw: unknown): boolean {
   const s = String(raw ?? '').trim();
@@ -324,7 +342,7 @@ const OTHER_MEMBER_PATTERN =
   /(?:অন্য|অপর|আরেকজন|অন্যকারো|অন্যের|বন্ধুর|কারো|সব\s*(?:মেম্বার|সদস্য)|other|another|someone\s*else|friend'?s?)(?:ের|র)?\s*(?:সদস্য|মেম্বার|ইউজার|গ্রাহক|member|user)?(?:ের|র|\s+এর|\s+er)?\s*(?:.*?(?:নাম্বার|নম্বর|ফোন|মোবাইল|নাম|তথ্য|অ্যাকাউন্ট|একাউন্ট|ব্যালেন্স|টাকা|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|trxid|ট্রানজেকশন|পাসওয়ার্ড|পাসওয়ার্ড|পিন|pin|otp|ওটিপি|balance|order|phone|number|info|account|recharge|withdraw|target|bonus|password))/i;
 
 const PERSONAL_DATA_PATTERN =
-  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|অ্যাকাউন্ট|একাউন্ট|লেনদেন|পেন্ডিং|প্রাপ্ত(?:\s*টাকা)?|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|লেনদেন|পেন্ডিং|প্রাপ্ত\s*টাকা)\s*(?:(?:কত|কি|কী)(?=$|[\s?!।.,])|কয়টা|কয়টা|কোথায়|কোথায়|দেখাও|দেখব|বলো|বলুন|জানাও|জানান|চেক|হিস্ট্রি)|টাকা\s*(?:কেটেছে|কাটা\s*গেছে|কেটে\s*নিয়েছে|কেটে\s*নিয়েছে)|(?:অ্যাকাউন্ট|একাউন্ট)(?:ের)?\s*(?:তথ্য|ডিটেইলস|অবস্থা|স্ট্যাটাস|ব্যালেন্স|হিস্ট্রি)|^(?:ব্যালেন্স|ওয়ালেট|ওয়ালেট|পেন্ডিং\s*টাকা|প্রাপ্ত\s*টাকা|আমার\s*অ্যাকাউন্ট|আমার\s*লেনদেন|লেনদেন|transaction\s*history|my\s*transactions|pending\s*amount|received\s*amount)\s*[?!।.]*$|my\s*(?:balance|order|orders|wallet|recharge|withdraw|transactions?|target|bonus|account|info|profile|data)|balance\s*koto|amar\s*(?:balance|taka|order|orders|wallet|lenden|transaction|pending|account|info|recharge|withdraw))/i;
+  /(আমার\s*(?:ব্যালেন্স|টাকা|ওয়ালেট|ওয়ালেট|অর্ডার|পণ্য|রিচার্জ|টপ[\s-]*আপ|টপআপ|উইথড্র|উত্তোলন|টার্গেট|বোনাস|টিম|রেফার(?:েল)?\s*(?:টিম|সংখ্যা|লিস্ট|তালিকা|কতজন)|অ্যাকাউন্ট|একাউন্ট|লেনদেন|পেন্ডিং|প্রাপ্ত(?:\s*টাকা)?|তথ্য|প্রোফাইল|আইডি|হিসাব)|(?:ব্যালেন্স|অর্ডার|ওয়ালেট|ওয়ালেট|লেনদেন|পেন্ডিং|প্রাপ্ত\s*টাকা|টিম)\s*(?:(?:কত|কি|কী)(?=$|[\s?!।.,])|কয়টা|কয়টা|কতজন|কোথায়|কোথায়|দেখাও|দেখব|বলো|বলুন|জানাও|জানান|চেক|হিস্ট্রি)|কত\s*(?:টাকা|tk)\s*(?:আছে|ase)|টাকা\s*(?:কেটেছে|কাটা\s*গেছে|কেটে\s*নিয়েছে|কেটে\s*নিয়েছে)|(?:অ্যাকাউন্ট|একাউন্ট)(?:ের)?\s*(?:তথ্য|ডিটেইলস|অবস্থা|স্ট্যাটাস|ব্যালেন্স|হিস্ট্রি)|^(?:ব্যালেন্স|ওয়ালেট|ওয়ালেট|পেন্ডিং\s*টাকা|প্রাপ্ত\s*টাকা|আমার\s*অ্যাকাউন্ট|আমার\s*লেনদেন|আমার\s*টিম|লেনদেন|transaction\s*history|my\s*transactions|pending\s*amount|received\s*amount)\s*[?!।.]*$|my\s*(?:balance|order|orders|wallet|recharge|topup|withdraw|team|referrals?|transactions?|target|bonus|account|info|profile|data)|balance\s*(?:koto|dekho|check)|amar\s*(?:balance|taka|tk|order|orders|wallet|lenden|transaction|pending|account|info|recharge|topup|topap|withdraw|widro|widraw|team|refer))/i;
 
 const GENERAL_BYPASS_PROOF_PATTERN =
   /(?:কীভাবে|কিভাবে|কেমনে|নিয়ম|নিয়ম|ডেলিভারি|delivery|দাম\s*কত|মূল্য\s*কত|price|কত\s*দিন|কতদিন|কতক্ষণ|সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হতে)|মেম্বার\s*(?:হব|হবো|হতে)|পেমেন্ট\s*(?:কীভাবে|কিভাবে|কেমনে)|how\s+(?:to|do|much|long))/i;
@@ -333,16 +351,15 @@ const DOWNLOAD_LINK_PATTERN =
   /(ডাউনলোড|download|apk|এপিকে|অ্যাপ\s*(?:লিংক|ডাউনলোড|নামা)|অ্যাপের\s*লিংক|টেলিগ্রাম|telegram|app\s*link|link\s*dao|লিংক\s*দাও)/i;
 
 const TARGET_BONUS_QUESTION_PATTERN =
-  /(টার্গেট|টর্গেট|target|targt|বোনাস|বনাস|bonus|bonas\w*|bonush|কমিশন|কমিষন|commission|komishon)/i;
+  /(টার্গেট|টর্গেট|target|targt|বোনাস|বনাস|bonus|bonas\w*|bonush|অফার|offar|offer|কমিশন|কমিষন|commission|komishon)/i;
 
-const RECHARGE_GUIDE_PATTERN =
-  /(রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|অ্যাড\s*মানি|টাকা\s*(?:পাঠাব|লোড|অ্যাড|ঢুকাব)|(?:বিকাশ|নগদ|bkash|nagad)(?:ে|য়ে|তে|\s*এ|\s*দিয়ে|\s*দিয়ে)?\s*(?:পেমেন্ট|টাকা\s*পাঠা|সেন্ড\s*মানি|পাঠাব|দিব|দেবো)|পেমেন্ট\s*(?:কীভাবে|কিভাবে|কেমনে|করব|করবো|করার\s*নিয়ম|করার\s*নিয়ম)|recharg\w*|rechrge|rchrg|richarg\w*|richarj\w*|top[\s-]*up|topap|topup|deposit|diposit|add\s*money|payment\s*(?:how|kivabe|kibabe|kemne|system|niyom|rule)|tk\s*(?:add|load|pathab\w*|dhuk\w*)|taka\s*(?:add|load|pathab\w*|dhuk\w*))/i;
+const RECHARGE_GUIDE_PATTERN = SHARED_RECHARGE_INTENT_PATTERN;
 
 const MEMBER_SIGNUP_GUIDE_PATTERN =
   /(সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হও|হতে|হবার)|মেম্বার\s*(?:হব|হবো|হওয়া|হতে)|member\s*(?:hobo|hote|join)|(?:কীভাবে|কিভাবে|কেমনে)\s*(?:সদস্য|মেম্বার|অ্যাকাউন্ট\s*খুল|একাউন্ট\s*খুল|নিবন্ধন|রেজিস্টার|রেজিস্ট্রেশন))/i;
 
 const APP_TOPIC_PATTERN =
-  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ponno|ponyo|ফল|fol|fruit|রিচার্জ|recharg\w*|rechrge|richarj\w*|টপ[\s-]*আপ|top[\s-]*up|টপআপ|topup|topap|উত্তোলন|uttolon|utolon|উইথড্র|withdr[ao]w\w*|widraw\w*|টার্গেট|target|targt|বোনাস|bonus|bonas\w*|কমিশন|commission|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|tk\b|tulbo|tolbo|tula|লাভ|লভ্যাংশ|lav|labh|profit|daily|দৈনিক|protidin|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer\w*|refar\w*|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|সদস্য|মেম্বার|member|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|pass|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|পেমেন্ট|payment|নিয়ম|নিয়ম|niyom|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|dam|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই|kinbo|kemne|kmne|kivabe|kibabe)/i;
+  /(fruvella|ফ্রুভেলা|অ্যাপ|app|অর্ডার|order|পণ্য|ponno|ponyo|ফল|fol|fruit|স্টক|stok|stock|মজুত|রিচার্জ|recharg\w*|rechrge|richarj\w*|টপ[\s-]*আপ|top[\s-]*up|টপআপ|topup|topap|উত্তোলন|uttolon|utolon|উইথড্র|withdr[ao]w\w*|widraw\w*|widro\w*|টার্গেট|target|targt|বোনাস|bonus|bonas\w*|অফার|offar|কমিশন|commission|komishon|ব্যালেন্স|balance|ওয়ালেট|ওয়ালেট|wallet|টাকা|taka|tk\b|tulbo|tolbo|tula|লাভ|লভ্যাংশ|lav|labh|profit|daily|দৈনিক|protidin|claim|২৪\s*ঘণ্টা|24\s*ঘণ্টা|24h|রেফার|refer\w*|refar\w*|repar\w*|টিম|team|আমন্ত্রণ|ইনভাইট|invite|লগইন|login|রেজিস্ট্রেশন|রেজিস্টার|নিবন্ধন|register|sign\s*up|সদস্য|মেম্বার|member|অ্যাকাউন্ট|একাউন্ট|account|পাসওয়ার্ড|পাসওয়ার্ড|password|pass|otp|ওটিপি|বিকাশ|bkash|নগদ|nagad|পেমেন্ট|payment|নিয়ম|নিয়ম|niyom|rule|ডাউনলোড|download|লিংক|link|apk|এজেন্ট|agent|সাহায্য|help|সমস্যা|problem|prob|somossa|somosha|হ্যালো|হাই|hello|hi|hey|আসসালামু|salam|ধন্যবাদ|thanks|কবে|চালু|কতদিন|trx|ট্রানজেকশন|প্রোফাইল|profile|নাম্বার|নম্বর|আইডি|frv-|স্ক্রিনশট|screenshot|সাপোর্ট|support|ফি|fee|limt|limit|নোটিশ|notis|noitce|notice|ইউবারি|মেলন|আঙুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|price|দাম|dam|মূল্য|পাইনি|আসেনি|হয়\s*নাই|হয়\s*নাই|kinbo|kemne|kmne|kivabe|kibabe)/i;
 
 const FORGOT_PASSWORD_PATTERN =
   /(পাসওয়ার্ড ভুলে|পাসওয়ার্ড ভুলে|ভুলে গেছি|ভুলে গেসি|ভুইলা গেসি|forgot\s*password|passw?o?rd\s*(bhule|vule|vuila|harai|nai|forget|forgot)|pass\s*(vule|bhule))/i;
@@ -363,7 +380,7 @@ const REFERRAL_REQUEST_PATTERN =
   /(রেফার|রেফারেল|আমন্ত্রণ\s*কোড|ইনভাইট|invite\s*code|refer(?:ral)?\s*code|অ্যাকাউন্ট\s*খুল|নিবন্ধন|সাইন\s*আপ|register|sign\s*up|acc(?:ount)?\s*khulbo)/i;
 
 const PRODUCTS_QUESTION_PATTERN =
-  /(ফল|ফলের|পণ্য|প্রোডাক্ট|ponno|ponyo|দাম|price|dam\b|মূল্য|ইউবারি|মেলন|আঙুর|আঙ্গুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|fruit\w*|product\w*)/i;
+  /(ফল|ফলের|পণ্য|প্রোডাক্ট|ponno|ponyo|স্টক|stok|stock|মজুত|দাম|price|dam\b|মূল্য|ইউবারি|মেলন|আঙুর|আঙ্গুর|তরমুজ|আম|স্ট্রবেরি|কিউই|আনারস|ক্যাটালগ|fruit\w*|product\w*)/i;
 
 const DAILY_PROFIT_PATTERN =
   /(দৈনিক\s*(?:লাভ|আয়|আয়|ইনকাম)|প্রতিদিন(?:ের)?\s*(?:লাভ|ইনকাম|আয়|আয়)|daily\s*(?:profit|return|income)|protidin(?:er)?\s*(?:lav|labh|income|taka|tk)|profit\s*(?:list|rate)|কত\s*(?:টাকা\s*)?(?:লাভ|লভ্যাংশ)|(?:lav|labh)\s*koto|লভ্যাংশ\s*কত)/i;
@@ -371,8 +388,7 @@ const DAILY_PROFIT_PATTERN =
 const HOW_TO_BUY_PATTERN =
   /(কেনার\s*(?:নিয়ম|নিয়ম|ধাপ)|কীভাবে\s*কিন|কিভাবে\s*কিন|কেমনে\s*কিন|অর্ডার\s*(?:কীভাবে|কিভাবে|কেমনে|করার\s*(?:নিয়ম|নিয়ম|ধাপ))|(?:কীভাবে|কিভাবে|কেমনে)\s*অর্ডার|(?:kmne|kemne|kivabe|kibabe)\s*(?:kinbo|kine|kinmu|order)|order\s*(?:kmne|kemne|kivabe|korbo|krmu)|how\s*to\s*(?:buy|order))/i;
 
-const WITHDRAW_QUESTION_PATTERN =
-  /(উইথড্র|উইথদ্র|উইড্র|উত্তোলন|উত্তলন|টাকা\s*তুল|টাকা\s*তোল|প্রত্যাহার|withdr[ao]w\w*|widraw\w*|uttol[oa]n|utol[oa]n|(?:taka|tk)\s*(?:tul\w*|tol\w*|tula)|tulbo\s*(?:kmne|kemne|kivabe|kibabe)|fee|ফি|চার্জ|charge|কখন\s*পাব|কতক্ষণ)/i;
+const WITHDRAW_QUESTION_PATTERN = SHARED_WITHDRAW_EXPLICIT_PATTERN;
 
 const MIN_TOPUP_QUESTION_PATTERN =
   /(সর্বনিম্ন|মিনিমাম|কমপক্ষে|sorbonimno|min(?:imum)?)\s*(?:.*?(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharg\w*|rechrge|richarj\w*|top[\s-]*up|topup|topap|deposit))|(?:রিচার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|recharg\w*|rechrge|richarj\w*|top[\s-]*up|topup|topap|deposit)\s*(?:.*?(?:সর্বনিম্ন|মিনিমাম|কমপক্ষে|কত\s*টাকা\s*থেকে|sorbonimno|min(?:imum)?))/i;
@@ -381,7 +397,7 @@ const PRODUCT_COUNT_PATTERN =
   /(কয়টা|কয়টা|কয়টি|কয়টি|মোট\s*কত(?:টা|টি)|কত(?:টা|টি)\s*(?:ফল|পণ্য|প্রোডাক্ট)|how\s*many\s*(?:fruits?|products?)|total\s*(?:fruits?|products?))/i;
 
 const ANNOUNCEMENT_QUESTION_PATTERN =
-  /(ঘোষণা|ঘোষনা|বিজ্ঞপ্তি|নোটিশ|নোটিস|আপডেট\s*খবর|নতুন\s*খবর|announcement|notice)/i;
+  /(ঘোষণা|ঘোষনা|বিজ্ঞপ্তি|নোটিশ|নোটিস|notis|noitce|আপডেট\s*খবর|নতুন\s*খবর|announcement|notice)/i;
 
 const PAYMENT_MERCHANT_NUMBER_PATTERN =
   /(?:বিকাশ|নগদ|bkash|nagad|মার্চেন্ট|merchant|পেমেন্ট|টাকা\s*পাঠান(?:োর)?)\s*(?:.*?(?:নম্বর|নাম্বার|number))/i;
@@ -396,7 +412,7 @@ const APK_SITE_INFO_PATTERN =
   /(apk\s*ভার্সন|ভার্সন\s*কত|অ্যাপ\s*ভার্সন|ওয়েবসাইট|ওয়েবসাইট|website|site\s*link|ডাউনলোড\s*চালু|ডাউনলোড\s*বন্ধ|app\s*version|version\s*code)/i;
 
 const REFERRAL_RULES_PATTERN =
-  /(রেফার(?:েল)?\s*(?:নিয়ম|নিয়ম|শর্ত|স্তর|লেভেল|কমিশন|কত|টাকা|বোনাস|tier|level|rule|bonus)|লেভেল\s*[bcd]|tier\s*[bcd]|বোনাস(?:ের)?\s*নিয়ম|বোনাস(?:ের)?\s*নিয়ম|লগইন\s*বোনাস|login\s*bonus|আমন্ত্রণ\s*বোনাস|আপলোড\s*বোনাস)/i;
+  /(রেফার(?:েল)?\s*(?:নিয়ম|নিয়ম|শর্ত|স্তর|লেভেল|কমিশন|কত|টাকা|বোনাস|tier|level|rule|bonus)|(?:repar|refar|refer)\s*(?:bonus|bonas|komishon|commission|niyom|rule|koto)|লেভেল\s*[bcd]|tier\s*[bcd]|বোনাস(?:ের)?\s*নিয়ম|বোনাস(?:ের)?\s*নিয়ম|লগইন\s*বোনাস|login\s*bonus|আমন্ত্রণ\s*বোনাস|আপলোড\s*বোনাস)/i;
 
 const ORDER_CYCLE_PATTERN =
   /(২৪\s*ঘণ্টা|২৪\s*ঘন্টা|24\s*(?:ঘণ্টা|ঘন্টা|h|hr|hours?)|লাভ|লভ্যাংশ|কখন\s*টাকা\s*পাব|cycle|রিটার্ন|claim|ক্লেইম|দাবি)/i;
@@ -421,7 +437,11 @@ export function sanitizeSecretContent(
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[সুরক্ষিত]')
     .replace(/\bsk-[0-9A-Za-z_-]{16,}/g, '[সুরক্ষিত]')
     .replace(/\bghp_[0-9A-Za-z]{20,}/g, '[সুরক্ষিত]')
-    .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|pin|secret|token)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,40})/gi, '$1: [সুরক্ষিত]');
+    .replace(/\bya29\.[0-9A-Za-z._-]{16,}/g, '[সুরক্ষিত]')
+    .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}/g, '[সুরক্ষিত]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{12,}/gi, 'Bearer [সুরক্ষিত]')
+    .replace(/(GEMINI_API_KEY|DATABASE_URL|FIREBASE_[A-Z_]+|PRIVATE_KEY|service_account)\s*[:=]\s*\S+/gi, '$1=[সুরক্ষিত]')
+    .replace(/(পাসওয়ার্ড|পাসওয়ার্ড|password|passcode|api[_\s-]?key|pin|secret|token)\s*[:=\-]?\s*([A-Za-z0-9@#$_!]{4,60})/gi, '$1: [সুরক্ষিত]');
   if (!opts?.preserveSixDigitOtp) {
     cleaned = cleaned.replace(/(?<![A-Za-z]-)\b\d{6}\b/g, '[******]');
   }
@@ -479,16 +499,48 @@ function evaluateMemberIdentityProof(ctx: ClientSupportAiContext, rawMsg: string
   return 'missing';
 }
 
+function formatMemberVerifiedSummaryBn(ctx: ClientSupportAiContext): string {
+  const lines = [
+    `পরিচয় যাচাই সফল হয়েছে (${ctx.memberCode})।`,
+    `• বর্তমান ব্যালেন্স: ৳${ctx.walletBalance}`,
+    `• পেন্ডিং: ৳${ctx.pendingAmount}`,
+    `• প্রাপ্ত/উত্তোলিত: ৳${ctx.receivedAmount}`,
+    `• সক্রিয় অর্ডার/পণ্য: ${ctx.activeOrdersCount}টি (সংগ্রহযোগ্য: ${ctx.claimableOrdersCount}টি)`,
+    `• অনুমোদিত টপ-আপ/রিচার্জ: ${ctx.ownRechargesCount ?? 0}টি (মোট: ৳${ctx.ownRechargesTotal ?? 0})${ctx.ownTopupsPendingCount ? `, পেন্ডিং: ${ctx.ownTopupsPendingCount}টি` : ''}${ctx.ownTopupsRejectedCount ? `, বাতিল: ${ctx.ownTopupsRejectedCount}টি` : ''}`,
+    `• উইথড্র: মোট ${ctx.ownWithdrawsCount ?? 0}টি (পেন্ডিং: ${ctx.ownWithdrawsPendingCount ?? 0}টি, অনুমোদিত মোট: ৳${ctx.ownWithdrawsApprovedTotal ?? 0})`,
+  ];
+  if ((ctx.teamTotalCount ?? 0) > 0 || ctx.teamCountB !== undefined) {
+    lines.push(
+      `• আপনার টিম: মোট ${ctx.teamTotalCount ?? 0} জন (লেভেল B: ${ctx.teamCountB ?? 0}, C: ${ctx.teamCountC ?? 0}, D: ${ctx.teamCountD ?? 0})`
+    );
+  }
+  if (ctx.ownRecentOrdersSummary) {
+    lines.push(`• সাম্প্রতিক অর্ডার: ${ctx.ownRecentOrdersSummary}`);
+  }
+  if (ctx.ownTopupsLatestSummary) {
+    lines.push(`• সাম্প্রতিক টপ-আপ: ${ctx.ownTopupsLatestSummary}`);
+  }
+  if (ctx.ownWithdrawsLatestSummary) {
+    lines.push(`• সাম্প্রতিক উইথড্র: ${ctx.ownWithdrawsLatestSummary}`);
+  }
+  return lines.join('\n');
+}
+
 function buildFirstMessageGuide(ctx: ClientSupportAiContext): string {
-  const fee = ctx.withdrawFeePercent || '9';
-  const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
-  const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount);
-  const minWithdrawText = minWithdrawLabel ? `সর্বনিম্ন ৳${minWithdrawLabel}` : 'উত্তোলন পেজে দেখানো সর্বনিম্ন সীমা';
+  const fee = String(ctx.withdrawFeePercent || ctx.liveAdminInfo?.withdrawFeePercent || '').trim();
+  const time = String(ctx.withdrawTimeLabel || ctx.liveAdminInfo?.withdrawTimeLabel || '').trim();
+  const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount || ctx.liveAdminInfo?.minWithdrawAmount);
+  const maxWithdrawLabel = formatMoneyAmount(ctx.maxWithdrawAmount || ctx.liveAdminInfo?.maxWithdrawAmount);
+  const minWithdrawText = minWithdrawLabel
+    ? `সর্বনিম্ন ৳${minWithdrawLabel}${maxWithdrawLabel ? `, সর্বোচ্চ ৳${maxWithdrawLabel}` : ''}`
+    : 'উত্তোলন পেজে দেখানো সীমা';
+  const feeText = fee ? `, ফি ${fee}%` : '';
+  const timeText = time ? `, অনুমোদনের পর ${time}-এর মধ্যে টাকা পাবেন` : '';
   const productsRangeText = formatProductsRangeLabel(ctx);
   const guestNote = ctx.isGuest
     ? '\n\n⚠️ আপনি এখনো রেজিস্ট্রেশন/লগইন করেননি। তাই শুধু সাধারণ তথ্য দেওয়া হবে—ব্যক্তিগত বা গোপন কোনো তথ্য দেওয়া হবে না। সব সুবিধা পেতে অনুগ্রহ করে আগে রেজিস্ট্রেশন বা লগইন করুন।'
     : '';
-  return `আসসালামু আলাইকুম! FRUVELLA গ্রাহক সেবায় স্বাগতম।\n\n📋 অ্যাপ ব্যবহারের মূল নিয়ম:\n১. অর্ডার/পণ্য সংগ্রহ: ${productsRangeText}। সংগ্রহের প্রতি ২৪ ঘণ্টা পর পর লভ্যাংশ ব্যালেন্সে যোগ হয়।\n২. রিচার্জ: শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন; অ্যাডমিন অনুমোদনের পর সাথে সাথে ব্যালেন্সে যোগ হবে।\n৩. উত্তোলন: ${minWithdrawText}, ফি ${fee}%, অনুমোদনের পর ${time}-এর মধ্যে টাকা পাবেন।\n৪. টার্গেট বোনাস ও রেফার: নির্ধারিত রিচার্জ টার্গেট পূরণে বোনাস ও বন্ধুদের রেফার করে বাড়তি আয় করা যায়।\n৫. নিরাপত্তা: নিজের তথ্য দেখতে আগে রেজিস্টার করা নাম্বার / ইউজার আইডি / নাম দিয়ে যাচাই করতে হবে। এডমিন বা অন্য সদস্যের গোপন তথ্য কখনোই দেওয়া হয় না।${guestNote}`;
+  return `আসসালামু আলাইকুম! FRUVELLA গ্রাহক সেবায় স্বাগতম।\n\n📋 অ্যাপ ব্যবহারের মূল নিয়ম:\n১. অর্ডার/পণ্য সংগ্রহ: ${productsRangeText}। সংগ্রহের প্রতি ২৪ ঘণ্টা পর পর লভ্যাংশ ব্যালেন্সে যোগ হয়।\n২. রিচার্জ: শুধু বিকাশ ও নগদের মাধ্যমে রিচার্জ করুন; অ্যাডমিন অনুমোদনের পর সাথে সাথে ব্যালেন্সে যোগ হবে।\n৩. উত্তোলন: ${minWithdrawText}${feeText}${timeText}।\n৪. টার্গেট বোনাস ও রেফার: নির্ধারিত রিচার্জ টার্গেট পূরণে বোনাস ও বন্ধুদের রেফার করে বাড়তি আয় করা যায়।\n৫. নিরাপত্তা: নিজের তথ্য দেখতে আগে রেজিস্টার করা নাম্বার / ইউজার আইডি / নাম দিয়ে যাচাই করতে হবে। পাসওয়ার্ড, OTP, অ্যাডমিন বা অন্য সদস্যের গোপন তথ্য কখনোই দেওয়া হয় না।${guestNote}`;
 }
 
 const OTHER_MEMBER_DETAILS_PATTERN =
@@ -500,15 +552,20 @@ function buildSimpleReExplanation(ctx: ClientSupportAiContext): string {
     .slice(-2)
     .map((m) => m.content)
     .join(' ');
-  const fee = ctx.withdrawFeePercent || '9';
-  const time = ctx.withdrawTimeLabel || '২৪ থেকে ৪৮ ঘণ্টা';
+  const fee = String(ctx.withdrawFeePercent || ctx.liveAdminInfo?.withdrawFeePercent || '').trim();
+  const time = String(ctx.withdrawTimeLabel || ctx.liveAdminInfo?.withdrawTimeLabel || '').trim();
   if (RECHARGE_GUIDE_PATTERN.test(prevTopicMsgs)) {
     return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. হোম পেজ থেকে "রিচার্জ" বাটনে চাপ দিন।\n২. বিকাশ বা নগদ বেছে নিন ও টাকার পরিমাণ লিখুন।\n৩. দেখানো নম্বরে টাকা পাঠিয়ে TrxID লিখে "নিশ্চিত" বাটনে চাপ দিন।\n৪. অ্যাডমিন যাচাই করে অনুমোদন দিলে টাকা আপনার ব্যালেন্সে যোগ হবে।';
   }
   if (WITHDRAW_QUESTION_PATTERN.test(prevTopicMsgs)) {
-    const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount);
-    const minWithdrawText = minWithdrawLabel ? `সর্বনিম্ন ৳${minWithdrawLabel}` : 'উত্তোলন পেজে দেখানো সর্বনিম্ন পরিমাণ';
-    return `ঠিক আছে, আরও সহজ করে বলছি:\n১. "উত্তোলন" পেজে যান।\n২. আপনার বিকাশ বা নগদ নম্বর দিন।\n৩. ${minWithdrawText} লিখে জমা দিন (ফি ${fee}%)।\n৪. অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।`;
+    const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount || ctx.liveAdminInfo?.minWithdrawAmount);
+    const maxWithdrawLabel = formatMoneyAmount(ctx.maxWithdrawAmount || ctx.liveAdminInfo?.maxWithdrawAmount);
+    const minWithdrawText = minWithdrawLabel
+      ? `সর্বনিম্ন ৳${minWithdrawLabel}${maxWithdrawLabel ? `, সর্বোচ্চ ৳${maxWithdrawLabel}` : ''}`
+      : 'উত্তোলন পেজে দেখানো সীমা';
+    const feeText = fee ? ` (ফি ${fee}%)` : '';
+    const timeText = time ? `অনুমোদন হলে ${time}-এর মধ্যে টাকা পাবেন।` : 'অনুমোদন হলে নির্ধারিত সময়ে টাকা পাবেন।';
+    return `ঠিক আছে, আরও সহজ করে বলছি:\n১. "উত্তোলন" পেজে যান।\n২. আপনার বিকাশ বা নগদ নম্বর দিন।\n৩. ${minWithdrawText} লিখে জমা দিন${feeText}।\n৪. ${timeText}`;
   }
   if (PRODUCTS_QUESTION_PATTERN.test(prevTopicMsgs) || ORDER_CYCLE_PATTERN.test(prevTopicMsgs)) {
     return 'ঠিক আছে, আরও সহজ করে বলছি:\n১. হোম পেজ থেকে যেকোনো পণ্য বেছে নিন।\n২. "কিনুন" বাটনে চাপ দিয়ে অর্ডার করুন।\n৩. ঠিক ২৪ ঘণ্টা পর "আমার পণ্য" পেজে গিয়ে লাভ সংগ্রহের বাটনে চাপ দিন।';
@@ -751,91 +808,19 @@ async function generateClientSupportReplyInner(
     };
   }
 
-  // Logged-in Member Single-Use 2-Minute OTP (strict identity verification required; runs even on first OTP click)
-  const wasWaitingForMemberOtp =
-    lastAiMsg.includes('OTP পেতে যাচাইয়ের জন্য') || lastAiMsg.includes('কোন কাজের জন্য OTP লাগবে');
+  // Strict security rule: AI NEVER reveals or generates ANY password or OTP (not even the member's own) in chat.
   if (
-    !ctx.isGuest &&
-    ctx.verifiedMemberId &&
-    ctx.verifiedMemberPhone &&
-    (OTP_REQUEST_PATTERN.test(rawMsg) || wasWaitingForMemberOtp)
+    OTP_REQUEST_PATTERN.test(rawMsg) ||
+    /(?:আমার\s*(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pin)|my\s*(?:password|pin|otp)|নিজের\s*(?:পাসওয়ার্ড|পাসওয়ার্ড|otp|ওটিপি))/i.test(rawMsg)
   ) {
-    const identityStatus = evaluateMemberIdentityProof(ctx, rawMsg);
-    if (identityStatus === 'mismatch') {
-      return {
-        replyBn: OTHER_MEMBER_REFUSAL_BN,
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'otp_verify_mismatch',
-      };
-    }
-
-    const prevMemberMsgs = ctx.conversationHistory
-      .filter((m) => m.sender_type === 'member' || m.sender_type === 'user')
-      .slice(-3)
-      .map((m) => m.content)
-      .join(' ');
-    const combinedText = `${prevMemberMsgs} ${rawMsg}`;
-    const isPaymentOtp =
-      PAYMENT_ACCOUNT_OTP_PATTERN.test(rawMsg) ||
-      (!PASSWORD_OTP_PATTERN.test(rawMsg) && PAYMENT_ACCOUNT_OTP_PATTERN.test(combinedText));
-    const isPasswordOtp =
-      PASSWORD_OTP_PATTERN.test(rawMsg) ||
-      (!PAYMENT_ACCOUNT_OTP_PATTERN.test(rawMsg) && PASSWORD_OTP_PATTERN.test(combinedText));
-
-    if (identityStatus !== 'verified') {
-      return {
-        replyBn:
-          '২ মিনিট মেয়াদি একবারের ৬ সংখ্যার OTP পেতে যাচাইয়ের জন্য আপনার নিবন্ধিত ১১ সংখ্যার মোবাইল নম্বর (01XXXXXXXXX) অথবা সদস্য আইডি (FRV-...) অথবা পুরো নাম এবং কোন কাজের জন্য OTP লাগবে (বিকাশ/নগদ নাকি পাসওয়ার্ড পরিবর্তন) তা লিখে পাঠান।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'otp_verify_needed',
-      };
-    }
-
-    if (!isPaymentOtp && !isPasswordOtp) {
-      return {
-        replyBn:
-          'আপনার পরিচয় যাচাই হয়েছে। কোন কাজের জন্য ২ মিনিটের OTP লাগবে—বিকাশ/নগদ নম্বর যোগ/পরিবর্তন, নাকি পাসওয়ার্ড পরিবর্তন? অনুগ্রহ করে লিখে দিন।',
-        canAnswer: true,
-        needsAgent: false,
-        topicKey: 'otp_purpose_needed',
-      };
-    }
-
-    const purpose: 'payment_account_change' | 'password_change' = isPaymentOtp
-      ? 'payment_account_change'
-      : 'password_change';
-    const purposeLabel =
-      purpose === 'payment_account_change'
-        ? 'বিকাশ/নগদ অ্যাকাউন্ট যোগ বা পরিবর্তন'
-        : 'পাসওয়ার্ড পরিবর্তন';
-
-    if (ctx.onIssueOtp) {
-      const issued = await ctx.onIssueOtp({
-        userId: ctx.verifiedMemberId,
-        phone: ctx.verifiedMemberPhone,
-        purpose,
-        expiryMinutes: 2,
-      });
-      if (issued && 'blockedError' in issued && issued.blockedError) {
-        return {
-          replyBn: issued.blockedError,
-          canAnswer: true,
-          needsAgent: false,
-          topicKey: 'otp_blocked_rate_limit',
-        };
-      }
-      if (issued && 'otpCode' in issued && issued.otpCode) {
-        return {
-          replyBn: `যাচাই সম্পন্ন হয়েছে। আপনার ${purposeLabel}-এর জন্য ৬ সংখ্যার একবারের OTP কোড: ${issued.otpCode} (মেয়াদ ২ মিনিট)। এটি শুধু আপনার এই অ্যাকাউন্টে একবারই ব্যবহার করা যাবে—ব্যবহারের সাথে সাথেই বাতিল হয়ে যাবে। ৩ বার ভুল দিলে ১০ মিনিটের জন্য OTP ব্লক হবে।`,
-          canAnswer: true,
-          needsAgent: false,
-          topicKey: 'otp_issued',
-          otpIssued: true,
-        };
-      }
-    }
+    return {
+      replyBn:
+        'নিরাপত্তার জন্য AI চ্যাট কখনোই কোনো পাসওয়ার্ড, PIN বা OTP (এমনকি আপনার নিজেরও) দেখায় বা তৈরি করে দেয় না। পাসওয়ার্ড ভুলে গেলে নিচের "পাসওয়ার্ড রিসেট শুরু করুন" বাটনে চাপ দিয়ে অ্যাডমিনের মাধ্যমে নিরাপদভাবে রিসেট করুন।',
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'secret_otp_password_blocked',
+      suggestedAction: 'forgot_password',
+    };
   }
 
   // Rule 1: Remaining day/farewell/thanks greetings
@@ -1110,7 +1095,7 @@ async function generateClientSupportReplyInner(
       };
     }
     return {
-      replyBn: `পরিচয় যাচাই সফল হয়েছে (${ctx.memberCode})।\n• বর্তমান ব্যালেন্স: ৳${ctx.walletBalance}\n• পেন্ডিং: ৳${ctx.pendingAmount}\n• প্রাপ্ত/উত্তোলিত: ৳${ctx.receivedAmount}\n• সক্রিয় অর্ডার/পণ্য: ${ctx.activeOrdersCount}টি (সংগ্রহযোগ্য: ${ctx.claimableOrdersCount}টি)\n• অনুমোদিত রিচার্জ: ${ctx.ownRechargesCount ?? 0}টি (মোট: ৳${ctx.ownRechargesTotal ?? 0})`,
+      replyBn: formatMemberVerifiedSummaryBn(ctx),
       canAnswer: true,
       needsAgent: false,
       topicKey: 'member_data_verified',
@@ -1223,8 +1208,8 @@ async function generateClientSupportReplyInner(
     const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount);
     return {
       replyBn: minTopupLabel
-        ? `সর্বনিম্ন টপ-আপ/রিচার্জের পরিমাণ ৳${minTopupLabel}। চলতি বিকাশ/নগদ নম্বর দেখতে "রিচার্জ / টপ-আপ" পেজে যান।`
-        : 'সর্বনিম্ন টপ-আপ/রিচার্জের পরিমাণ ও চলতি বিকাশ/নগদ নম্বর জানতে অ্যাপের "রিচার্জ / টপ-আপ" পেজে যান।',
+        ? `সর্বনিম্ন রিচার্জের পরিমাণ ৳${minTopupLabel}। চলতি বিকাশ/নগদ নম্বর দেখতে "রিচার্জ" পেজে যান।`
+        : 'সর্বনিম্ন রিচার্জের পরিমাণ ও চলতি বিকাশ/নগদ নম্বর জানতে অ্যাপের "রিচার্জ" পেজে যান।',
       canAnswer: true,
       needsAgent: false,
       topicKey: 'min_topup_info',
@@ -1272,23 +1257,59 @@ async function generateClientSupportReplyInner(
     };
   }
 
-  if (
-    WITHDRAW_QUESTION_PATTERN.test(rawMsg) &&
-    (!RECHARGE_GUIDE_PATTERN.test(rawMsg) ||
-      /(উইথড্র|উইথদ্র|উইড্র|উত্তোলন|টাকা\s*তুল|tk\s*tul|taka\s*tul|tulbo|প্রত্যাহার|withdraw|widraw|uttolon|ফি|fee|চার্জ|charge)/i.test(rawMsg))
-  ) {
+  const moneyIntent = classifySupportMoneyIntent(rawMsg);
+
+  if (moneyIntent === 'ambiguous_money') {
+    return {
+      replyBn: CLARIFY_RECHARGE_OR_WITHDRAW_BN,
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'clarify_recharge_or_withdraw',
+    };
+  }
+
+  if (moneyIntent === 'balance_missing') {
+    return {
+      replyBn: buildBalanceMissingClarificationBn({
+        isGuest: ctx.isGuest,
+        hasPendingTopup: Number(ctx.ownTopupsPendingCount || 0) > 0,
+      }),
+      canAnswer: true,
+      needsAgent: false,
+      topicKey: 'balance_missing_clarify',
+      navTarget: 'topup',
+    };
+  }
+
+  if (moneyIntent === 'withdraw' || moneyIntent === 'both') {
     const feeRaw = String(ctx.withdrawFeePercent ?? ctx.liveAdminInfo?.withdrawFeePercent ?? '').trim();
     const timeRaw = String(ctx.withdrawTimeLabel ?? ctx.liveAdminInfo?.withdrawTimeLabel ?? '').trim();
     const minWithdrawLabel = formatMoneyAmount(ctx.minWithdrawAmount ?? ctx.liveAdminInfo?.minWithdrawAmount);
+    const maxWithdrawLabel = formatMoneyAmount(ctx.maxWithdrawAmount ?? ctx.liveAdminInfo?.maxWithdrawAmount);
     const minWithdrawText = minWithdrawLabel
-      ? `সর্বনিম্ন ৳${minWithdrawLabel} উত্তোলন করা যায়`
-      : `সর্বনিম্ন উত্তোলন সীমা: ${MISSING_DATA_NOTICE_BN}`;
+      ? `সর্বনিম্ন ৳${minWithdrawLabel}${maxWithdrawLabel ? ` এবং সর্বোচ্চ ৳${maxWithdrawLabel}` : ''} উত্তোলন করা যায়`
+      : `সর্বনিম্ন/সর্বোচ্চ উত্তোলন সীমা: ${MISSING_DATA_NOTICE_BN}`;
     const feeText = feeRaw ? ` (চার্জ/ফি ${feeRaw}%)` : ` (ফি: ${MISSING_DATA_NOTICE_BN})`;
     const timeText = timeRaw
       ? `অনুমোদনের ${timeRaw}-এর মধ্যে আপনার অ্যাকাউন্টে টাকা পৌঁছে যাবে।`
       : `প্রসেসিং সময়: ${MISSING_DATA_NOTICE_BN}।`;
+    const withdrawGuide = `টাকা উত্তোলনের ধাপ:\n১. প্রয়োজনে "পেমেন্ট সেটিংস" পেজে আপনার বিকাশ বা নগদ নম্বর সেট করুন, তারপর "উত্তোলন" পেজে গিয়ে নম্বর নির্বাচন করুন।\n২. ${minWithdrawText}${feeText}।\n৩. ${timeText}`;
+    if (moneyIntent === 'both') {
+      const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount ?? ctx.liveAdminInfo?.minTopupAmount);
+      const minTopupLine = minTopupLabel
+        ? ` (সর্বনিম্ন ৳${minTopupLabel})`
+        : ` (সর্বনিম্ন সীমা: ${MISSING_DATA_NOTICE_BN})`;
+      const rechargeGuide = `রিচার্জ করার ধাপ:\n১. "রিচার্জ" পেজে গিয়ে বিকাশ বা নগদ বেছে নিন।\n২. টাকার পরিমাণ লিখুন${minTopupLine} এবং পেজে দেখানো চলতি নম্বরে টাকা পাঠান।\n৩. TrxID ও পেমেন্টের স্ক্রিনশট জমা দিন।`;
+      return {
+        replyBn: `${rechargeGuide}\n\n${withdrawGuide}`,
+        canAnswer: true,
+        needsAgent: false,
+        topicKey: 'recharge_info',
+        navTarget: 'topup',
+      };
+    }
     return {
-      replyBn: `টাকা উত্তোলনের ধাপ:\n১. "উত্তোলন" পেজে গিয়ে বিকাশ বা নগদ নম্বর নির্বাচন করুন।\n২. ${minWithdrawText}${feeText}।\n৩. ${timeText}`,
+      replyBn: withdrawGuide,
       canAnswer: true,
       needsAgent: false,
       topicKey: 'withdraw_info',
@@ -1296,7 +1317,7 @@ async function generateClientSupportReplyInner(
     };
   }
 
-  if (RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
+  if (moneyIntent === 'recharge' || RECHARGE_GUIDE_PATTERN.test(rawMsg)) {
     const minTopupLabel = formatMoneyAmount(ctx.minTopupAmount ?? ctx.liveAdminInfo?.minTopupAmount);
     const minTopupLine = minTopupLabel
       ? ` (সর্বনিম্ন ৳${minTopupLabel})`

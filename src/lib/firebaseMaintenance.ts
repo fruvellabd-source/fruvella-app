@@ -10,6 +10,8 @@ export interface MaintenanceState {
   maintenance_message: string;
   hasRemoteDoc: boolean;
   loaded: boolean;
+  readFailed?: boolean;
+  error?: string;
 }
 
 const MAINT_DOC_PATH = 'public_config/maintenance';
@@ -27,6 +29,7 @@ export function subscribeMaintenanceState(
           maintenance_message: DEFAULT_MAINTENANCE_MESSAGE,
           hasRemoteDoc: false,
           loaded: true,
+          readFailed: false,
         });
         return;
       }
@@ -38,6 +41,7 @@ export function subscribeMaintenanceState(
           DEFAULT_MAINTENANCE_MESSAGE,
         hasRemoteDoc: true,
         loaded: true,
+        readFailed: false,
       });
     },
     (err) => {
@@ -47,6 +51,8 @@ export function subscribeMaintenanceState(
         maintenance_message: DEFAULT_MAINTENANCE_MESSAGE,
         hasRemoteDoc: false,
         loaded: true,
+        readFailed: true,
+        error: String(err?.message || 'মেইনটেন্যান্স অবস্থা যাচাই করা যায়নি।'),
       });
     }
   );
@@ -61,6 +67,7 @@ export async function fetchMaintenanceStateOnce(): Promise<MaintenanceState> {
         maintenance_message: DEFAULT_MAINTENANCE_MESSAGE,
         hasRemoteDoc: false,
         loaded: true,
+        readFailed: false,
       };
     }
     const data = snap.data() as Record<string, any>;
@@ -71,13 +78,16 @@ export async function fetchMaintenanceStateOnce(): Promise<MaintenanceState> {
         DEFAULT_MAINTENANCE_MESSAGE,
       hasRemoteDoc: true,
       loaded: true,
+      readFailed: false,
     };
-  } catch {
+  } catch (err: any) {
     return {
       maintenance_mode: false,
       maintenance_message: DEFAULT_MAINTENANCE_MESSAGE,
       hasRemoteDoc: false,
       loaded: true,
+      readFailed: true,
+      error: String(err?.message || 'মেইনটেন্যান্স অবস্থা যাচাই করা যায়নি।'),
     };
   }
 }

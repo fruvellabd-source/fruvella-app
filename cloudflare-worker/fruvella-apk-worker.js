@@ -1,40 +1,35 @@
 /**
- * FRUVELLA Android APK Direct Download & R2 Storage Worker
+ * FRUVELLA Android APK Direct Download & GitHub Releases Proxy Worker (No R2 Required)
  *
  * Exact public URL (DO NOT shorten or change):
  *   https://fruvella.xyz/download/client/fruvella-client.apk
  *
  * Routes served by this Worker:
- *   GET/HEAD /download/client/fruvella-client.apk  -> Streams real signed APK from R2 with 206 Byte-Range Pause/Resume
- *   GET      /api/apk/status                       -> JSON metadata (available, version, size, sha256, updatedAt, storage)
- *   GET      /api/apk/r2/status                    -> Same JSON metadata
- *   PUT/POST /api/apk/r2/upload?version=1.0.0      -> Uploads real signed APK (PK\x03\x04 check) to R2
- *   DELETE   /api/apk/r2                           -> Deletes APK & metadata from R2
+ *   GET/HEAD /download/client/fruvella-client.apk -> Streams latest GitHub Release APK with 206 Byte-Range Pause/Resume
+ *   GET      /api/apk/status                      -> Live JSON metadata from GitHub Releases (versionLabel, versionCode, sizeBytes, sha256, updatedAt)
+ *   GET      /api/apk/r2/status                   -> Admin-only status endpoint (requires Bearer token; returns 401 without token)
+ *   PUT/POST /api/apk/r2/upload                   -> Protected route (returns 401 without valid token)
+ *   DELETE   /api/apk/r2                          -> Protected route (returns 401 without valid token)
  *
- * Auth for upload/delete (fail-closed):
- *   1) Authorization: Bearer <APK_UPLOAD_SECRET>   (used by GitHub Actions & server.ts)
- *   2) OR valid Firebase Admin ID Token (RS256 verified via Google JWKs) matching
- *      env.ADMIN_UID / env.ADMIN_EMAIL / Firestore admin_registry/lock_v2
+ * Zero R2 bucket binding required! Zero hardcoded GitHub token!
  *
- * Required R2 binding in wrangler.toml / Cloudflare Dashboard:
- *   FRUVELLA_APK_BUCKET -> R2 bucket (e.g. fruvella-apk)
- *
- * Optional env vars / secrets:
- *   APK_UPLOAD_SECRET   (Secret — required for GitHub Actions & Express server upload)
- *   FIREBASE_PROJECT_ID (default: gen-lang-client-0446430662)
- *   FIRESTORE_DB_ID     (default: ai-studio-fruvella-c80407a2-0568-4978-8049-51f7e86340bb)
- *   ADMIN_UID           (optional exact Firebase Auth UID of primary admin)
- *   ADMIN_EMAIL         (optional exact Firebase Auth email of primary admin)
+ * Optional env vars / secrets in Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets:
+ *   GITHUB_REPO         (Variable, default: fruvellabd-source/fruvella-app)
+ *   FIREBASE_PROJECT_ID (Variable, default: gen-lang-client-0446430662)
+ *   FIRESTORE_DB_ID     (Variable, default: ai-studio-fruvella-c80407a2-0568-4978-8049-51f7e86340bb)
+ *   APK_UPLOAD_SECRET   (Secret, optional — shared Bearer secret for protected admin routes)
+ *   ADMIN_UID           (Secret/Variable, optional — explicit primary Firebase Admin UID)
+ *   ADMIN_EMAIL         (Secret/Variable, optional — explicit primary Firebase Admin email)
+ *   ALLOWED_ORIGINS     (Variable, optional — comma-separated extra CORS origins)
  */
 
-const APK_OBJECT_KEY = 'client/fruvella-client.apk';
-const META_OBJECT_KEY = 'client/metadata.json';
+const DEFAULT_GITHUB_REPO = 'fruvellabd-source/fruvella-app';
 const DIRECT_APK_URL = 'https://fruvella.xyz/download/client/fruvella-client.apk';
 const DOWNLOAD_PAGE_URL = 'https://fruvella.xyz/download/client';
 const DEFAULT_PROJECT_ID = 'gen-lang-client-0446430662';
 const DEFAULT_DB_ID = 'ai-studio-fruvella-c80407a2-0568-4978-8049-51f7e86340bb';
-const MAX_APK_BYTES = 100 * 1024 * 1024; // Cloudflare Workers Free body limit (TWA APKs are typically 2-25 MB)
 const MIN_APK_BYTES = 1024;
+const STATUS_CACHE_TTL_SEC = 60;
 
 const ALLOWED_ORIGINS = new Set([
   'https://fruvella.xyz',
@@ -46,30 +41,62 @@ const ALLOWED_ORIGINS = new Set([
 let cachedJwks = null;
 let cachedJwksExpiry = 0;
 
-function corsHeaders(request) {
+function getGithubRepo(env) {
+  const raw = String((env && env.GITHUB_REPO) || DEFAULT_GITHUB_REPO).trim().replace(/^\/+|\/+$/g, '');
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw) ? raw : DEFAULT_GITHUB_REPO;
+}
+
+function isOriginAllowed(origin, env) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  if (env && env.ALLOWED_ORIGINS) {
+    const extras = String(env.ALLOWED_ORIGINS)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (extras.includes(origin)) return true;
+  }
+  return false;
+}
+
+function corsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
-  const allowOrigin =
-    ALLOWED_ORIGINS.has(origin) || (origin.startsWith('https://') && origin.endsWith('.run.app'))
-      ? origin
-      : 'https://fruvella.xyz';
-  return {
-    'Access-Control-Allow-Origin': allowOrigin,
+  const headers = {
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range, X-Apk-Version, X-Apk-Version-Code',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag',
     'Vary': 'Origin',
   };
+  if (origin && isOriginAllowed(origin, env)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+  return headers;
 }
 
-function jsonResponse(data, status, request) {
+function jsonResponse(data, status, request, env) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
-      ...corsHeaders(request),
+      ...corsHeaders(request, env),
     },
   });
+}
+
+function rejectDisallowedCors(request, env) {
+  const origin = request.headers.get('Origin') || '';
+  if (origin && !isOriginAllowed(origin, env)) {
+    return new Response(JSON.stringify({ error: 'CORS Origin অনুমোদিত নয়।' }), {
+      status: 403,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Vary': 'Origin',
+      },
+    });
+  }
+  return null;
 }
 
 function base64UrlToUint8Array(input) {
@@ -94,11 +121,6 @@ function constantTimeEqual(a, b) {
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
-}
-
-async function toSha256Hex(arrayBuffer) {
-  const digest = await crypto.subtle.digest('SHA-256', arrayBuffer);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 async function getGoogleSecureTokenJwks() {
@@ -145,20 +167,20 @@ async function verifyAdminAuth(request, env) {
   const token = authHeader.slice(7).trim();
   if (!token) return { ok: false, reason: 'Empty Bearer token' };
 
-  // 1) Shared upload secret (GitHub Actions / server.ts)
-  if (env.APK_UPLOAD_SECRET && constantTimeEqual(token, String(env.APK_UPLOAD_SECRET))) {
+  // 1) Shared upload secret (server / CI)
+  if (env && env.APK_UPLOAD_SECRET && constantTimeEqual(token, String(env.APK_UPLOAD_SECRET))) {
     return { ok: true, mode: 'upload-secret' };
   }
 
-  // 2) Firebase Auth ID Token (RS256) for static Admin Panel direct upload
+  // 2) Firebase Auth ID Token (RS256) for static Admin Panel
   const parts = token.split('.');
   if (parts.length !== 3) return { ok: false, reason: 'Invalid token format' };
 
   try {
     const header = decodeBase64UrlJson(parts[0]);
     const payload = decodeBase64UrlJson(parts[1]);
-    const projectId = env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID;
-    const dbId = env.FIRESTORE_DB_ID || DEFAULT_DB_ID;
+    const projectId = (env && env.FIREBASE_PROJECT_ID) || DEFAULT_PROJECT_ID;
+    const dbId = (env && env.FIRESTORE_DB_ID) || DEFAULT_DB_ID;
     const nowSec = Math.floor(Date.now() / 1000);
 
     if (header.alg !== 'RS256' || !header.kid) return { ok: false, reason: 'Invalid JWT algorithm' };
@@ -189,16 +211,13 @@ async function verifyAdminAuth(request, env) {
     const tokenUid = payload.sub;
     const tokenEmail = String(payload.email || '').trim().toLowerCase();
 
-    // Match explicit env bindings first
-    if (env.ADMIN_UID && constantTimeEqual(tokenUid, String(env.ADMIN_UID).trim())) {
+    if (env && env.ADMIN_UID && constantTimeEqual(tokenUid, String(env.ADMIN_UID).trim())) {
       return { ok: true, mode: 'firebase-admin-uid', uid: tokenUid };
     }
-    if (env.ADMIN_EMAIL && tokenEmail && constantTimeEqual(tokenEmail, String(env.ADMIN_EMAIL).trim().toLowerCase())) {
+    if (env && env.ADMIN_EMAIL && tokenEmail && constantTimeEqual(tokenEmail, String(env.ADMIN_EMAIL).trim().toLowerCase())) {
       return { ok: true, mode: 'firebase-admin-email', uid: tokenUid };
     }
 
-    // Verify directly against Firestore /admins/{uid} using the caller's own verified ID token
-    // (firestore.rules allows owners to get their own /admins/{uid} doc; lock_v2 only stores {locked, lockedAt})
     try {
       const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/admins/${encodeURIComponent(tokenUid)}`;
       const adminDocRes = await fetch(adminDocUrl, {
@@ -208,10 +227,9 @@ async function verifyAdminAuth(request, env) {
         return { ok: true, mode: 'firestore-admins-uid', uid: tokenUid };
       }
     } catch {
-      // fall through to lock_v2 check
+      // fall through
     }
 
-    // Legacy fallback: check lock_v2 in case uid/email fields are present
     const lock = await fetchPrimaryAdminUidFromFirestore(projectId, dbId);
     if (lock) {
       if (lock.uid && constantTimeEqual(tokenUid, lock.uid)) {
@@ -228,73 +246,125 @@ async function verifyAdminAuth(request, env) {
   }
 }
 
-async function readMetadata(bucket) {
-  try {
-    const obj = await bucket.get(META_OBJECT_KEY);
-    if (!obj) return {};
-    return await obj.json();
-  } catch {
-    return {};
-  }
-}
-
-async function buildStatusPayload(bucket) {
-  const head = await bucket.head(APK_OBJECT_KEY);
-  if (!head || head.size < MIN_APK_BYTES) {
-    return {
-      available: false,
-      storage: 'cloudflare-r2',
-      url: DIRECT_APK_URL,
-      downloadPageUrl: DOWNLOAD_PAGE_URL,
-      fileName: 'fruvella-client.apk',
-      versionLabel: null,
-      versionCode: null,
-      sizeBytes: 0,
-      sha256: null,
-      updatedAt: null,
-    };
-  }
-  const meta = await readMetadata(bucket);
-  const rawCode = Number(meta.versionCode || (head.customMetadata && head.customMetadata.versionCode) || 0);
+function emptyStatusPayload() {
   return {
-    available: true,
-    storage: 'cloudflare-r2',
+    available: false,
+    storage: 'github-releases',
     url: DIRECT_APK_URL,
     downloadPageUrl: DOWNLOAD_PAGE_URL,
     fileName: 'fruvella-client.apk',
-    versionLabel: meta.versionLabel || (head.customMetadata && head.customMetadata.versionLabel) || '1.0.0',
-    versionCode: Number.isFinite(rawCode) && rawCode > 0 ? Math.floor(rawCode) : null,
-    sizeBytes: head.size,
-    sha256: meta.sha256 || (head.customMetadata && head.customMetadata.sha256) || null,
-    updatedAt: meta.updatedAt || (head.uploaded ? head.uploaded.toISOString() : new Date().toISOString()),
+    versionLabel: null,
+    versionCode: null,
+    sizeBytes: 0,
+    sha256: null,
+    updatedAt: null,
   };
 }
 
-function parseRangeHeader(rangeHeader, totalSize) {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader || '').trim());
-  if (!m) return null;
-  if (m[1] === '' && m[2] === '') return null;
+function parseReleasePayload(releaseJson, repo) {
+  if (!releaseJson || releaseJson.draft === true || releaseJson.prerelease === true) {
+    return { status: emptyStatusPayload(), assetUrl: null };
+  }
+  const assets = Array.isArray(releaseJson.assets) ? releaseJson.assets : [];
+  const apkAsset =
+    assets.find((a) => String((a && a.name) || '').toLowerCase() === 'fruvella-client.apk') ||
+    assets.find((a) => String((a && a.name) || '').toLowerCase().endsWith('.apk'));
 
-  let start;
-  let end;
-  if (m[1] === '') {
-    const suffix = Number(m[2]);
-    if (!Number.isFinite(suffix) || suffix <= 0) return null;
-    start = Math.max(0, totalSize - suffix);
-    end = totalSize - 1;
-  } else {
-    start = Number(m[1]);
-    end = m[2] === '' ? totalSize - 1 : Math.min(Number(m[2]), totalSize - 1);
+  if (!apkAsset || Number(apkAsset.size || 0) < MIN_APK_BYTES) {
+    return { status: emptyStatusPayload(), assetUrl: null };
   }
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
-    return null;
+
+  const rawTag = String(releaseJson.tag_name || '').trim().replace(/^v/i, '');
+  const codeMatch = /(?:versionCode|Code|Build)\s*[:#]?\s*(\d+)/i.exec(
+    `${String(releaseJson.name || '')} ${String(releaseJson.body || '')}`
+  );
+  const parsedCode = codeMatch ? parseInt(codeMatch[1], 10) : null;
+
+  const rawDigest = String(apkAsset.digest || '').trim();
+  const shaMatch = /^sha256:([a-f0-9]{64})$/i.exec(rawDigest);
+  const sha256 = shaMatch ? shaMatch[1].toLowerCase() : null;
+
+  const assetUrl =
+    String(apkAsset.browser_download_url || '').trim() ||
+    `https://github.com/${repo}/releases/latest/download/fruvella-client.apk`;
+
+  return {
+    status: {
+      available: true,
+      storage: 'github-releases',
+      url: DIRECT_APK_URL,
+      downloadPageUrl: DOWNLOAD_PAGE_URL,
+      fileName: String(apkAsset.name || 'fruvella-client.apk'),
+      versionLabel: rawTag || null,
+      versionCode: parsedCode && Number.isFinite(parsedCode) && parsedCode > 0 ? parsedCode : null,
+      sizeBytes: Number(apkAsset.size || 0),
+      sha256,
+      updatedAt: String(apkAsset.updated_at || releaseJson.published_at || releaseJson.created_at || '') || null,
+    },
+    assetUrl,
+  };
+}
+
+async function fetchLatestGithubRelease(env) {
+  const repo = getGithubRepo(env);
+  const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`;
+  const cacheKey = new Request(`https://fruvella-internal-cache.invalid/gh-release/${repo}`, { method: 'GET' });
+  const cache = typeof caches !== 'undefined' && caches && caches.default ? caches.default : null;
+
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        const cachedJson = await hit.json();
+        return parseReleasePayload(cachedJson, repo);
+      }
+    } catch {
+      // ignore cache read error
+    }
   }
-  return { start, end, length: end - start + 1 };
+
+  try {
+    const res = await fetch(apiUrl, {
+      headers: {
+        'User-Agent': 'Fruvella-APK-Proxy/2.0',
+        Accept: 'application/vnd.github+json',
+      },
+      cf: { cacheTtl: STATUS_CACHE_TTL_SEC },
+    });
+    if (!res.ok) {
+      return {
+        status: emptyStatusPayload(),
+        assetUrl: `https://github.com/${repo}/releases/latest/download/fruvella-client.apk`,
+      };
+    }
+    const data = await res.json();
+    if (cache) {
+      try {
+        await cache.put(
+          cacheKey,
+          new Response(JSON.stringify(data), {
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': `public, max-age=${STATUS_CACHE_TTL_SEC}`,
+            },
+          })
+        );
+      } catch {
+        // ignore cache write error
+      }
+    }
+    return parseReleasePayload(data, repo);
+  } catch {
+    return {
+      status: emptyStatusPayload(),
+      assetUrl: `https://github.com/${repo}/releases/latest/download/fruvella-client.apk`,
+    };
+  }
 }
 
 function notFoundHtml() {
   return new Response(
-    '<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FRUVELLA APK — fruvella.xyz</title><style>body{font-family:system-ui,sans-serif;background:#f7faf7;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}.box{max-width:400px;background:#fff;border:1px solid #e2e8f0;border-radius:24px;padding:28px;text-align:center}.btn{display:inline-block;margin-top:16px;padding:12px 22px;border-radius:12px;background:#C8102E;color:#fff;text-decoration:none;font-weight:700}</style></head><body><div class="box"><img src="https://fruvella.xyz/icon.svg" alt="FRUVELLA" width="68" height="68" style="border-radius:16px"/><h2 style="color:#C8102E;margin:12px 0 6px">FRUVELLA APK</h2><p style="font-size:14px;color:#475569;line-height:1.6">সাইন করা <b>fruvella-client.apk</b> ফাইলটি এখনো Cloudflare R2 স্টোরেজে আপলোড করা হয়নি। GitHub Actions বা অ্যাডমিন প্যানেল থেকে আপলোড করলেই এই লিংকে সরাসরি ডাউনলোড ও Install শুরু হবে।</p><a class="btn" href="https://fruvella.xyz/download/client">ডাউনলোড পেজে যান</a></div></body></html>',
+    '<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FRUVELLA APK — fruvella.xyz</title><style>body{font-family:system-ui,sans-serif;background:#f7faf7;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}.box{max-width:400px;background:#fff;border:1px solid #e2e8f0;border-radius:24px;padding:28px;text-align:center}.btn{display:inline-block;margin-top:16px;padding:12px 22px;border-radius:12px;background:#C8102E;color:#fff;text-decoration:none;font-weight:700}</style></head><body><div class="box"><img src="https://fruvella.xyz/icon.svg" alt="FRUVELLA" width="68" height="68" style="border-radius:16px"/><h2 style="color:#C8102E;margin:12px 0 6px">FRUVELLA APK</h2><p style="font-size:14px;color:#475569;line-height:1.6">সর্বশেষ GitHub Release-এ <b>fruvella-client.apk</b> ফাইলটি এখনো পাওয়া যায়নি। GitHub Actions থেকে APK রিলিজ প্রকাশ করলেই এই লিংকে সরাসরি ডাউনলোড ও Install শুরু হবে।</p><a class="btn" href="https://fruvella.xyz/download/client">ডাউনলোড পেজে যান</a></div></body></html>',
     {
       status: 404,
       headers: {
@@ -305,138 +375,63 @@ function notFoundHtml() {
   );
 }
 
-function apkResponseHeaders(totalSize, etag, contentLength) {
+async function handleApkDownload(request, env) {
+  const repo = getGithubRepo(env);
+  const { assetUrl } = await fetchLatestGithubRelease(env);
+  const targetUrl = assetUrl || `https://github.com/${repo}/releases/latest/download/fruvella-client.apk`;
+
+  const reqHeaders = new Headers({
+    'User-Agent': 'Fruvella-APK-Proxy/2.0',
+  });
+  const rangeHeader = request.headers.get('Range');
+  if (rangeHeader && request.method === 'GET') {
+    reqHeaders.set('Range', rangeHeader);
+  }
+
+  let upstream;
+  try {
+    upstream = await fetch(targetUrl, {
+      method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers: reqHeaders,
+      redirect: 'follow',
+    });
+  } catch {
+    return notFoundHtml();
+  }
+
+  if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+    if (upstream && upstream.status === 416) {
+      const headers = new Headers();
+      const cr = upstream.headers.get('Content-Range');
+      if (cr) headers.set('Content-Range', cr);
+      headers.set('Accept-Ranges', 'bytes');
+      headers.set('Cache-Control', 'no-store');
+      return new Response(null, { status: 416, headers });
+    }
+    return notFoundHtml();
+  }
+
   const headers = new Headers();
   headers.set('Content-Type', 'application/vnd.android.package-archive');
   headers.set('Content-Disposition', 'attachment; filename="fruvella-client.apk"');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Accept-Ranges', 'bytes');
   headers.set('Cache-Control', 'no-cache, must-revalidate');
-  headers.set('Content-Length', String(contentLength));
-  if (etag) headers.set('ETag', etag);
-  headers.set('X-Fruvella-Storage', 'cloudflare-r2');
-  headers.set('X-Fruvella-Total-Size', String(totalSize));
-  return headers;
-}
+  headers.set('X-Fruvella-Storage', 'github-releases');
 
-async function handleApkDownload(request, bucket) {
-  const head = await bucket.head(APK_OBJECT_KEY);
-  if (!head || head.size < MIN_APK_BYTES) {
-    return notFoundHtml();
+  for (const h of ['Content-Length', 'Content-Range', 'ETag']) {
+    const val = upstream.headers.get(h);
+    if (val) headers.set(h, val);
   }
-
-  const totalSize = head.size;
-  const etag = head.httpEtag || '';
 
   if (request.method === 'HEAD') {
-    const headers = apkResponseHeaders(totalSize, etag, totalSize);
-    return new Response(null, { status: 200, headers });
+    return new Response(null, { status: upstream.status === 206 ? 206 : 200, headers });
   }
 
-  const rangeHeader = request.headers.get('Range');
-  if (rangeHeader) {
-    const parsed = parseRangeHeader(rangeHeader, totalSize);
-    if (!parsed) {
-      return new Response(null, {
-        status: 416,
-        headers: {
-          'Content-Range': `bytes */${totalSize}`,
-          'Accept-Ranges': 'bytes',
-          'Cache-Control': 'no-store',
-        },
-      });
-    }
-    const obj = await bucket.get(APK_OBJECT_KEY, {
-      range: { offset: parsed.start, length: parsed.length },
-    });
-    if (!obj || !obj.body) return notFoundHtml();
-    const headers = apkResponseHeaders(totalSize, etag, parsed.length);
-    headers.set('Content-Range', `bytes ${parsed.start}-${parsed.end}/${totalSize}`);
-    return new Response(obj.body, { status: 206, headers });
-  }
-
-  const obj = await bucket.get(APK_OBJECT_KEY);
-  if (!obj || !obj.body) return notFoundHtml();
-  const headers = apkResponseHeaders(totalSize, etag, obj.size);
-  return new Response(obj.body, { status: 200, headers });
-}
-
-async function handleApkUpload(request, url, env) {
-  const auth = await verifyAdminAuth(request, env);
-  if (!auth.ok) {
-    return jsonResponse({ error: `আপলোড অনুমতি পাওয়া যায়নি (${auth.reason})।` }, 401, request);
-  }
-
-  const contentLength = Number(request.headers.get('Content-Length') || 0);
-  if (contentLength > MAX_APK_BYTES) {
-    return jsonResponse({ error: 'APK ফাইল ১০০ MB-এর বেশি হতে পারবে না।' }, 413, request);
-  }
-
-  const rawBuf = await request.arrayBuffer();
-  if (rawBuf.byteLength < MIN_APK_BYTES) {
-    return jsonResponse({ error: 'সঠিক ও পূর্ণাঙ্গ সাইন করা .apk ফাইল নির্বাচন করুন।' }, 400, request);
-  }
-  if (rawBuf.byteLength > MAX_APK_BYTES) {
-    return jsonResponse({ error: 'APK ফাইল ১০০ MB-এর বেশি হতে পারবে না।' }, 413, request);
-  }
-
-  // Strictly validate ZIP/APK magic header (PK\x03\x04) — reject fake/empty/HTML files
-  const magic = new Uint8Array(rawBuf, 0, 4);
-  const isZipMagic = magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 0x03 && magic[3] === 0x04;
-  if (!isZipMagic) {
-    return jsonResponse({ error: 'অবৈধ APK ফাইল। শুধু আসল সাইন করা Android .apk ফাইল আপলোড করুন।' }, 400, request);
-  }
-
-  const sha256 = await toSha256Hex(rawBuf);
-  const rawVer = String(url.searchParams.get('version') || request.headers.get('X-Apk-Version') || '1.0.0').trim();
-  const versionLabel = rawVer.slice(0, 32) || '1.0.0';
-  const rawCodeNum = Number(url.searchParams.get('versionCode') || request.headers.get('X-Apk-Version-Code') || 0);
-  const versionCode = Number.isFinite(rawCodeNum) && rawCodeNum > 0 ? Math.floor(rawCodeNum) : null;
-  const updatedAt = new Date().toISOString();
-
-  await env.FRUVELLA_APK_BUCKET.put(APK_OBJECT_KEY, rawBuf, {
-    httpMetadata: {
-      contentType: 'application/vnd.android.package-archive',
-      contentDisposition: 'attachment; filename="fruvella-client.apk"',
-      cacheControl: 'no-cache, must-revalidate',
-    },
-    customMetadata: {
-      versionLabel,
-      ...(versionCode ? { versionCode: String(versionCode) } : {}),
-      sha256,
-      updatedAt,
-      uploadedBy: auth.mode,
-    },
+  return new Response(upstream.body, {
+    status: upstream.status === 206 ? 206 : 200,
+    headers,
   });
-
-  const metadata = {
-    versionLabel,
-    ...(versionCode ? { versionCode } : {}),
-    sha256,
-    sizeBytes: rawBuf.byteLength,
-    updatedAt,
-    storage: 'cloudflare-r2',
-  };
-  await env.FRUVELLA_APK_BUCKET.put(META_OBJECT_KEY, JSON.stringify(metadata, null, 2), {
-    httpMetadata: {
-      contentType: 'application/json; charset=utf-8',
-      cacheControl: 'no-store',
-    },
-  });
-
-  const status = await buildStatusPayload(env.FRUVELLA_APK_BUCKET);
-  return jsonResponse({ ok: true, status }, 200, request);
-}
-
-async function handleApkDelete(request, env) {
-  const auth = await verifyAdminAuth(request, env);
-  if (!auth.ok) {
-    return jsonResponse({ error: `মুছে ফেলার অনুমতি পাওয়া যায়নি (${auth.reason})।` }, 401, request);
-  }
-  await env.FRUVELLA_APK_BUCKET.delete(APK_OBJECT_KEY);
-  await env.FRUVELLA_APK_BUCKET.delete(META_OBJECT_KEY);
-  const status = await buildStatusPayload(env.FRUVELLA_APK_BUCKET);
-  return jsonResponse({ ok: true, status }, 200, request);
 }
 
 export default {
@@ -445,42 +440,77 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders(request) });
-    }
-
-    if (!env.FRUVELLA_APK_BUCKET) {
-      return jsonResponse(
-        { error: 'FRUVELLA_APK_BUCKET R2 binding কনফিগার করা হয়নি।' },
-        500,
-        request
-      );
+      const blocked = rejectDisallowedCors(request, env);
+      if (blocked) return blocked;
+      return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     }
 
     if (path === '/download/client/fruvella-client.apk') {
       if (request.method === 'GET' || request.method === 'HEAD') {
-        return handleApkDownload(request, env.FRUVELLA_APK_BUCKET);
+        return handleApkDownload(request, env);
       }
       return new Response('Method Not Allowed', { status: 405 });
     }
 
-    if (path === '/api/apk/status' || path === '/api/apk/r2/status') {
+    if (path === '/api/apk' || path.startsWith('/api/apk/')) {
+      const blocked = rejectDisallowedCors(request, env);
+      if (blocked) return blocked;
+    }
+
+    if (path === '/api/apk/status') {
       if (request.method === 'GET') {
-        const status = await buildStatusPayload(env.FRUVELLA_APK_BUCKET);
-        return jsonResponse(status, 200, request);
+        const { status } = await fetchLatestGithubRelease(env);
+        return jsonResponse(status, 200, request, env);
       }
       return new Response('Method Not Allowed', { status: 405 });
     }
 
-    if (path === '/api/apk/r2/upload') {
+    if (path === '/api/apk/r2/status') {
+      if (request.method === 'GET') {
+        const auth = await verifyAdminAuth(request, env);
+        if (!auth.ok) {
+          return jsonResponse({ error: `পড়ার অনুমতি পাওয়া যায়নি (${auth.reason})।` }, 401, request, env);
+        }
+        const { status } = await fetchLatestGithubRelease(env);
+        return jsonResponse(status, 200, request, env);
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    if (path === '/api/apk/r2/upload' || path === '/api/apk/upload') {
       if (request.method === 'PUT' || request.method === 'POST') {
-        return handleApkUpload(request, url, env);
+        const auth = await verifyAdminAuth(request, env);
+        if (!auth.ok) {
+          return jsonResponse({ error: `আপলোড অনুমতি পাওয়া যায়নি (${auth.reason})।` }, 401, request, env);
+        }
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'Cloudflare R2 বন্ধ আছে। নতুন সাইন করা APK সরাসরি GitHub Actions থেকে GitHub Releases-এ প্রকাশিত হয়।',
+          },
+          410,
+          request,
+          env
+        );
       }
       return new Response('Method Not Allowed', { status: 405 });
     }
 
-    if (path === '/api/apk/r2') {
+    if (path === '/api/apk/r2' || path === '/api/apk') {
       if (request.method === 'DELETE') {
-        return handleApkDelete(request, env);
+        const auth = await verifyAdminAuth(request, env);
+        if (!auth.ok) {
+          return jsonResponse({ error: `মুছে ফেলার অনুমতি পাওয়া যায়নি (${auth.reason})।` }, 401, request, env);
+        }
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'Cloudflare R2 বন্ধ আছে। রিলিজ ফাইল সরাসরি GitHub Releases থেকে পরিচালনা করুন।',
+          },
+          410,
+          request,
+          env
+        );
       }
       return new Response('Method Not Allowed', { status: 405 });
     }

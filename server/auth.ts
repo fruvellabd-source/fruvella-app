@@ -187,7 +187,36 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function hashOtp(code: string): string {
-  return crypto.createHash('sha256').update(code).digest('hex');
+  const cleanCode = String(code || '').trim();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const digest = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`${salt}:${cleanCode}`)
+    .digest('hex');
+  return `hmac:${salt}:${digest}`;
+}
+
+export function verifyOtpHash(code: string, storedHash: string): boolean {
+  const cleanCode = String(code || '').trim();
+  const stored = String(storedHash || '');
+  if (!cleanCode || !stored) return false;
+  if (stored.startsWith('hmac:')) {
+    const parts = stored.split(':');
+    if (parts.length !== 3) return false;
+    const [, salt, originalHex] = parts;
+    const expected = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(`${salt}:${cleanCode}`)
+      .digest();
+    const actual = Buffer.from(originalHex, 'hex');
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  }
+  // Safe constant-time fallback for in-flight legacy SHA-256 OTPs issued before upgrade
+  const legacyExpected = crypto.createHash('sha256').update(cleanCode).digest();
+  const actual = Buffer.from(stored, 'hex');
+  if (legacyExpected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(legacyExpected, actual);
 }
 
 export interface SessionPayload {
@@ -294,20 +323,34 @@ export function isTrustedOriginUrl(origin: string): boolean {
   try {
     const u = new URL(origin);
     const host = u.hostname.toLowerCase();
-    if (
+    const isOwnHttpsDomain =
       host === 'fruvella.xyz' ||
       host === 'www.fruvella.xyz' ||
       host.endsWith('.fruvella.xyz') ||
-      host === 'onrender.com' ||
-      host.endsWith('.onrender.com') ||
-      host.endsWith('.run.app') ||
-      host.endsWith('.web.app') ||
-      host.endsWith('.firebaseapp.com') ||
-      host === 'aistudio.google.com'
-    ) {
+      host === 'gen-lang-client-0446430662.web.app' ||
+      host === 'gen-lang-client-0446430662.firebaseapp.com' ||
+      host === 'ais-dev-vrsdhzpdn2vkx2xy4iqwez-199385100403.asia-northeast1.run.app' ||
+      host === 'ais-pre-vrsdhzpdn2vkx2xy4iqwez-199385100403.asia-northeast1.run.app';
+    if (isOwnHttpsDomain) {
       return u.protocol === 'https:';
     }
-    if (host === 'localhost' || host === '127.0.0.1') {
+    const envOrigins = [
+      process.env.APP_URL || '',
+      ...String(process.env.ALLOWED_ORIGINS || '').split(','),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const raw of envOrigins) {
+      try {
+        if (new URL(raw).origin === u.origin) return true;
+      } catch {
+        // ignore invalid env origin
+      }
+    }
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      (host === 'localhost' || host === '127.0.0.1')
+    ) {
       return u.protocol === 'http:' || u.protocol === 'https:';
     }
     return false;
@@ -436,7 +479,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
           if (!fbUser && parsedPhone) {
             // Check deleted_members tombstone before provisioning an Express mirror row
             const delTombstone = db
-              .prepare(`SELECT id FROM deleted_members WHERE original_phone = ? OR firebase_uid = ? LIMIT 1`)
+              .prepare(`SELECT id FROM deleted_members WHERE phone = ? OR firebase_uid = ? LIMIT 1`)
               .get(parsedPhone, fbDecoded.uid);
             if (!delTombstone) {
               const memberCode = `FRV-${crypto.randomInt(200000, 999999)}`;
@@ -691,9 +734,12 @@ export async function syncTimedBonusToFirestoreAdmin(opts: {
       const [mSnap, tSnap] = await Promise.all([tx.get(memberRef), tx.get(txRef)]);
       if (!mSnap.exists || tSnap.exists) return;
       const curBal = Number(mSnap.data()?.wallet_balance || 0);
+      const curBonusTotal = Number(mSnap.data()?.product_bonus_total || 0);
       const nextBal = Math.round((curBal + Number(opts.amount || 0)) * 100) / 100;
+      const nextBonusTotal = Math.round((curBonusTotal + Number(opts.amount || 0)) * 100) / 100;
       tx.update(memberRef, {
         wallet_balance: nextBal,
+        product_bonus_total: nextBonusTotal,
         updatedAt: FieldValue.serverTimestamp(),
       });
       tx.set(txRef, {
@@ -869,4 +915,198 @@ export async function syncOrderToFirestoreAdmin(userId: number, orderNum: string
 
   await batch.commit();
 }
+
+export function decodeFirestoreValue(val: any): any {
+  if (!val || typeof val !== 'object') return val;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('nullValue' in val) return null;
+  if ('referenceValue' in val) return val.referenceValue;
+  if ('mapValue' in val) {
+    const res: Record<string, any> = {};
+    const fields = val.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      res[k] = decodeFirestoreValue(v);
+    }
+    return res;
+  }
+  if ('arrayValue' in val) {
+    const vals = val.arrayValue?.values || [];
+    return vals.map((item: any) => decodeFirestoreValue(item));
+  }
+  return val;
+}
+
+export function decodeFirestoreDoc(doc: any): Record<string, any> | null {
+  if (!doc || !doc.fields || typeof doc.fields !== 'object') return null;
+  const res: Record<string, any> = {};
+  for (const [k, v] of Object.entries(doc.fields)) {
+    res[k] = decodeFirestoreValue(v);
+  }
+  if (doc.name && typeof doc.name === 'string') {
+    const docId = doc.name.split('/').pop();
+    if (docId && !res.id) {
+      res._docId = docId;
+    }
+  }
+  return res;
+}
+
+export async function fetchFirestoreAuthoritativeMemberBundle(
+  uid: string,
+  idToken: string
+): Promise<{
+  profile: any | null;
+  orders: any[];
+  topups: any[];
+  paymentAccounts: any[];
+}> {
+  const result = {
+    profile: null as any,
+    orders: [] as any[],
+    topups: [] as any[],
+    paymentAccounts: [] as any[],
+  };
+  const cleanUid = String(uid || '').trim();
+  const cleanToken = String(idToken || '').trim();
+  if (!firebaseProjectId || !cleanUid || !cleanToken) return result;
+
+  const dbId = firebaseDatabaseId || '(default)';
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${firebaseProjectId}/databases/${dbId}/documents`;
+  const headers = {
+    Authorization: `Bearer ${cleanToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const profileRes = await fetch(`${baseUrl}/members/${encodeURIComponent(cleanUid)}`, { headers });
+    if (profileRes.ok) {
+      const doc = await profileRes.json();
+      result.profile = decodeFirestoreDoc(doc);
+    }
+  } catch (err) {
+    console.warn('[Server Auth] fetchFirestoreAuthoritativeMemberBundle member error:', err);
+  }
+
+  try {
+    const ordersRes = await fetch(`${baseUrl}/members/${encodeURIComponent(cleanUid)}/orders?pageSize=100`, { headers });
+    if (ordersRes.ok) {
+      const data = await ordersRes.json();
+      if (Array.isArray(data?.documents)) {
+        result.orders = data.documents.map((d: any) => decodeFirestoreDoc(d)).filter(Boolean);
+      }
+    }
+  } catch (err) {
+    console.warn('[Server Auth] fetchFirestoreAuthoritativeMemberBundle orders error:', err);
+  }
+
+  try {
+    const topupsQuery = {
+      structuredQuery: {
+        from: [{ collectionId: 'topup_requests' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'uid' },
+            op: 'EQUAL',
+            value: { stringValue: cleanUid },
+          },
+        },
+        limit: 100,
+      },
+    };
+    const topupsRes = await fetch(`${baseUrl}:runQuery`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(topupsQuery),
+    });
+    if (topupsRes.ok) {
+      const rows = await topupsRes.json();
+      if (Array.isArray(rows)) {
+        result.topups = rows.map((r: any) => decodeFirestoreDoc(r?.document)).filter(Boolean);
+      }
+    }
+  } catch (err) {
+    console.warn('[Server Auth] fetchFirestoreAuthoritativeMemberBundle topups error:', err);
+  }
+
+  try {
+    const accQuery = {
+      structuredQuery: {
+        from: [{ collectionId: 'payment_accounts' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'uid' },
+            op: 'EQUAL',
+            value: { stringValue: cleanUid },
+          },
+        },
+        limit: 50,
+      },
+    };
+    const accRes = await fetch(`${baseUrl}:runQuery`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(accQuery),
+    });
+    if (accRes.ok) {
+      const rows = await accRes.json();
+      if (Array.isArray(rows)) {
+        result.paymentAccounts = rows.map((r: any) => decodeFirestoreDoc(r?.document)).filter(Boolean);
+      }
+    }
+  } catch (err) {
+    console.warn('[Server Auth] fetchFirestoreAuthoritativeMemberBundle payment_accounts error:', err);
+  }
+
+  return result;
+}
+
+export async function fetchFirestoreAuthoritativeAdminBootstrap(
+  idToken: string
+): Promise<{
+  adminPrimary: any | null;
+  paymentChannels: any | null;
+  appSettings: any | null;
+  products: any[];
+}> {
+  const result = {
+    adminPrimary: null as any,
+    paymentChannels: null as any,
+    appSettings: null as any,
+    products: [] as any[],
+  };
+  const cleanToken = String(idToken || '').trim();
+  if (!firebaseProjectId || !cleanToken) return result;
+
+  const dbId = firebaseDatabaseId || '(default)';
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${firebaseProjectId}/databases/${dbId}/documents`;
+  const headers = {
+    Authorization: `Bearer ${cleanToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const [pAdmin, pChannels, pSettings, pProducts] = await Promise.all([
+      fetch(`${baseUrl}/admin_registry/primary_v2`, { headers }).then((r) => (r.ok ? r.json() : null)),
+      fetch(`${baseUrl}/public_config/payment_channels`, { headers }).then((r) => (r.ok ? r.json() : null)),
+      fetch(`${baseUrl}/public_config/app_settings`, { headers }).then((r) => (r.ok ? r.json() : null)),
+      fetch(`${baseUrl}/products?pageSize=100`, { headers }).then((r) => (r.ok ? r.json() : null)),
+    ]);
+
+    if (pAdmin) result.adminPrimary = decodeFirestoreDoc(pAdmin);
+    if (pChannels) result.paymentChannels = decodeFirestoreDoc(pChannels);
+    if (pSettings) result.appSettings = decodeFirestoreDoc(pSettings);
+    if (pProducts && Array.isArray(pProducts.documents)) {
+      result.products = pProducts.documents.map((d: any) => decodeFirestoreDoc(d)).filter(Boolean);
+    }
+  } catch (err) {
+    console.warn('[Server Auth] fetchFirestoreAuthoritativeAdminBootstrap error:', err);
+  }
+
+  return result;
+}
+
 

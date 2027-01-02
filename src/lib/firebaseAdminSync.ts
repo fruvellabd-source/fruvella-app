@@ -924,22 +924,29 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
     app_download_link: sanitizeHttpLink(settings.app_download_link),
     telegram_enabled: parseBool(settings.telegram_enabled, false),
     telegram_group_link: normalizeTelegramUrl(settings.telegram_group_link),
-    login_bonus_enabled: parseBool(settings.login_bonus_enabled, true),
-    login_bonus_amount: toNum(settings.login_bonus_amount, 200, 0, 1000000),
+    login_bonus_enabled: parseBool(settings.login_bonus_enabled, false),
+    login_bonus_amount: toNum(settings.login_bonus_amount, 0, 0, 1000000),
     referral_bonus_enabled: parseBool(settings.referral_bonus_enabled, true),
     referral_bonus_amount: toNum(settings.referral_bonus_amount, 120, 0, 1000000),
     product_bonus_amount: toNum(settings.product_bonus_amount, 80, 0, 1000000),
-    referral_tier_b_percent: toNum(settings.referral_tier_b_percent, 15, 0, 100),
-    referral_tier_c_percent: toNum(settings.referral_tier_c_percent, 7, 0, 100),
-    referral_tier_d_percent: toNum(settings.referral_tier_d_percent, 4, 0, 100),
+    referral_tier_b_percent: toNum(settings.referral_tier_b_percent, 9, 0, 100),
+    referral_tier_c_percent: toNum(settings.referral_tier_c_percent, 6, 0, 100),
+    referral_tier_d_percent: toNum(settings.referral_tier_d_percent, 3, 0, 100),
     referral_min_product_price: toNum(settings.referral_min_product_price, 0, 0, 10000000),
     referral_require_referrer_product: parseBool(settings.referral_require_referrer_product, false),
     referral_referrer_min_product_price: toNum(settings.referral_referrer_min_product_price, 0, 0, 10000000),
     referral_bonus_basis: referralBasis,
     withdraw_fee_percent: toNum(settings.withdraw_fee_percent, 9, 0, 100),
     withdraw_time_label: String(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা').slice(0, 80),
-    min_withdraw: toNum(settings.min_withdraw, 200, 0, 1000000),
-    min_topup: toNum(settings.min_topup, 200, 0, 1000000),
+    ...(settings.min_withdraw !== undefined && String(settings.min_withdraw).trim() !== '' && Number.isFinite(Number(settings.min_withdraw))
+      ? { min_withdraw: Math.max(0, Math.min(1000000, Number(settings.min_withdraw))) }
+      : {}),
+    ...(settings.max_withdraw !== undefined && String(settings.max_withdraw).trim() !== '' && Number.isFinite(Number(settings.max_withdraw)) && Number(settings.max_withdraw) >= 1
+      ? { max_withdraw: Math.min(100000000, Number(settings.max_withdraw)) }
+      : {}),
+    ...(settings.min_topup !== undefined && String(settings.min_topup).trim() !== '' && Number.isFinite(Number(settings.min_topup))
+      ? { min_topup: Math.max(0, Math.min(1000000, Number(settings.min_topup))) }
+      : {}),
     topup_enabled: parseBool(settings.topup_enabled, true),
     withdraw_enabled: parseBool(settings.withdraw_enabled, true),
     orders_enabled: parseBool(settings.orders_enabled, true),
@@ -974,13 +981,16 @@ export async function syncAppSettingsToFirestore(settings: Record<string, string
   };
 
   if (settings.target_days !== undefined && String(settings.target_days).trim() !== '') {
-    payload.target_days = Math.round(toNum(settings.target_days, 10, 1, 3650));
+    const td = Number(settings.target_days);
+    if (Number.isFinite(td) && td >= 1 && td <= 3650) payload.target_days = Math.round(td);
   }
   if (settings.target_recharge_amount !== undefined && String(settings.target_recharge_amount).trim() !== '') {
-    payload.target_recharge_amount = toNum(settings.target_recharge_amount, 70000, 0, 100000000);
+    const tr = Number(settings.target_recharge_amount);
+    if (Number.isFinite(tr) && tr >= 0 && tr <= 100000000) payload.target_recharge_amount = tr;
   }
   if (settings.target_bonus_amount !== undefined && String(settings.target_bonus_amount).trim() !== '') {
-    payload.target_bonus_amount = toNum(settings.target_bonus_amount, 8000, 0, 10000000);
+    const tb = Number(settings.target_bonus_amount);
+    if (Number.isFinite(tb) && tb >= 0 && tb <= 10000000) payload.target_bonus_amount = tb;
   }
   for (const tierKey of ['referral_tier_b_amount', 'referral_tier_c_amount', 'referral_tier_d_amount'] as const) {
     const rawTier = String(settings[tierKey] ?? '').trim();
@@ -1437,24 +1447,56 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
 
   try {
     const decision = topup.status === 'approved' ? 'approved' : 'rejected';
+    const sha256HexLocal = async (input: string): Promise<string> => {
+      const buf = new TextEncoder().encode(input);
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    };
     await runTransaction(db, async (tx) => {
       const topRef = reqNum ? doc(db, 'topup_requests', reqNum) : null;
       const topSnap = topRef ? await tx.get(topRef) : null;
       if (topSnap?.exists() && topSnap.data()?.status !== 'pending') {
         throw new Error('এই টপ-আপ অনুরোধটি ইতিমধ্যে নিষ্পন্ন হয়েছে।');
       }
+      const existingTop = topSnap?.exists() ? (topSnap.data() as Record<string, any>) : null;
+      const trxRaw = String(existingTop?.trx_id || topup?.trx_id || '').trim().toLowerCase();
+      const shotRaw = String(existingTop?.screenshot_url || topup?.screenshot_url || '').trim();
+      const trxProofRef = trxRaw ? doc(db, 'used_recharge_proofs', `trx_${await sha256HexLocal(trxRaw)}`) : null;
+      const imgProofRef = shotRaw ? doc(db, 'used_recharge_proofs', `img_${await sha256HexLocal(shotRaw)}`) : null;
+      const [trxProofSnap, imgProofSnap] = await Promise.all([
+        trxProofRef ? tx.get(trxProofRef) : Promise.resolve(null),
+        imgProofRef ? tx.get(imgProofRef) : Promise.resolve(null),
+      ]);
+
       const mRef = uid ? doc(db, 'members', uid) : null;
       const mSnap = mRef && decision === 'approved' ? await tx.get(mRef) : null;
       const curTopupBal = mSnap?.exists() ? Number(mSnap.data()?.topup_wallet_balance || 0) : 0;
       const deltaAmt = Number(topup?.amount || 0);
+      if (decision === 'approved' && (!Number.isFinite(deltaAmt) || deltaAmt < 0)) {
+        throw new Error('অবৈধ টপ-আপ পরিমাণ।');
+      }
       const nextTopupBal = Math.round((curTopupBal + deltaAmt) * 100) / 100;
 
       if (topRef && topSnap?.exists()) {
         tx.update(topRef, {
           status: decision,
           verified_by: 'ADMIN',
+          verified_at: new Date().toISOString(),
           updatedAt: serverTimestamp(),
         });
+      }
+      if (decision === 'rejected') {
+        if (trxProofRef && trxProofSnap?.exists()) tx.delete(trxProofRef);
+        if (imgProofRef && imgProofSnap?.exists()) tx.delete(imgProofRef);
+      } else {
+        if (trxProofRef && trxProofSnap?.exists()) {
+          tx.update(trxProofRef, { status: 'approved', verifiedAt: serverTimestamp() });
+        }
+        if (imgProofRef && imgProofSnap?.exists()) {
+          tx.update(imgProofRef, { status: 'approved', verifiedAt: serverTimestamp() });
+        }
       }
       if (mRef && mSnap?.exists() && decision === 'approved') {
         const updates: Record<string, any> = {
@@ -1462,7 +1504,11 @@ export async function syncTopupVerificationToFirestoreByAdmin(params: {
           updatedAt: serverTimestamp(),
         };
         if (member?.wallet_balance !== undefined) {
-          updates.wallet_balance = Math.max(0, Number(member.wallet_balance));
+          const wb = Number(member.wallet_balance);
+          if (!Number.isFinite(wb) || wb < 0) {
+            throw new Error('সদস্যের ওয়ালেট ব্যালেন্স ঋণাত্মক হতে পারে না।');
+          }
+          updates.wallet_balance = wb;
         }
         tx.update(mRef, updates);
       }
@@ -1535,6 +1581,7 @@ export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
 
   try {
     const decision = withdrawal.status === 'approved' ? 'approved' : 'rejected';
+    const nowIso = new Date().toISOString();
     await runTransaction(db, async (tx) => {
       const wdRef = reqNum ? doc(db, 'withdraw_requests', reqNum) : null;
       const wdSnap = wdRef ? await tx.get(wdRef) : null;
@@ -1542,21 +1589,45 @@ export async function syncWithdrawVerificationToFirestoreByAdmin(params: {
         throw new Error('এই প্রত্যাহার অনুরোধটি ইতিমধ্যে প্রক্রিয়াকরণ করা হয়েছে।');
       }
       const mRef = uid && decision === 'rejected' ? doc(db, 'members', uid) : null;
-      const mSnap = mRef ? await tx.get(mRef) : null;
+      const refundTxId = reqNum ? `TXWR_${reqNum}` : '';
+      const refundTxRef = decision === 'rejected' && refundTxId ? doc(db, 'transactions', refundTxId) : null;
+      const [mSnap, existingRefundTxSnap] = await Promise.all([
+        mRef ? tx.get(mRef) : Promise.resolve(null),
+        refundTxRef ? tx.get(refundTxRef) : Promise.resolve(null),
+      ]);
 
       if (wdRef && wdSnap?.exists()) {
         tx.update(wdRef, {
           status: decision,
+          processed_at: nowIso,
           updatedAt: serverTimestamp(),
         });
       }
-      if (mRef && mSnap?.exists() && decision === 'rejected') {
+      if (mRef && mSnap?.exists() && decision === 'rejected' && !existingRefundTxSnap?.exists()) {
         const curBal = Number(mSnap.data()?.wallet_balance || 0);
-        const refundAmt = Math.max(0, Number(withdrawal.amount || 0));
+        const refundAmt = Number(wdSnap?.exists() ? wdSnap.data()?.amount : withdrawal.amount || 0);
+        if (!Number.isFinite(refundAmt) || refundAmt < 0) {
+          throw new Error('অবৈধ রিফান্ড পরিমাণ।');
+        }
+        const nextBal = Math.round((curBal + refundAmt) * 100) / 100;
         tx.update(mRef, {
-          wallet_balance: Math.round((curBal + refundAmt) * 100) / 100,
+          wallet_balance: nextBal,
           updatedAt: serverTimestamp(),
         });
+        if (refundTxRef) {
+          tx.set(refundTxRef, {
+            tx_number: refundTxId,
+            uid,
+            type: 'withdraw_refund',
+            amount: refundAmt,
+            balance_after: nextBal,
+            status: 'completed',
+            reference_id: reqNum,
+            description_bn: `উত্তোলন বাতিল রিফান্ড (#${reqNum})`,
+            created_at: nowIso,
+            createdAt: serverTimestamp(),
+          });
+        }
       }
       if (notification?.id && uid) {
         const nTitle = String(notification.title_bn || notification.title || 'উত্তোলন আপডেট');
@@ -1606,7 +1677,16 @@ export async function creditMemberInFirestoreByAdmin(params: {
 
       const data = snap.data();
       const curVal = Number(data[wType] || 0);
-      const nextVal = Math.max(0, Math.round((curVal + Number(params.amount || 0)) * 100) / 100);
+      const deltaAmt = Number(params.amount || 0);
+      if (!Number.isFinite(deltaAmt)) {
+        throw new Error('অবৈধ ব্যালেন্স পরিমাণ।');
+      }
+      const rawNextVal = Math.round((curVal + deltaAmt) * 100) / 100;
+      if (rawNextVal < 0) {
+        const wLabel = wType === 'topup_wallet_balance' ? 'টপআপ' : 'ওয়ালেট';
+        throw new Error(`সদস্যের ${wLabel} ব্যালেন্সে পর্যাপ্ত টাকা নেই (বর্তমান ব্যালেন্স: ৳${curVal})।`);
+      }
+      const nextVal = rawNextVal;
 
       tx.update(mRef, {
         [wType]: nextVal,
@@ -1615,33 +1695,43 @@ export async function creditMemberInFirestoreByAdmin(params: {
 
       if (params.transaction) {
         const txId = String(params.transaction.tx_number || params.transaction.trx_id || params.transaction.id || `TX_${Date.now()}`);
+        const txType = String(params.transaction.type || (Number(params.amount || 0) < 0 ? 'admin_debit' : 'admin_credit'));
         tx.set(
           doc(db, 'transactions', txId),
           {
             tx_number: txId,
             uid,
-            type: 'admin_adjustment',
+            type: txType,
             amount: Number(params.amount || 0),
             balance_after: nextVal,
             status: 'completed',
             reference_id: String(params.transaction.reference_id || txId),
             description_bn: String(params.transaction.description_bn || 'অ্যাডমিন ব্যালেন্স সমন্বয়'),
+            created_at: String(params.transaction.created_at || new Date().toISOString()),
             createdAt: serverTimestamp(),
           },
           { merge: true }
         );
       }
 
-      if (params.notification && params.notification.id) {
+      if (params.notification && (params.notification.id || params.notification.doc_id)) {
+        const notifDocId = String(params.notification.doc_id || params.notification.id);
         const nTitle = String(params.notification.title_bn || params.notification.title || 'ব্যালেন্স সমন্বয়');
         const nBody = String(params.notification.body_bn || params.notification.message || '');
+        const nCategory = String(params.notification.category || 'payment');
         tx.set(
-          doc(db, 'notifications', String(params.notification.id)),
+          doc(db, 'notifications', notifDocId),
           {
             uid,
             title_bn: nTitle,
             body_bn: nBody,
-            category: 'payment',
+            category: nCategory,
+            is_read: Number(params.notification.is_read || 0),
+            ...(params.notification.requires_ack || nCategory === 'debit_notice'
+              ? { requires_ack: true }
+              : {}),
+            ...(params.notification.deduct_meta ? { deduct_meta: params.notification.deduct_meta } : {}),
+            created_at: String(params.notification.created_at || new Date().toISOString()),
             createdAt: serverTimestamp(),
           },
           { merge: true }
@@ -1720,10 +1810,18 @@ export async function updateMemberFieldsInFirestoreByAdmin(params: {
       updates.name = params.name.trim().slice(0, 120);
     }
     if (params.wallet_balance !== undefined) {
-      updates.wallet_balance = Math.max(0, Number(params.wallet_balance));
+      const wb = Number(params.wallet_balance);
+      if (!Number.isFinite(wb) || wb < 0) {
+        return { ok: false, error: 'ওয়ালেট ব্যালেন্স ঋণাত্মক হতে পারে না।' };
+      }
+      updates.wallet_balance = wb;
     }
     if (params.topup_wallet_balance !== undefined) {
-      updates.topup_wallet_balance = Math.max(0, Number(params.topup_wallet_balance));
+      const tb = Number(params.topup_wallet_balance);
+      if (!Number.isFinite(tb) || tb < 0) {
+        return { ok: false, error: 'টপআপ ব্যালেন্স ঋণাত্মক হতে পারে না।' };
+      }
+      updates.topup_wallet_balance = tb;
     }
     await updateDoc(mRef, updates);
     return { ok: true };
@@ -2875,10 +2973,27 @@ export async function syncTargetEligibilityByAdmin(options?: {
   try {
     const settingsSnap = await getDoc(doc(db, 'public_config', 'app_settings')).catch(() => null);
     const sData = (settingsSnap?.exists() ? settingsSnap.data() : {}) as Record<string, any>;
-    const targetDays = Math.max(1, Number(sData.target_days || 10));
-    const targetRecharge = Math.max(0, Number(sData.target_recharge_amount || 70000));
-    const targetBonus = Math.max(0, Number(sData.target_bonus_amount || 8000));
-    const cycleMs = targetDays * 86400000;
+    const targetDays = Number(sData.target_days);
+    const targetRecharge = Number(sData.target_recharge_amount);
+    const targetBonus = Number(sData.target_bonus_amount);
+    if (
+      !Number.isFinite(targetDays) ||
+      targetDays < 1 ||
+      !Number.isFinite(targetRecharge) ||
+      targetRecharge <= 0 ||
+      !Number.isFinite(targetBonus) ||
+      targetBonus <= 0
+    ) {
+      return {
+        ok: false,
+        error: 'টার্গেট বোনাস সেটিংস (দিন, রিচার্জ, বোনাস) সঠিকভাবে সেট করা নেই।',
+        scannedMembers: 0,
+        eligibleCount: 0,
+        writtenCount: 0,
+        failed: 0,
+      };
+    }
+    const cycleMs = Math.floor(targetDays) * 86400000;
     const nowMs = Date.now();
 
     const specificUids = Array.from(

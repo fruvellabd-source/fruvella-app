@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { evaluateFixedCycleSchedule, resolveOrderPurchaseBaseMs } from '../src/lib/unifiedClaimSchedule.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -524,6 +525,9 @@ function ensureMigrations() {
     db.prepare(
       `DELETE FROM error_logs WHERE message LIKE '%referred_by_id%' OR (action LIKE '%/target/status%' AND message LIKE '%no such column%')`
     ).run();
+    db.prepare(`UPDATE app_settings SET value = '9' WHERE key = 'referral_tier_b_percent' AND value IS NULL`).run();
+    db.prepare(`UPDATE app_settings SET value = '6' WHERE key = 'referral_tier_c_percent' AND value IS NULL`).run();
+    db.prepare(`UPDATE app_settings SET value = '3' WHERE key = 'referral_tier_d_percent' AND value IS NULL`).run();
   } catch {}
 
   ensureColumn('otps', 'failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
@@ -549,6 +553,7 @@ function ensureMigrations() {
   ensureColumn('support_tickets', 'wait_notice_sent', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('support_tickets', 'agent_handoff_stage', "TEXT NOT NULL DEFAULT 'idle'");
   ensureColumn('support_tickets', 'agent_handoff_details', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('support_tickets', 'ai_transfer_summary', "TEXT NOT NULL DEFAULT ''");
   db.prepare(
     `UPDATE support_tickets SET agent_requested_at = updated_at WHERE status = 'agent_requested' AND agent_requested_at IS NULL`
   ).run();
@@ -970,6 +975,7 @@ function seedInitialSettingsAndCatalog() {
     ['withdraw_fee_percent', '9'],
     ['withdraw_time_label', '২৪ থেকে ৪৮ ঘণ্টা'],
     ['min_withdraw', '200'],
+    ['max_withdraw', '50000'],
     ['min_topup', '200'],
     ['first_window_hours', '24'],
     ['second_window_hours', '24'],
@@ -1017,9 +1023,9 @@ function seedInitialSettingsAndCatalog() {
     ['telegram_enabled', 'false'],
     ['custom_logo_url', ''],
     ['admin_phone', ''],
-    ['referral_tier_b_percent', '15'],
-    ['referral_tier_c_percent', '7'],
-    ['referral_tier_d_percent', '4'],
+    ['referral_tier_b_percent', '9'],
+    ['referral_tier_c_percent', '6'],
+    ['referral_tier_d_percent', '3'],
     ['referral_tier_b_amount', ''],
     ['referral_tier_c_amount', ''],
     ['referral_tier_d_amount', ''],
@@ -1082,14 +1088,7 @@ function seedInitialSettingsAndCatalog() {
     setSetting('otp_payment_direct_v3', 'true');
   }
 
-  // Enforce 1080-134000 product price range on any legacy or out-of-range seeded rows
-  db.prepare(
-    `UPDATE products SET price = 1080, daily_return = MAX(daily_return, 1160), total_return = MAX(total_return, 1160), updated_at = ?
-     WHERE price < 1080`
-  ).run(SEED_ISO);
-  db.prepare(
-    `UPDATE products SET price = 134000, updated_at = ? WHERE price > 134000`
-  ).run(SEED_ISO);
+  // Preserve admin-configured product prices on server restart (no forced clamping).
 
   // Replace previous catalog cleanly with 10 new luxury foreign fruits (1,080 - 1,34,000 BDT); preserve older products ONLY if referenced by existing orders!
   const v3Flag = db
@@ -1250,8 +1249,7 @@ export function evaluateOrderWindows(userId?: number) {
   const now = new Date();
   const nowIso = now.toISOString();
   const nowMs = now.getTime();
-  const bdKey = (ms: number) => new Date(ms + 6 * 3600 * 1000).toISOString().slice(0, 10);
-  const todayBdKey = bdKey(nowMs);
+  const firstHours = Math.max(1, Number(getSetting('first_window_hours', '24')) || 24);
 
   const whereClause = userId ? `AND user_id = ?` : ``;
   const params = userId ? [userId] : [];
@@ -1263,12 +1261,25 @@ export function evaluateOrderWindows(userId?: number) {
     .all(nowIso, ...params) as Array<any>;
 
   for (const ord of waitingOrders) {
-    if (ord.claimed_at) {
-      const cMs = Date.parse(String(ord.claimed_at));
-      if (Number.isFinite(cMs) && bdKey(cMs) === todayBdKey) {
-        continue;
-      }
+    const purchaseMs = resolveOrderPurchaseBaseMs({
+      orderedAtMs: ord.ordered_at ? Date.parse(String(ord.ordered_at)) : NaN,
+      storedFirstMs: ord.first_24h_ends_at ? Date.parse(String(ord.first_24h_ends_at)) : NaN,
+      fallbackAnchorMs: ord.claim_anchor_ms ? Number(ord.claim_anchor_ms) : undefined,
+      firstHours,
+    });
+    const latestClaimMs = ord.claimed_at ? Date.parse(String(ord.claimed_at)) : NaN;
+    const sched = evaluateFixedCycleSchedule({
+      purchaseMs,
+      latestClaimMs: Number.isFinite(latestClaimMs) ? latestClaimMs : undefined,
+      nowMs,
+      daysClaimed: Math.max(0, Number(ord.days_claimed || 0)),
+      totalDays: Math.max(1, Number(ord.total_days || 1)),
+      firstHours,
+    });
+    if (!sched.canClaim) {
+      continue;
     }
+
     db.prepare(`UPDATE orders SET status = 'claim_window_open' WHERE id = ?`).run(ord.id);
     db.prepare(
       `UPDATE daily_ledgers SET payment_status = 'claimable' WHERE order_id = ? AND payment_status = 'waiting'`
@@ -1349,62 +1360,130 @@ export function createDatabaseBackup(backupName: string, createdBy: string) {
   };
 }
 
-export async function ensureDailyBackup(force = false): Promise<{ created: boolean; filePath?: string; error?: string }> {
-  const today = new Date().toISOString().slice(0, 10);
-  const lastDate = getSetting('last_daily_backup_date', '');
-  if (!force && lastDate === today) {
-    return { created: false };
-  }
+const AUTO_BACKUP_RETENTION_DAYS = 7;
+let _dailyBackupInFlight: Promise<{ created: boolean; skipped?: boolean; filePath?: string; error?: string }> | null = null;
 
-  const BACKUP_DIR = path.join(DATA_DIR, 'backups');
-  if (!fs.existsSync(BACKUP_DIR)) {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  }
+function isProtectedDatabaseFileName(fname: string): boolean {
+  const lower = fname.toLowerCase();
+  return (
+    lower === 'fruvella.db' ||
+    lower === 'fruvella.db-wal' ||
+    lower === 'fruvella.db-shm' ||
+    lower === 'fruvella.db-journal'
+  );
+}
 
+function hasTodayAutoBackupOnDisk(backupDir: string, today: string): boolean {
+  if (!fs.existsSync(backupDir)) return false;
   try {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const sqliteBackupPath = path.join(BACKUP_DIR, `fruvella-daily-${today}-${stamp}.db`);
-    await db.backup(sqliteBackupPath);
-    const created = createDatabaseBackup(`daily-auto-${today}`, 'system_scheduler');
-    setSetting('last_daily_backup_date', today);
-    setSetting('last_backup_status', `ok (${today})`);
-
-    // Prune backup files older than 30 days
-    const cutoffMs = Date.now() - 30 * 24 * 3600 * 1000;
-    for (const fname of fs.readdirSync(BACKUP_DIR)) {
-      const fpath = path.join(BACKUP_DIR, fname);
-      try {
-        const stat = fs.statSync(fpath);
-        if (stat.isFile() && stat.mtimeMs < cutoffMs) {
-          fs.unlinkSync(fpath);
-        }
-      } catch {
-        // ignore individual file cleanup errors
-      }
-    }
-    return { created: true, filePath: created.filePath || sqliteBackupPath };
-  } catch (err: any) {
-    const message = err?.message || 'Daily backup failed';
-    setSetting('last_backup_status', `error: ${message}`);
-    try {
-      db.prepare(
-        `INSERT INTO notifications (user_id, title_bn, body_bn, category, is_read, created_at)
-         VALUES (NULL, ?, ?, 'system_alert', 0, ?)`
-      ).run(
-        'দৈনিক ডেটাবেজ ব্যাকআপ সতর্কতা',
-        `স্বয়ংক্রিয় ডেটাবেজ ব্যাকআপে ত্রুটি হয়েছে: ${message}`,
-        new Date().toISOString()
-      );
-    } catch {
-      // ignore notification write failure
-    }
-    return { created: false, error: message };
+    const entries = fs.readdirSync(backupDir);
+    const dbPrefix = `fruvella-daily-${today}-`;
+    const jsonPrefix = `daily-auto-${today}_`;
+    return entries.some(
+      (name) =>
+        (name.startsWith(dbPrefix) && name.endsWith('.db')) ||
+        (name.startsWith(jsonPrefix) && name.endsWith('.json'))
+    );
+  } catch {
+    return false;
   }
 }
 
+function pruneOldBackupFiles(backupDir: string, retentionDays = AUTO_BACKUP_RETENTION_DAYS): string[] {
+  const deleted: string[] = [];
+  if (!fs.existsSync(backupDir)) return deleted;
+  const resolvedBase = path.resolve(backupDir);
+  const cutoffMs = Date.now() - retentionDays * 24 * 3600 * 1000;
+  for (const fname of fs.readdirSync(resolvedBase)) {
+    if (isProtectedDatabaseFileName(fname)) continue;
+    const isAutoBackup =
+      (fname.startsWith('fruvella-daily-') && fname.endsWith('.db')) ||
+      (fname.startsWith('daily-auto-') && fname.endsWith('.json'));
+    if (!isAutoBackup) continue;
+    const fpath = path.resolve(resolvedBase, fname);
+    if (!fpath.startsWith(resolvedBase + path.sep)) continue;
+    try {
+      const stat = fs.statSync(fpath);
+      if (stat.isFile() && stat.mtimeMs < cutoffMs) {
+        fs.unlinkSync(fpath);
+        deleted.push(fname);
+      }
+    } catch {
+      // ignore individual file cleanup errors
+    }
+  }
+  return deleted;
+}
+
+export async function ensureDailyBackup(
+  force = false
+): Promise<{ created: boolean; skipped?: boolean; filePath?: string; error?: string }> {
+  if (_dailyBackupInFlight) {
+    return _dailyBackupInFlight;
+  }
+
+  _dailyBackupInFlight = (async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+    if (!fs.existsSync(BACKUP_DIR)) {
+      fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    }
+
+    const lastDate = getSetting('last_daily_backup_date', '');
+    const alreadyExistsToday = lastDate === today || hasTodayAutoBackupOnDisk(BACKUP_DIR, today);
+    if (!force && alreadyExistsToday) {
+      if (lastDate !== today) {
+        setSetting('last_daily_backup_date', today);
+      }
+      pruneOldBackupFiles(BACKUP_DIR, AUTO_BACKUP_RETENTION_DAYS);
+      return { created: false, skipped: true };
+    }
+
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const sqliteBackupPath = path.join(BACKUP_DIR, `fruvella-daily-${today}-${stamp}.db`);
+      await db.backup(sqliteBackupPath);
+      const created = createDatabaseBackup(`daily-auto-${today}`, 'system_scheduler');
+      setSetting('last_daily_backup_date', today);
+      setSetting('last_backup_status', `ok (${today})`);
+
+      // Keep last 7 days of auto backups and prune older files (never touches fruvella.db / WAL / SHM)
+      pruneOldBackupFiles(BACKUP_DIR, AUTO_BACKUP_RETENTION_DAYS);
+      return { created: true, filePath: created.filePath || sqliteBackupPath };
+    } catch (err: any) {
+      const message = err?.message || 'Daily backup failed';
+      setSetting('last_backup_status', `error: ${message}`);
+      try {
+        db.prepare(
+          `INSERT INTO notifications (user_id, title_bn, body_bn, category, is_read, created_at)
+           VALUES (NULL, ?, ?, 'system_alert', 0, ?)`
+        ).run(
+          'দৈনিক ডেটাবেজ ব্যাকআপ সতর্কতা',
+          `স্বয়ংক্রিয় ডেটাবেজ ব্যাকআপে ত্রুটি হয়েছে: ${message}`,
+          new Date().toISOString()
+        );
+      } catch {
+        // ignore notification write failure
+      }
+      return { created: false, error: message };
+    }
+  })().finally(() => {
+    _dailyBackupInFlight = null;
+  });
+
+  return _dailyBackupInFlight;
+}
+
 export function restoreDatabaseBackup(snapshotPayload: any) {
-  if (!snapshotPayload || typeof snapshotPayload !== 'object' || !snapshotPayload.tables) {
-    throw new Error('অবৈধ ব্যাকআপ ফরম্যাট');
+  if (
+    !snapshotPayload ||
+    typeof snapshotPayload !== 'object' ||
+    Array.isArray(snapshotPayload) ||
+    !snapshotPayload.tables ||
+    typeof snapshotPayload.tables !== 'object' ||
+    Array.isArray(snapshotPayload.tables)
+  ) {
+    throw new Error('অবৈধ ব্যাকআপ ফরম্যাট: সঠিক tables অবজেক্ট পাওয়া যায়নি।');
   }
 
   const tables = snapshotPayload.tables as Record<string, any[]>;
@@ -1429,26 +1508,82 @@ export function restoreDatabaseBackup(snapshotPayload: any) {
     'admin_referral_codes',
   ];
 
-  const trx = db.transaction(() => {
-    db.pragma('foreign_keys = OFF');
-    for (const t of [...restoreOrder].reverse()) {
-      if (Array.isArray(tables[t])) {
-        db.prepare(`DELETE FROM ${t}`).run();
+  // Validate backup contains at least one recognized table with array data
+  const validPresentTables = restoreOrder.filter((t) => Array.isArray(tables[t]));
+  if (validPresentTables.length === 0) {
+    throw new Error('ব্যাকআপ ফাইলে পুনরুদ্ধারযোগ্য কোনো বৈধ টেবিল পাওয়া যায়নি।');
+  }
+
+  // Pre-build real column allowlist per table so corrupt/injected column names fail cleanly before deleting anything
+  const tableColumns = new Map<string, Set<string>>();
+  for (const t of validPresentTables) {
+    const info = db.prepare(`PRAGMA table_info(${t})`).all() as Array<{ name: string }>;
+    tableColumns.set(t, new Set(info.map((c) => c.name)));
+  }
+
+  // Validate every row structure before starting destructive DELETEs
+  const preparedRows = new Map<string, { cols: string[]; rows: Record<string, any>[] }>();
+  for (const t of validPresentTables) {
+    const rows = tables[t];
+    const allowedCols = tableColumns.get(t)!;
+    if (rows.length === 0) {
+      preparedRows.set(t, { cols: [], rows: [] });
+      continue;
+    }
+    const cleanRows: Record<string, any>[] = [];
+    const colSet = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || typeof r !== 'object' || Array.isArray(r)) {
+        throw new Error(`ব্যাকআপ ফাইলের "${t}" টেবিলের ${i + 1} নম্বর সারি অবৈধ।`);
+      }
+      const filtered: Record<string, any> = {};
+      for (const k of Object.keys(r)) {
+        if (!allowedCols.has(k)) continue;
+        colSet.add(k);
+        const val = r[k];
+        if (val === undefined) {
+          filtered[k] = null;
+        } else if (val !== null && typeof val === 'object') {
+          filtered[k] = JSON.stringify(val);
+        } else {
+          filtered[k] = val;
+        }
+      }
+      cleanRows.push(filtered);
+    }
+    const cols = Array.from(colSet);
+    if (cols.length === 0) {
+      throw new Error(`ব্যাকআপ ফাইলের "${t}" টেবিলে কোনো বৈধ কলাম পাওয়া যায়নি।`);
+    }
+    for (const r of cleanRows) {
+      for (const c of cols) {
+        if (!(c in r)) r[c] = null;
       }
     }
-    for (const t of restoreOrder) {
-      const rows = tables[t];
-      if (!Array.isArray(rows) || rows.length === 0) continue;
-      const cols = Object.keys(rows[0]);
-      const placeholders = cols.map((c) => `@${c}`).join(', ');
-      const stmt = db.prepare(`INSERT INTO ${t} (${cols.join(', ')}) VALUES (${placeholders})`);
-      for (const r of rows) {
+    preparedRows.set(t, { cols, rows: cleanRows });
+  }
+
+  const trx = db.transaction(() => {
+    for (const t of [...validPresentTables].reverse()) {
+      db.prepare(`DELETE FROM ${t}`).run();
+    }
+    for (const t of validPresentTables) {
+      const entry = preparedRows.get(t);
+      if (!entry || entry.rows.length === 0) continue;
+      const placeholders = entry.cols.map((c) => `@${c}`).join(', ');
+      const stmt = db.prepare(`INSERT INTO ${t} (${entry.cols.join(', ')}) VALUES (${placeholders})`);
+      for (const r of entry.rows) {
         stmt.run(r);
       }
     }
-    db.pragma('foreign_keys = ON');
   });
 
-  trx();
+  db.pragma('foreign_keys = OFF');
+  try {
+    trx();
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
   bumpConfigVersion();
 }

@@ -105,12 +105,14 @@ service cloud.firestore {
         (!('last_withdraw_req_num' in d) || isValidId(d.last_withdraw_req_num)) &&
         (!('last_weekly_claim_id' in d) || isValidId(d.last_weekly_claim_id)) &&
         (!('last_target_claim_id' in d) || isValidId(d.last_target_claim_id)) &&
+        (!('last_multi_tier_claim_id' in d) || isValidId(d.last_multi_tier_claim_id)) &&
+        (!('max_product_price' in d) || isNonNegNum(d.max_product_price)) &&
         (!('daily_claim_slot_ms' in d) || (d.daily_claim_slot_ms is int && d.daily_claim_slot_ms >= 1577836800000 && d.daily_claim_slot_ms <= 4102444800000));
     }
 
     function isValidMemberCreateKeys(ks) {
       return ks.size() >= 16 &&
-        ks.size() <= 34 &&
+        ks.size() <= 36 &&
         ks.hasAll([
           'uid',
           'member_code',
@@ -161,6 +163,8 @@ service cloud.firestore {
           'last_withdraw_req_num',
           'last_weekly_claim_id',
           'last_target_claim_id',
+          'last_multi_tier_claim_id',
+          'max_product_price',
           'daily_claim_slot_ms',
           'createdAt',
           'updatedAt'
@@ -271,7 +275,14 @@ service cloud.firestore {
     }
 
     function memberBaseActiveOk(ex, uid) {
-      return ex.get('uid', uid) == uid && ex.get('role', 'member') == 'member';
+      return ex.get('uid', uid) == uid &&
+        ex.get('role', 'member') == 'member' &&
+        isLegacyActiveStatus(ex);
+    }
+
+    function isMemberDocActive(uid) {
+      let memRef = /databases/$(database)/documents/members/$(uid);
+      return exists(memRef) && isLegacyActiveStatus(get(memRef).data);
     }
 
     function memberCreatedAtBackfillOk(inc, ex, changed) {
@@ -319,6 +330,9 @@ service cloud.firestore {
     }
 
     function memberOrderCreateDeltaOk(inc, ex, uid, ord) {
+      let prevMax = safeNonNegNum(ex, 'max_product_price');
+      let ordPrice = (ord is map) ? safeNonNegNum(ord, 'product_price') : 0;
+      let capMax = ordPrice > prevMax ? ordPrice : prevMax;
       return ord is map &&
         ord.get('uid', null) == uid &&
         ord.get('days_claimed', -1) == 0 &&
@@ -326,6 +340,7 @@ service cloud.firestore {
         ord.get('total_amount', -1) is number && ord.total_amount >= 0 &&
         ord.get('daily_payout_amount', -1) is number && ord.daily_payout_amount >= 0 &&
         ord.get('total_days', 0) is number && ord.total_days >= 1 &&
+        (!('max_product_price' in inc) || (isNonNegNum(inc.max_product_price) && inc.max_product_price >= prevMax && inc.max_product_price <= capMax)) &&
         memberOrderCreateDeltaChecked(inc, ex, ord);
     }
 
@@ -349,6 +364,7 @@ service cloud.firestore {
           'referral_bonus_total',
           'login_bonus_awarded',
           'referral_bonus_awarded',
+          'max_product_price',
           'createdAt',
           'last_order_num',
           'daily_claim_slot_ms',
@@ -710,7 +726,17 @@ service cloud.firestore {
         'min_withdraw' in cfg &&
         cfg.min_withdraw is number &&
         cfg.min_withdraw >= 1
-      ) ? cfg.min_withdraw : 200;
+      ) ? cfg.min_withdraw : -1;
+    }
+
+    function withdrawMaxAmount(cfg, hasCfg) {
+      return (
+        hasCfg &&
+        cfg is map &&
+        'max_withdraw' in cfg &&
+        cfg.max_withdraw is number &&
+        cfg.max_withdraw >= 1
+      ) ? cfg.max_withdraw : -1;
     }
 
     function memberWithdrawDeltaOk(inc, ex, uid, reqNum, wAfter, txAfter) {
@@ -818,6 +844,7 @@ service cloud.firestore {
       return isValidId(request.auth.uid) &&
         inc is map &&
         ex is map &&
+        isLegacyActiveStatus(ex) &&
         inc.get('updatedAt', null) == request.time &&
         inc.diff(ex).affectedKeys().hasOnly(['wallet_balance', 'referral_bonus_total', 'updatedAt']) &&
         isNonNegNum(inc.get('wallet_balance', -1)) &&
@@ -832,6 +859,100 @@ service cloud.firestore {
       return resource != null &&
         request.resource != null &&
         memberInviteBonusCreditOkMap(request.resource.data, resource.data, uid);
+    }
+
+    function memberMultiTierBonusDeltaOk(inc, ex, uid, mtr) {
+      let exWallet = safeNonNegNum(ex, 'wallet_balance');
+      let exRefBonus = safeNonNegNum(ex, 'referral_bonus_total');
+      let amt = (mtr is map) ? mtr.get('amount', 0) : 0;
+      let newBal = inc.get('wallet_balance', -1);
+      let newRef = inc.get('referral_bonus_total', -1);
+      return mtr is map &&
+        mtr.get('upline_uid', null) == uid &&
+        mtr.get('buyer_uid', null) == request.auth.uid &&
+        amt is number &&
+        amt > 0 &&
+        amt <= 100000 &&
+        newBal is number &&
+        newBal >= exWallet + amt - 0.02 &&
+        newBal <= exWallet + amt + 0.02 &&
+        newRef is number &&
+        newRef >= exRefBonus + amt - 0.02 &&
+        newRef <= exRefBonus + amt + 0.02;
+    }
+
+    function memberMultiTierBonusCreditOkMap(inc, ex, uid) {
+      let mtrId = inc.get('last_multi_tier_claim_id', '');
+      let mtrRef = isValidId(mtrId)
+        ? /databases/$(database)/documents/multi_tier_referral_claims/$(mtrId)
+        : null;
+      return isValidId(request.auth.uid) &&
+        isLegacyActiveStatus(ex) &&
+        mtrRef != null &&
+        inc.get('updatedAt', null) == request.time &&
+        inc.diff(ex).affectedKeys().hasOnly(['wallet_balance', 'referral_bonus_total', 'last_multi_tier_claim_id', 'updatedAt']) &&
+        isNonNegNum(inc.get('wallet_balance', -1)) &&
+        isNonNegNum(inc.get('referral_bonus_total', -1)) &&
+        !exists(mtrRef) &&
+        (existsAfter(mtrRef)
+          ? memberMultiTierBonusDeltaOk(inc, ex, uid, getAfter(mtrRef).data)
+          : false);
+    }
+
+    function memberMultiTierBonusCreditOk(uid) {
+      return resource != null &&
+        request.resource != null &&
+        request.resource.data is map &&
+        resource.data is map &&
+        memberMultiTierBonusCreditOkMap(request.resource.data, resource.data, uid);
+    }
+
+    function memberCombinedBonusDeltaOk(inc, ex, uid, ibc, mtr) {
+      let exWallet = safeNonNegNum(ex, 'wallet_balance');
+      let exRefBonus = safeNonNegNum(ex, 'referral_bonus_total');
+      let ibcAmt = (ibc is map) ? ibc.get('amount', 0) : 0;
+      let mtrAmt = (mtr is map) ? mtr.get('amount', 0) : 0;
+      let totAmt = ibcAmt + mtrAmt;
+      return ibc is map &&
+        mtr is map &&
+        ibc.get('referrer_uid', null) == uid &&
+        ibc.get('buyer_uid', null) == request.auth.uid &&
+        mtr.get('upline_uid', null) == uid &&
+        mtr.get('buyer_uid', null) == request.auth.uid &&
+        ibcAmt is number && ibcAmt > 0 && ibcAmt <= 100000 &&
+        mtrAmt is number && mtrAmt > 0 && mtrAmt <= 100000 &&
+        inc.get('wallet_balance', -1) is number &&
+        inc.get('wallet_balance', -1) >= exWallet + totAmt - 0.02 &&
+        inc.get('wallet_balance', -1) <= exWallet + totAmt + 0.02 &&
+        inc.get('referral_bonus_total', -1) is number &&
+        inc.get('referral_bonus_total', -1) >= exRefBonus + totAmt - 0.02 &&
+        inc.get('referral_bonus_total', -1) <= exRefBonus + totAmt + 0.02;
+    }
+
+    function memberCombinedBonusCreditOkMap(inc, ex, uid) {
+      let ibcRef = /databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid);
+      let mtrId = inc.get('last_multi_tier_claim_id', '');
+      let mtrRef = isValidId(mtrId)
+        ? /databases/$(database)/documents/multi_tier_referral_claims/$(mtrId)
+        : null;
+      return isValidId(request.auth.uid) &&
+        isLegacyActiveStatus(ex) &&
+        mtrRef != null &&
+        inc.get('updatedAt', null) == request.time &&
+        inc.diff(ex).affectedKeys().hasOnly(['wallet_balance', 'referral_bonus_total', 'last_multi_tier_claim_id', 'updatedAt']) &&
+        !exists(ibcRef) &&
+        !exists(mtrRef) &&
+        existsAfter(ibcRef) &&
+        existsAfter(mtrRef) &&
+        memberCombinedBonusDeltaOk(inc, ex, uid, getAfter(ibcRef).data, getAfter(mtrRef).data);
+    }
+
+    function memberCombinedBonusCreditOk(uid) {
+      return resource != null &&
+        request.resource != null &&
+        request.resource.data is map &&
+        resource.data is map &&
+        memberCombinedBonusCreditOkMap(request.resource.data, resource.data, uid);
     }
 
     function isValidTeamMemberEdge(uplineUid, childUid, data) {
@@ -955,18 +1076,16 @@ service cloud.firestore {
     }
 
     function targetBonusRewardOkFromCfg(reward, cfg) {
-      return ('target_bonus_amount' in cfg && cfg.target_bonus_amount is number)
-        ? reward <= cfg.target_bonus_amount + 0.01
-        : reward <= 8000;
+      return ('target_bonus_amount' in cfg && cfg.target_bonus_amount is number && cfg.target_bonus_amount > 0)
+        && reward > 0
+        && reward <= cfg.target_bonus_amount + 0.01;
     }
 
     function isValidTargetBonusReward(reward) {
       let cfgRef = /databases/$(database)/documents/public_config/app_settings;
-      return reward is number && reward >= 0 && (
-        exists(cfgRef)
-          ? targetBonusRewardOkFromCfg(reward, get(cfgRef).data)
-          : reward <= 8000
-      );
+      return reward is number && reward > 0 &&
+        exists(cfgRef) &&
+        targetBonusRewardOkFromCfg(reward, get(cfgRef).data);
     }
 
     function isValidLoginBonusTxDelta(inc, memPre, memPost, cfg) {
@@ -1062,14 +1181,17 @@ service cloud.firestore {
 
     function isValidWithdrawCreateAmounts(inc, cfg, hasCfg, memPre, memPost, reqNum) {
       let minWdr = withdrawMinAmount(cfg, hasCfg);
+      let maxWdr = withdrawMaxAmount(cfg, hasCfg);
       let feePct = withdrawFeePercent(cfg, hasCfg);
       let exBal = safeNonNegNum(memPre, 'wallet_balance');
       return memPre is map &&
         memPost is map &&
         (!hasCfg || !('withdraw_enabled' in cfg) || cfg.withdraw_enabled != false) &&
+        minWdr >= 1 &&
+        maxWdr >= minWdr &&
         'amount' in inc && inc.amount is number &&
         inc.amount >= minWdr &&
-        inc.amount <= 10000000 &&
+        inc.amount <= maxWdr &&
         'fee_amount' in inc && inc.fee_amount is number &&
         inc.fee_amount >= (inc.amount * feePct / 100.0) - 0.02 &&
         inc.fee_amount <= (inc.amount * feePct / 100.0) + 0.02 &&
@@ -1164,6 +1286,142 @@ service cloud.firestore {
         txNumber == ('TXW_' + inc.reference_id) &&
         isValidTxCommon(txNumber, inc) &&
         isValidWithdrawTxWithRefs(txNumber, inc, uid, inc.reference_id);
+    }
+
+    function isValidOrderPurchaseTxWithOrd(txNumber, inc, ordRef) {
+      let ordAfter = getAfter(ordRef).data;
+      return !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        !exists(ordRef) &&
+        existsAfter(ordRef) &&
+        ordAfter is map &&
+        ordAfter.get('total_amount', 0) is number &&
+        ordAfter.total_amount >= 0 &&
+        inc.amount >= -ordAfter.total_amount - 0.02 &&
+        inc.amount <= -ordAfter.total_amount + 0.02;
+    }
+
+    function isValidOrderPurchaseTx(txNumber, inc, uid) {
+      let refId = inc.get('reference_id', '');
+      return inc.get('uid', '') == uid &&
+        inc.get('status', '') == 'completed' &&
+        isValidId(refId) &&
+        txNumber == ('TXP_' + refId) &&
+        inc.get('amount', 0) is number &&
+        inc.amount < 0 &&
+        isValidTxCommon(txNumber, inc) &&
+        isValidOrderPurchaseTxWithOrd(txNumber, inc, /databases/$(database)/documents/members/$(uid)/orders/$(refId));
+    }
+
+    function isValidProductBonusTxWithOrd(txNumber, inc, ordRef) {
+      let ordAfter = getAfter(ordRef).data;
+      return !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        !exists(ordRef) &&
+        existsAfter(ordRef) &&
+        ordAfter is map &&
+        ordAfter.get('product_bonus_amount', 0) is number &&
+        ordAfter.product_bonus_amount > 0 &&
+        inc.amount >= ordAfter.product_bonus_amount - 0.02 &&
+        inc.amount <= ordAfter.product_bonus_amount + 0.02;
+    }
+
+    function isValidProductBonusTx(txNumber, inc, uid) {
+      let refId = inc.get('reference_id', '');
+      return inc.get('uid', '') == uid &&
+        inc.get('status', '') == 'completed' &&
+        isValidId(refId) &&
+        txNumber == ('PBN_' + refId) &&
+        inc.get('amount', 0) is number &&
+        inc.amount > 0 &&
+        isValidTxCommon(txNumber, inc) &&
+        isValidProductBonusTxWithOrd(txNumber, inc, /databases/$(database)/documents/members/$(uid)/orders/$(refId));
+    }
+
+    function isValidTeamTargetBonusTxWithClaim(txNumber, inc, uid, cid, claimRef) {
+      let cAfter = getAfter(claimRef).data;
+      return txNumber == ('TBN_' + uid + '_' + cid) &&
+        !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        !exists(claimRef) &&
+        existsAfter(claimRef) &&
+        cAfter is map &&
+        cAfter.get('reward', -1) is number &&
+        cAfter.reward > 0 &&
+        inc.amount >= cAfter.reward - 0.02 &&
+        inc.amount <= cAfter.reward + 0.02;
+    }
+
+    function isValidTeamTargetBonusTx(txNumber, inc, uid) {
+      let refId = inc.get('reference_id', '');
+      let validRef = refId is string && refId.matches('^[1-9][0-9]{0,3}$');
+      let cid = validRef ? string(int(refId) - 1) : '__invalid__';
+      return validRef &&
+        inc.get('uid', '') == uid &&
+        inc.get('status', '') == 'completed' &&
+        inc.get('amount', 0) is number &&
+        inc.amount > 0 &&
+        isValidTxCommon(txNumber, inc) &&
+        isValidTeamTargetBonusTxWithClaim(txNumber, inc, uid, cid, /databases/$(database)/documents/members/$(uid)/target_claims/$(cid));
+    }
+
+    function isValidTargetBonusTxWithClaim(txNumber, inc, uid, cid, claimRef) {
+      let cAfter = getAfter(claimRef).data;
+      return !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        !exists(claimRef) &&
+        existsAfter(claimRef) &&
+        cAfter is map &&
+        cAfter.get('cycleIndex', 0) is int &&
+        cid == string(cAfter.cycleIndex - 1) &&
+        txNumber == ('TRG_' + uid + '_C' + string(cAfter.cycleIndex)) &&
+        cAfter.get('reward', -1) is number &&
+        cAfter.reward > 0 &&
+        inc.amount >= cAfter.reward - 0.02 &&
+        inc.amount <= cAfter.reward + 0.02;
+    }
+
+    function isValidTargetBonusTx(txNumber, inc, uid) {
+      let refId = inc.get('reference_id', '');
+      let validRef = refId is string && refId.matches('^target_cycle_[0-9]{1,4}$');
+      let cid = validRef ? refId[13:refId.size()] : '__invalid__';
+      return validRef &&
+        inc.get('uid', '') == uid &&
+        inc.get('status', '') == 'completed' &&
+        inc.get('amount', 0) is number &&
+        inc.amount > 0 &&
+        isValidTxCommon(txNumber, inc) &&
+        isValidTargetBonusTxWithClaim(txNumber, inc, uid, cid, /databases/$(database)/documents/members/$(uid)/target_claims/$(cid));
+    }
+
+    function isValidMultiTierReferralTxWithRef(txNumber, inc, authUid, mtrRef) {
+      let mtr = getAfter(mtrRef).data;
+      let ks = inc.keys();
+      return !exists(/databases/$(database)/documents/transactions/$(txNumber)) &&
+        !exists(mtrRef) &&
+        existsAfter(mtrRef) &&
+        mtr is map &&
+        mtr.get('buyer_uid', null) == authUid &&
+        mtr.get('upline_uid', null) == inc.get('uid', '') &&
+        mtr.get('tx_number', null) == txNumber &&
+        inc.get('tx_number', null) == txNumber &&
+        inc.get('status', '') == 'completed' &&
+        inc.get('reference_id', '') == mtr.get('order_number', '__none__') &&
+        inc.get('createdAt', null) == request.time &&
+        (inc.get('balance_after', null) == null || isNonNegNum(inc.get('balance_after', -1))) &&
+        ks.hasAll(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'createdAt']) &&
+        ks.hasOnly(['tx_number', 'uid', 'type', 'amount', 'balance_after', 'status', 'reference_id', 'description_bn', 'created_at', 'createdAt']) &&
+        (!('description_bn' in inc) || (inc.description_bn is string && inc.description_bn.size() <= 300)) &&
+        (!('created_at' in inc) || (inc.created_at is string && inc.created_at.size() <= 64)) &&
+        inc.get('amount', 0) is number &&
+        inc.amount > 0 &&
+        inc.amount >= mtr.get('amount', 0) - 0.02 &&
+        inc.amount <= mtr.get('amount', 0) + 0.02;
+    }
+
+    function isValidMultiTierReferralTx(txNumber, inc, authUid) {
+      return isValidMultiTierReferralTxWithRef(
+        txNumber,
+        inc,
+        authUid,
+        /databases/$(database)/documents/multi_tier_referral_claims/$(('MTR_' + txNumber))
+      );
     }
 
     function isValidOrderClaimUpdate(inc, ex, uid, orderNumber) {
@@ -1349,15 +1607,16 @@ service cloud.firestore {
         inc.get('uid', '') == uid &&
         inc.get('order_number', '') == orderNumber &&
         !isUidDeletedChecked(uid) &&
-        exists(/databases/$(database)/documents/members/$(uid)) &&
         isValidMemberOrderSnapshot(inc, orderNumber) &&
         (
           request.auth.uid == uid
             ? (
+                isMemberDocActive(uid) &&
                 inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
                 isValidMemberOrderAndCounter(uid, inc, orderNumber)
               )
             : (
+                exists(/databases/$(database)/documents/members/$(uid)) &&
                 isAdminNoIdCheck(request.auth.uid) &&
                 inc.get('status', '') in [
                   'pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout',
@@ -1375,6 +1634,7 @@ service cloud.firestore {
             inc.get('updatedAt', null) == request.time &&
             inc.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout'] &&
             !isUidDeleted(authUid) &&
+            isMemberDocActive(authUid) &&
             (
               exists(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber)) ||
               existsAfter(/databases/$(database)/documents/members/$(authUid)/orders/$(orderNumber))
@@ -1393,14 +1653,19 @@ service cloud.firestore {
           : txType == 'login_bonus'
             ? (inc.get('uid', '') == authUid && isValidLoginBonusTx(txNumber, inc, authUid))
             : txType == 'referral_bonus'
-              ? (txNumber == ('RFB_FIRST_' + authUid) && isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(authUid)))
+              ? (
+                  (txNumber == ('RFB_FIRST_' + authUid) && isValidFirstInviteBonusTxRef(/databases/$(database)/documents/invite_bonus_claims/$(authUid))) ||
+                  (txNumber.matches('^RF[BCD]_[a-zA-Z0-9_\\-]+$') && isValidMultiTierReferralTx(txNumber, inc, authUid))
+                )
               : txType == 'order_purchase'
-                ? (inc.get('uid', '') == authUid && inc.get('amount', 0) < 0 && isValidTxCommon(txNumber, inc))
-                : txType in ['product_bonus', 'team_target_bonus', 'target_bonus', 'admin_credit']
-                  ? (inc.get('uid', '') == authUid && inc.get('amount', 0) > 0 && isValidTxCommon(txNumber, inc))
-                  : txType == 'admin_debit'
-                    ? (inc.get('uid', '') == authUid && inc.get('amount', 0) < 0 && isValidTxCommon(txNumber, inc))
-                    : false;
+                ? isValidOrderPurchaseTx(txNumber, inc, authUid)
+                : txType == 'product_bonus'
+                  ? isValidProductBonusTx(txNumber, inc, authUid)
+                  : txType == 'team_target_bonus'
+                    ? isValidTeamTargetBonusTx(txNumber, inc, authUid)
+                    : txType == 'target_bonus'
+                      ? isValidTargetBonusTx(txNumber, inc, authUid)
+                      : false;
     }
 
     function canCreateTransaction(txNumber, inc, authUid) {
@@ -1650,7 +1915,7 @@ service cloud.firestore {
           'referral_tier_b_amount', 'referral_tier_c_amount', 'referral_tier_d_amount',
           'referral_min_product_price', 'referral_require_referrer_product',
           'referral_referrer_min_product_price', 'referral_bonus_basis',
-          'withdraw_fee_percent', 'withdraw_time_label', 'min_withdraw', 'min_topup',
+          'withdraw_fee_percent', 'withdraw_time_label', 'min_withdraw', 'max_withdraw', 'min_topup',
           'target_days', 'target_recharge_amount', 'target_bonus_amount',
           'topup_enabled', 'withdraw_enabled', 'orders_enabled', 'registration_enabled',
           'weekly_salary_enabled', 'live_support_enabled', 'ai_enabled',
@@ -1673,6 +1938,7 @@ service cloud.firestore {
     function isValidAppSettingsCriticalNums(d) {
       return appOptNum(d, 'withdraw_fee_percent', 0, 100) &&
         appOptNumMin(d, 'min_withdraw', 0) &&
+        appOptNumMin(d, 'max_withdraw', 1) &&
         appOptNumMin(d, 'min_topup', 0) &&
         appOptNum(d, 'target_days', 1, 3650) &&
         appOptNum(d, 'target_recharge_amount', 0, 100000000) &&
@@ -1831,11 +2097,37 @@ service cloud.firestore {
         isAdmin() &&
         isValidProductDoc(incoming(), productSlug) &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(productSlug) &&
-        isSignedIn() &&
-        isAdmin() &&
-        isValidProductDoc(incoming(), productSlug) &&
-        incoming().updatedAt == request.time;
+      allow update: if isValidId(productSlug) && isSignedIn() && (
+        (
+          isAdmin() &&
+          isValidProductDoc(incoming(), productSlug) &&
+          incoming().updatedAt == request.time
+        ) ||
+        (
+          resource != null &&
+          request.resource != null &&
+          hasIncomingMap() &&
+          existing() is map &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['stock_qty', 'availability_status', 'updatedAt']) &&
+          incoming().stock_qty is number &&
+          existing().get('stock_qty', 0) is number &&
+          incoming().stock_qty >= 0 &&
+          incoming().stock_qty < existing().get('stock_qty', 0) &&
+          existing().get('availability_status', 'available') != 'out_of_stock' &&
+          incoming().availability_status == (incoming().stock_qty == 0 ? 'out_of_stock' : existing().get('availability_status', 'available')) &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/members/$(request.auth.uid)) &&
+          existsAfter(/databases/$(database)/documents/members/$(request.auth.uid)) &&
+          getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.get('last_order_num', '') !=
+            get(/databases/$(database)/documents/members/$(request.auth.uid)).data.get('last_order_num', '') &&
+          getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.get('last_order_num', '') is string &&
+          getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.get('last_order_num', '').size() > 0 &&
+          existsAfter(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.last_order_num)) &&
+          getAfter(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.last_order_num)).data.get('product_slug', '') == productSlug &&
+          incoming().stock_qty == existing().get('stock_qty', 0) -
+            getAfter(/databases/$(database)/documents/members/$(request.auth.uid)/orders/$(getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.last_order_num)).data.get('quantity', 0)
+        )
+      );
       allow delete: if isValidId(productSlug) && isSignedIn() && isAdmin();
     }
 
@@ -1973,7 +2265,7 @@ service cloud.firestore {
         request.resource != null &&
         isValidId(uid) && (
           (request.auth.uid == uid && memberOwnerUpdateOk(uid)) ||
-          (request.auth.uid != uid && memberInviteBonusCreditOk(uid)) ||
+          (request.auth.uid != uid && (memberInviteBonusCreditOk(uid) || memberMultiTierBonusCreditOk(uid) || memberCombinedBonusCreditOk(uid))) ||
           isAdmin()
         );
 
@@ -1997,7 +2289,7 @@ service cloud.firestore {
           (
             request.auth.uid == uid &&
             !isUidDeleted(uid) &&
-            exists(/databases/$(database)/documents/members/$(uid)) &&
+            isMemberDocActive(uid) &&
             isValidOrderClaimUpdate(request.resource.data, resource.data, uid, orderNumber)
           ) ||
           isAdmin()
@@ -2168,11 +2460,18 @@ service cloud.firestore {
       );
       function isValidTopupCreateMap(d, reqNum, uid) {
         let ks = d.keys();
+        let cfgRef = /databases/$(database)/documents/public_config/app_settings;
+        let hasCfg = exists(cfgRef);
+        let cfg = hasCfg ? get(cfgRef).data : null;
+        let minTop = (hasCfg && cfg is map && 'min_topup' in cfg && cfg.min_topup is number && cfg.min_topup >= 1)
+          ? cfg.min_topup
+          : -1;
         return d.get('uid', null) == uid &&
           d.get('request_number', null) == reqNum &&
           d.get('status', '') == 'pending' &&
           d.get('createdAt', null) == request.time &&
-          d.get('amount', -1) is number && d.get('amount', -1) >= 200 && d.get('amount', -1) <= 10000000 &&
+          minTop >= 1 &&
+          d.get('amount', -1) is number && d.get('amount', -1) >= minTop && d.get('amount', -1) <= 10000000 &&
           d.get('method', '') in ['bkash', 'nagad'] &&
           ks.size() >= 7 &&
           ks.size() <= 18 &&
@@ -2215,6 +2514,7 @@ service cloud.firestore {
           (!('created_at' in d) || (d.created_at is string && d.created_at.size() <= 64)) &&
           (!('updatedAt' in d) || d.updatedAt == request.time) &&
           !isUidDeleted(uid) &&
+          isMemberDocActive(uid) &&
           !exists(/databases/$(database)/documents/topup_requests/$(reqNum));
       }
       function isValidTopupCreate(reqNum, uid) {
@@ -2230,6 +2530,7 @@ service cloud.firestore {
           inc.get('amount', null) == ex.get('amount', null) && (
             (
               ex.get('uid', null) == uid &&
+              isMemberDocActive(uid) &&
               inc.get('status', '') == 'pending' &&
               inc.get('request_number', null) == ex.get('request_number', null) &&
               inc.get('trx_id', null) is string && inc.get('trx_id', '').size() >= 4 && inc.get('trx_id', '').size() <= 80 &&
@@ -2262,23 +2563,74 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // --- Collection: /used_recharge_proofs/{proofId} (Write-once anti-reuse lock) ---
+    // --- Collection: /used_recharge_proofs/{proofId} (Write-once anti-reuse lock, strictly bound to caller's real topup) ---
     match /used_recharge_proofs/{proofId} {
-      allow get: if isValidId(proofId) && isSignedIn();
+      function isBoundToCallersPendingTopup(d, uid) {
+        let reqNum = d.get('topup_request_number', '');
+        let topupRef = isValidId(reqNum) ? /databases/$(database)/documents/topup_requests/$(reqNum) : null;
+        let topupAfter = (topupRef != null && existsAfter(topupRef)) ? getAfter(topupRef).data : null;
+        return topupRef != null &&
+          topupAfter is map &&
+          topupAfter.get('uid', '') == uid &&
+          topupAfter.get('status', '') == 'pending' &&
+          (
+            (
+              d.proofType == 'trx' &&
+              'trx_id' in d && d.trx_id is string && d.trx_id.size() >= 4 && d.trx_id.size() <= 80 &&
+              topupAfter.get('trx_id', '') is string &&
+              topupAfter.get('trx_id', '').lower() == d.trx_id &&
+              proofId.matches('^trx_[0-9a-f]{64}$')
+            ) ||
+            (
+              d.proofType == 'screenshot' &&
+              !exists(topupRef) &&
+              'image_hash' in d && d.image_hash is string && d.image_hash.size() == 64 &&
+              proofId == ('img_' + d.image_hash)
+            )
+          );
+      }
+      allow get: if isValidId(proofId) && isSignedIn() && (
+        isAdmin() ||
+        resource == null ||
+        resource.data.get('uid', null) == request.auth.uid
+      );
       allow list: if isAdmin();
       allow create: if isValidId(proofId) &&
         hasIncomingMap() &&
         isSignedIn() &&
         incoming().get('uid', null) == request.auth.uid &&
-        incoming().keys().hasAll(['proofType', 'uid', 'createdAt']) &&
-        incoming().keys().hasOnly(['proofType', 'trx_id', 'image_hash', 'uid', 'topup_request_number', 'createdAt']) &&
+        incoming().keys().hasAll(['proofType', 'uid', 'topup_request_number', 'createdAt']) &&
+        incoming().keys().hasOnly(['proofType', 'trx_id', 'image_hash', 'uid', 'topup_request_number', 'status', 'createdAt']) &&
         incoming().proofType in ['trx', 'screenshot'] &&
+        incoming().get('status', 'pending') == 'pending' &&
         (!('trx_id' in incoming()) || (incoming().trx_id is string && incoming().trx_id.size() <= 80)) &&
         (!('image_hash' in incoming()) || (incoming().image_hash is string && incoming().image_hash.size() <= 128)) &&
-        (!('topup_request_number' in incoming()) || (incoming().topup_request_number is string && incoming().topup_request_number.size() <= 48)) &&
+        incoming().topup_request_number is string &&
+        isValidId(incoming().topup_request_number) &&
         incoming().createdAt == request.time &&
-        !exists(/databases/$(database)/documents/used_recharge_proofs/$(proofId));
-      allow update, delete: if false;
+        !exists(/databases/$(database)/documents/used_recharge_proofs/$(proofId)) &&
+        isBoundToCallersPendingTopup(incoming(), request.auth.uid);
+      function isAtomicOwnTrxProofRelease(d, uid) {
+        let reqNum = d.get('topup_request_number', '');
+        let topupRef = isValidId(reqNum) ? /databases/$(database)/documents/topup_requests/$(reqNum) : null;
+        return d.get('uid', null) == uid &&
+          d.get('proofType', '') == 'trx' &&
+          d.get('status', '') == 'pending' &&
+          topupRef != null &&
+          exists(topupRef) &&
+          existsAfter(topupRef) &&
+          get(topupRef).data.get('uid', '') == uid &&
+          get(topupRef).data.get('status', '') == 'pending' &&
+          getAfter(topupRef).data.get('status', '') == 'pending' &&
+          getAfter(topupRef).data.get('trx_id', '') is string &&
+          getAfter(topupRef).data.get('trx_id', '').lower() != d.get('trx_id', '');
+      }
+      allow update: if isAdmin();
+      allow delete: if isAdmin() || (
+        isSignedIn() &&
+        resource != null &&
+        isAtomicOwnTrxProofRelease(resource.data, request.auth.uid)
+      );
     }
 
     // --- Collection: /otps/{otpId} ---
@@ -2359,19 +2711,46 @@ service cloud.firestore {
           (existing().get('uid', null) == request.auth.uid ||
            existing().get('userId', null) == request.auth.uid) &&
           existing().get('used_at', null) == null &&
+          existing().get('used_for_payment_doc_id', null) == null &&
           existing().get('revoked_at', null) == null &&
           existing().get('failed_attempts', 0) < 3 &&
           incoming().get('failed_attempts', 0) >= existing().get('failed_attempts', 0) &&
           incoming().get('failed_attempts', 0) <= 3 &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'failed_attempts', 'revoked_at'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['used_at', 'used_for_payment_doc_id', 'failed_attempts', 'revoked_at']) &&
+          (
+            !('used_for_payment_doc_id' in incoming().diff(existing()).affectedKeys()) ||
+            (
+              existing().get('purpose', '') == 'payment_account_change' &&
+              incoming().get('used_for_payment_doc_id', '') is string &&
+              isValidId(incoming().get('used_for_payment_doc_id', '')) &&
+              incoming().get('used_at', null) is string &&
+              incoming().get('used_at', '').size() > 0 &&
+              !exists(/databases/$(database)/documents/payment_accounts/$(incoming().used_for_payment_doc_id)) &&
+              existsAfter(/databases/$(database)/documents/payment_accounts/$(incoming().used_for_payment_doc_id)) &&
+              getAfter(/databases/$(database)/documents/payment_accounts/$(incoming().used_for_payment_doc_id)).data.get('uid', '') == request.auth.uid &&
+              getAfter(/databases/$(database)/documents/payment_accounts/$(incoming().used_for_payment_doc_id)).data.get('verified_via_otp_id', '') == otpId
+            )
+          )
         ) ||
         isAdmin()
       );
       allow delete: if isAdmin();
     }
 
-    // --- Collection: /otp_rate_limits/{limitId} (3 wrong attempts -> 10 min block for signed-in members) ---
+    // --- Collection: /otp_rate_limits/{limitId} (3 wrong attempts -> 10 min block, auto-clears after 10 min) ---
     match /otp_rate_limits/{limitId} {
+      function otpRateBlockExpired(data) {
+        return data.get('blocked_until', null) == null ||
+          (
+            data.get('blocked_until_ms', null) is number &&
+            data.blocked_until_ms <= request.time.toMillis()
+          ) ||
+          (
+            !('blocked_until_ms' in data) &&
+            data.get('updatedAt', null) is timestamp &&
+            data.updatedAt + duration.value(10, 'm') <= request.time
+          );
+      }
       allow get: if isValidId(limitId) && isSignedIn() && (
         isAdmin() ||
         isOwner(limitId)
@@ -2384,10 +2763,11 @@ service cloud.firestore {
           isOwner(limitId) &&
           incoming().get('uid', null) == request.auth.uid &&
           incoming().keys().hasAll(['uid', 'consecutive_failures', 'updatedAt']) &&
-          incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'blocked_until_ms', 'updated_at', 'updatedAt']) &&
           incoming().consecutive_failures == 1 &&
           (!('phone' in incoming()) || incoming().phone == null || isValidPhone(incoming().phone)) &&
           (!('blocked_until' in incoming()) || incoming().blocked_until == null) &&
+          (!('blocked_until_ms' in incoming()) || incoming().blocked_until_ms == null) &&
           incoming().updatedAt == request.time
         )
       );
@@ -2398,15 +2778,41 @@ service cloud.firestore {
           isOwner(limitId) &&
           incoming().get('uid', null) == request.auth.uid &&
           incoming().keys().hasAll(['uid', 'consecutive_failures', 'updatedAt']) &&
-          incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'updated_at', 'updatedAt']) &&
+          incoming().keys().hasOnly(['uid', 'phone', 'consecutive_failures', 'blocked_until', 'blocked_until_ms', 'updated_at', 'updatedAt']) &&
           incoming().consecutive_failures is number &&
-          (
-            (incoming().consecutive_failures == existing().get('consecutive_failures', 0) + 1 && incoming().consecutive_failures <= 3) ||
-            (incoming().consecutive_failures == 0 && existing().get('blocked_until', null) == null)
-          ) &&
           (!('phone' in incoming()) || incoming().phone == null || isValidPhone(incoming().phone)) &&
-          (existing().get('blocked_until', null) == null || incoming().get('blocked_until', null) == existing().get('blocked_until', null)) &&
-          incoming().updatedAt == request.time
+          incoming().updatedAt == request.time &&
+          (
+            // Case A: Block expired (or no block) -> allow reset to 0 or restart at 1
+            (
+              otpRateBlockExpired(existing()) &&
+              (
+                (
+                  incoming().consecutive_failures == 0 &&
+                  incoming().get('blocked_until', null) == null &&
+                  incoming().get('blocked_until_ms', null) == null
+                ) ||
+                (
+                  incoming().consecutive_failures == 1 &&
+                  incoming().get('blocked_until', null) == null &&
+                  incoming().get('blocked_until_ms', null) == null
+                ) ||
+                (
+                  incoming().consecutive_failures == existing().get('consecutive_failures', 0) + 1 &&
+                  incoming().consecutive_failures < 3 &&
+                  incoming().get('blocked_until', null) == null &&
+                  incoming().get('blocked_until_ms', null) == null
+                ) ||
+                (
+                  incoming().consecutive_failures == 3 &&
+                  incoming().get('blocked_until', null) is string &&
+                  incoming().get('blocked_until_ms', null) is number &&
+                  incoming().blocked_until_ms >= request.time.toMillis() &&
+                  incoming().blocked_until_ms <= request.time.toMillis() + 660000
+                )
+              )
+            )
+          )
         )
       );
       allow delete: if isAdmin();
@@ -2449,12 +2855,33 @@ service cloud.firestore {
         (resource != null && resource.data.uid == request.auth.uid) ||
         isAdmin()
       );
+      function isOtpVerifiedFirstPaymentAccount(d, paDocId, uid) {
+        let otpId = d.get('verified_via_otp_id', '');
+        let otpRef = isValidId(otpId) ? /databases/$(database)/documents/otps/$(otpId) : null;
+        let otpBefore = (otpRef != null && exists(otpRef)) ? get(otpRef).data : null;
+        let otpAfter = (otpRef != null && existsAfter(otpRef)) ? getAfter(otpRef).data : null;
+        return otpBefore is map &&
+          otpAfter is map &&
+          otpBefore.get('uid', '') == uid &&
+          otpBefore.get('purpose', '') == 'payment_account_change' &&
+          (!('used_at' in otpBefore) || otpBefore.used_at == null || otpBefore.used_at == '') &&
+          (!('used_for_payment_doc_id' in otpBefore) || otpBefore.used_for_payment_doc_id == null || otpBefore.used_for_payment_doc_id == '') &&
+          (!('revoked_at' in otpBefore) || otpBefore.revoked_at == null || otpBefore.revoked_at == '') &&
+          otpAfter.get('used_at', null) is string &&
+          otpAfter.get('used_at', '').size() > 0 &&
+          otpAfter.get('used_for_payment_doc_id', '') == paDocId;
+      }
       allow create: if isAdmin() || (
+        isValidId(docId) &&
+        !exists(/databases/$(database)/documents/payment_accounts/$(docId)) &&
         isSignedIn() &&
         docHasUid(incoming(), request.auth.uid) &&
         incoming().get('method', '') in ['bkash', 'nagad'] &&
         isValidPhone(incoming().get('account_number', '')) &&
-        incoming().get('approval_status', '') in ['pending', 'pending_admin']
+        (
+          incoming().get('approval_status', '') in ['pending', 'pending_admin'] ||
+          (incoming().get('approval_status', '') == 'approved' && isOtpVerifiedFirstPaymentAccount(incoming(), docId, request.auth.uid))
+        )
       );
       allow update: if resource != null && hasIncomingMap() && isAdmin();
       allow delete: if isAdmin();
@@ -2491,6 +2918,7 @@ service cloud.firestore {
         (
           docHasUid(resource.data, request.auth.uid) &&
           !isUidDeleted(request.auth.uid) &&
+          isMemberDocActive(request.auth.uid) &&
           isValidOrderClaimUpdate(request.resource.data, resource.data, request.auth.uid, orderNumber)
         ) ||
         isAdmin()
@@ -2530,13 +2958,39 @@ service cloud.firestore {
         isValidFirstInviteBonusTx(request.resource.data, getAfter(ibcRef).data);
     }
 
+    // Shared referral eligibility helper for both 1st-product invite bonus and B/C/D multi-tier bonuses
+    function uplineLastOrdMatchesMin(uplineUid, uData, minPrice) {
+      let lastOrd = (uData is map) ? uData.get('last_order_num', '') : '';
+      let ordRef = isValidId(lastOrd)
+        ? /databases/$(database)/documents/members/$(uplineUid)/orders/$(lastOrd)
+        : null;
+      return ordRef != null &&
+        exists(ordRef) &&
+        get(ordRef).data is map &&
+        get(ordRef).data.get('status', '') in ['waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+        get(ordRef).data.get('product_price', -1) is number &&
+        get(ordRef).data.get('product_price', -1) >= minPrice;
+    }
+
+    function uplineHasProductForBonus(uplineUid, uData, minPrice) {
+      return uData is map &&
+        isLegacyActiveStatus(uData) &&
+        uData.get('role', 'member') == 'member' && (
+          (uData.get('max_product_price', -1) is number && uData.get('max_product_price', -1) >= minPrice) ||
+          uplineLastOrdMatchesMin(uplineUid, uData, minPrice) ||
+          (minPrice <= 0 && (nn(uData.get('pending_amount', 0)) > 0 || nn(uData.get('received_amount', 0)) > 0))
+        );
+    }
+
     // --- Collection: /invite_bonus_claims/{buyerUid} (Immutable once-per-member first-product invite bonus sentinel) ---
     match /invite_bonus_claims/{buyerUid} {
-      function validInviteBonusFromOrderAndProduct(inc, ord, prod) {
+      function validInviteBonusFromOrderAndProduct(inc, ord, prod, minProdPrice) {
         return ord is map &&
           prod is map &&
           ord.get('uid', '') == buyerUid &&
           ord.get('product_id', null) == inc.product_id &&
+          ord.get('product_price', 0) is number &&
+          ord.get('product_price', 0) >= minProdPrice &&
           ord.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
           prod.get('invite_bonus', 0) is number &&
           prod.get('invite_bonus', 0) > 0 &&
@@ -2555,19 +3009,27 @@ service cloud.firestore {
           get(/databases/$(database)/documents/member_referral_index/$(refCode)).data.get('uid', '') == inc.referrer_uid;
       }
       function isVerifiedFirstInviteBonus(inc) {
+        let cfgRef = /databases/$(database)/documents/public_config/app_settings;
+        let hasCfg = exists(cfgRef);
+        let cfg = hasCfg ? get(cfgRef).data : {};
+        let refMemPath = /databases/$(database)/documents/members/$(inc.referrer_uid);
         let ordPath = /databases/$(database)/documents/members/$(buyerUid)/orders/$(inc.order_number);
         let buyerPath = /databases/$(database)/documents/members/$(buyerUid);
-        return exists(ordPath) &&
+        let ordData = exists(ordPath) ? get(ordPath).data : (existsAfter(ordPath) ? getAfter(ordPath).data : null);
+        return (!hasCfg || cfg.get('referral_bonus_enabled', true) == true) &&
+          ordData is map &&
           exists(buyerPath) &&
           validInviteBonusFromBuyer(inc, get(buyerPath).data) &&
-          get(ordPath).data is map &&
-          get(ordPath).data.get('product_slug', '') is string &&
-          isValidId(get(ordPath).data.get('product_slug', '')) &&
-          exists(/databases/$(database)/documents/products/$(get(ordPath).data.get('product_slug', ''))) &&
+          (!(hasCfg && cfg.get('referral_require_referrer_product', false) == true) ||
+            (exists(refMemPath) && uplineHasProductForBonus(inc.referrer_uid, get(refMemPath).data, hasCfg ? nn(cfg.get('referral_referrer_min_product_price', 0)) : 0))) &&
+          ordData.get('product_slug', '') is string &&
+          isValidId(ordData.get('product_slug', '')) &&
+          exists(/databases/$(database)/documents/products/$(ordData.get('product_slug', ''))) &&
           validInviteBonusFromOrderAndProduct(
             inc,
-            get(ordPath).data,
-            get(/databases/$(database)/documents/products/$(get(ordPath).data.get('product_slug', ''))).data
+            ordData,
+            get(/databases/$(database)/documents/products/$(ordData.get('product_slug', ''))).data,
+            hasCfg ? nn(cfg.get('referral_min_product_price', 0)) : 0
           );
       }
       allow get: if isValidId(buyerUid) && (isOwner(buyerUid) || isAdmin());
@@ -2590,6 +3052,159 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    // --- Collection: /multi_tier_referral_claims/{claimId} (Write-once B/C/D multi-tier referral commission sentinel) ---
+    match /multi_tier_referral_claims/{claimId} {
+      function mtrProdFixed(prod, tier) {
+        let k1 = tier == 'B' ? 'tier_b_bonus' : (tier == 'C' ? 'tier_c_bonus' : 'tier_d_bonus');
+        let k2 = tier == 'B' ? 'b_bonus' : (tier == 'C' ? 'c_bonus' : 'd_bonus');
+        let v = (prod is map && k1 in prod && prod[k1] is number)
+          ? prod[k1]
+          : ((prod is map && k2 in prod && prod[k2] is number) ? prod[k2] : -1);
+        return v >= 0 ? v : -1;
+      }
+      function mtrCfgFixed(cfg, tier) {
+        let k = tier == 'B' ? 'referral_tier_b_amount' : (tier == 'C' ? 'referral_tier_c_amount' : 'referral_tier_d_amount');
+        let v = (cfg is map) ? cfg.get(k, null) : null;
+        return (v is number && v >= 0)
+          ? v
+          : ((v is string && v.matches('^[0-9]{1,7}(\\.[0-9]{1,2})?$')) ? float(v) : -1);
+      }
+      function mtrCfgPct(cfg, tier) {
+        let k = tier == 'B' ? 'referral_tier_b_percent' : (tier == 'C' ? 'referral_tier_c_percent' : 'referral_tier_d_percent');
+        let def = tier == 'B' ? 9 : (tier == 'C' ? 6 : 3);
+        let raw = (cfg is map) ? cfg.get(k, null) : null;
+        let parsed = (raw is number) ? raw : ((raw is string && raw.matches('^[0-9]{1,3}(\\.[0-9]{1,2})?$')) ? float(raw) : def);
+        let v = (tier == 'B' && parsed == 15) ? 9 : ((tier == 'C' && parsed == 7) ? 6 : ((tier == 'D' && parsed == 4) ? 3 : parsed));
+        return (v is number && v >= 0 && v <= 100) ? v : 0;
+      }
+      function mtrExpectedAmount(prod, cfg, tier, baseAmt) {
+        let pFix = mtrProdFixed(prod, tier);
+        let cFix = mtrCfgFixed(cfg, tier);
+        let fixedAmt = pFix >= 0 ? pFix : cFix;
+        return fixedAmt >= 0 ? fixedAmt : (baseAmt * mtrCfgPct(cfg, tier) / 100.0);
+      }
+      function mtrExpectedBase(ord, prod, inc) {
+        let qty = nn(ord.get('quantity', 1));
+        let pTot = nn(prod.get('total_return', 0));
+        let totRet = pTot > 0 ? (pTot * qty) : (nn(ord.get('daily_payout_amount', 0)) * nn(ord.get('total_days', 1)));
+        return inc.basis == 'daily_return'
+          ? nn(ord.get('daily_payout_amount', 0))
+          : (inc.basis == 'total_return' ? totRet : nn(ord.get('total_amount', 0)));
+      }
+      function mtrUplineVerified(buyerUid, uplineUid, tier) {
+        let edgeRef = /databases/$(database)/documents/members/$(uplineUid)/team_members/$(buyerUid);
+        let buyerRef = /databases/$(database)/documents/members/$(buyerUid);
+        return exists(edgeRef)
+          ? (
+              get(edgeRef).data is map &&
+              get(edgeRef).data.get('uid', '') == buyerUid &&
+              get(edgeRef).data.get('upline_uid', '') == uplineUid &&
+              get(edgeRef).data.get('tier', '') == tier
+            )
+          : (
+              exists(buyerRef) &&
+              isValidTeamMemberChainFromChild(
+                uplineUid,
+                {
+                  'tier': tier,
+                  'referred_by_code': get(buyerRef).data.get('referred_by_code', ''),
+                  'name': get(buyerRef).data.get('name', ''),
+                  'member_code': get(buyerRef).data.get('member_code', ''),
+                  'phone': get(buyerRef).data.get('phone', '')
+                },
+                get(buyerRef).data
+              )
+            );
+      }
+      function mtrOrderAndProdValid(inc, ord, prod, cfg, hasCfg) {
+        let expBasis = hasCfg ? cfg.get('referral_bonus_basis', 'daily_return') : 'daily_return';
+        let minProdPrice = hasCfg ? nn(cfg.get('referral_min_product_price', 0)) : 0;
+        let expBase = mtrExpectedBase(ord, prod, inc);
+        let expAmt = mtrExpectedAmount(prod, cfg, inc.tier, expBase);
+        return ord is map &&
+          prod is map &&
+          (!hasCfg || cfg.get('referral_bonus_enabled', true) == true) &&
+          inc.basis == expBasis &&
+          ord.get('uid', '') == inc.buyer_uid &&
+          ord.get('product_slug', '') == inc.product_slug &&
+          ord.get('status', '') in ['pending', 'waiting_24h', 'claim_window_open', 'claim_pending_payout', 'completed'] &&
+          ord.get('product_price', 0) is number &&
+          ord.get('product_price', 0) >= minProdPrice &&
+          (
+            inc.basis == 'daily_return'
+              ? (
+                  inc.day_number is int &&
+                  inc.day_number >= 1 &&
+                  inc.day_number <= safeOrderDaysClaimed(ord) &&
+                  inc.tx_number == ('RF' + inc.tier + '_' + inc.order_number + '_D' + string(inc.day_number))
+                )
+              : (
+                  inc.day_number == 0 &&
+                  inc.tx_number == ('RF' + inc.tier + '_' + inc.order_number + '_ORD')
+                )
+          ) &&
+          expBase > 0 &&
+          inc.base_amount >= expBase - 0.02 &&
+          inc.base_amount <= expBase + 0.02 &&
+          expAmt > 0 &&
+          inc.amount >= expAmt - 0.02 &&
+          inc.amount <= expAmt + 0.02;
+      }
+      function mtrUplineEligibilityValid(inc, cfg, hasCfg) {
+        let requireRefProd = hasCfg && cfg.get('referral_require_referrer_product', false) == true;
+        let minRefProdPrice = hasCfg ? nn(cfg.get('referral_referrer_min_product_price', 0)) : 0;
+        let uRef = /databases/$(database)/documents/members/$(inc.upline_uid);
+        let uData = exists(uRef) ? get(uRef).data : {};
+        return exists(uRef) &&
+          uData is map &&
+          uData.get('role', 'member') == 'member' &&
+          isLegacyActiveStatus(uData) &&
+          (!requireRefProd || uplineHasProductForBonus(inc.upline_uid, uData, minRefProdPrice));
+      }
+      function isVerifiedMultiTierClaim(inc) {
+        let cfgRef = /databases/$(database)/documents/public_config/app_settings;
+        let hasCfg = exists(cfgRef);
+        let cfg = hasCfg ? get(cfgRef).data : {};
+        let ordRef = /databases/$(database)/documents/members/$(inc.buyer_uid)/orders/$(inc.order_number);
+        let prodRef = /databases/$(database)/documents/products/$(inc.product_slug);
+        let ordData = exists(ordRef) ? get(ordRef).data : (existsAfter(ordRef) ? getAfter(ordRef).data : null);
+        return ordData is map &&
+          exists(prodRef) &&
+          mtrUplineVerified(inc.buyer_uid, inc.upline_uid, inc.tier) &&
+          mtrUplineEligibilityValid(inc, cfg, hasCfg) &&
+          mtrOrderAndProdValid(inc, ordData, get(prodRef).data, cfg, hasCfg);
+      }
+      allow get: if isValidId(claimId) && (
+        isAdmin() ||
+        (isSignedIn() && (resource == null || resource.data.get('buyer_uid', '') == request.auth.uid || resource.data.get('upline_uid', '') == request.auth.uid))
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(claimId) &&
+        isSignedIn() &&
+        !exists(/databases/$(database)/documents/multi_tier_referral_claims/$(claimId)) &&
+        hasIncomingMap() &&
+        incoming().keys().hasAll(['claim_id', 'buyer_uid', 'upline_uid', 'tier', 'order_number', 'product_slug', 'day_number', 'basis', 'base_amount', 'amount', 'tx_number', 'createdAt']) &&
+        incoming().keys().hasOnly(['claim_id', 'buyer_uid', 'upline_uid', 'tier', 'order_number', 'product_slug', 'day_number', 'basis', 'base_amount', 'amount', 'tx_number', 'createdAt']) &&
+        incoming().claim_id == claimId &&
+        incoming().buyer_uid == request.auth.uid &&
+        !isUidDeleted(request.auth.uid) &&
+        isValidId(incoming().upline_uid) &&
+        incoming().upline_uid != request.auth.uid &&
+        incoming().tier in ['B', 'C', 'D'] &&
+        isValidId(incoming().order_number) &&
+        isValidId(incoming().product_slug) &&
+        incoming().day_number is int && incoming().day_number >= 0 && incoming().day_number <= 3650 &&
+        incoming().basis in ['daily_return', 'total_return', 'product_price'] &&
+        incoming().base_amount is number && incoming().base_amount > 0 && incoming().base_amount <= 100000000 &&
+        incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000 &&
+        isValidId(incoming().tx_number) &&
+        claimId == ('MTR_' + incoming().tx_number) &&
+        incoming().createdAt == request.time &&
+        isVerifiedMultiTierClaim(incoming());
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
     // --- Collection: /weekly_salary_claims/{claimId} ---
     match /weekly_salary_claims/{claimId} {
       allow get: if isValidId(claimId) && (
@@ -2604,6 +3219,16 @@ service cloud.firestore {
 
     // --- Collection: /notifications/{notifId} ---
     match /notifications/{notifId} {
+      function isValidMultiTierNotifCreate(nId, inc, authUid) {
+        let claimId = nId.size() > 6 ? nId[6:nId.size()] : '__invalid__';
+        let mtrRef = /databases/$(database)/documents/multi_tier_referral_claims/$(claimId);
+        return nId.matches('^notif_MTR_RF[BCD]_[a-zA-Z0-9_\\-]+$') &&
+          !exists(mtrRef) &&
+          existsAfter(mtrRef) &&
+          getAfter(mtrRef).data is map &&
+          getAfter(mtrRef).data.get('buyer_uid', '') == authUid &&
+          inc.get('uid', null) == getAfter(mtrRef).data.get('upline_uid', '');
+      }
       allow get: if isValidId(notifId) && (
         isAdmin() ||
         resource == null ||
@@ -2624,16 +3249,31 @@ service cloud.firestore {
           getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data is map &&
           incoming().get('uid', null) == getAfter(/databases/$(database)/documents/invite_bonus_claims/$(request.auth.uid)).data.get('referrer_uid', '')
         ) ||
+        isValidMultiTierNotifCreate(notifId, incoming(), request.auth.uid) ||
         isAdmin()
       );
-      allow update, delete: if isAdmin() || (
+      allow update: if isAdmin() || (
         isSignedIn() &&
         resource != null &&
-        docHasUid(resource.data, request.auth.uid)
+        docHasUid(resource.data, request.auth.uid) &&
+        (
+          resource.data.get('category', '') != 'debit_notice' ||
+          (
+            request.resource != null &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_read', 'acknowledged_at', 'updatedAt']) &&
+            request.resource.data.get('is_read', 0) == 1
+          )
+        )
+      );
+      allow delete: if isAdmin() || (
+        isSignedIn() &&
+        resource != null &&
+        docHasUid(resource.data, request.auth.uid) &&
+        resource.data.get('category', '') != 'debit_notice'
       );
     }
 
-    // --- Collection: /support_tickets/{ticketId} (Zero permanent delete; Archive/Hide only) ---
+    // --- Collection: /support_tickets/{ticketId} (Zero permanent delete; Admin strictly transfer-only) ---
     match /support_tickets/{ticketId} {
       function isValidGuestTicketId(id) {
         return id.matches('^tkt_guest_[a-zA-Z0-9_\\-]{8,64}_[a-zA-Z0-9_\\-]{16,64}$');
@@ -2646,16 +3286,22 @@ service cloud.firestore {
           d.guest_token.size() >= 16 &&
           id == ('tkt_guest_' + d.guest_session_id + '_' + d.guest_token);
       }
+      function isTransferredSupportTicket(d) {
+        return d is map && (
+          d.get('status', '') in ['agent_requested', 'agent_active', 'resolution_proposed'] ||
+          d.get('agent_handoff_stage', '') == 'transferred'
+        );
+      }
       allow get: if isValidId(ticketId) && (
-        isAdmin() ||
+        (isAdmin() && resource != null && isTransferredSupportTicket(resource.data)) ||
         (isSignedIn() && (resource == null ? ticketId == ('tkt_mem_' + request.auth.uid) : docHasUid(resource.data, request.auth.uid))) ||
         (isValidGuestTicketId(ticketId) && (resource == null || guestTicketDataMatchesId(resource.data, ticketId)))
       );
-      allow list: if isAdmin() || (
+      allow list: if (isAdmin() && resource != null && isTransferredSupportTicket(resource.data)) || (
         isSignedIn() && resource != null && resource.data.uid == request.auth.uid
       );
       allow create: if isValidId(ticketId) && (
-        isAdmin() ||
+        (isAdmin() && isTransferredSupportTicket(incoming())) ||
         (isSignedIn() && docHasUid(incoming(), request.auth.uid) && ticketId == ('tkt_mem_' + request.auth.uid)) ||
         (isValidGuestTicketId(ticketId) && guestTicketDataMatchesId(incoming(), ticketId))
       );
@@ -2663,30 +3309,84 @@ service cloud.firestore {
         (
           isSignedIn() &&
           docHasUid(resource.data, request.auth.uid) &&
-          request.resource.data.get('uid', null) == resource.data.get('uid', null)
+          request.resource.data.get('uid', null) == resource.data.get('uid', null) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'ticket_number', 'problem_summary', 'status', 'ai_paused', 'agent_replied',
+            'agent_handoff_stage', 'agent_handoff_details', 'ai_transfer_summary', 'agent_requested_at',
+            'wait_notice_sent', 'resolution_confirmed_at', 'unanswered_repeat_count',
+            'unread_for_member', 'unread_for_agent', 'last_topic_key',
+            'member_name', 'member_code', 'member_phone', 'uid',
+            'updated_at', 'updatedAt'
+          ]) &&
+          (
+            !isTransferredSupportTicket(resource.data) ||
+            request.resource.data.get('status', '') in ['agent_requested', 'agent_active', 'resolution_proposed', 'resolved']
+          ) &&
+          (
+            !isTransferredSupportTicket(resource.data) ||
+            request.resource.data.get('status', '') == 'resolved' ||
+            request.resource.data.get('ai_paused', 0) == 1 ||
+            request.resource.data.get('ai_paused', false) == true
+          ) &&
+          (
+            !('agent_replied' in request.resource.data.diff(resource.data).affectedKeys()) ||
+            (
+              resource.data.get('agent_replied', 0) != 1 &&
+              request.resource.data.get('agent_replied', 0) == 0
+            )
+          )
         ) ||
         (
           isValidGuestTicketId(ticketId) &&
           guestTicketDataMatchesId(resource.data, ticketId) &&
           request.resource.data.get('uid', 'invalid') == null &&
           request.resource.data.get('guest_token', '') == resource.data.guest_token &&
-          request.resource.data.get('guest_session_id', '') == resource.data.guest_session_id
+          request.resource.data.get('guest_session_id', '') == resource.data.guest_session_id &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'ticket_number', 'problem_summary', 'status', 'ai_paused', 'agent_replied',
+            'agent_handoff_stage', 'agent_handoff_details', 'ai_transfer_summary', 'agent_requested_at',
+            'wait_notice_sent', 'resolution_confirmed_at', 'unanswered_repeat_count',
+            'unread_for_member', 'unread_for_agent', 'last_topic_key',
+            'updated_at', 'updatedAt'
+          ]) &&
+          (
+            !isTransferredSupportTicket(resource.data) ||
+            request.resource.data.get('status', '') in ['agent_requested', 'agent_active', 'resolution_proposed', 'resolved']
+          ) &&
+          (
+            !isTransferredSupportTicket(resource.data) ||
+            request.resource.data.get('status', '') == 'resolved' ||
+            request.resource.data.get('ai_paused', 0) == 1 ||
+            request.resource.data.get('ai_paused', false) == true
+          ) &&
+          (
+            !('agent_replied' in request.resource.data.diff(resource.data).affectedKeys()) ||
+            (
+              resource.data.get('agent_replied', 0) != 1 &&
+              request.resource.data.get('agent_replied', 0) == 0
+            )
+          )
         ) ||
-        isAdmin()
+        (isAdmin() && isTransferredSupportTicket(resource.data))
       );
-      allow delete: if isValidId(ticketId) && isAdmin();
+      allow delete: if false;
 
       // Subcollection: /support_tickets/{ticketId}/messages/{msgId}
       match /messages/{msgId} {
         function isValidClientSupportMsg(d) {
           return d is map &&
-            d.get('sender_type', '') == 'user' &&
+            d.get('sender_type', '') in ['user', 'ai', 'system'] &&
             d.get('sender_id', '') != 'ADMIN' &&
-            !('is_archived' in d) &&
-            !('is_hidden' in d) &&
+            (!('doc_id' in d) || d.doc_id == msgId) &&
+            (!('is_archived' in d) || d.is_archived == 0 || d.is_archived == false) &&
+            (!('is_hidden' in d) || d.is_hidden == 0 || d.is_hidden == false) &&
             !('archived_at' in d) &&
             !('archived_by' in d) &&
             (!('content' in d) || (d.content is string && d.content.size() <= 4000));
+        }
+        function isParentTicketTransferredForAdmin(tId) {
+          return exists(/databases/$(database)/documents/support_tickets/$(tId)) &&
+            isTransferredSupportTicket(get(/databases/$(database)/documents/support_tickets/$(tId)).data);
         }
         function parentGuestTicketVerified(tId) {
           let parentExists = exists(/databases/$(database)/documents/support_tickets/$(tId));
@@ -2702,17 +3402,17 @@ service cloud.firestore {
             d.get('guest_token', '') == get(/databases/$(database)/documents/support_tickets/$(tId)).data.guest_token;
         }
         allow get: if isValidId(ticketId) && isValidId(msgId) && (
-          isAdmin() ||
+          (isAdmin() && isParentTicketTransferredForAdmin(ticketId)) ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
           parentGuestTicketVerified(ticketId)
         );
         allow list: if isValidId(ticketId) && (
-          isAdmin() ||
+          (isAdmin() && isParentTicketTransferredForAdmin(ticketId)) ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid)) ||
           parentGuestTicketVerified(ticketId)
         );
         allow create: if isValidId(ticketId) && isValidId(msgId) && (
-          isAdmin() ||
+          (isAdmin() && isParentTicketTransferredForAdmin(ticketId)) ||
           (isSignedIn() && ticketId == ('tkt_mem_' + request.auth.uid) && isValidClientSupportMsg(incoming())) ||
           (parentGuestTicketMatchesIncomingToken(ticketId, incoming()) && isValidClientSupportMsg(incoming()))
         );
@@ -2723,8 +3423,9 @@ service cloud.firestore {
           resource.data is map &&
           request.resource.data is map &&
           isAdmin() &&
+          isParentTicketTransferredForAdmin(ticketId) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_archived', 'is_hidden', 'archived_at', 'archived_by']);
-        allow delete: if isValidId(ticketId) && isValidId(msgId) && isAdmin();
+        allow delete: if false;
       }
     }
 

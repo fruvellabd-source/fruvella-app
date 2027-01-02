@@ -1,7 +1,8 @@
 {
   "firestore": {
     "database": "ai-studio-fruvella-c80407a2-0568-4978-8049-51f7e86340bb",
-    "rules": "firestore.rules"
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
   },
   "hosting": {
     "public": "dist",

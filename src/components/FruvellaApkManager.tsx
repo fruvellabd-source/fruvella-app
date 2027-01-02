@@ -15,12 +15,11 @@ import {
   X,
 } from 'lucide-react';
 import { getAdminToken } from '../api.ts';
-import { auth } from '../firebase.ts';
 import { isSafeClientLogoUrl } from './FruitVisual.tsx';
 
 interface ApkStatus {
   available: boolean;
-  storage?: 'cloudflare-r2' | 'local-server';
+  storage?: 'github-releases' | 'cloudflare-r2' | 'local-server';
   url: string;
   downloadPageUrl: string;
   fileName: string;
@@ -32,7 +31,6 @@ interface ApkStatus {
 }
 
 const DIRECT_APK_URL = 'https://fruvella.xyz/download/client/fruvella-client.apk';
-const R2_WORKER_BASE = String((import.meta as any)?.env?.VITE_R2_APK_WORKER_URL || '').replace(/\/+$/, '');
 const DEFAULT_APK_VERSION = '1.7';
 const DEFAULT_APK_VERSION_CODE = '8';
 const APP_ICON_PRIMARY = '/fruvella-app-icon.png';
@@ -140,6 +138,9 @@ export function FruvellaApkManager({
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [r2ConfigError, setR2ConfigError] = useState('');
   const [copied, setCopied] = useState(false);
 
   const [appIconSrc, setAppIconSrc] = useState<string>(APP_ICON_PRIMARY);
@@ -170,21 +171,66 @@ export function FruvellaApkManager({
   }, [apkDownloadEnabled]);
 
   const loadStatus = useCallback(async () => {
-    const r2Url = `${R2_WORKER_BASE}/api/apk/r2/status`;
-    const r2Data = await fetchJsonIfValid(r2Url, { cache: 'no-store' });
-    if (r2Data) {
+    setR2ConfigError('');
+    const pubData = await fetchJsonIfValid('/api/apk/status', { cache: 'no-store' });
+    if (pubData && pubData.available) {
       setWorkerOnline(true);
-      setStatus(r2Data);
+      setStatus(pubData);
       return;
     }
+
     const token = getAdminToken();
     const serverData = await fetchJsonIfValid('/api/admin/apk/status', {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       cache: 'no-store',
     });
-    if (serverData) {
-      setWorkerOnline(serverData.storage === 'cloudflare-r2');
+    if (serverData && serverData.available) {
+      setWorkerOnline(true);
       setStatus(serverData);
+      return;
+    }
+
+    // Static hosting fallback: query GitHub Releases directly via fetchRemoteApkStatus
+    try {
+      const ghRes = await fetch('https://api.github.com/repos/fruvellabd-source/fruvella-app/releases/latest', {
+        cache: 'no-store',
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (ghRes.ok) {
+        const gh = await ghRes.json();
+        const assets = Array.isArray(gh?.assets) ? gh.assets : [];
+        const apkAsset =
+          assets.find((a: any) => String(a?.name || '').toLowerCase() === 'fruvella-client.apk') ||
+          assets.find((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'));
+        if (apkAsset && Number(apkAsset.size || 0) >= 1024) {
+          const rawTag = String(gh.tag_name || '').trim().replace(/^v/i, '');
+          const codeMatch = /(?:versionCode|Code|Build)\s*[:#]?\s*(\d+)/i.exec(
+            `${String(gh.name || '')} ${String(gh.body || '')}`
+          );
+          const parsedCode = codeMatch ? parseInt(codeMatch[1], 10) : null;
+          setWorkerOnline(Boolean(pubData));
+          setStatus({
+            available: true,
+            storage: 'github-releases',
+            url: DIRECT_APK_URL,
+            downloadPageUrl: '/download/client',
+            fileName: String(apkAsset.name || 'fruvella-client.apk'),
+            versionLabel: rawTag || null,
+            versionCode: parsedCode && Number.isFinite(parsedCode) && parsedCode > 0 ? parsedCode : null,
+            sizeBytes: Number(apkAsset.size || 0),
+            sha256: null,
+            updatedAt: String(apkAsset.updated_at || gh.published_at || '') || null,
+          });
+          return;
+        }
+      }
+    } catch {
+      // ignore GitHub fallback error
+    }
+
+    if (pubData || serverData) {
+      setWorkerOnline(true);
+      setStatus(pubData || serverData);
       return;
     }
     setWorkerOnline(false);
@@ -194,11 +240,20 @@ export function FruvellaApkManager({
     void loadStatus();
   }, [loadStatus]);
 
-  function handleCopy() {
-    navigator.clipboard?.writeText(DIRECT_APK_URL).catch(() => {});
-    setCopied(true);
-    notify('APK ডাউনলোড লিংক কপি হয়েছে!');
-    setTimeout(() => setCopied(false), 2000);
+  async function handleCopy() {
+    if (!navigator.clipboard?.writeText) {
+      notify('কপি করা যায়নি। অনুগ্রহ করে লিংকটি ম্যানুয়ালি কপি করুন।');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(DIRECT_APK_URL);
+      setCopied(true);
+      notify('APK ডাউনলোড লিংক কপি হয়েছে!');
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+      notify('কপি করা যায়নি। অনুগ্রহ করে লিংকটি ম্যানুয়ালি কপি করুন।');
+    }
   }
 
   function handleAppIconError() {
@@ -401,39 +456,6 @@ export function FruvellaApkManager({
       const parsedCode = Math.max(1, Math.floor(Number(versionCodeInput) || Number(DEFAULT_APK_VERSION_CODE)));
       const uploadQuery = `version=${safeVer}&versionCode=${parsedCode}`;
       const token = getAdminToken();
-      let r2BlockedReason = '';
-
-      const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
-      if (firebaseIdToken) {
-        const r2Res = await fetch(`${R2_WORKER_BASE}/api/apk/r2/upload?${uploadQuery}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/vnd.android.package-archive',
-            Authorization: `Bearer ${firebaseIdToken}`,
-          },
-          body: file,
-        }).catch(() => null);
-        if (r2Res) {
-          const ct = (r2Res.headers.get('content-type') || '').toLowerCase();
-          if (ct.includes('application/json')) {
-            const r2Json = await r2Res.json().catch(() => ({}));
-            if (r2Res.ok && r2Json?.ok) {
-              setWorkerOnline(true);
-              setStatus(r2Json.status || null);
-              setSelectedFile(null);
-              notify('fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!');
-              return;
-            }
-            if (r2Res.status !== 404 && r2Res.status !== 405) {
-              notify(r2Json.error || 'Cloudflare R2-তে APK আপলোড ব্যর্থ হয়েছে।');
-              return;
-            }
-          } else {
-            r2BlockedReason =
-              'fruvella.xyz-এ Cloudflare Worker (/api/apk/*) এখনো রাউট করা হয়নি — Cloudflare-এ Orange Cloud ও Worker Deploy প্রয়োজন।';
-          }
-        }
-      }
 
       const res = await fetch(`/api/admin/apk/upload?${uploadQuery}`, {
         method: 'POST',
@@ -445,25 +467,17 @@ export function FruvellaApkManager({
       });
       const resCt = (res.headers.get('content-type') || '').toLowerCase();
       if (!resCt.includes('application/json')) {
-        setWorkerOnline(false);
-        notify(
-          r2BlockedReason ||
-            'APK আপলোড রুট পাওয়া যায়নি (HTML এসেছে)। Cloudflare Worker ডিপ্লয় ও fruvella.xyz প্রক্সি চালু করুন।'
-        );
+        notify('সরাসরি রিলিজের জন্য GitHub Actions থেকে Build Fruvella APK চালান (স্ট্যাটিক হোস্টিংয়ে লোকাল আপলোড নেই)।');
         return;
       }
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok) {
-        notify(json.error || 'APK আপলোড ব্যর্থ হয়েছে। Cloudflare Worker চালু আছে কি না যাচাই করুন।');
+        notify(json.error || 'APK আপলোড ব্যর্থ হয়েছে।');
         return;
       }
       setStatus(json.status || null);
       setSelectedFile(null);
-      notify(
-        json.status?.storage === 'cloudflare-r2'
-          ? 'fruvella-client.apk সফলভাবে Cloudflare R2-তে আপলোড হয়েছে!'
-          : 'fruvella-client.apk সফলভাবে সার্ভারে আপলোড হয়েছে!'
-      );
+      notify('fruvella-client.apk সফলভাবে সার্ভারে আপলোড হয়েছে!');
     } catch {
       notify('APK আপলোড করার সময় নেটওয়ার্ক সমস্যা হয়েছে।');
     } finally {
@@ -473,23 +487,12 @@ export function FruvellaApkManager({
 
   async function handleRemove() {
     if (!status?.available) return;
+    setRemoving(true);
     try {
-      const firebaseIdToken = await auth.currentUser?.getIdToken().catch(() => null);
-      if (status.storage === 'cloudflare-r2' && firebaseIdToken) {
-        const r2Del = await fetch(`${R2_WORKER_BASE}/api/apk/r2`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${firebaseIdToken}` },
-        }).catch(() => null);
-        if (r2Del && (r2Del.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
-          const r2DelJson = await r2Del.json().catch(() => ({}));
-          if (r2Del.ok && r2DelJson?.ok) {
-            await loadStatus();
-            notify('Cloudflare R2 থেকে APK সরানো হয়েছে।');
-            return;
-          }
-          notify(r2DelJson.error || 'Cloudflare R2 থেকে APK সরানো যায়নি।');
-          return;
-        }
+      if (status.storage === 'github-releases') {
+        setConfirmRemoveOpen(false);
+        notify('GitHub Releases-এর ফাইল সরাতে GitHub Repository -> Releases থেকে মুছুন।');
+        return;
       }
       const token = getAdminToken();
       const res = await fetch('/api/admin/apk', {
@@ -499,13 +502,16 @@ export function FruvellaApkManager({
       const resCt = (res.headers.get('content-type') || '').toLowerCase();
       const json = resCt.includes('application/json') ? await res.json().catch(() => ({})) : {};
       if (res.ok && resCt.includes('application/json') && json?.ok) {
+        setConfirmRemoveOpen(false);
         await loadStatus();
         notify('আপলোডকৃত APK সরানো হয়েছে।');
       } else {
-        notify(json?.error || 'APK সরানো যায়নি (Cloudflare Worker/Server সংযোগ নেই)।');
+        notify(json?.error || 'APK সরানো যায়নি।');
       }
     } catch {
       notify('APK সরানোর সময় সমস্যা হয়েছে।');
+    } finally {
+      setRemoving(false);
     }
   }
 
@@ -531,10 +537,10 @@ export function FruvellaApkManager({
           )}
           <div>
             <h3 className="font-bold text-sm text-slate-900">
-              FRUVELLA Android APK ডাউনলোড সিস্টেম (Cloudflare R2)
+              FRUVELLA Android APK ডাউনলোড সিস্টেম (GitHub Releases)
             </h3>
             <p className="text-xs text-slate-600">
-              Firebase Spark Free রেখে Cloudflare Worker + R2 দিয়ে সরাসরি ডাউনলোড ও Install/Update চালু হবে।
+              GitHub Actions থেকে তৈরি APK সরাসরি GitHub Releases ও Cloudflare Worker প্রক্সির মাধ্যমে এই স্থায়ী লিংকে ডাউনলোড হবে।
             </p>
           </div>
         </div>
@@ -549,12 +555,12 @@ export function FruvellaApkManager({
             }`}
           >
             {status?.available
-              ? status.storage === 'cloudflare-r2'
-                ? 'R2 চালু আছে'
+              ? status.storage === 'github-releases'
+                ? 'GitHub Release চালু'
                 : 'সার্ভার চালু আছে'
               : workerOnline === false
               ? 'Worker সংযুক্ত নয়'
-              : 'APK আপলোড বাকি'}
+              : 'রিলিজ বাকি'}
           </span>
           <span
             className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
@@ -594,7 +600,7 @@ export function FruvellaApkManager({
 
       {workerOnline === false && (
         <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
-          <strong>সতর্কতা:</strong> এই মুহূর্তে <code className="font-mono">fruvella.xyz/api/apk/*</code> রুটটি Cloudflare Worker-এ যাচ্ছে না (সরাসরি Firebase Hosting-এ হিট হচ্ছে, তাই <code className="font-mono">.apk</code> HTTP 412 দেখাচ্ছে)। Cloudflare DNS-এ Orange Cloud চালু করে <code className="font-mono">cloudflare-worker/</code> ডিপ্লয় করলে সরাসরি R2 আপলোড ও ডাউনলোড চালু হবে।
+          <strong>তথ্য:</strong> <code className="font-mono">fruvella.xyz/api/apk/*</code> ও <code className="font-mono">fruvella.xyz/download/client/fruvella-client.apk</code> রুট Cloudflare Dashboard-এ Worker হিসেবে ডিপ্লয় করলে সরাসরি GitHub Releases থেকে ফাইল নামবে।
         </div>
       )}
 
@@ -801,13 +807,20 @@ export function FruvellaApkManager({
             </a>
             <button
               type="button"
-              onClick={handleRemove}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-rose-300 bg-white hover:bg-rose-50 text-rose-700 text-xs font-bold"
+              disabled={removing || busy}
+              onClick={() => setConfirmRemoveOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-700 text-xs font-bold"
             >
               <Trash2 className="w-3.5 h-3.5" />
               সরান
             </button>
           </div>
+        )}
+        {r2ConfigError && (
+          <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex items-start gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{r2ConfigError}</span>
+          </p>
         )}
       </div>
 
@@ -970,6 +983,39 @@ export function FruvellaApkManager({
           )}
         </div>
       </div>
+
+      {confirmRemoveOpen && (
+        <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white rounded-2xl shadow-2xl border border-rose-200 p-5 space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="text-base font-extrabold text-rose-800">
+                APK ফাইল সরানো নিশ্চিত করুন
+              </h3>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                আপনি কি নিশ্চিতভাবে আপলোডকৃত <strong>fruvella-client.apk</strong> ফাইলটি সরাতে চান? সরালে ডাউনলোড লিংক থেকে নতুন ফাইল পাওয়া যাবে না।
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={removing}
+                onClick={() => setConfirmRemoveOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                বাতিল
+              </button>
+              <button
+                type="button"
+                disabled={removing}
+                onClick={() => void handleRemove()}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold"
+              >
+                {removing ? 'সরানো হচ্ছে…' : 'হ্যাঁ, সরিয়ে দিন'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

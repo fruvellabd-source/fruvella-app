@@ -54,6 +54,7 @@ export function AppUpdatePrompt() {
     const checkForUpdate = () => {
       const currentLocal = getLocalInstalledApkInfo();
       if (active) setLocalInfo(currentLocal);
+      if (!currentLocal.insideAndroidApp) return;
       fetchRemoteApkStatus()
         .then((status) => {
           if (!active || !status) return;

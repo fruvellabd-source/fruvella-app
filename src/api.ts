@@ -41,16 +41,40 @@ function sanitizeBaseUrl(raw?: string | null): string | null {
   return null;
 }
 
+const TRUSTED_REMOTE_API_HOSTS = new Set(['fruvella-app.onrender.com']);
+
+function isTrustedRemoteBaseUrl(raw?: string | null): string | null {
+  const sanitized = sanitizeBaseUrl(raw);
+  if (!sanitized) return null;
+  try {
+    const u = new URL(sanitized);
+    const host = u.hostname.toLowerCase();
+    if (typeof window !== 'undefined' && u.origin === window.location.origin) {
+      return sanitized;
+    }
+    if (u.protocol === 'https:' && TRUSTED_REMOTE_API_HOSTS.has(host)) {
+      return sanitized;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      (host === 'localhost' || host === '127.0.0.1') &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+    ) {
+      return sanitized;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return null;
+}
+
 function getConfiguredRemoteApiBase(): string | null {
   try {
     if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      const paramBase = sanitizeBaseUrl(params.get('api') || params.get('apiBase'));
-      if (paramBase) {
-        writeStored(API_BASE_STORAGE_KEY, paramBase);
-        return paramBase;
-      }
-      const winBase = sanitizeBaseUrl((window as any).__FRUVELLA_API_BASE__);
+      // Security: always purge any previously stored external API base URL so tokens are never leaked.
+      writeStored(API_BASE_STORAGE_KEY, null);
+
+      const winBase = isTrustedRemoteBaseUrl((window as any).__FRUVELLA_API_BASE__);
       if (winBase) return winBase;
 
       // fruvella.xyz -> Render backend, onrender.com -> relative path
@@ -58,17 +82,14 @@ function getConfiguredRemoteApiBase(): string | null {
       if (host === 'fruvella.xyz' || host === 'www.fruvella.xyz' || host.endsWith('.fruvella.xyz')) {
         return 'https://fruvella-app.onrender.com';
       }
-      if (host.includes('onrender.com') || host.includes('localhost') || host.includes('127.0.0.1')) {
+      if (host.includes('onrender.com') || host === 'localhost' || host === '127.0.0.1') {
         return null;
       }
-
-      const storedBase = sanitizeBaseUrl(readStored(API_BASE_STORAGE_KEY));
-      if (storedBase) return storedBase;
     }
   } catch {
     // ignore URL parse error
   }
-  const envBase = sanitizeBaseUrl(
+  const envBase = isTrustedRemoteBaseUrl(
     (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL) || ''
   );
   return envBase;
@@ -108,10 +129,11 @@ let memoryAuthToken: string | null = null;
 let memoryAdminToken: string | null = null;
 let memoryAgentToken: string | null = null;
 
-// Clean up any legacy Express bearer tokens left in localStorage
+// Clean up any legacy Express bearer tokens and untrusted saved API base URL left in localStorage
 for (const legacyKey of LEGACY_TOKEN_KEYS) {
   writeStored(legacyKey, null);
 }
+writeStored(API_BASE_STORAGE_KEY, null);
 
 const GUEST_SUPPORT_KEY = 'fruvella_guest_support_id';
 const GUEST_TOKEN_KEY = 'fruvella_guest_token';
@@ -367,7 +389,8 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
     cleanPath.startsWith('/api/orders/') ||
     cleanPath === '/api/target/status' ||
     cleanPath === '/api/target/claim' ||
-    cleanPath === '/api/notifications/read-all'
+    cleanPath === '/api/notifications/read-all' ||
+    cleanPath.startsWith('/api/notifications/')
   ) {
     return true;
   }
@@ -398,6 +421,7 @@ export function isFirestoreAuthoritativePath(rawUrl: string): boolean {
       /^\/api\/admin\/members\/[^/]+$/.test(cleanPath) ||
       (cleanPath.startsWith('/api/admin/members/') &&
         (cleanPath.endsWith('/credit') ||
+          cleanPath.endsWith('/debit') ||
           cleanPath.endsWith('/status') ||
           cleanPath.endsWith('/unlock-login') ||
           cleanPath.endsWith('/reset-otp') ||
@@ -652,6 +676,8 @@ export async function callServerSupportVision(payload: {
   claimableOrdersCount?: number;
   ownRechargesCount?: number;
   ownRechargesTotal?: number;
+  persistTicketId?: string;
+  persistMsgId?: string;
   conversationHistory?: Array<{ sender_type: string; sender_name: string; content: string }>;
 }): Promise<{
   ok: boolean;
@@ -661,6 +687,7 @@ export async function callServerSupportVision(payload: {
   needsAgent: boolean;
   suggestedAction?: string | null;
   navTarget?: string | null;
+  persistedMsgId?: string | null;
 }> {
   const headers = buildApiHeaders(
     { method: 'POST' },
@@ -721,14 +748,19 @@ export async function callServerSupportAiChat(payload: {
   withdrawFeePercent?: string;
   withdrawTimeLabel?: string;
   minWithdrawAmount?: string;
+  maxWithdrawAmount?: string;
   minTopupAmount?: string;
   targetDays?: string;
   targetRechargeAmount?: string;
   targetBonusAmount?: string;
   appAnnouncement?: string;
   appDownloadLink?: string;
+  telegramEnabled?: boolean;
   telegramGroupLink?: string;
   liveAdminInfo?: LiveAdminPublicInfo;
+  persistTicketId?: string;
+  persistMsgId?: string;
+  createdAtIso?: string;
   conversationHistory?: Array<{ sender_type: string; sender_name: string; content: string }>;
 }): Promise<{
   ok: boolean;
@@ -738,6 +770,7 @@ export async function callServerSupportAiChat(payload: {
   needsAgent: boolean;
   suggestedAction?: string | null;
   navTarget?: string | null;
+  persistedMsgId?: string | null;
 }> {
   const headers = buildApiHeaders(
     { method: 'POST' },
@@ -793,6 +826,7 @@ export async function callServerSupportAiChatStream(
   needsAgent: boolean;
   suggestedAction?: string | null;
   navTarget?: string | null;
+  persistedMsgId?: string | null;
 }> {
   const headers = {
     ...buildApiHeaders({ method: 'POST' }, payload.isGuest ? null : undefined),
@@ -882,6 +916,71 @@ export async function callServerSupportAiChatStream(
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+export async function callServerPersistSystemMessage(payload: {
+  ticketId: string;
+  msgId?: string;
+  kind: 'welcome' | 'handoff_done' | 'agent_busy' | 'resolved_system' | 'promo' | 'migrate_from_guest';
+  isGuest?: boolean;
+  guestSessionId?: string | null;
+  guestToken?: string | null;
+  firebaseIdToken?: string | null;
+}): Promise<{ ok: boolean; msgId?: string; content?: string; sender_type?: string }> {
+  const headers = buildApiHeaders(
+    { method: 'POST' },
+    payload.isGuest ? null : undefined
+  );
+  const res = await fetchWithBaseResolution(
+    '/api/support/persist-system-message',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    false,
+    0
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw Object.assign(new Error(data?.error || SERVER_BUSY_BN), { status: res.status || 502 });
+  }
+  return data;
+}
+
+export async function callServerPersistAiReply(payload: {
+  ticketId: string;
+  msgId: string;
+  content: string;
+  topicKey?: string;
+  actionType?: string | null;
+  navTarget?: string | null;
+  unanswered?: number;
+  createdAtIso?: string;
+  isGuest?: boolean;
+  guestSessionId?: string | null;
+  guestToken?: string | null;
+  firebaseIdToken?: string | null;
+}): Promise<{ ok: boolean; msgId?: string }> {
+  const headers = buildApiHeaders(
+    { method: 'POST' },
+    payload.isGuest ? null : undefined
+  );
+  const res = await fetchWithBaseResolution(
+    '/api/support/persist-ai-reply',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    false,
+    0
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw Object.assign(new Error(data?.error || SERVER_BUSY_BN), { status: res.status || 502 });
+  }
+  return data;
 }
 
 export async function fetchServerSessionMe<T = any>(

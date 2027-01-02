@@ -7,4 +7,15 @@ coverage/
 .env*
 !.env.example
 data/backups/
-
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/support_media/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.bak

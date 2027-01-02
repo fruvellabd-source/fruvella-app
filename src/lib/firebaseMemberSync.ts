@@ -11,6 +11,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   query,
@@ -1679,7 +1680,7 @@ export async function fetchMemberPaymentAccountsFromFirestore(uid: string): Prom
     if (snap.empty) return [];
     const mapped = snap.docs.map((d, i) => {
       const data = d.data() as Record<string, any>;
-      const rawStatus = String(data.approval_status || 'approved');
+      const rawStatus = String(data.approval_status || 'pending_admin');
       const createdIso =
         typeof data.createdAt?.toDate === 'function'
           ? data.createdAt.toDate().toISOString()
@@ -1706,12 +1707,13 @@ export async function fetchMemberPaymentAccountsFromFirestore(uid: string): Prom
         if (b.is_primary !== a.is_primary) return b.is_primary - a.is_primary;
         return a.updated_at < b.updated_at ? 1 : -1;
       });
-    const chosen =
-      approved.length > 0
-        ? approved[0]
-        : mapped
-            .filter((a) => a.approval_status === 'pending' || a.approval_status === 'pending_admin')
-            .sort((a, b) => a._createdIso.localeCompare(b._createdIso))[0];
+    const pending = mapped
+      .filter((a) => a.approval_status === 'pending' || a.approval_status === 'pending_admin')
+      .sort((a, b) => a._createdIso.localeCompare(b._createdIso));
+    const rejected = mapped
+      .filter((a) => a.approval_status === 'rejected')
+      .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+    const chosen = approved[0] || pending[0] || rejected[0];
     if (!chosen) return [];
     const { _createdIso: _ignore, ...clean } = chosen;
     return [clean];
@@ -1958,12 +1960,17 @@ export async function syncCustomerOrderToFirestore(
       const nextProdBonusTotal = Math.round((Number(mData.product_bonus_total || 0) + uploadBonusAmt) * 100) / 100;
       const nextPending = Math.round((Number(mData.pending_amount || 0) + totalPendingForOrder) * 100) / 100;
 
+      const prevMaxProdPrice = Math.max(0, Number(mData.max_product_price || 0));
+      const ordUnitPrice = Math.max(0, Number(ord.product_price || 0));
+      const nextMaxProdPrice = Math.max(prevMaxProdPrice, ordUnitPrice);
+
       tx.update(memRef, {
         topup_wallet_balance: curTopup,
         wallet_balance: finalWallet,
         product_bonus_total: nextProdBonusTotal,
         pending_amount: nextPending,
         last_order_num: orderNum,
+        max_product_price: nextMaxProdPrice,
         updatedAt: serverTimestamp(),
       });
 
@@ -2049,59 +2056,59 @@ export async function syncCustomerOrderToFirestore(
       oneTimeInviteAmt <= 100000
     ) {
       const claimRef = doc(db, 'invite_bonus_claims', uid);
-      const [claimSnap, refIdxSnap] = await Promise.all([
+      const [claimSnap, refIdxSnap, cfgSnap] = await Promise.all([
         getDoc(claimRef).catch(() => null),
         getDoc(doc(db, 'member_referral_index', buyerRefCode)).catch(() => null),
+        getDoc(doc(db, 'public_config', 'app_settings')).catch(() => null),
       ]);
-      if (claimSnap && !claimSnap.exists() && refIdxSnap?.exists()) {
+      const cfg = cfgSnap?.exists() ? (cfgSnap.data() as Record<string, any>) : {};
+      const refEnabled = cfg.referral_bonus_enabled !== false && cfg.referral_bonus_enabled !== 'false';
+      const minProdPrice = Math.max(0, Number(cfg.referral_min_product_price || 0) || 0);
+      const ordUnitPrice = Math.max(0, Number(ord.product_price || 0));
+      if (refEnabled && ordUnitPrice >= minProdPrice && claimSnap && !claimSnap.exists() && refIdxSnap?.exists()) {
         const refUid = String(refIdxSnap.data()?.uid || '').trim();
         if (refUid && refUid !== uid) {
-          const refSnap = await getDoc(doc(db, 'members', refUid)).catch(() => null);
-          if (refSnap?.exists()) {
-            const refBal = Number(refSnap.data()?.wallet_balance || 0);
-            const refTotal = Number(refSnap.data()?.referral_bonus_total || 0);
-            const refBatch = writeBatch(db);
-            refBatch.set(claimRef, {
-              buyer_uid: uid,
-              referrer_uid: refUid,
-              order_number: orderNum,
-              product_id: Number(ord.product_id || 1),
-              amount: oneTimeInviteAmt,
-              createdAt: serverTimestamp(),
-            });
-            refBatch.update(doc(db, 'members', uid), {
-              referral_bonus_awarded: true,
-              updatedAt: serverTimestamp(),
-            });
-            refBatch.update(doc(db, 'members', refUid), {
-              wallet_balance: Math.round((refBal + oneTimeInviteAmt) * 100) / 100,
-              referral_bonus_total: Math.round((refTotal + oneTimeInviteAmt) * 100) / 100,
-              updatedAt: serverTimestamp(),
-            });
-            const txRefNum = `RFB_FIRST_${uid}`;
-            refBatch.set(doc(db, 'transactions', txRefNum), {
-              tx_number: txRefNum,
-              uid: refUid,
-              type: 'referral_bonus',
-              amount: oneTimeInviteAmt,
-              balance_after: Math.round((refBal + oneTimeInviteAmt) * 100) / 100,
-              status: 'completed',
-              reference_id: orderNum,
-              description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
-              created_at: orderedAtIso,
-              createdAt: serverTimestamp(),
-            });
-            const notifRefId = `notif_rfb_first_${uid}`;
-            refBatch.set(doc(db, 'notifications', notifRefId), {
-              uid: refUid,
-              title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
-              body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য সংগ্রহ করায় এককালীন ৳${oneTimeInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
-              category: 'notice',
-              created_at: orderedAtIso,
-              createdAt: serverTimestamp(),
-            });
-            await refBatch.commit().catch(() => {});
-          }
+          const refBatch = writeBatch(db);
+          refBatch.set(claimRef, {
+            buyer_uid: uid,
+            referrer_uid: refUid,
+            order_number: orderNum,
+            product_id: Number(ord.product_id || 1),
+            amount: oneTimeInviteAmt,
+            createdAt: serverTimestamp(),
+          });
+          refBatch.update(doc(db, 'members', uid), {
+            referral_bonus_awarded: true,
+            updatedAt: serverTimestamp(),
+          });
+          refBatch.update(doc(db, 'members', refUid), {
+            wallet_balance: increment(oneTimeInviteAmt),
+            referral_bonus_total: increment(oneTimeInviteAmt),
+            updatedAt: serverTimestamp(),
+          });
+          const txRefNum = `RFB_FIRST_${uid}`;
+          refBatch.set(doc(db, 'transactions', txRefNum), {
+            tx_number: txRefNum,
+            uid: refUid,
+            type: 'referral_bonus',
+            amount: oneTimeInviteAmt,
+            balance_after: null,
+            status: 'completed',
+            reference_id: orderNum,
+            description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+          const notifRefId = `notif_rfb_first_${uid}`;
+          refBatch.set(doc(db, 'notifications', notifRefId), {
+            uid: refUid,
+            title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+            body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য সংগ্রহ করায় এককালীন ৳${oneTimeInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
+            category: 'notice',
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+          await refBatch.commit().catch(() => {});
         }
       }
     }

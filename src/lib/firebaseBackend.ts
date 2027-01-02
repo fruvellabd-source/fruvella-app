@@ -10,6 +10,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getAggregateFromServer,
   getCountFromServer,
   getDoc,
   getDocFromServer,
@@ -23,6 +24,7 @@ import {
   serverTimestamp,
   setDoc,
   startAfter,
+  sum,
   updateDoc,
   where,
   writeBatch,
@@ -74,9 +76,13 @@ import {
   AGENT_JOINED_NOTICE_BN,
   AGENT_RESOLVED_NOTICE_BN,
   AGENT_WAIT_MS,
+  buildStructuredTransferSummaryBn,
+  isSupportTicketTransferred,
   normalizeTelegramUrl,
   resolveEffectiveHandoffStage,
+  TRANSFERRED_TICKET_STATUSES,
 } from './agentHandoffShared.ts';
+import { buildAdminDebitNotice } from './debitNotice.ts';
 import {
   getMediaHashFromUrl,
   resolveMediaUrl,
@@ -84,12 +90,31 @@ import {
   uploadMediaToFirestore,
 } from './firebaseMedia';
 import {
+  callServerPersistAiReply,
+  callServerPersistSystemMessage,
   callServerSupportAiChat,
   callServerSupportAiChatStream,
   callServerSupportVision,
   resolveApiUrl,
   setGuestSupportId,
 } from '../api.ts';
+
+function toSafeNonNeg(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function resolveConfiguredLoginBonusAmount(settings: Record<string, any> | null | undefined): number {
+  if (!settings) return 0;
+  const rawEnabled = settings.login_bonus_enabled;
+  const enabled =
+    rawEnabled === true ||
+    ['true', '1', 'yes', 'on'].includes(String(rawEnabled ?? '').trim().toLowerCase());
+  if (!enabled) return 0;
+  const amt = Number(settings.login_bonus_amount);
+  if (!Number.isFinite(amt) || amt <= 0) return 0;
+  return Math.round(amt * 100) / 100;
+}
 
 async function callServerGuestSupportChatStream(
   payload: { content: string; clientId?: string; guestSessionId?: string | null },
@@ -538,14 +563,14 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   app_download_link: '',
   telegram_enabled: 'false',
   telegram_group_link: '',
-  login_bonus_enabled: 'true',
-  login_bonus_amount: '200',
+  login_bonus_enabled: 'false',
+  login_bonus_amount: '0',
   referral_bonus_enabled: 'true',
   referral_bonus_amount: '120',
   product_bonus_amount: '80',
-  referral_tier_b_percent: '15',
-  referral_tier_c_percent: '7',
-  referral_tier_d_percent: '4',
+  referral_tier_b_percent: '9',
+  referral_tier_c_percent: '6',
+  referral_tier_d_percent: '3',
   referral_tier_b_amount: '',
   referral_tier_c_amount: '',
   referral_tier_d_amount: '',
@@ -556,8 +581,9 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   admin_referral_code: 'ADM-620935',
   withdraw_fee_percent: '9',
   withdraw_time_label: '২৪ থেকে ৪৮ ঘণ্টা',
-  min_withdraw: '200',
-  min_topup: '200',
+  min_withdraw: '',
+  max_withdraw: '',
+  min_topup: '',
   topup_enabled: 'true',
   withdraw_enabled: 'true',
   orders_enabled: 'true',
@@ -580,9 +606,9 @@ const DEFAULT_APP_SETTINGS: Record<string, string> = {
   config_version: '1',
   maintenance_mode: 'false',
   maintenance_message: 'সিস্টেম আপডেট ও রক্ষণাবেক্ষণ কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর পুনরায় চেষ্টা করুন।',
-  target_days: '10',
-  target_recharge_amount: '70000',
-  target_bonus_amount: '8000',
+  target_days: '',
+  target_recharge_amount: '',
+  target_bonus_amount: '',
   bkash_merchant: '01750060973',
   nagad_merchant: '01750060973',
   bkash_enabled: 'true',
@@ -1040,19 +1066,46 @@ export function evaluateOrderDailyClaimWindow(input: ClaimGuardEvaluationInput):
   };
 }
 
+type SupportMemberStats = {
+  activeOrdersCount: number;
+  claimableOrdersCount: number;
+  ownRechargesCount: number;
+  ownRechargesTotal: number;
+  ownTopupsPendingCount: number;
+  ownTopupsRejectedCount: number;
+  ownTopupsLatestSummary: string;
+  ownWithdrawsCount: number;
+  ownWithdrawsPendingCount: number;
+  ownWithdrawsApprovedTotal: number;
+  ownWithdrawsLatestSummary: string;
+  ownRecentOrdersSummary: string;
+  teamCountB: number;
+  teamCountC: number;
+  teamCountD: number;
+  teamTotalCount: number;
+};
+
+const EMPTY_SUPPORT_MEMBER_STATS: SupportMemberStats = {
+  activeOrdersCount: 0,
+  claimableOrdersCount: 0,
+  ownRechargesCount: 0,
+  ownRechargesTotal: 0,
+  ownTopupsPendingCount: 0,
+  ownTopupsRejectedCount: 0,
+  ownTopupsLatestSummary: '',
+  ownWithdrawsCount: 0,
+  ownWithdrawsPendingCount: 0,
+  ownWithdrawsApprovedTotal: 0,
+  ownWithdrawsLatestSummary: '',
+  ownRecentOrdersSummary: '',
+  teamCountB: 0,
+  teamCountC: 0,
+  teamCountD: 0,
+  teamTotalCount: 0,
+};
+
 const _supportMemberProfileCache = new Map<string, { ts: number; data: UserProfile | null }>();
-const _supportMemberStatsCache = new Map<
-  string,
-  {
-    ts: number;
-    data: {
-      activeOrdersCount: number;
-      claimableOrdersCount: number;
-      ownRechargesCount: number;
-      ownRechargesTotal: number;
-    };
-  }
->();
+const _supportMemberStatsCache = new Map<string, { ts: number; data: SupportMemberStats }>();
 const _supportTicketCache = new Map<string, { ts: number; exists: boolean; data: Record<string, any> }>();
 const _supportMessagesCache = new Map<string, { ts: number; data: SupportMessage[] }>();
 let _firebaseIdTokenCache: { uid: string; ts: number; token: string } | null = null;
@@ -1337,35 +1390,63 @@ export async function migrateGuestSupportTicketToMember(
     );
   }
 
+  const nonUserGuestMsgs: Array<Record<string, any>> = [];
   for (const m of guestMsgs as Array<Record<string, any>>) {
     const migDocId = `mig_${guestId}_${String(m.doc_id || m.docId || m.id).replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 100);
     if (existingMemDocIds.has(migDocId)) continue;
     const origSender = String(m.sender_type || 'ai');
     const isClientUserMsg = origSender === 'user' || origSender === 'member' || origSender === 'guest';
-    const safeSender = isClientUserMsg ? 'user' : origSender === 'agent' ? 'system' : origSender;
+    if (!isClientUserMsg) {
+      nonUserGuestMsgs.push({ ...m, _migDocId: migDocId });
+      continue;
+    }
     const payload: Record<string, any> = {
       id: Number(m.id || Date.now()),
       doc_id: migDocId,
       ticket_id: 1,
-      sender_type: safeSender,
-      ...(origSender === 'agent' ? { migrated_sender_type: 'agent' } : {}),
-      sender_name: isClientUserMsg
-        ? memberProfile?.name || String(m.sender_name || 'সদস্য')
-        : String(m.sender_name || 'FRUVELLA'),
+      sender_type: 'user',
+      sender_name: memberProfile?.name || String(m.sender_name || 'সদস্য'),
       content: String(m.content || '').slice(0, 4000),
       ...(m.media_url ? { media_url: m.media_url } : {}),
       ...(m.media_type ? { media_type: m.media_type } : {}),
       ...(m.media_name ? { media_name: m.media_name } : {}),
       ...(m.action_type ? { action_type: m.action_type } : {}),
       is_unanswered_by_ai: Number(m.is_unanswered_by_ai || 0),
+      is_archived: 0,
+      is_hidden: 0,
       created_at: String(m.created_at || nowIso),
       createdAt: serverTimestamp(),
     };
-    if (!isClientUserMsg) {
-      payload.is_archived = Number(m.is_archived || 0);
-      payload.is_hidden = Number(m.is_hidden || 0);
-    }
     await setDoc(doc(db, 'support_tickets', memTicketId, 'messages', migDocId), payload).catch(() => {});
+  }
+  if (nonUserGuestMsgs.length > 0) {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+    const serverMigRes = await callServerPersistSystemMessage({
+      ticketId: memTicketId,
+      kind: 'migrate_from_guest',
+      isGuest: false,
+      guestSessionId: guestId,
+      guestToken,
+      firebaseIdToken: idToken,
+    }).catch(() => null);
+    if (!serverMigRes?.ok) {
+      for (const m of nonUserGuestMsgs) {
+        const origSender = String(m.sender_type || 'ai');
+        const safeSender: 'ai' | 'system' = origSender === 'ai' ? 'ai' : 'system';
+        await persistSupportMessageClientFallback({
+          ticketId: memTicketId,
+          msgId: String(m._migDocId),
+          senderType: safeSender,
+          senderName: String(m.sender_name || (safeSender === 'ai' ? 'FRUVELLA AI সহায়ক' : 'সিস্টেম')),
+          content: String(m.content || ''),
+          actionType: m.action_type || null,
+          navTarget: m.nav_target || null,
+          unanswered: Number(m.is_unanswered_by_ai || 0),
+          createdAtIso: String(m.created_at || nowIso),
+          idNum: Number(m.id || Date.now()),
+        });
+      }
+    }
   }
 
   _supportTicketCache.delete(memTicketId);
@@ -1377,6 +1458,144 @@ export async function migrateGuestSupportTicketToMember(
   } catch {
     // ignore
   }
+}
+
+async function persistSupportMessageClientFallback(opts: {
+  ticketId: string;
+  msgId: string;
+  senderType: 'ai' | 'system';
+  senderName: string;
+  content: string;
+  actionType?: string | null;
+  navTarget?: string | null;
+  unanswered?: number;
+  guestToken?: string | null;
+  createdAtIso?: string;
+  idNum?: number;
+}): Promise<boolean> {
+  const safeMsgId = String(opts.msgId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+  if (!opts.ticketId || !safeMsgId || !String(opts.content || '').trim()) return false;
+  const msgRef = doc(db, 'support_tickets', opts.ticketId, 'messages', safeMsgId);
+  const nowIso = opts.createdAtIso || new Date().toISOString();
+  try {
+    await setDoc(msgRef, {
+      id: Number(opts.idNum || Date.now()),
+      doc_id: safeMsgId,
+      ticket_id: 1,
+      sender_type: opts.senderType,
+      sender_name: String(
+        opts.senderName || (opts.senderType === 'system' ? 'সিস্টেম' : 'FRUVELLA AI সহায়ক')
+      ).slice(0, 80),
+      content: String(opts.content || '').slice(0, 4000),
+      ...(opts.actionType ? { action_type: String(opts.actionType).slice(0, 64) } : {}),
+      ...(opts.navTarget ? { nav_target: String(opts.navTarget).slice(0, 64) } : {}),
+      ...(opts.guestToken ? { guest_token: String(opts.guestToken).slice(0, 128) } : {}),
+      is_unanswered_by_ai: Number(opts.unanswered || 0),
+      is_archived: 0,
+      is_hidden: 0,
+      created_at: nowIso,
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'permission-denied') {
+      try {
+        const existing = await getDoc(msgRef);
+        if (existing.exists()) return true;
+      } catch {
+        // ignore verification read error
+      }
+    }
+    console.warn('[support-persist] client fallback message write failed', {
+      ticketId: opts.ticketId,
+      msgId: safeMsgId,
+      code: err?.code,
+      message: String(err?.message || '').slice(0, 140),
+    });
+    return false;
+  }
+}
+
+async function persistAiReplyWithFallback(opts: {
+  ticketId: string;
+  msgId: string;
+  content: string;
+  topicKey?: string;
+  actionType?: string | null;
+  navTarget?: string | null;
+  unanswered?: number;
+  createdAtIso?: string;
+  isGuest?: boolean;
+  guestSessionId?: string | null;
+  guestToken?: string | null;
+  firebaseIdToken?: string | null;
+  idNum?: number;
+}): Promise<boolean> {
+  const srvRes = await callServerPersistAiReply({
+    ticketId: opts.ticketId,
+    msgId: opts.msgId,
+    content: opts.content,
+    topicKey: opts.topicKey,
+    actionType: opts.actionType,
+    navTarget: opts.navTarget,
+    unanswered: opts.unanswered,
+    createdAtIso: opts.createdAtIso,
+    isGuest: opts.isGuest,
+    guestSessionId: opts.guestSessionId,
+    guestToken: opts.guestToken,
+    firebaseIdToken: opts.firebaseIdToken,
+  }).catch(() => null);
+  if (srvRes?.ok && srvRes?.msgId) return true;
+  return persistSupportMessageClientFallback({
+    ticketId: opts.ticketId,
+    msgId: opts.msgId,
+    senderType: 'ai',
+    senderName: 'FRUVELLA AI সহায়ক',
+    content: sanitizeSecretContent(opts.content),
+    actionType: opts.actionType,
+    navTarget: opts.navTarget,
+    unanswered: opts.unanswered,
+    guestToken: opts.isGuest ? opts.guestToken : null,
+    createdAtIso: opts.createdAtIso,
+    idNum: opts.idNum,
+  });
+}
+
+async function persistSystemMessageWithFallback(opts: {
+  ticketId: string;
+  msgId: string;
+  kind: 'welcome' | 'handoff_done' | 'agent_busy' | 'resolved_system' | 'promo';
+  fallbackContent: string;
+  fallbackSenderType?: 'ai' | 'system';
+  fallbackActionType?: string | null;
+  isGuest?: boolean;
+  guestSessionId?: string | null;
+  guestToken?: string | null;
+  firebaseIdToken?: string | null;
+  createdAtIso?: string;
+}): Promise<boolean> {
+  const srvRes = await callServerPersistSystemMessage({
+    ticketId: opts.ticketId,
+    msgId: opts.msgId,
+    kind: opts.kind,
+    isGuest: opts.isGuest,
+    guestSessionId: opts.guestSessionId,
+    guestToken: opts.guestToken,
+    firebaseIdToken: opts.firebaseIdToken,
+  }).catch(() => null);
+  if (srvRes?.ok) return true;
+  if (!opts.fallbackContent.trim()) return false;
+  const senderType = opts.fallbackSenderType || (opts.kind === 'resolved_system' ? 'system' : 'ai');
+  return persistSupportMessageClientFallback({
+    ticketId: opts.ticketId,
+    msgId: opts.msgId,
+    senderType,
+    senderName: senderType === 'system' ? 'সিস্টেম' : 'FRUVELLA AI সহায়ক',
+    content: opts.fallbackContent,
+    actionType: opts.fallbackActionType ?? (opts.kind === 'promo' ? 'app_telegram_cta' : null),
+    guestToken: opts.isGuest ? opts.guestToken : null,
+    createdAtIso: opts.createdAtIso,
+  });
 }
 
 async function getCachedFirebaseIdToken(cur: NonNullable<typeof auth.currentUser>): Promise<string | null> {
@@ -1398,9 +1617,9 @@ async function getCachedFirebaseIdToken(cur: NonNullable<typeof auth.currentUser
   }
 }
 
-async function loadSupportMemberProfileCached(uid: string): Promise<UserProfile | null> {
+async function loadSupportMemberProfileCached(uid: string, forceRefresh = false): Promise<UserProfile | null> {
   const cached = _supportMemberProfileCache.get(uid);
-  if (cached && Date.now() - cached.ts < SUPPORT_PROFILE_CACHE_TTL_MS) {
+  if (!forceRefresh && cached && Date.now() - cached.ts < SUPPORT_PROFILE_CACHE_TTL_MS) {
     return cached.data;
   }
   try {
@@ -1415,50 +1634,134 @@ async function loadSupportMemberProfileCached(uid: string): Promise<UserProfile 
   }
 }
 
-async function loadSupportMemberStatsCached(uid: string): Promise<{
-  activeOrdersCount: number;
-  claimableOrdersCount: number;
-  ownRechargesCount: number;
-  ownRechargesTotal: number;
-}> {
+async function loadSupportMemberStatsCached(uid: string, forceRefresh = false): Promise<SupportMemberStats> {
   const cached = _supportMemberStatsCache.get(uid);
-  if (cached && Date.now() - cached.ts < SUPPORT_STATS_CACHE_TTL_MS) {
+  if (!forceRefresh && cached && Date.now() - cached.ts < SUPPORT_STATS_CACHE_TTL_MS) {
     return cached.data;
   }
+  const toStatusBn = (st: string) => {
+    const s = st.toLowerCase();
+    if (s === 'approved' || s === 'completed' || s === 'claimed') return 'অনুমোদিত/সম্পন্ন';
+    if (s === 'pending') return 'অপেক্ষমাণ';
+    if (s === 'rejected' || s === 'cancelled') return 'বাতিল';
+    if (s === 'claim_window_open') return 'ক্লেইম খোলা';
+    if (s === 'waiting_24h' || s === 'active') return 'চলমান';
+    return s || 'অজানা';
+  };
   try {
-    const [ordSnap, topSnap] = await Promise.all([
-      getDocs(query(collection(db, 'orders'), where('uid', '==', uid), limit(100))),
-      getDocs(query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(200))),
+    const [ordSnap, topSnap, wdSnap, teamSnap] = await Promise.all([
+      getDocs(query(collection(db, 'orders'), where('uid', '==', uid), limit(100))).catch(() => null),
+      getDocs(query(collection(db, 'topup_requests'), where('uid', '==', uid), limit(200))).catch(() => null),
+      getDocs(query(collection(db, 'withdraw_requests'), where('uid', '==', uid), limit(100))).catch(() => null),
+      getDocs(query(collection(db, 'members', uid, 'team_members'), limit(500))).catch(() => null),
     ]);
     let activeOrdersCount = 0;
     let claimableOrdersCount = 0;
-    let ownRechargesCount = 0;
-    let ownRechargesTotal = 0;
-    for (const d of ordSnap.docs) {
-      const st = String(d.data()?.status || '');
-      if (st === 'waiting_24h' || st === 'claim_window_open') activeOrdersCount++;
-      if (st === 'claim_window_open') claimableOrdersCount++;
-    }
-    for (const td of topSnap.docs) {
-      const tData = td.data();
-      if (String(tData?.status || '') === 'approved') {
-        ownRechargesCount++;
-        ownRechargesTotal += Number(tData?.amount || 0);
+    const orderItems: Array<{ ts: number; text: string }> = [];
+    if (ordSnap) {
+      for (const d of ordSnap.docs) {
+        const od = d.data() || {};
+        const st = String(od.status || '');
+        if (st === 'waiting_24h' || st === 'claim_window_open' || st === 'active') activeOrdersCount++;
+        if (st === 'claim_window_open') claimableOrdersCount++;
+        const prodLabel = String(od.product_name_bn || od.product_name || od.product_slug || 'পণ্য').slice(0, 40);
+        const price = Number(od.price || od.amount || 0);
+        const ts = Date.parse(String(od.created_at || od.purchased_at || '')) || 0;
+        orderItems.push({ ts, text: `${prodLabel} (${price} টাকা, ${toStatusBn(st)})` });
       }
     }
+    orderItems.sort((a, b) => b.ts - a.ts);
+    const ownRecentOrdersSummary = orderItems.slice(0, 5).map((x) => x.text).join('; ');
+
+    let ownRechargesCount = 0;
+    let ownRechargesTotal = 0;
+    let ownTopupsPendingCount = 0;
+    let ownTopupsRejectedCount = 0;
+    const topupItems: Array<{ ts: number; text: string }> = [];
+    if (topSnap) {
+      for (const td of topSnap.docs) {
+        const tData = td.data() || {};
+        const st = String(tData.status || '');
+        const amt = Number(tData.amount || 0);
+        if (st === 'approved') {
+          ownRechargesCount++;
+          ownRechargesTotal += amt;
+        } else if (st === 'pending') {
+          ownTopupsPendingCount++;
+        } else if (st === 'rejected') {
+          ownTopupsRejectedCount++;
+        }
+        const ts = Date.parse(String(tData.created_at || '')) || 0;
+        topupItems.push({ ts, text: `${amt} টাকা (${toStatusBn(st)})` });
+      }
+    }
+    topupItems.sort((a, b) => b.ts - a.ts);
+    const ownTopupsLatestSummary = topupItems.slice(0, 3).map((x) => x.text).join(', ');
     ownRechargesTotal = Math.round(ownRechargesTotal * 100) / 100;
-    const result = { activeOrdersCount, claimableOrdersCount, ownRechargesCount, ownRechargesTotal };
+
+    let ownWithdrawsCount = 0;
+    let ownWithdrawsPendingCount = 0;
+    let ownWithdrawsApprovedTotal = 0;
+    const withdrawItems: Array<{ ts: number; text: string }> = [];
+    if (wdSnap) {
+      for (const wd of wdSnap.docs) {
+        const wData = wd.data() || {};
+        const st = String(wData.status || '');
+        const amt = Number(wData.amount || 0);
+        ownWithdrawsCount++;
+        if (st === 'pending') ownWithdrawsPendingCount++;
+        if (st === 'approved') ownWithdrawsApprovedTotal += amt;
+        const ts = Date.parse(String(wData.created_at || '')) || 0;
+        withdrawItems.push({ ts, text: `${amt} টাকা (${toStatusBn(st)})` });
+      }
+    }
+    withdrawItems.sort((a, b) => b.ts - a.ts);
+    const ownWithdrawsLatestSummary = withdrawItems.slice(0, 3).map((x) => x.text).join(', ');
+    ownWithdrawsApprovedTotal = Math.round(ownWithdrawsApprovedTotal * 100) / 100;
+
+    let teamCountB = 0;
+    let teamCountC = 0;
+    let teamCountD = 0;
+    if (teamSnap) {
+      const seenB = new Set<string>();
+      const seenC = new Set<string>();
+      const seenD = new Set<string>();
+      for (const td of teamSnap.docs) {
+        const tData = td.data() || {};
+        const childUid = String(tData.child_uid || td.id || '').trim();
+        if (!childUid || childUid === uid) continue;
+        const rawTier = String(tData.tier || 'B').trim().toUpperCase();
+        if (rawTier === 'C') seenC.add(childUid);
+        else if (rawTier === 'D') seenD.add(childUid);
+        else seenB.add(childUid);
+      }
+      teamCountB = seenB.size;
+      teamCountC = seenC.size;
+      teamCountD = seenD.size;
+    }
+
+    const result: SupportMemberStats = {
+      activeOrdersCount,
+      claimableOrdersCount,
+      ownRechargesCount,
+      ownRechargesTotal,
+      ownTopupsPendingCount,
+      ownTopupsRejectedCount,
+      ownTopupsLatestSummary,
+      ownWithdrawsCount,
+      ownWithdrawsPendingCount,
+      ownWithdrawsApprovedTotal,
+      ownWithdrawsLatestSummary,
+      ownRecentOrdersSummary,
+      teamCountB,
+      teamCountC,
+      teamCountD,
+      teamTotalCount: teamCountB + teamCountC + teamCountD,
+    };
     _supportMemberStatsCache.set(uid, { ts: Date.now(), data: result });
     return result;
   } catch {
-    return (
-      cached?.data ?? {
-        activeOrdersCount: 0,
-        claimableOrdersCount: 0,
-        ownRechargesCount: 0,
-        ownRechargesTotal: 0,
-      }
-    );
+    return cached?.data ?? { ...EMPTY_SUPPORT_MEMBER_STATS };
   }
 }
 
@@ -1571,6 +1874,261 @@ async function loadMergedAppSettings(forceRefresh = false): Promise<Record<strin
   return settings;
 }
 
+function parseOptTierBonusAmt(val: unknown): number | null {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(Math.min(1000000, n) * 100) / 100;
+}
+
+async function syncReferralBalanceAfterViaServer(
+  orderNumber: string,
+  txNumbers: string[]
+): Promise<void> {
+  const cleanList = Array.from(new Set(txNumbers.map((s) => String(s || '').trim()).filter(Boolean)));
+  if (!cleanList.length) return;
+  try {
+    const cur = auth.currentUser;
+    if (!cur) return;
+    const idToken = await cur.getIdToken();
+    const bases = await resolveExpressSyncBaseUrls();
+    for (const base of bases) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(`${base}/api/internal/referral-balance-after`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ orderNumber, txNumbers: cleanList }),
+          signal: controller.signal,
+        });
+        if (res.ok) return;
+      } catch {
+        // try next base URL
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  } catch {
+    // non-fatal best-effort sync
+  }
+}
+
+interface PendingMultiTierBonusItem {
+  tier: 'B' | 'C' | 'D';
+  uplineUid: string;
+  txNum: string;
+  claimId: string;
+  bonus: number;
+  baseAmount: number;
+  basis: 'daily_return' | 'total_return' | 'product_price';
+  dayNumber: number;
+  productSlug: string;
+  orderNumber: string;
+  useFixed: boolean;
+  pct: number;
+  rateLabel: string;
+  descriptionBn: string;
+  notifTitleBn: string;
+  notifBodyBn: string;
+}
+
+async function resolveMultiTierReferralBonusPlan(opts: {
+  buyerUid: string;
+  buyerName: string;
+  buyerRefCode: string;
+  buyerReferredByAdmin?: boolean | number;
+  orderNumber: string;
+  productSlug: string;
+  productNameBn: string;
+  productPrice: number;
+  productData?: Record<string, any> | null;
+  basis: 'daily_return' | 'total_return' | 'product_price';
+  baseAmount: number;
+  dayNumber: number;
+  totalDays: number;
+  liveSettings: Record<string, string>;
+}): Promise<PendingMultiTierBonusItem[]> {
+  if (opts.liveSettings.referral_bonus_enabled === 'false') return [];
+  const minProdPrice = Math.max(0, Number(opts.liveSettings.referral_min_product_price || '0') || 0);
+  if (opts.productPrice < minProdPrice || opts.baseAmount <= 0) return [];
+
+  const cleanRefCode = String(opts.buyerRefCode || '').trim().toUpperCase();
+  if (
+    !cleanRefCode ||
+    cleanRefCode.startsWith('ADM-') ||
+    opts.buyerReferredByAdmin === true ||
+    opts.buyerReferredByAdmin === 1 ||
+    !opts.productSlug
+  ) {
+    return [];
+  }
+
+  let bPct = Number(opts.liveSettings.referral_tier_b_percent ?? '9') || 0;
+  let cPct = Number(opts.liveSettings.referral_tier_c_percent ?? '6') || 0;
+  let dPct = Number(opts.liveSettings.referral_tier_d_percent ?? '3') || 0;
+  if (bPct === 15) bPct = 9;
+  if (cPct === 7) cPct = 6;
+  if (dPct === 4) dPct = 3;
+  const tierPercents: [number, number, number] = [
+    Math.max(0, Math.min(100, bPct)),
+    Math.max(0, Math.min(100, cPct)),
+    Math.max(0, Math.min(100, dPct)),
+  ];
+  const tierFixedSettings: [number | null, number | null, number | null] = [
+    parseOptTierBonusAmt(opts.liveSettings.referral_tier_b_amount),
+    parseOptTierBonusAmt(opts.liveSettings.referral_tier_c_amount),
+    parseOptTierBonusAmt(opts.liveSettings.referral_tier_d_amount),
+  ];
+  const pd = opts.productData || {};
+  const prodTierOverrides: [number | null, number | null, number | null] = [
+    parseOptTierBonusAmt(pd.tier_b_bonus ?? pd.b_bonus),
+    parseOptTierBonusAmt(pd.tier_c_bonus ?? pd.c_bonus),
+    parseOptTierBonusAmt(pd.tier_d_bonus ?? pd.d_bonus),
+  ];
+
+  const tiers: Array<'B' | 'C' | 'D'> = ['B', 'C', 'D'];
+  const visitedUids = new Set<string>([opts.buyerUid]);
+  let currCode = cleanRefCode;
+  const suffix = opts.dayNumber > 0 ? `D${opts.dayNumber}` : 'ORD';
+  const daySuffixLabel = opts.dayNumber > 0 ? ` · দিন ${opts.dayNumber}/${opts.totalDays}` : '';
+  const plan: PendingMultiTierBonusItem[] = [];
+
+  for (let idx = 0; idx < tiers.length; idx++) {
+    const tier = tiers[idx];
+    if (!currCode || !/^[a-zA-Z0-9_\-]+$/.test(currCode)) break;
+
+    const idxSnap = await getDoc(doc(db, 'member_referral_index', currCode)).catch(() => null);
+    if (!idxSnap?.exists()) break;
+    const idxData = idxSnap.data() as Record<string, any>;
+    const uplineUid = String(idxData.uid || '').trim();
+    if (!uplineUid || visitedUids.has(uplineUid)) break;
+    visitedUids.add(uplineUid);
+    currCode = String(idxData.parent_ref_code || '').trim().toUpperCase();
+
+    const prodFixed = prodTierOverrides[idx];
+    const fixedAmt = prodFixed !== null ? prodFixed : tierFixedSettings[idx];
+    const useFixed = fixedAmt !== null;
+    const pct = tierPercents[idx];
+    if (useFixed && fixedAmt <= 0) continue;
+    if (!useFixed && pct <= 0) continue;
+
+    const bonus = useFixed
+      ? Math.round(fixedAmt * 100) / 100
+      : Math.round(opts.baseAmount * (pct / 100) * 100) / 100;
+    if (!Number.isFinite(bonus) || bonus <= 0 || bonus > 100000) continue;
+
+    const txNum = `RF${tier}_${opts.orderNumber}_${suffix}`;
+    const claimId = `MTR_${txNum}`;
+    const existingClaim = await getDoc(doc(db, 'multi_tier_referral_claims', claimId)).catch(() => null);
+    if (existingClaim?.exists()) continue;
+
+    const rateLabel = useFixed ? `নির্ধারিত ৳${bonus}` : `${pct}%`;
+    plan.push({
+      tier,
+      uplineUid,
+      txNum,
+      claimId,
+      bonus,
+      baseAmount: Math.round(opts.baseAmount * 100) / 100,
+      basis: opts.basis,
+      dayNumber: opts.dayNumber,
+      productSlug: opts.productSlug,
+      orderNumber: opts.orderNumber,
+      useFixed,
+      pct,
+      rateLabel,
+      descriptionBn: `${tier} স্তর (${rateLabel}) বোনাস — ${opts.buyerName} (${opts.productNameBn})${daySuffixLabel}`,
+      notifTitleBn: `${tier} স্তর রেফার বোনাস যুক্ত হয়েছে`,
+      notifBodyBn: useFixed
+        ? `আপনার ${tier} স্তরের সদস্য ${opts.buyerName}-এর "${opts.productNameBn}" থেকে নির্ধারিত ৳${bonus} আপনার ওয়ালেটে যুক্ত হয়েছে।`
+        : `আপনার ${tier} স্তরের সদস্য ${opts.buyerName}-এর "${opts.productNameBn}" থেকে ${pct}% হিসেবে ৳${bonus} আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+    });
+  }
+
+  return plan;
+}
+
+async function distributeMultiTierReferralBonusFirestore(opts: {
+  buyerUid: string;
+  buyerName: string;
+  buyerRefCode: string;
+  buyerReferredByAdmin?: boolean | number;
+  orderNumber: string;
+  productSlug: string;
+  productNameBn: string;
+  productPrice: number;
+  productData?: Record<string, any> | null;
+  basis: 'daily_return' | 'total_return' | 'product_price';
+  baseAmount: number;
+  dayNumber: number;
+  totalDays: number;
+  nowIso: string;
+  liveSettings: Record<string, string>;
+}): Promise<string[]> {
+  const plan = await resolveMultiTierReferralBonusPlan(opts);
+  const createdTxNums: string[] = [];
+
+  for (const item of plan) {
+    try {
+      const claimRef = doc(db, 'multi_tier_referral_claims', item.claimId);
+      const batch = writeBatch(db);
+      batch.set(claimRef, {
+        claim_id: item.claimId,
+        buyer_uid: opts.buyerUid,
+        upline_uid: item.uplineUid,
+        tier: item.tier,
+        order_number: item.orderNumber,
+        product_slug: item.productSlug,
+        day_number: item.dayNumber,
+        basis: item.basis,
+        base_amount: item.baseAmount,
+        amount: item.bonus,
+        tx_number: item.txNum,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'members', item.uplineUid), {
+        wallet_balance: increment(item.bonus),
+        referral_bonus_total: increment(item.bonus),
+        last_multi_tier_claim_id: item.claimId,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'transactions', item.txNum), {
+        tx_number: item.txNum,
+        uid: item.uplineUid,
+        type: 'referral_bonus',
+        amount: item.bonus,
+        balance_after: null,
+        status: 'completed',
+        reference_id: item.orderNumber,
+        description_bn: item.descriptionBn,
+        created_at: opts.nowIso,
+        createdAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'notifications', `notif_${item.claimId}`), {
+        uid: item.uplineUid,
+        title_bn: item.notifTitleBn,
+        body_bn: item.notifBodyBn,
+        category: 'notice',
+        created_at: opts.nowIso,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      createdTxNums.push(item.txNum);
+    } catch (err: any) {
+      // Rules intentionally reject suspended uplines or uplines missing required product eligibility
+      console.warn(`Multi-tier ${item.tier} referral skipped (${item.claimId}):`, err?.code || err?.message || err);
+    }
+  }
+
+  return createdTxNums;
+}
+
 export function resolveOrderProductMatch(
   catalog: Product[],
   rawProductId: unknown,
@@ -1675,13 +2233,29 @@ async function checkFirestoreOtpRateBlock(uid: string): Promise<{
     const snap = await getDoc(doc(db, 'otp_rate_limits', uid));
     if (!snap.exists()) return { blocked: false };
     const data = snap.data() as Record<string, any>;
-    const blockedUntilMs = data.blocked_until ? new Date(String(data.blocked_until)).getTime() : 0;
+    const blockedUntilMs =
+      typeof data.blocked_until_ms === 'number' && Number.isFinite(data.blocked_until_ms)
+        ? data.blocked_until_ms
+        : data.blocked_until
+        ? new Date(String(data.blocked_until)).getTime()
+        : 0;
     if (Number.isFinite(blockedUntilMs) && blockedUntilMs > Date.now()) {
       const remainingMinutes = Math.max(1, Math.ceil((blockedUntilMs - Date.now()) / 60000));
       return {
         blocked: true,
         error: `পরপর ৩ বার ভুল OTP দেওয়ায় ১০ মিনিটের জন্য OTP ব্লক করা হয়েছে। অনুগ্রহ করে প্রায় ${remainingMinutes} মিনিট পর আবার চেষ্টা করুন।`,
       };
+    }
+    if (blockedUntilMs > 0 && blockedUntilMs <= Date.now()) {
+      await setDoc(doc(db, 'otp_rate_limits', uid), {
+        uid,
+        phone: data.phone || null,
+        consecutive_failures: 0,
+        blocked_until: null,
+        blocked_until_ms: null,
+        updated_at: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
   } catch {
     // ignore read error cleanly
@@ -1699,16 +2273,23 @@ async function recordFirestoreOtpFailure(uid: string, phone: string): Promise<{
   try {
     const snap = await getDoc(ref);
     const prev = snap.exists() ? (snap.data() as Record<string, any>) : null;
-    const prevBlockedMs = prev?.blocked_until ? new Date(String(prev.blocked_until)).getTime() : 0;
+    const prevBlockedMs =
+      typeof prev?.blocked_until_ms === 'number' && Number.isFinite(prev.blocked_until_ms)
+        ? prev.blocked_until_ms
+        : prev?.blocked_until
+        ? new Date(String(prev.blocked_until)).getTime()
+        : 0;
     const expired = prevBlockedMs > 0 && prevBlockedMs <= Date.now();
     const nextFailures = Math.min(3, (expired ? 0 : Number(prev?.consecutive_failures || 0)) + 1);
     const blocked = nextFailures >= 3;
-    const blockedUntil = blocked ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+    const blockedUntilMs = blocked ? Date.now() + 10 * 60 * 1000 : null;
+    const blockedUntil = blockedUntilMs ? new Date(blockedUntilMs).toISOString() : null;
     await setDoc(ref, {
       uid,
       phone,
       consecutive_failures: nextFailures,
       blocked_until: blockedUntil,
+      blocked_until_ms: blockedUntilMs,
       updated_at: nowIso,
       updatedAt: serverTimestamp(),
     });
@@ -1730,6 +2311,7 @@ async function clearFirestoreOtpRateBlock(uid: string, phone: string): Promise<v
       phone,
       consecutive_failures: 0,
       blocked_until: null,
+      blocked_until_ms: null,
       updated_at: new Date().toISOString(),
       updatedAt: serverTimestamp(),
     });
@@ -1851,7 +2433,8 @@ async function verifyAndConsumeFirestoreOtp(opts: {
   phone: string;
   rawOtpCode: unknown;
   purpose: 'payment_account_change' | 'password_change';
-}): Promise<{ otpId: string }> {
+  deferConsume?: boolean;
+}): Promise<{ otpId: string; otpRef: import('firebase/firestore').DocumentReference }> {
   const rateStatus = await checkFirestoreOtpRateBlock(opts.uid);
   if (rateStatus.blocked) {
     throw Object.assign(new Error(rateStatus.error || '১০ মিনিটের জন্য OTP ব্লক করা হয়েছে।'), { status: 429 });
@@ -1924,19 +2507,23 @@ async function verifyAndConsumeFirestoreOtp(opts: {
     );
   }
 
+  if (opts.deferConsume) {
+    return { otpId: otpDoc.id, otpRef: otpDoc.ref };
+  }
+
   const nowIso = new Date().toISOString();
   await runTransaction(db, async (tx) => {
     const freshSnap = await tx.get(otpDoc.ref);
     if (!freshSnap.exists()) throw Object.assign(new Error('OTP পাওয়া যায়নি।'), { status: 404 });
     const fresh = freshSnap.data() as Record<string, any>;
-    if (fresh.used_at || fresh.revoked_at) {
+    if (fresh.used_at || fresh.revoked_at || fresh.used_for_payment_doc_id) {
       throw Object.assign(new Error('এই OTP কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন OTP গ্রহণ করুন।'), { status: 409 });
     }
     tx.update(otpDoc.ref, { used_at: nowIso });
   });
 
   await clearFirestoreOtpRateBlock(opts.uid, opts.phone);
-  return { otpId: otpDoc.id };
+  return { otpId: otpDoc.id, otpRef: otpDoc.ref };
 }
 
 async function resolveExpressSyncBaseUrls(): Promise<string[]> {
@@ -1946,18 +2533,37 @@ async function resolveExpressSyncBaseUrls(): Promise<string[]> {
     if (host !== 'fruvella.xyz' && !host.endsWith('.fruvella.xyz') && !host.endsWith('.web.app') && !host.endsWith('.firebaseapp.com')) {
       candidates.push(window.location.origin);
     }
-    const winBase = String((window as any).__FRUVELLA_API_BASE__ || '').trim().replace(/\/+$/, '');
-    if (winBase) candidates.push(winBase);
+    // Security: purge any untrusted saved API base URL and allow only trusted remote host.
     try {
-      const stored = String(window.localStorage.getItem('fruvella_api_base_url') || '').trim().replace(/\/+$/, '');
-      if (stored) candidates.push(stored);
+      window.localStorage.removeItem('fruvella_api_base_url');
     } catch {
       // ignore storage errors
+    }
+    const winBase = String((window as any).__FRUVELLA_API_BASE__ || '').trim().replace(/\/+$/, '');
+    if (winBase) {
+      try {
+        const u = new URL(winBase);
+        if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'fruvella-app.onrender.com') {
+          candidates.push(winBase);
+        } else if (u.origin === window.location.origin) {
+          candidates.push(winBase);
+        }
+      } catch {
+        // ignore invalid URL
+      }
     }
   }
   const envBase = (import.meta as any)?.env?.VITE_API_BASE_URL;
   if (envBase && typeof envBase === 'string') {
-    candidates.push(envBase.replace(/\/+$/, ''));
+    try {
+      const cleaned = envBase.trim().replace(/\/+$/, '');
+      const u = new URL(cleaned);
+      if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'fruvella-app.onrender.com') {
+        candidates.push(cleaned);
+      }
+    } catch {
+      // ignore invalid URL
+    }
   }
   return Array.from(new Set(candidates.filter(Boolean)));
 }
@@ -1980,7 +2586,7 @@ async function resolveLockedPaymentAccountDocs(
     typeof val?.toDate === 'function' ? val.toDate().toISOString() : String(val || '');
   const approvedDocs = docs
     .filter((d) => {
-      const st = String((d.data() as Record<string, any>).approval_status || 'approved');
+      const st = String((d.data() as Record<string, any>).approval_status || 'pending_admin');
       return st === 'approved';
     })
     .sort((a, b) => {
@@ -2024,6 +2630,28 @@ async function resolveLockedPaymentAccountDocs(
         ...pData,
         approval_status: realStatus,
         is_primary: Boolean(pData.is_primary),
+      },
+      promotedLegacyPending: false,
+    };
+  }
+
+  const rejectedDocs = docs
+    .filter((d) => String((d.data() as Record<string, any>).approval_status || '') === 'rejected')
+    .sort((a, b) => {
+      const ad = a.data() as Record<string, any>;
+      const bd = b.data() as Record<string, any>;
+      return toIso(bd.updatedAt || bd.updated_at || bd.created_at).localeCompare(
+        toIso(ad.updatedAt || ad.updated_at || ad.created_at)
+      );
+    });
+  if (rejectedDocs.length > 0) {
+    const latestRejected = rejectedDocs[0];
+    return {
+      selectedDoc: latestRejected,
+      selectedData: {
+        ...(latestRejected.data() as Record<string, any>),
+        approval_status: 'rejected',
+        is_primary: false,
       },
       promotedLegacyPending: false,
     };
@@ -2427,10 +3055,8 @@ export async function handleFirebaseApiRequest(
     // claim the exact configured amount once atomically.
     try {
       const liveSettings = await loadMergedAppSettings(true);
-      const lbEnabledRaw = String(liveSettings.login_bonus_enabled ?? 'true').trim().toLowerCase();
-      const lbEnabled = !['false', '0', 'off', 'no'].includes(lbEnabledRaw);
-      const configuredBonusAmt = Math.max(0, Number(liveSettings.login_bonus_amount || 0));
-      if (lbEnabled && configuredBonusAmt > 0) {
+      const configuredBonusAmt = resolveConfiguredLoginBonusAmount(liveSettings);
+      if (configuredBonusAmt > 0) {
         const lbnNum = `LBN_${uid}`;
         const bonusBatch = writeBatch(db);
         bonusBatch.update(doc(db, 'members', uid), {
@@ -2685,10 +3311,8 @@ export async function handleFirebaseApiRequest(
             // Safe one-time login bonus after member creation (matches hardened rules requiring 0 balances on create)
             try {
               const liveSettings = await loadMergedAppSettings(true);
-              const lbEnabledRaw = String(liveSettings.login_bonus_enabled ?? 'true').trim().toLowerCase();
-              const lbEnabled = !['false', '0', 'off', 'no'].includes(lbEnabledRaw);
-              const configuredBonusAmt = Math.max(0, Number(liveSettings.login_bonus_amount || 0));
-              if (lbEnabled && configuredBonusAmt > 0) {
+              const configuredBonusAmt = resolveConfiguredLoginBonusAmount(liveSettings);
+              if (configuredBonusAmt > 0) {
                 const lbnNum = `LBN_${uid}`;
                 const bonusBatch = writeBatch(db);
                 bonusBatch.update(doc(db, 'members', uid), {
@@ -3471,12 +4095,6 @@ export async function handleFirebaseApiRequest(
       });
       if (isValidEpochSlotMs(memberUnifiedSlotMs)) {
         user.daily_claim_slot_ms = Math.round(memberUnifiedSlotMs);
-        if (!isValidEpochSlotMs(user.daily_claim_slot_ms)) {
-          void updateDoc(doc(db, 'members', cur.uid), {
-            daily_claim_slot_ms: Math.round(memberUnifiedSlotMs),
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
-        }
       }
 
       orders = preparedOrders.map((p) => {
@@ -3680,6 +4298,9 @@ export async function handleFirebaseApiRequest(
             body_bn: nd.body_bn || '',
             category: nd.category || 'notice',
             is_read: nd.is_read ? 1 : 0,
+            requires_ack: Boolean(nd.requires_ack || nd.category === 'debit_notice'),
+            deduct_meta: nd.deduct_meta || null,
+            acknowledged_at: nd.acknowledged_at || null,
             created_at:
               typeof nd.createdAt?.toDate === 'function'
                 ? nd.createdAt.toDate().toISOString()
@@ -3710,9 +4331,9 @@ export async function handleFirebaseApiRequest(
         C: teamData.C,
         D: teamData.D,
         percents: {
-          B: Number(liveSettings.referral_tier_b_percent || 15),
-          C: Number(liveSettings.referral_tier_c_percent || 7),
-          D: Number(liveSettings.referral_tier_d_percent || 4),
+          B: Number(liveSettings.referral_tier_b_percent ?? 9),
+          C: Number(liveSettings.referral_tier_c_percent ?? 6),
+          D: Number(liveSettings.referral_tier_d_percent ?? 3),
         },
         fixedAmounts: {
           B: (() => {
@@ -3869,10 +4490,16 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/topups' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
+    const liveSettings = await loadMergedAppSettings();
+    const rawMinTopup = String(liveSettings.min_topup ?? '').trim();
+    const minTopup = Number(rawMinTopup);
+    if (!rawMinTopup || !Number.isFinite(minTopup) || minTopup <= 0) {
+      throw Object.assign(new Error('সর্বনিম্ন টপ-আপ সীমা বর্তমানে সেট করা নেই। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 400 });
+    }
     const { amount, method: payMethod, channel, targetNumber, submittedWalletNumber, trxId, senderNumber, clientRequestId, screenshotUrl } = body;
     const numAmt = Number(amount);
-    if (!numAmt || numAmt < 200) {
-      throw Object.assign(new Error('সর্বনিম্ন টপ-আপ পরিমাণ ৳২০০।'), { status: 400 });
+    if (!numAmt || numAmt < minTopup) {
+      throw Object.assign(new Error(`সর্বনিম্ন টপ-আপ পরিমাণ ৳${minTopup}।`), { status: 400 });
     }
     const cleanTrx = String(trxId || '').trim();
     if (cleanTrx.length < 4 || cleanTrx.length > 80) {
@@ -3915,7 +4542,6 @@ export async function handleFirebaseApiRequest(
       }
     }
     if (!resolvedTargetNumber) {
-      const liveSettings = await loadMergedAppSettings();
       const sNum = payChannel === 'bkash' ? liveSettings.bkash_merchant : liveSettings.nagad_merchant;
       if (sNum) resolvedTargetNumber = String(sNum).trim();
     }
@@ -3986,36 +4612,55 @@ export async function handleFirebaseApiRequest(
       updatedAt: serverTimestamp(),
     };
 
-    await runTransaction(db, async (tx) => {
-      const [trxSnap, imgSnap] = await Promise.all([tx.get(trxProofRef), tx.get(imgProofRef)]);
-      if (trxSnap.exists()) {
+    try {
+      await runTransaction(db, async (tx) => {
+        const [memSnap, trxSnap, imgSnap] = await Promise.all([
+          tx.get(doc(db, 'members', cur.uid)),
+          tx.get(trxProofRef),
+          tx.get(imgProofRef),
+        ]);
+        if (!memSnap.exists() || String(memSnap.data()?.status || 'active') === 'suspended') {
+          throw Object.assign(new Error('আপনার অ্যাকাউন্টটি স্থগিত রয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 403 });
+        }
+        if (trxSnap.exists()) {
+          throw Object.assign(
+            new Error('এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে অন্য কোনো রিচার্জে ব্যবহৃত হয়েছে। একই TrxID পুনরায় ব্যবহার করা যাবে না।'),
+            { status: 409 }
+          );
+        }
+        if (imgSnap.exists()) {
+          throw Object.assign(
+            new Error('এই পেমেন্ট স্ক্রিনশটটি ইতিমধ্যে অন্য কোনো রিচার্জে ব্যবহৃত হয়েছে। একই স্ক্রিনশট পুনরায় ব্যবহার করা যাবে না।'),
+            { status: 409 }
+          );
+        }
+        tx.set(topupRef, newTopup);
+        tx.set(trxProofRef, {
+          proofType: 'trx',
+          trx_id: lowerTrx,
+          uid: cur.uid,
+          topup_request_number: reqNum,
+          status: 'pending',
+          createdAt: serverTimestamp(),
+        });
+        tx.set(imgProofRef, {
+          proofType: 'screenshot',
+          image_hash: imgHash,
+          uid: cur.uid,
+          topup_request_number: reqNum,
+          status: 'pending',
+          createdAt: serverTimestamp(),
+        });
+      });
+    } catch (topupTxErr: any) {
+      if (topupTxErr?.code === 'permission-denied') {
         throw Object.assign(
-          new Error('এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে অন্য কোনো রিচার্জে ব্যবহৃত হয়েছে। একই TrxID পুনরায় ব্যবহার করা যাবে না।'),
+          new Error('এই TrxID অথবা পেমেন্ট স্ক্রিনশট ইতিমধ্যে ব্যবহৃত হয়েছে অথবা আবেদনটি যাচাই করা যায়নি।'),
           { status: 409 }
         );
       }
-      if (imgSnap.exists()) {
-        throw Object.assign(
-          new Error('এই পেমেন্ট স্ক্রিনশটটি ইতিমধ্যে অন্য কোনো রিচার্জে ব্যবহৃত হয়েছে। একই স্ক্রিনশট পুনরায় ব্যবহার করা যাবে না।'),
-          { status: 409 }
-        );
-      }
-      tx.set(topupRef, newTopup);
-      tx.set(trxProofRef, {
-        proofType: 'trx',
-        trx_id: lowerTrx,
-        uid: cur.uid,
-        topup_request_number: reqNum,
-        createdAt: serverTimestamp(),
-      });
-      tx.set(imgProofRef, {
-        proofType: 'screenshot',
-        image_hash: imgHash,
-        uid: cur.uid,
-        topup_request_number: reqNum,
-        createdAt: serverTimestamp(),
-      });
-    });
+      throw topupTxErr;
+    }
     const verifiedTopupSnap = await getDoc(topupRef);
     if (!verifiedTopupSnap.exists()) {
       console.error('[FRUVELLA Firestore Error] Topup write read-back missing:', reqNum);
@@ -4061,28 +4706,60 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('শুধুমাত্র যাচাইয়ের অপেক্ষায় থাকা অনুরোধের TrxID সংশোধন করা যায়।'), { status: 400 });
     }
     const lowerTrx = cleanTrx.toLowerCase();
-    const trxHash = await sha256Hex(lowerTrx);
-    const trxProofId = `trx_${trxHash}`;
+    const oldLowerTrx = String(targetDoc.data().trx_id || '').trim().toLowerCase();
+    const oldTrxProofRef =
+      oldLowerTrx && oldLowerTrx !== lowerTrx
+        ? doc(db, 'used_recharge_proofs', `trx_${await sha256Hex(oldLowerTrx)}`)
+        : null;
+    const lowerTrxHash = await sha256Hex(lowerTrx);
+    const trxProofId = `trx_${lowerTrxHash}`;
     const trxProofRef = doc(db, 'used_recharge_proofs', trxProofId);
     const reqNum = targetDoc.data().request_number || targetDoc.id;
 
-    await runTransaction(db, async (tx) => {
-      const trxSnap = await tx.get(trxProofRef);
-      if (trxSnap.exists()) {
+    try {
+      await runTransaction(db, async (tx) => {
+        const [memSnap, trxSnap, oldTrxSnap] = await Promise.all([
+          tx.get(doc(db, 'members', cur.uid)),
+          tx.get(trxProofRef),
+          oldTrxProofRef ? tx.get(oldTrxProofRef) : Promise.resolve(null),
+        ]);
+        if (!memSnap.exists() || String(memSnap.data()?.status || 'active') === 'suspended') {
+          throw Object.assign(new Error('আপনার অ্যাকাউন্টটি স্থগিত রয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 403 });
+        }
+        if (trxSnap.exists()) {
+          throw Object.assign(
+            new Error('এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে অন্য কোনো রিচার্জে ব্যবহৃত হয়েছে।'),
+            { status: 409 }
+          );
+        }
+        tx.update(targetDoc.ref, { trx_id: cleanTrx, updatedAt: serverTimestamp() });
+        if (
+          oldTrxProofRef &&
+          oldTrxSnap?.exists() &&
+          oldTrxSnap.data()?.uid === cur.uid &&
+          oldTrxSnap.data()?.status === 'pending' &&
+          oldTrxSnap.data()?.topup_request_number === reqNum
+        ) {
+          tx.delete(oldTrxProofRef);
+        }
+        tx.set(trxProofRef, {
+          proofType: 'trx',
+          trx_id: lowerTrx,
+          uid: cur.uid,
+          topup_request_number: reqNum,
+          status: 'pending',
+          createdAt: serverTimestamp(),
+        });
+      });
+    } catch (trxErr: any) {
+      if (trxErr?.code === 'permission-denied') {
         throw Object.assign(
           new Error('এই ট্রানজ্যাকশন আইডি (TrxID) ইতিমধ্যে অন্য কোনো রিচার্জে ব্যবহৃত হয়েছে।'),
           { status: 409 }
         );
       }
-      tx.update(targetDoc.ref, { trx_id: cleanTrx, updatedAt: serverTimestamp() });
-      tx.set(trxProofRef, {
-        proofType: 'trx',
-        trx_id: lowerTrx,
-        uid: cur.uid,
-        topup_request_number: reqNum,
-        createdAt: serverTimestamp(),
-      });
-    });
+      throw trxErr;
+    }
     return { ok: true, message: 'TrxID আপডেট হয়েছে।', topup: { id: 1, ...targetDoc.data(), trx_id: cleanTrx } };
   }
 
@@ -4104,11 +4781,24 @@ export async function handleFirebaseApiRequest(
 
     const { amount, paymentAccountId, clientRequestId } = body;
     const numAmt = Number(amount);
-    const minWithdraw = Math.max(1, Number(liveSettings.min_withdraw || 200) || 200);
+    const rawMinWdr = String(liveSettings.min_withdraw ?? '').trim();
+    const rawMaxWdr = String(liveSettings.max_withdraw ?? '').trim();
+    const minWithdraw = Number(rawMinWdr);
+    const maxWithdraw = Number(rawMaxWdr);
+    if (
+      !rawMinWdr ||
+      !Number.isFinite(minWithdraw) ||
+      minWithdraw <= 0 ||
+      !rawMaxWdr ||
+      !Number.isFinite(maxWithdraw) ||
+      maxWithdraw < minWithdraw
+    ) {
+      throw Object.assign(new Error('উত্তোলন সীমা (সর্বনিম্ন/সর্বোচ্চ) বর্তমানে সঠিকভাবে সেট করা নেই। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 400 });
+    }
     const feePercent = Math.max(0, Math.min(100, Number(liveSettings.withdraw_fee_percent ?? 9)));
     const withdrawTimeLabel = String(liveSettings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা');
-    if (!numAmt || numAmt < minWithdraw || numAmt > 50000) {
-      throw Object.assign(new Error(`উত্তোলন সীমা ${minWithdraw} - 50000 টাকা হতে হবে।`), { status: 400 });
+    if (!numAmt || numAmt < minWithdraw || numAmt > maxWithdraw) {
+      throw Object.assign(new Error(`উত্তোলন সীমা ${minWithdraw} - ${maxWithdraw} টাকা হতে হবে।`), { status: 400 });
     }
 
     // Check if member has purchased at least 1 product (subcollection or top-level orders)
@@ -4237,7 +4927,11 @@ export async function handleFirebaseApiRequest(
     const existingSnap = await getDocs(
       query(collection(db, 'payment_accounts'), where('uid', '==', cur.uid), limit(30))
     );
-    if (!existingSnap.empty) {
+    const hasLockedAccount = existingSnap.docs.some((d) => {
+      const st = String((d.data() as Record<string, any>).approval_status || 'pending_admin');
+      return st !== 'rejected';
+    });
+    if (hasLockedAccount) {
       await resolveLockedPaymentAccountDocs(existingSnap.docs, true);
       invalidateFirebaseReadCaches({ uid: cur.uid });
       throw Object.assign(new Error(LOCKED_PAYMENT_ACCOUNT_MESSAGE), { status: 403 });
@@ -4262,6 +4956,7 @@ export async function handleFirebaseApiRequest(
       phone: memPhone,
       rawOtpCode: otpCode,
       purpose: 'payment_account_change',
+      deferConsume: true,
     });
 
     const nowIso = new Date().toISOString();
@@ -4274,7 +4969,7 @@ export async function handleFirebaseApiRequest(
       method: cleanMethod,
       account_number: cleanNum,
       account_holder: cleanHolder,
-      approval_status: 'pending_admin',
+      approval_status: 'approved',
       verified_via_otp_id: verifiedOtp.otpId,
       is_primary: true,
       auto_code: autoCode,
@@ -4283,24 +4978,53 @@ export async function handleFirebaseApiRequest(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    await setDoc(targetRef, savedPayload);
+    await runTransaction(db, async (tx) => {
+      const [otpFreshSnap, paExistingSnap] = await Promise.all([
+        tx.get(verifiedOtp.otpRef),
+        tx.get(targetRef),
+      ]);
+      if (!otpFreshSnap.exists()) {
+        throw Object.assign(new Error('OTP পাওয়া যায়নি। নতুন OTP গ্রহণ করুন।'), { status: 404 });
+      }
+      const otpFresh = otpFreshSnap.data() as Record<string, any>;
+      if (otpFresh.used_at || otpFresh.revoked_at || otpFresh.used_for_payment_doc_id) {
+        throw Object.assign(
+          new Error('এই OTP কোডটি ইতিমধ্যে একটি পেমেন্ট অ্যাকাউন্টে ব্যবহৃত হয়েছে। নতুন OTP গ্রহণ করুন।'),
+          { status: 409 }
+        );
+      }
+      if (paExistingSnap.exists()) {
+        throw Object.assign(new Error(LOCKED_PAYMENT_ACCOUNT_MESSAGE), { status: 403 });
+      }
+      tx.update(verifiedOtp.otpRef, {
+        used_at: nowIso,
+        used_for_payment_doc_id: docId,
+      });
+      tx.set(targetRef, savedPayload);
+    });
+    await clearFirestoreOtpRateBlock(cur.uid, memPhone);
+    const readBackSnap = await getDoc(targetRef);
+    const persistedStatus = String(readBackSnap.data()?.approval_status || 'pending_admin');
+    const isActuallyApproved = persistedStatus === 'approved';
     invalidateFirebaseReadCaches({ uid: cur.uid });
 
     return {
       ok: true,
-      pendingAdmin: true,
+      pendingAdmin: !isActuallyApproved,
       autoCode,
       paymentAccount: {
         docId,
         method: cleanMethod,
         account_number: cleanNum,
         account_holder: cleanHolder,
-        approval_status: 'pending_admin',
+        approval_status: persistedStatus,
         is_primary: 1,
         auto_code: autoCode,
         updated_at: nowIso,
       },
-      message: `বিকাশ/নগদ অ্যাকাউন্ট সংরক্ষিত হয়েছে এবং অ্যাডমিন অনুমোদনের অপেক্ষায় আছে। অ্যাকাউন্ট কোড: ${autoCode}`,
+      message: isActuallyApproved
+        ? `বিকাশ/নগদ অ্যাকাউন্ট OTP যাচাইসহ সাথে সাথে সক্রিয় ও লক হয়েছে! অ্যাকাউন্ট কোড: ${autoCode}`
+        : `বিকাশ/নগদ অ্যাকাউন্ট সংরক্ষিত হয়েছে এবং অ্যাডমিন অনুমোদনের অপেক্ষায় আছে। অ্যাকাউন্ট কোড: ${autoCode}`,
     };
   }
 
@@ -4418,6 +5142,10 @@ export async function handleFirebaseApiRequest(
     let buyerNameForRef = 'সদস্য';
     let buyerRefCode = '';
     let buyerAlreadyAwardedRef = false;
+    let buyerReferredByAdmin = false;
+    let orderProductDataSnapshot: Record<string, any> | null = null;
+    let postTxExpectedTotalReturn = 0;
+    let postTxCycleDays = Math.max(1, Number(prod.cycle_days || 1));
     let postTxWalletBalance = 0;
     let postTxAfterBonusWallet = 0;
     const diagRef: {
@@ -4430,7 +5158,84 @@ export async function handleFirebaseApiRequest(
       } | null;
     } = { current: null };
 
-    try {
+    // Pre-resolve referral bonus candidates (1st-product invite + instant B/C/D) BEFORE atomic order tx
+    const refBonusEnabled = liveSettings.referral_bonus_enabled !== 'false';
+    const minProdPrice = Math.max(0, Number(liveSettings.referral_min_product_price || '0') || 0);
+    const bonusBasis = String(liveSettings.referral_bonus_basis || 'daily_return').trim();
+    const preBuyerSnap = await getDoc(doc(db, 'members', cur.uid)).catch(() => null);
+    const preBuyerData = (preBuyerSnap?.exists() ? preBuyerSnap.data() : {}) as Record<string, any>;
+    const preBuyerName = String(preBuyerData.name || 'সদস্য').trim();
+    const preBuyerRefCode = String(preBuyerData.referred_by_code || '').trim().toUpperCase();
+    const preBuyerAlreadyAwardedRef = Boolean(preBuyerData.referral_bonus_awarded);
+    const preBuyerReferredByAdmin = Boolean(preBuyerData.referred_by_admin);
+
+    let firstInviteCandidate: { referrerUid: string; amount: number; productId: number; productNameBn: string } | null = null;
+    if (
+      refBonusEnabled &&
+      isFirstProductOrder &&
+      !preBuyerAlreadyAwardedRef &&
+      !preBuyerReferredByAdmin &&
+      preBuyerRefCode &&
+      !preBuyerRefCode.startsWith('ADM-') &&
+      finalInviteAmt > 0 &&
+      finalInviteAmt <= 100000 &&
+      Number(finalProdPrice) >= minProdPrice
+    ) {
+      const [claimSnap, refIdxSnap] = await Promise.all([
+        getDoc(doc(db, 'invite_bonus_claims', cur.uid)).catch(() => null),
+        getDoc(doc(db, 'member_referral_index', preBuyerRefCode)).catch(() => null),
+      ]);
+      if (!claimSnap?.exists() && refIdxSnap?.exists()) {
+        const refUid = String(refIdxSnap.data()?.uid || '').trim();
+        if (refUid && refUid !== cur.uid) {
+          firstInviteCandidate = {
+            referrerUid: refUid,
+            amount: finalInviteAmt,
+            productId: finalProdId,
+            productNameBn: finalProdNameBn,
+          };
+        }
+      }
+    }
+
+    const preDailyPayout =
+      Math.round((Number(prod.daily_return || 0) > 0 ? Number(prod.daily_return) : finalProdPrice) * qty * 100) / 100;
+    const preCycleDays = Math.max(1, Math.floor(Number(prod.cycle_days || 1)));
+    const preExpectedTotalReturn =
+      Number(prod.total_return || 0) > 0
+        ? Math.round(Number(prod.total_return) * qty * 100) / 100
+        : Math.round(preDailyPayout * preCycleDays * 100) / 100;
+
+    let multiTierCandidates: PendingMultiTierBonusItem[] = [];
+    if (
+      refBonusEnabled &&
+      preBuyerRefCode &&
+      (bonusBasis === 'total_return' || bonusBasis === 'product_price')
+    ) {
+      multiTierCandidates = await resolveMultiTierReferralBonusPlan({
+        buyerUid: cur.uid,
+        buyerName: preBuyerName,
+        buyerRefCode: preBuyerRefCode,
+        buyerReferredByAdmin: preBuyerReferredByAdmin,
+        orderNumber: orderNum,
+        productSlug: String(prod!.slug || ''),
+        productNameBn: finalProdNameBn,
+        productPrice: finalProdPrice,
+        productData: prod as unknown as Record<string, any>,
+        basis: bonusBasis as 'total_return' | 'product_price',
+        baseAmount: bonusBasis === 'product_price' ? finalTotalAmount : preExpectedTotalReturn,
+        dayNumber: 0,
+        totalDays: preCycleDays,
+        liveSettings,
+      });
+    }
+
+    const committedReferralTxNums: string[] = [];
+    const executeAtomicOrderTx = async (
+      includeInvite: typeof firstInviteCandidate,
+      includeMultiTier: PendingMultiTierBonusItem[]
+    ) => {
+      committedReferralTxNums.length = 0;
       await runTransaction(db, async (tx) => {
         const ordRef = doc(db, 'members', cur.uid, 'orders', orderNum);
         const globalOrdRef = doc(db, 'orders', orderNum);
@@ -4447,6 +5252,9 @@ export async function handleFirebaseApiRequest(
           return; // Idempotent replay on reconnect retry
         }
         if (!mSnap.exists()) throw new Error('সদস্য অ্যাকাউন্ট পাওয়া যায়নি।');
+        if (String(mSnap.data()?.status || 'active') === 'suspended') {
+          throw Object.assign(new Error('আপনার অ্যাকাউন্টটি স্থগিত রয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 403 });
+        }
         if (!pSnap.exists()) {
           throw new Error(`Firestore /products/${String(prod!.slug)} পাওয়া যায়নি।`);
         }
@@ -4514,6 +5322,10 @@ export async function handleFirebaseApiRequest(
         buyerNameForRef = String(mData.name || 'সদস্য').trim();
         buyerRefCode = String(mData.referred_by_code || '').trim().toUpperCase();
         buyerAlreadyAwardedRef = Boolean(mData.referral_bonus_awarded);
+        buyerReferredByAdmin = Boolean(mData.referred_by_admin);
+        orderProductDataSnapshot = pData;
+        postTxExpectedTotalReturn = totalReturnExpected;
+        postTxCycleDays = pCycleDays;
         let curTopup = toSafeNonNeg(mData.topup_wallet_balance, 0);
         let curWallet = toSafeNonNeg(mData.wallet_balance, 0);
         if (curTopup + curWallet < finalTotalAmount) {
@@ -4535,20 +5347,38 @@ export async function handleFirebaseApiRequest(
         postTxWalletBalance = Math.round((curTopup + curWallet) * 100) / 100;
         postTxAfterBonusWallet = finalWallet;
 
+        const activeInviteBonus =
+          includeInvite &&
+          !buyerAlreadyAwardedRef &&
+          !buyerReferredByAdmin &&
+          finalInviteAmt > 0 &&
+          finalInviteAmt <= 100000 &&
+          Number(finalProdPrice) >= minProdPrice
+            ? {
+                ...includeInvite,
+                amount: finalInviteAmt,
+                productId: finalProdId,
+                productNameBn: finalProdNameBn,
+              }
+            : null;
+
+        const prevMaxProdPrice = toSafeNonNeg(mData.max_product_price, 0);
+        const nextMaxProdPrice = Math.max(prevMaxProdPrice, finalProdPrice);
         const memberUpdate: Record<string, any> = {
           topup_wallet_balance: curTopup,
           wallet_balance: finalWallet,
           product_bonus_total: nextProdBonusTotal,
           pending_amount: Math.round((toSafeNonNeg(mData.pending_amount, 0) + totalReturnExpected) * 100) / 100,
           last_order_num: orderNum,
+          max_product_price: nextMaxProdPrice,
           updatedAt: serverTimestamp(),
         };
-        // First-ever product sets the member's permanent unified daily claim slot (purchase + 24h).
-        // Existing members with prior orders keep/resolve their slot from their existing active orders.
+        if (activeInviteBonus) {
+          memberUpdate.referral_bonus_awarded = true;
+        }
         if (!isValidEpochSlotMs(mData.daily_claim_slot_ms) && priorValidUnits === 0) {
           memberUpdate.daily_claim_slot_ms = Math.round(serverNowMs + firstHours * 3600 * 1000);
         }
-        // Auto-backfill missing/null required fields on legacy member docs without altering valid values or unknown legacy fields
         if (mData.received_amount === undefined || mData.received_amount === null) {
           memberUpdate.received_amount = 0;
         }
@@ -4597,7 +5427,19 @@ export async function handleFirebaseApiRequest(
           orderPayload,
         };
 
+        const currentStockQty = Number(pData.stock_qty ?? prod!.stock_qty ?? 0);
+        const nextStockQty = Math.max(0, Math.floor(currentStockQty - qty));
+        const nextAvailability =
+          nextStockQty <= 0
+            ? 'out_of_stock'
+            : String(pData.availability_status || prod!.availability_status || 'available');
+
         tx.update(memRef, memberUpdate);
+        tx.update(prodRef, {
+          stock_qty: nextStockQty,
+          availability_status: nextAvailability,
+          updatedAt: serverTimestamp(),
+        });
         tx.set(ordRef, orderPayload);
         tx.set(globalOrdRef, orderPayload);
         tx.set(counterRef, {
@@ -4607,7 +5449,106 @@ export async function handleFirebaseApiRequest(
           last_order_num: orderNum,
           updatedAt: serverTimestamp(),
         });
+
+        // Atomic referral bonus writes in the EXACT SAME transaction as the product purchase
+        const uplineAgg = new Map<string, { amount: number; lastMultiTierClaimId?: string }>();
+        if (activeInviteBonus) {
+          const refUid = activeInviteBonus.referrerUid;
+          const prev = uplineAgg.get(refUid) || { amount: 0 };
+          uplineAgg.set(refUid, { ...prev, amount: Math.round((prev.amount + activeInviteBonus.amount) * 100) / 100 });
+
+          const txRefNum = `RFB_FIRST_${cur.uid}`;
+          committedReferralTxNums.push(txRefNum);
+          tx.set(doc(db, 'invite_bonus_claims', cur.uid), {
+            buyer_uid: cur.uid,
+            referrer_uid: refUid,
+            order_number: orderNum,
+            product_id: activeInviteBonus.productId,
+            amount: activeInviteBonus.amount,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(doc(db, 'transactions', txRefNum), {
+            tx_number: txRefNum,
+            uid: refUid,
+            type: 'referral_bonus',
+            amount: activeInviteBonus.amount,
+            balance_after: null,
+            status: 'completed',
+            reference_id: orderNum,
+            description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(doc(db, 'notifications', `notif_rfb_first_${cur.uid}`), {
+            uid: refUid,
+            title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
+            body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য "${activeInviteBonus.productNameBn}" সংগ্রহ করায় এককালীন ৳${activeInviteBonus.amount} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
+            category: 'notice',
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        for (const item of includeMultiTier) {
+          const prev = uplineAgg.get(item.uplineUid) || { amount: 0 };
+          uplineAgg.set(item.uplineUid, {
+            amount: Math.round((prev.amount + item.bonus) * 100) / 100,
+            lastMultiTierClaimId: item.claimId,
+          });
+          committedReferralTxNums.push(item.txNum);
+          tx.set(doc(db, 'multi_tier_referral_claims', item.claimId), {
+            claim_id: item.claimId,
+            buyer_uid: cur.uid,
+            upline_uid: item.uplineUid,
+            tier: item.tier,
+            order_number: item.orderNumber,
+            product_slug: item.productSlug,
+            day_number: item.dayNumber,
+            basis: item.basis,
+            base_amount: item.baseAmount,
+            amount: item.bonus,
+            tx_number: item.txNum,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(doc(db, 'transactions', item.txNum), {
+            tx_number: item.txNum,
+            uid: item.uplineUid,
+            type: 'referral_bonus',
+            amount: item.bonus,
+            balance_after: null,
+            status: 'completed',
+            reference_id: item.orderNumber,
+            description_bn: item.descriptionBn,
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(doc(db, 'notifications', `notif_${item.claimId}`), {
+            uid: item.uplineUid,
+            title_bn: item.notifTitleBn,
+            body_bn: item.notifBodyBn,
+            category: 'notice',
+            created_at: orderedAtIso,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        for (const [uUid, agg] of uplineAgg.entries()) {
+          const upd: Record<string, any> = {
+            wallet_balance: increment(agg.amount),
+            referral_bonus_total: increment(agg.amount),
+            updatedAt: serverTimestamp(),
+          };
+          if (agg.lastMultiTierClaimId) {
+            upd.last_multi_tier_claim_id = agg.lastMultiTierClaimId;
+          }
+          tx.update(doc(db, 'members', uUid), upd);
+        }
       });
+    };
+
+    try {
+      // Strictly atomic: order AND all eligible referral bonuses succeed together, or the entire transaction fails with zero deduction.
+      await executeAtomicOrderTx(firstInviteCandidate, multiTierCandidates);
     } catch (err: any) {
       const errCode = err?.code ? String(err.code) : '';
       let diagDetail = '';
@@ -4625,7 +5566,7 @@ export async function handleFirebaseApiRequest(
           'suspension_reason', 'referred_by_code', 'referred_by_admin', 'referral_bonus_awarded',
           'is_migrated', 'legacy_member_id', 'migration_verified', 'must_change_password',
           'id', 'created_at', 'updated_at', 'auth_email', 'last_order_num', 'last_claim_order_num',
-          'last_weekly_claim_id', 'last_target_claim_id',
+          'last_weekly_claim_id', 'last_target_claim_id', 'last_multi_tier_claim_id', 'max_product_price', 'daily_claim_slot_ms',
         ]);
         const missingMemKeys = reqMemberKeys.filter((k) => !(k in inc));
         const extraMemKeys = Object.keys(inc).filter((k) => !allowedMemberKeys.has(k));
@@ -4686,76 +5627,9 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('ব্যর্থ হয়েছে, আবার চেষ্টা করুন।'), { status: 500 });
     }
 
-    // Order purchase & upgrade bonus are recorded atomically in members/{uid}, orders, and product_purchase_counts above.
-    // Client-side TXP_/PBN_ transaction creates are intentionally blocked by hardened firestore.rules.
-
-    // Permanent Invite Bonus rule (ALWAYS active):
-    // When a referred member purchases their 1st product, their referrer receives invite bonus STRICTLY ONCE.
-    // Never award a 2nd time for the same referred member (enforced by immutable invite_bonus_claims/{buyerUid}).
-    const minProdPrice = Math.max(0, Number(liveSettings.referral_min_product_price || '0') || 0);
-    if (
-      isFirstProductOrder &&
-      !buyerAlreadyAwardedRef &&
-      buyerRefCode &&
-      finalInviteAmt > 0 &&
-      finalInviteAmt <= 100000 &&
-      Number(finalProdPrice) >= minProdPrice
-    ) {
-      try {
-        const claimRef = doc(db, 'invite_bonus_claims', cur.uid);
-        const [claimSnap, refIdxSnap] = await Promise.all([
-          getDoc(claimRef),
-          getDoc(doc(db, 'member_referral_index', buyerRefCode)),
-        ]);
-        if (!claimSnap.exists() && refIdxSnap.exists()) {
-          const refUid = String(refIdxSnap.data()?.uid || '').trim();
-          if (refUid && refUid !== cur.uid) {
-            const refBatch = writeBatch(db);
-            refBatch.set(claimRef, {
-              buyer_uid: cur.uid,
-              referrer_uid: refUid,
-              order_number: orderNum,
-              product_id: finalProdId,
-              amount: finalInviteAmt,
-              createdAt: serverTimestamp(),
-            });
-            refBatch.update(doc(db, 'members', cur.uid), {
-              referral_bonus_awarded: true,
-              updatedAt: serverTimestamp(),
-            });
-            refBatch.update(doc(db, 'members', refUid), {
-              wallet_balance: increment(finalInviteAmt),
-              referral_bonus_total: increment(finalInviteAmt),
-              updatedAt: serverTimestamp(),
-            });
-            const txRefNum = `RFB_FIRST_${cur.uid}`;
-            refBatch.set(doc(db, 'transactions', txRefNum), {
-              tx_number: txRefNum,
-              uid: refUid,
-              type: 'referral_bonus',
-              amount: finalInviteAmt,
-              balance_after: null,
-              status: 'completed',
-              reference_id: orderNum,
-              description_bn: `${buyerNameForRef}-এর ১ম পণ্য সংগ্রহে এককালীন আমন্ত্রণ বোনাস`,
-              created_at: orderedAtIso,
-              createdAt: serverTimestamp(),
-            });
-            const notifRefId = `notif_rfb_first_${cur.uid}`;
-            refBatch.set(doc(db, 'notifications', notifRefId), {
-              uid: refUid,
-              title_bn: 'আমন্ত্রণ বোনাস যুক্ত হয়েছে',
-              body_bn: `আপনার আমন্ত্রিত সদস্য ${buyerNameForRef} তার ১ম পণ্য "${finalProdNameBn}" সংগ্রহ করায় এককালীন ৳${finalInviteAmt} আমন্ত্রণ বোনাস যুক্ত হয়েছে।`,
-              category: 'notice',
-              created_at: orderedAtIso,
-              createdAt: serverTimestamp(),
-            });
-            await refBatch.commit();
-          }
-        }
-      } catch (refErr: any) {
-        console.warn('First-product invite bonus payout skipped:', refErr?.message || refErr);
-      }
+    // Backfill exact balance_after on newly created referral_bonus transactions via Admin SDK (never overwrites non-null history)
+    if (committedReferralTxNums.length > 0) {
+      await syncReferralBalanceAfterViaServer(orderNum, committedReferralTxNums);
     }
 
     invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
@@ -5032,6 +5906,9 @@ export async function handleFirebaseApiRequest(
       let claimedReceivedAfter: number | null = null;
       let claimedPendingAfter: number | null = null;
       let claimedTxNumber: string | null = null;
+      let claimBuyerSnapshot: Record<string, any> | null = null;
+      let claimOrderSnapshot: Record<string, any> | null = null;
+      let claimCompletedIso = '';
 
       try {
         await runTransaction(db, async (tx) => {
@@ -5051,6 +5928,9 @@ export async function handleFirebaseApiRequest(
             );
           }
           const mData = mSnap.data();
+          if (String(mData.status || 'active') === 'suspended') {
+            throw Object.assign(new Error('আপনার অ্যাকাউন্টটি স্থগিত রয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 403 });
+          }
           const subData = subSnap.data() as Record<string, any>;
           const gData = gSnap.exists() ? (gSnap.data() as Record<string, any>) : null;
           if (subData.uid && String(subData.uid) !== cur.uid) {
@@ -5313,6 +6193,9 @@ export async function handleFirebaseApiRequest(
           claimedReceivedAfter = newReceived;
           claimedPendingAfter = newPending;
           claimedTxNumber = payoutTx;
+          claimBuyerSnapshot = mData;
+          claimOrderSnapshot = oData;
+          claimCompletedIso = nowIso;
         });
       } catch (err: any) {
         const errCode = err?.code ? String(err.code) : '';
@@ -5360,6 +6243,44 @@ export async function handleFirebaseApiRequest(
           status: err?.status || (errCode === 'permission-denied' ? 403 : 400),
           code: errCode || undefined,
         });
+      }
+
+      // Multi-tier B/C/D commission on daily return claim (default basis: 'daily_return')
+      const claimBasis = String(liveSettings.referral_bonus_basis || 'daily_return').trim();
+      if (
+        liveSettings.referral_bonus_enabled !== 'false' &&
+        claimBasis === 'daily_return' &&
+        claimedPayoutAmt > 0 &&
+        claimedDayRes >= 1 &&
+        claimBuyerSnapshot &&
+        claimOrderSnapshot
+      ) {
+        const bRefCode = String((claimBuyerSnapshot as Record<string, any>).referred_by_code || '').trim().toUpperCase();
+        const oProdSlug = String((claimOrderSnapshot as Record<string, any>).product_slug || '').trim();
+        if (bRefCode && oProdSlug) {
+          const prodSnap = await getDoc(doc(db, 'products', oProdSlug)).catch(() => null);
+          const pDataObj = prodSnap?.exists() ? (prodSnap.data() as Record<string, any>) : null;
+          const createdDailyRefTxNums = await distributeMultiTierReferralBonusFirestore({
+            buyerUid: cur.uid,
+            buyerName: String((claimBuyerSnapshot as Record<string, any>).name || 'সদস্য').trim(),
+            buyerRefCode: bRefCode,
+            buyerReferredByAdmin: (claimBuyerSnapshot as Record<string, any>).referred_by_admin,
+            orderNumber: subOrderDocId,
+            productSlug: oProdSlug,
+            productNameBn: String((claimOrderSnapshot as Record<string, any>).product_name_bn || 'পণ্য').trim(),
+            productPrice: toSafeNonNeg((claimOrderSnapshot as Record<string, any>).product_price, 0),
+            productData: pDataObj,
+            basis: 'daily_return',
+            baseAmount: claimedPayoutAmt,
+            dayNumber: claimedDayRes,
+            totalDays: Math.max(1, Math.floor(toSafeNonNeg((claimOrderSnapshot as Record<string, any>).total_days, 1))),
+            nowIso: claimCompletedIso || new Date().toISOString(),
+            liveSettings,
+          });
+          if (createdDailyRefTxNums.length > 0) {
+            await syncReferralBalanceAfterViaServer(subOrderDocId, createdDailyRefTxNums);
+          }
+        }
       }
 
       invalidateFirebaseReadCaches({ overview: true, uid: cur.uid });
@@ -5449,18 +6370,21 @@ export async function handleFirebaseApiRequest(
 
   const loadSortedSupportMessages = async (
     tktId: string,
-    includeHidden = false
-  ): Promise<{ messages: SupportMessage[]; ok: boolean }> => {
+    includeHidden = false,
+    preferServer = false
+  ): Promise<{ messages: SupportMessage[]; hiddenDocIds: string[]; ok: boolean }> => {
     const isMemberThread = tktId.startsWith('tkt_mem_');
-    const msgLimit = isMemberThread ? 150 : 40;
+    const msgLimit = isMemberThread ? 200 : 60;
     const colRef = collection(db, 'support_tickets', tktId, 'messages');
+    const fetchSnap = async (qRef: any) =>
+      preferServer ? getDocsFromServer(qRef).catch(() => getDocs(qRef)) : getDocs(qRef);
     let ok = false;
     let usedOrderedQuery = false;
     let docs: Array<any> = [];
 
     // Primary query uses created_at (ISO string), which every message write includes,
     // so legacy docs missing createdAt serverTimestamp are never silently excluded by Firestore orderBy.
-    const primarySnap = await getDocs(
+    const primarySnap = await fetchSnap(
       query(colRef, orderBy('created_at', 'desc'), limit(msgLimit))
     ).catch((err) => {
       console.warn('[support-history] created_at query failed', {
@@ -5475,7 +6399,7 @@ export async function handleFirebaseApiRequest(
       usedOrderedQuery = true;
       docs = primarySnap.docs;
     } else {
-      const tsSnap = await getDocs(
+      const tsSnap = await fetchSnap(
         query(colRef, orderBy('createdAt', 'desc'), limit(msgLimit))
       ).catch((err) => {
         console.warn('[support-history] createdAt fallback query failed', {
@@ -5492,9 +6416,9 @@ export async function handleFirebaseApiRequest(
       }
     }
 
-    // If BOTH ordered queries failed (e.g. missing index) OR a member thread returned very few rows,
-    // paginate through the subcollection instead of stopping at the first 60 docs (which drops the newest messages).
-    if (!usedOrderedQuery || (isMemberThread && docs.length <= 2)) {
+    // If BOTH ordered queries failed (e.g. missing index) OR a member thread returned relatively few rows,
+    // paginate through the subcollection so older/newer docs missing indexed fields are never dropped.
+    if (!usedOrderedQuery || (isMemberThread && docs.length < 20)) {
       const pageSize = 200;
       const maxPages = isMemberThread ? 5 : 2;
       const byId = new Map<string, any>();
@@ -5505,7 +6429,7 @@ export async function handleFirebaseApiRequest(
         const q = cursor
           ? query(colRef, startAfter(cursor), limit(pageSize))
           : query(colRef, limit(pageSize));
-        const pageSnap = await getDocs(q).catch((err) => {
+        const pageSnap = await fetchSnap(q).catch((err) => {
           console.warn('[support-history] unordered fallback page failed', {
             ticketId: tktId,
             page,
@@ -5556,11 +6480,15 @@ export async function handleFirebaseApiRequest(
       if (ta !== tb) return ta - tb;
       return Number(a.id || 0) - Number(b.id || 0);
     });
+    const hiddenDocIds = rows
+      .filter((m: any) => m.is_hidden === 1 || m.is_hidden === true)
+      .map((m: any) => String(m.doc_id || '').trim())
+      .filter(Boolean);
     const visible = includeHidden
       ? rows
       : rows.filter((m: any) => m.is_hidden !== 1 && m.is_hidden !== true);
     // Always keep the NEWEST msgLimit messages in chronological (oldest -> newest) order
-    return { messages: visible.slice(-msgLimit), ok };
+    return { messages: visible.slice(-msgLimit), hiddenDocIds, ok };
   };
 
   const logAndVerifySupportWrites = async (
@@ -5677,7 +6605,12 @@ export async function handleFirebaseApiRequest(
       ];
     }
 
-    return { ticket, messages, ...(isGuest && guestId ? { guestSessionId: guestId } : {}) };
+    return {
+      ticket,
+      messages,
+      hiddenDocIds: msgLoadRes.hiddenDocIds,
+      ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+    };
   }
 
   // Support Message (Persists reliably to Firestore & returns full chronological thread)
@@ -5726,14 +6659,10 @@ export async function handleFirebaseApiRequest(
     const ticketRef = doc(db, 'support_tickets', ticketId);
     const cachedTicket = _supportTicketCache.get(ticketId);
     const cachedMsgs = _supportMessagesCache.get(ticketId);
-    const hasFreshTicket = Boolean(cachedTicket && Date.now() - cachedTicket.ts < SUPPORT_THREAD_CACHE_TTL_MS);
-    const hasFreshMsgs = Boolean(
-      cachedMsgs &&
-        cachedMsgs.data.length > 0 &&
-        Date.now() - cachedMsgs.ts < SUPPORT_THREAD_CACHE_TTL_MS
-    );
 
-    // Parallelize all support reads up front (hitting warm non-empty caches when available = ~0ms)
+    // ALWAYS fetch live ticket metadata & messages from server (never trust 30s cache for ticket status
+    // so Admin accept/reply changes or transferred state can NEVER be overwritten by stale client writes!).
+    let loadedHiddenDocIds: string[] = [];
     const [
       memberProfile,
       ticketLookup,
@@ -5744,30 +6673,28 @@ export async function handleFirebaseApiRequest(
       globalNoticesForAi,
       prefetchedIdToken,
     ] = await Promise.all([
-      cur && !isGuest ? loadSupportMemberProfileCached(cur.uid) : Promise.resolve(null),
-      hasFreshTicket
-        ? Promise.resolve({ exists: cachedTicket!.exists, data: cachedTicket!.data })
-        : getDoc(ticketRef)
-            .then((s) => {
-              const entry = { exists: s.exists(), data: s.exists() ? s.data() || {} : {} };
-              _supportTicketCache.set(ticketId, { ts: Date.now(), ...entry });
-              return entry;
-            })
-            .catch(() => ({ exists: Boolean(cachedTicket?.exists), data: cachedTicket?.data || {} })),
-      hasFreshMsgs
-        ? Promise.resolve(cachedMsgs!.data)
-        : loadSortedSupportMessages(ticketId, false).then((res) => {
-            if (res.ok) {
-              _supportMessagesCache.set(ticketId, { ts: Date.now(), data: res.messages });
-              return res.messages;
-            }
-            return cachedMsgs?.data || [];
-          }),
+      cur && !isGuest ? loadSupportMemberProfileCached(cur.uid, true) : Promise.resolve(null),
+      getDocFromServer(ticketRef)
+        .catch(() => getDoc(ticketRef))
+        .then((s) => {
+          const entry = { exists: s.exists(), data: s.exists() ? s.data() || {} : {} };
+          _supportTicketCache.set(ticketId, { ts: Date.now(), ...entry });
+          return entry;
+        })
+        .catch(() => ({ exists: Boolean(cachedTicket?.exists), data: cachedTicket?.data || {} })),
+      loadSortedSupportMessages(ticketId, false, true).then((res) => {
+        loadedHiddenDocIds = res.hiddenDocIds;
+        if (res.ok) {
+          _supportMessagesCache.set(ticketId, { ts: Date.now(), data: res.messages });
+          return res.messages;
+        }
+        return cachedMsgs?.data || [];
+      }),
       cur && !isGuest
-        ? loadSupportMemberStatsCached(cur.uid)
-        : Promise.resolve({ activeOrdersCount: 0, claimableOrdersCount: 0, ownRechargesCount: 0, ownRechargesTotal: 0 }),
-      loadSortedProducts().catch(() => STATIC_PRODUCTS),
-      loadMergedAppSettings().catch(() => ({ ...DEFAULT_APP_SETTINGS })),
+        ? loadSupportMemberStatsCached(cur.uid, true)
+        : Promise.resolve({ ...EMPTY_SUPPORT_MEMBER_STATS }),
+      loadSortedProducts(true).catch(() => STATIC_PRODUCTS),
+      loadMergedAppSettings(true).catch(() => ({ ...DEFAULT_APP_SETTINGS })),
       !isGuest && cur ? loadPublishedGlobalNoticesForAi().catch(() => []) : Promise.resolve([]),
       !isGuest && cur ? getCachedFirebaseIdToken(cur) : Promise.resolve(null),
     ]);
@@ -5778,8 +6705,9 @@ export async function handleFirebaseApiRequest(
 
     if (ticketLookup.exists) {
       ticketDocData = ticketLookup.data || {};
-      const nextStatus = ticketDocData.status === 'resolved' ? 'ai_active' : (ticketDocData.status || 'ai_active');
-      const nextAiPaused = ticketDocData.status === 'resolved' ? 0 : Number(ticketDocData.ai_paused || 0);
+      const wasResolved = ticketDocData.status === 'resolved';
+      const nextStatus = wasResolved ? 'ai_active' : (ticketDocData.status || 'ai_active');
+      const nextAiPaused = wasResolved ? 0 : Number(ticketDocData.ai_paused || 0);
       ticketDocData = {
         ...ticketDocData,
         status: nextStatus,
@@ -5787,12 +6715,12 @@ export async function handleFirebaseApiRequest(
         unread_for_member: 0,
         updated_at: nowIso,
       };
+      // Only update status/ai_paused when reopening a resolved ticket; otherwise NEVER touch transferred status fields!
       pendingWrites.push(
         setDoc(
           ticketRef,
           {
-            status: nextStatus,
-            ai_paused: nextAiPaused,
+            ...(wasResolved ? { status: 'ai_active', ai_paused: 0 } : {}),
             unread_for_member: 0,
             unread_for_agent: increment(1),
             updated_at: nowIso,
@@ -5821,27 +6749,30 @@ export async function handleFirebaseApiRequest(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
-      await setDoc(ticketRef, initialTicket).catch(() => {});
+      await setDoc(ticketRef, initialTicket).catch((err) => {
+        console.warn('[support-persist] initialTicket setDoc failed:', err?.code || err?.message);
+      });
       ticketDocData = initialTicket;
 
-      // Persist welcome message in thread so history stays complete
-      const welcomeId = `msg_${Date.now() - 1}_welcome`;
+      const welcomeTs = Date.now() - 1;
+      const welcomeId = `msg_${welcomeTs}_welcome`;
+      const welcomeFbToken = prefetchedIdToken || (cur ? await cur.getIdToken().catch(() => null) : null);
+      const welcomeFallbackText = isGuest
+        ? 'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন।'
+        : 'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।';
       pendingWrites.push(
-        setDoc(doc(db, 'support_tickets', ticketId, 'messages', welcomeId), {
-          id: Date.now() - 1,
-          doc_id: welcomeId,
-          ticket_id: 1,
-          sender_type: 'ai',
-          sender_name: 'FRUVELLA AI সহায়ক',
-          content: isGuest
-            ? 'আসসালামু আলাইকুম! আমি FRUVELLA-এর এআই সহায়ক। লগইন, নিবন্ধন, রেফার লিংক, পণ্য বা যেকোনো সাধারণ প্রশ্ন করতে পারেন।'
-            : 'আসসালামু আলাইকুম! আমি FRUVELLA-এর AI সহায়ক। পণ্য সংগ্রহ, ওয়ালেট, বিকাশ/নগদ পেমেন্ট, বোনাস বা পাসওয়ার্ড রিসেট সংক্রান্ত যেকোনো প্রশ্ন করতে পারেন।',
-          is_unanswered_by_ai: 0,
-          is_archived: 0,
-          is_hidden: 0,
-          created_at: new Date(Date.now() - 500).toISOString(),
-          createdAt: serverTimestamp(),
-        }).catch(() => {})
+        persistSystemMessageWithFallback({
+          ticketId,
+          msgId: welcomeId,
+          kind: 'welcome',
+          fallbackContent: welcomeFallbackText,
+          fallbackSenderType: 'ai',
+          isGuest,
+          guestSessionId: guestId,
+          guestToken,
+          firebaseIdToken: welcomeFbToken,
+          createdAtIso: new Date(welcomeTs).toISOString(),
+        }).catch(() => false)
       );
     }
     _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: ticketDocData });
@@ -5908,6 +6839,9 @@ export async function handleFirebaseApiRequest(
       const stagePatch: Record<string, any> = {
         agent_handoff_stage: handoffTransition.nextStage,
         agent_handoff_details: handoffTransition.nextDetails,
+        ...(handoffTransition.transferSummary !== undefined
+          ? { ai_transfer_summary: handoffTransition.transferSummary }
+          : {}),
         updated_at: nowIso,
         updatedAt: serverTimestamp(),
       };
@@ -5922,16 +6856,23 @@ export async function handleFirebaseApiRequest(
         stagePatch.wait_notice_sent = 0;
         stagePatch.unread_for_agent = increment(1);
         if (handoffTransition.nextDetails) {
-          stagePatch.problem_summary = sanitizeSecretContent(handoffTransition.nextDetails).slice(0, 80);
+          stagePatch.problem_summary = sanitizeSecretContent(handoffTransition.nextDetails).slice(0, 140);
         }
-      } else if (handoffTransition.keepAiPaused) {
-        stagePatch.ai_paused = 1;
+      } else {
+        if (handoffTransition.shouldIncrementAgentUnread) {
+          stagePatch.unread_for_agent = increment(1);
+        }
+        if (handoffTransition.keepAiPaused) {
+          stagePatch.ai_paused = 1;
+        }
       }
       pendingWrites.push(setDoc(ticketRef, stagePatch, { merge: true }).catch(() => {}));
       ticketDocData = {
         ...ticketDocData,
         ...stagePatch,
-        ...(handoffTransition.shouldTransfer ? { unread_for_agent: Number(ticketDocData.unread_for_agent || 0) + 1 } : {}),
+        ...(handoffTransition.shouldTransfer || handoffTransition.shouldIncrementAgentUnread
+          ? { unread_for_agent: Number(ticketDocData.unread_for_agent || 0) + 1 }
+          : {}),
       };
       _supportTicketCache.set(ticketId, { ts: Date.now(), exists: true, data: ticketDocData });
 
@@ -5953,12 +6894,23 @@ export async function handleFirebaseApiRequest(
         created_at: aiIso,
       };
       onAiDelta?.(aiReplyText);
+      const handoffFbToken = prefetchedIdToken || (cur ? await cur.getIdToken().catch(() => null) : null);
       pendingWrites.push(
-        setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
-          ...aiMsgObj,
-          content: String(aiMsgObj.content || '').slice(0, 4000),
-          createdAt: serverTimestamp(),
-        })
+        persistAiReplyWithFallback({
+          ticketId,
+          msgId: aiMsgId,
+          content: aiReplyText,
+          topicKey: handoffTransition.topicKey,
+          actionType: handoffTransition.actionType,
+          navTarget: null,
+          unanswered: 0,
+          createdAtIso: aiIso,
+          isGuest,
+          guestSessionId: guestId,
+          guestToken,
+          firebaseIdToken: handoffFbToken,
+          idNum: aiTs,
+        }).catch(() => false)
       );
       const userMsgPersisted = await logAndVerifySupportWrites(ticketId, pendingWrites, {
         ref: userMsgRef,
@@ -5983,6 +6935,7 @@ export async function handleFirebaseApiRequest(
           topicKey: handoffTransition.topicKey,
         },
         ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+        hiddenDocIds: loadedHiddenDocIds,
       };
     }
 
@@ -5999,8 +6952,26 @@ export async function handleFirebaseApiRequest(
       );
     }
 
-    // When live agent has joined/paused AI for this ticket, preserve message cleanly without AI auto-reply
+    // When live agent has joined/paused AI for this ticket, preserve message cleanly without AI auto-reply and notify Admin
     if (Number(ticketDocData.ai_paused || 0) === 1 || ticketDocData.status === 'agent_active') {
+      if (isSupportTicketTransferred(ticketDocData)) {
+        pendingWrites.push(
+          setDoc(
+            ticketRef,
+            {
+              unread_for_agent: increment(1),
+              updated_at: nowIso,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ).catch(() => {})
+        );
+        ticketDocData = {
+          ...ticketDocData,
+          unread_for_agent: Number(ticketDocData.unread_for_agent || 0) + 1,
+          updated_at: nowIso,
+        };
+      }
       const userMsgPersisted = await logAndVerifySupportWrites(ticketId, pendingWrites, {
         ref: userMsgRef,
         payload: userMsgWritePayload,
@@ -6017,6 +6988,7 @@ export async function handleFirebaseApiRequest(
         messages: fullMessages,
         userMessage: userMsgPersisted ? userMsg : { ...userMsg, delivery_status: 'queued' as const },
         ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+        hiddenDocIds: loadedHiddenDocIds,
       };
     }
 
@@ -6049,6 +7021,10 @@ export async function handleFirebaseApiRequest(
     let aiSuggestedAction: 'forgot_password' | 'escalate_agent' | 'confirm_agent_handoff' | 'app_telegram_cta' | null = null;
     let aiNavTarget: SupportNavTarget | null = null;
     let aiUnanswered = 0;
+    const plannedAiTs = Math.max(Date.now(), msgTs + 2);
+    const plannedAiMsgId = `msg_${plannedAiTs}_ai`;
+    const plannedAiIso = new Date(plannedAiTs).toISOString();
+    let serverSavedAiMsgId: string | null = null;
 
     if (rechargeFlowOut.handled) {
       if (!rechargeFlowOut.readyToVerify) {
@@ -6205,12 +7181,17 @@ export async function handleFirebaseApiRequest(
               claimableOrdersCount,
               ownRechargesCount,
               ownRechargesTotal,
+              persistTicketId: ticketId,
+              persistMsgId: plannedAiMsgId,
               conversationHistory: priorMsgs.slice(-6).map((m) => ({
                 sender_type: m.sender_type,
                 sender_name: m.sender_name,
                 content: m.content,
               })),
             });
+            if (visionRes.persistedMsgId) {
+              serverSavedAiMsgId = visionRes.persistedMsgId;
+            }
             aiReplyText = withSupportFooter(visionRes.replyBn);
             aiTopicKey = visionRes.topicKey || 'image_analyzed';
             aiSuggestedAction =
@@ -6266,6 +7247,18 @@ export async function handleFirebaseApiRequest(
           claimableOrdersCount,
           ownRechargesCount,
           ownRechargesTotal,
+          ownTopupsPendingCount: memberStats.ownTopupsPendingCount,
+          ownTopupsRejectedCount: memberStats.ownTopupsRejectedCount,
+          ownTopupsLatestSummary: memberStats.ownTopupsLatestSummary,
+          ownWithdrawsCount: memberStats.ownWithdrawsCount,
+          ownWithdrawsPendingCount: memberStats.ownWithdrawsPendingCount,
+          ownWithdrawsApprovedTotal: memberStats.ownWithdrawsApprovedTotal,
+          ownWithdrawsLatestSummary: memberStats.ownWithdrawsLatestSummary,
+          ownRecentOrdersSummary: memberStats.ownRecentOrdersSummary,
+          teamCountB: memberStats.teamCountB,
+          teamCountC: memberStats.teamCountC,
+          teamCountD: memberStats.teamCountD,
+          teamTotalCount: memberStats.teamTotalCount,
           productsSummary: liveProductsSummary,
           activeProductsCount,
           minProductPrice,
@@ -6276,6 +7269,7 @@ export async function handleFirebaseApiRequest(
           withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent ?? '').trim(),
           withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label ?? '').trim(),
           minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
+          maxWithdrawAmount: String(liveSettingsForAi.max_withdraw ?? '').trim(),
           minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
           targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
           targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
@@ -6321,20 +7315,8 @@ export async function handleFirebaseApiRequest(
                   }
                 }
               : undefined,
-          onIssueOtp:
-            !isGuest && cur
-              ? async (opts) => {
-                  return issueFirestoreSingleUseOtp({
-                    uid: cur.uid,
-                    phone: opts.phone,
-                    memberCode: memberProfile?.member_code,
-                    memberName: memberProfile?.name,
-                    purpose: opts.purpose,
-                    approvalStatus: 'ai_issued',
-                    userId: opts.userId,
-                  });
-                }
-              : undefined,
+          // AI never issues or exposes OTPs inside chat
+          onIssueOtp: undefined,
         });
         aiReplyText = withSupportFooter(aiRes.replyBn);
         aiTopicKey = aiRes.topicKey;
@@ -6435,6 +7417,7 @@ export async function handleFirebaseApiRequest(
                     withdrawFeePercent: String(liveSettingsForAi.withdraw_fee_percent ?? '').trim(),
                     withdrawTimeLabel: String(liveSettingsForAi.withdraw_time_label ?? '').trim(),
                     minWithdrawAmount: String(liveSettingsForAi.min_withdraw ?? '').trim(),
+                    maxWithdrawAmount: String(liveSettingsForAi.max_withdraw ?? '').trim(),
                     minTopupAmount: String(liveSettingsForAi.min_topup ?? '').trim(),
                     targetDays: String(liveSettingsForAi.target_days ?? '').trim(),
                     targetRechargeAmount: String(liveSettingsForAi.target_recharge_amount ?? '').trim(),
@@ -6444,6 +7427,9 @@ export async function handleFirebaseApiRequest(
                     telegramEnabled: Boolean(liveAdminInfo.telegramEnabled),
                     telegramGroupLink: liveLinksForAi.telegramUrl,
                     liveAdminInfo,
+                    persistTicketId: ticketId,
+                    persistMsgId: plannedAiMsgId,
+                    createdAtIso: plannedAiIso,
                     conversationHistory: priorMsgs.slice(-10).map((m) => ({
                       sender_type: m.sender_type,
                       sender_name: m.sender_name,
@@ -6456,6 +7442,9 @@ export async function handleFirebaseApiRequest(
                       })
                     : callServerSupportAiChat(liveAiPayload);
                 })();
+            if (liveAi && 'persistedMsgId' in liveAi && typeof liveAi.persistedMsgId === 'string' && liveAi.persistedMsgId) {
+              serverSavedAiMsgId = liveAi.persistedMsgId;
+            }
             const shouldPreserveHandoffPrompt =
               aiRes.suggestedAction === 'confirm_agent_handoff' &&
               aiRes.replyBn.includes(AGENT_HANDOFF_QUESTION_BN);
@@ -6515,9 +7504,11 @@ export async function handleFirebaseApiRequest(
     }
     const createdAiMsgs: SupportMessage[] = [];
     for (let i = 0; i < textsToSave.length; i++) {
-      const aiTs = Math.max(Date.now(), msgTs + 2 + i * 5);
-      const aiMsgId = `msg_${aiTs}_ai${i > 0 ? `_${i}` : ''}`;
-      const aiIso = new Date(aiTs).toISOString();
+      const aiTs = i === 0 ? plannedAiTs : Math.max(Date.now(), plannedAiTs + i * 5);
+      const aiMsgId = i === 0 ? plannedAiMsgId : `msg_${aiTs}_ai_${i}`;
+      const aiIso = i === 0 ? plannedAiIso : new Date(aiTs).toISOString();
+      const actionForBubble = i === textsToSave.length - 1 ? aiSuggestedAction : null;
+      const navForBubble = i === textsToSave.length - 1 ? aiNavTarget : null;
       const aiMsgObj: SupportMessage = {
         id: aiTs,
         doc_id: aiMsgId,
@@ -6526,19 +7517,33 @@ export async function handleFirebaseApiRequest(
         sender_name: 'FRUVELLA AI সহায়ক',
         content: textsToSave[i],
         is_unanswered_by_ai: aiUnanswered,
-        ...(i === textsToSave.length - 1 && aiSuggestedAction ? { action_type: aiSuggestedAction } : {}),
-        ...(i === textsToSave.length - 1 && aiNavTarget ? { nav_target: aiNavTarget } : {}),
+        ...(actionForBubble ? { action_type: actionForBubble } : {}),
+        ...(navForBubble ? { nav_target: navForBubble } : {}),
         is_archived: 0,
         is_hidden: 0,
         created_at: aiIso,
       };
-      pendingWrites.push(
-        setDoc(doc(db, 'support_tickets', ticketId, 'messages', aiMsgId), {
-          ...aiMsgObj,
-          content: String(aiMsgObj.content || '').slice(0, 4000),
-          createdAt: serverTimestamp(),
-        })
-      );
+      // Ensure ALL AI replies (deterministic, recharge-flow, fallback, guest, or server AI if unconfirmed)
+      // are durably saved in Firestore (via Express server OR client Firestore fallback if server lacks Admin SDK creds).
+      if (!(i === 0 && serverSavedAiMsgId === aiMsgId) && textsToSave[i].trim()) {
+        pendingWrites.push(
+          persistAiReplyWithFallback({
+            ticketId,
+            msgId: aiMsgId,
+            content: textsToSave[i],
+            topicKey: aiTopicKey,
+            actionType: actionForBubble,
+            navTarget: navForBubble,
+            unanswered: aiUnanswered,
+            createdAtIso: aiIso,
+            isGuest,
+            guestSessionId: guestId,
+            guestToken,
+            firebaseIdToken: prefetchedIdToken,
+            idNum: aiTs,
+          }).catch(() => false)
+        );
+      }
       createdAiMsgs.push(aiMsgObj);
     }
 
@@ -6583,6 +7588,7 @@ export async function handleFirebaseApiRequest(
         navTarget: aiNavTarget,
       },
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
+      hiddenDocIds: loadedHiddenDocIds,
     };
   }
 
@@ -6598,7 +7604,11 @@ export async function handleFirebaseApiRequest(
     const ticketId = isGuest ? `tkt_guest_${guestObj!.guestId}_${guestObj!.guestToken}` : `tkt_mem_${cur!.uid}`;
     const ticketRef = doc(db, 'support_tickets', ticketId);
     const nowIso = new Date().toISOString();
-    const customSummary = body?.problemSummary ? String(body.problemSummary).trim().slice(0, 80) : null;
+    const customSummary = body?.problemSummary ? String(body.problemSummary).trim().slice(0, 140) : null;
+    const existingSnap = await getDoc(ticketRef).catch(() => null);
+    const existingData = existingSnap?.exists() ? existingSnap.data() || {} : {};
+    const existingDetails = String(existingData.agent_handoff_details || customSummary || '').trim();
+    const structuredSummary = existingDetails ? buildStructuredTransferSummaryBn(existingDetails) : '';
 
     await setDoc(
       ticketRef,
@@ -6608,6 +7618,7 @@ export async function handleFirebaseApiRequest(
         guest_session_id: isGuest ? String(guestId) : null,
         ...(isGuest && guestObj?.guestToken ? { guest_token: guestObj.guestToken } : {}),
         ...(customSummary ? { problem_summary: customSummary } : {}),
+        ...(structuredSummary ? { ai_transfer_summary: structuredSummary } : {}),
         status: 'agent_requested',
         ai_paused: 1,
         agent_replied: 0,
@@ -6623,27 +7634,28 @@ export async function handleFirebaseApiRequest(
 
     const sysTs = Date.now();
     const sysId = `msg_${sysTs}_ai`;
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', sysId), {
-      id: sysTs,
-      doc_id: sysId,
-      ticket_id: 1,
-      sender_type: 'ai',
-      sender_name: 'FRUVELLA AI সহায়ক',
-      content: withSupportFooter(AGENT_HANDOFF_DONE_BN),
-      is_unanswered_by_ai: 0,
-      is_archived: 0,
-      is_hidden: 0,
-      created_at: nowIso,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
+    const reqAgentToken = cur ? await cur.getIdToken().catch(() => null) : null;
+    await persistSystemMessageWithFallback({
+      ticketId,
+      msgId: sysId,
+      kind: 'handoff_done',
+      fallbackContent: withSupportFooter(AGENT_HANDOFF_DONE_BN),
+      fallbackSenderType: 'ai',
+      isGuest,
+      guestSessionId: guestId,
+      guestToken: guestObj?.guestToken || null,
+      firebaseIdToken: reqAgentToken,
+      createdAtIso: nowIso,
+    }).catch(() => false);
 
     const tSnap = await getDoc(ticketRef);
-    const msgRes = await loadSortedSupportMessages(ticketId, false);
+    const msgRes = await loadSortedSupportMessages(ticketId, false, true);
     const messages = msgRes.messages;
     return {
       ok: true,
       ticket: tSnap.data(),
       messages,
+      hiddenDocIds: msgRes.hiddenDocIds,
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
   }
@@ -6692,25 +7704,26 @@ export async function handleFirebaseApiRequest(
       },
       { merge: true }
     );
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', busyId), {
-      id: busyTs,
-      doc_id: busyId,
-      ticket_id: 1,
-      sender_type: 'ai',
-      sender_name: 'FRUVELLA AI সহায়ক',
-      content: withSupportFooter(AGENT_BUSY_AUTO_REPLY_BN),
-      is_unanswered_by_ai: 0,
-      is_archived: 0,
-      is_hidden: 0,
-      created_at: nowIso,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
+    const busyToken = cur ? await cur.getIdToken().catch(() => null) : null;
+    await persistSystemMessageWithFallback({
+      ticketId,
+      msgId: busyId,
+      kind: 'agent_busy',
+      fallbackContent: withSupportFooter(AGENT_BUSY_AUTO_REPLY_BN),
+      fallbackSenderType: 'ai',
+      isGuest,
+      guestSessionId: guestId,
+      guestToken: guestObj?.guestToken || null,
+      firebaseIdToken: busyToken,
+      createdAtIso: nowIso,
+    }).catch(() => false);
     const updatedSnap = await getDoc(ticketRef);
-    const messages = (await loadSortedSupportMessages(ticketId, false)).messages;
+    const busyMsgRes = await loadSortedSupportMessages(ticketId, false, true);
     return {
       ok: true,
       ticket: updatedSnap.data(),
-      messages,
+      messages: busyMsgRes.messages,
+      hiddenDocIds: busyMsgRes.hiddenDocIds,
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
   }
@@ -6743,47 +7756,45 @@ export async function handleFirebaseApiRequest(
 
     const nowTs = Date.now();
     const sysId = `msg_${nowTs}_sys`;
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', sysId), {
-      id: nowTs,
-      doc_id: sysId,
-      ticket_id: 1,
-      sender_type: 'system',
-      sender_name: 'সিস্টেম',
-      content: 'সমস্যা সমাধান নিশ্চিত করা হয়েছে। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।',
-      is_unanswered_by_ai: 0,
-      is_archived: 0,
-      is_hidden: 0,
-      created_at: nowIso,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
+    const resToken = cur ? await cur.getIdToken().catch(() => null) : null;
+    await persistSystemMessageWithFallback({
+      ticketId,
+      msgId: sysId,
+      kind: 'resolved_system',
+      fallbackContent: 'সমস্যা সমাধান নিশ্চিত করা হয়েছে। এখন থেকে FRUVELLA AI সহায়ক পুনরায় স্বাভাবিকভাবে উত্তর দেবে।',
+      fallbackSenderType: 'system',
+      isGuest,
+      guestSessionId: guestId,
+      guestToken: guestObj?.guestToken || null,
+      firebaseIdToken: resToken,
+      createdAtIso: nowIso,
+    }).catch(() => false);
 
     const promoTs = nowTs + 10;
     const promoId = `msg_${promoTs}_ai_promo`;
-    const promoLinks = resolveSupportLinks(await loadMergedAppSettings().catch(() => null));
-    const promoText = buildAppTelegramPromoBn(promoLinks.appDownloadUrl, promoLinks.telegramUrl);
-    if (promoText) {
-      await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
-        id: promoTs,
-        doc_id: promoId,
-        ticket_id: 1,
-        sender_type: 'ai',
-        sender_name: 'FRUVELLA AI সহায়ক',
-        content: promoText,
-        action_type: 'app_telegram_cta',
-        is_unanswered_by_ai: 0,
-        is_archived: 0,
-        is_hidden: 0,
-        created_at: new Date(promoTs).toISOString(),
-        createdAt: serverTimestamp(),
-      }).catch(() => {});
-    }
+    const resLinks = resolveSupportLinks(await loadMergedAppSettings().catch(() => null));
+    const resPromoText = buildAppTelegramPromoBn(resLinks.appDownloadUrl, resLinks.telegramUrl) || '';
+    await persistSystemMessageWithFallback({
+      ticketId,
+      msgId: promoId,
+      kind: 'promo',
+      fallbackContent: resPromoText,
+      fallbackSenderType: 'ai',
+      fallbackActionType: 'app_telegram_cta',
+      isGuest,
+      guestSessionId: guestId,
+      guestToken: guestObj?.guestToken || null,
+      firebaseIdToken: resToken,
+      createdAtIso: new Date(promoTs).toISOString(),
+    }).catch(() => false);
 
     const tSnap = await getDoc(ticketRef);
-    const messages = (await loadSortedSupportMessages(ticketId, false)).messages;
+    const resMsgRes = await loadSortedSupportMessages(ticketId, false, true);
     return {
       ok: true,
       ticket: tSnap.data(),
-      messages,
+      messages: resMsgRes.messages,
+      hiddenDocIds: resMsgRes.hiddenDocIds,
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
   }
@@ -6826,20 +7837,20 @@ export async function handleFirebaseApiRequest(
     if (!promoText) {
       return { ok: true, skipped: true };
     }
-    await setDoc(doc(db, 'support_tickets', ticketId, 'messages', promoId), {
-      id: promoTs,
-      doc_id: promoId,
-      ticket_id: 1,
-      sender_type: 'ai',
-      sender_name: 'FRUVELLA AI সহায়ক',
-      content: promoText,
-      action_type: 'app_telegram_cta',
-      is_unanswered_by_ai: 0,
-      is_archived: 0,
-      is_hidden: 0,
-      created_at: promoIso,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
+    const idlePromoToken = cur ? await cur.getIdToken().catch(() => null) : null;
+    await persistSystemMessageWithFallback({
+      ticketId,
+      msgId: promoId,
+      kind: 'promo',
+      fallbackContent: promoText,
+      fallbackSenderType: 'ai',
+      fallbackActionType: 'app_telegram_cta',
+      isGuest,
+      guestSessionId: guestId,
+      guestToken: guestObj?.guestToken || null,
+      firebaseIdToken: idlePromoToken,
+      createdAtIso: promoIso,
+    }).catch(() => false);
     await setDoc(
       ticketRef,
       {
@@ -6849,11 +7860,12 @@ export async function handleFirebaseApiRequest(
       { merge: true }
     );
     const updatedSnap = await getDoc(ticketRef);
-    const messages = (await loadSortedSupportMessages(ticketId, false)).messages;
+    const promoMsgRes = await loadSortedSupportMessages(ticketId, false, true);
     return {
       ok: true,
       ticket: updatedSnap.data(),
-      messages,
+      messages: promoMsgRes.messages,
+      hiddenDocIds: promoMsgRes.hiddenDocIds,
       ...(isGuest && guestId ? { guestSessionId: guestId } : {}),
     };
   }
@@ -7124,6 +8136,25 @@ export async function handleFirebaseApiRequest(
         members.map((m) => [m.firebase_uid || String(m.id), m])
       );
 
+      const getItemSortMs = (row: Record<string, any>): number => {
+        const candidates = [row.createdAt, row.created_at, row.ordered_at, row.verified_at, row.updatedAt, row.updated_at];
+        for (const c of candidates) {
+          if (!c) continue;
+          if (typeof c?.toMillis === 'function') return c.toMillis();
+          if (typeof c?.toDate === 'function') return c.toDate().getTime();
+          if (typeof c?.seconds === 'number') return c.seconds * 1000;
+          const parsed = Date.parse(String(c));
+          if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        }
+        return 0;
+      };
+      const sortNewestFirst = <T extends Record<string, any>>(arr: T[]): T[] =>
+        [...arr].sort((a, b) => getItemSortMs(b) - getItemSortMs(a));
+      const fetchNewestDocs = (colName: string, take = 200) =>
+        getDocs(query(collection(db, colName), orderBy('createdAt', 'desc'), limit(take))).catch(() =>
+          getDocs(query(collection(db, colName), limit(Math.max(take, 500)))).catch(() => null)
+        );
+
       const [
         topSnap,
         wSnap,
@@ -7138,20 +8169,68 @@ export async function handleFirebaseApiRequest(
         legSnap,
         bkgSnap,
         agentSnap,
+        // Full-collection aggregations so stats ALWAYS reflect 100% of records, never just first 40/200
+        activeMemCntSnap,
+        suspendedMemCntSnap,
+        memBonusAggSnap,
+        allOrdersCntSnap,
+        pendingOrdersCntSnap,
+        completedOrdersCntSnap,
+        allTopupsCntSnap,
+        pendingTopupsCntSnap,
+        approvedTopupsAggSnap,
+        allWithdrawsCntSnap,
+        pendingWithdrawsCntSnap,
+        approvedWithdrawsAggSnap,
       ] = await Promise.all([
-        getDocs(query(collection(db, 'topup_requests'), limit(40))).catch(() => null),
-        getDocs(query(collection(db, 'withdraw_requests'), limit(40))).catch(() => null),
-        getDocs(query(collection(db, 'orders'), limit(40))).catch(() => null),
-        getDocs(query(collection(db, 'notifications'), limit(25))).catch(() => null),
-        getDocs(query(collection(db, 'admin_referral_codes'), limit(25))).catch(() => null),
-        getDocs(query(collection(db, 'support_tickets'), limit(30))).catch(() => null),
+        fetchNewestDocs('topup_requests', 200),
+        fetchNewestDocs('withdraw_requests', 200),
+        fetchNewestDocs('orders', 200),
+        fetchNewestDocs('notifications', 60),
+        getDocs(query(collection(db, 'admin_referral_codes'), limit(50))).catch(() => null),
+        getDocs(
+          query(
+            collection(db, 'support_tickets'),
+            where('status', 'in', [...TRANSFERRED_TICKET_STATUSES]),
+            limit(100)
+          )
+        ).catch(() => null),
         getDocs(query(collection(db, 'error_logs'), orderBy('createdAt', 'desc'), limit(25))).catch(() => null),
         getDocs(query(collection(db, 'otps'), orderBy('createdAt', 'desc'), limit(60))).catch(() => null),
-        getDocs(query(collection(db, 'payment_change_requests'), limit(50))).catch(() => null),
+        fetchNewestDocs('payment_change_requests', 100),
         getDocs(query(collection(db, 'sub_admins'), limit(50))).catch(() => null),
         getDocs(query(collection(db, 'legacy_migrations'), limit(50))).catch(() => null),
         getDocs(query(collection(db, 'backups'), limit(30))).catch(() => null),
         getDocs(query(collection(db, 'members'), where('role', '==', 'agent'), limit(50))).catch(() => null),
+        getCountFromServer(query(collection(db, 'members'), where('status', '==', 'active'))).catch(() => null),
+        getCountFromServer(query(collection(db, 'members'), where('status', '==', 'suspended'))).catch(() => null),
+        getAggregateFromServer(collection(db, 'members'), {
+          totalReferralBonus: sum('referral_bonus_total'),
+          totalProductBonus: sum('product_bonus_total'),
+        }).catch(() => null),
+        getCountFromServer(collection(db, 'orders')).catch(() => null),
+        getCountFromServer(
+          query(collection(db, 'orders'), where('status', 'in', ['waiting_24h', 'claim_window_open']))
+        ).catch(() => null),
+        getCountFromServer(query(collection(db, 'orders'), where('status', '==', 'completed'))).catch(() => null),
+        getCountFromServer(collection(db, 'topup_requests')).catch(() => null),
+        getCountFromServer(query(collection(db, 'topup_requests'), where('status', '==', 'pending'))).catch(() => null),
+        getAggregateFromServer(query(collection(db, 'topup_requests'), where('status', '==', 'approved')), {
+          totalCount: sum('amount'),
+        }).catch(() => null),
+        getCountFromServer(collection(db, 'withdraw_requests')).catch(() => null),
+        getCountFromServer(query(collection(db, 'withdraw_requests'), where('status', '==', 'pending'))).catch(() => null),
+        getAggregateFromServer(query(collection(db, 'withdraw_requests'), where('status', '==', 'approved')), {
+          totalCount: sum('amount'),
+        }).catch(() => null),
+      ]);
+      const [approvedTopupsCntSnap, approvedWithdrawsCntSnap, loginBonusAggSnap] = await Promise.all([
+        getCountFromServer(query(collection(db, 'topup_requests'), where('status', '==', 'approved'))).catch(() => null),
+        getCountFromServer(query(collection(db, 'withdraw_requests'), where('status', '==', 'approved'))).catch(() => null),
+        getAggregateFromServer(
+          query(collection(db, 'transactions'), where('type', '==', 'login_bonus'), where('status', '==', 'completed')),
+          { total: sum('amount') }
+        ).catch(() => null),
       ]);
 
       let otps: any[] = [];
@@ -7183,21 +8262,24 @@ export async function handleFirebaseApiRequest(
 
       let paymentChangeRequests: any[] = [];
       if (pcrSnap) {
-        paymentChangeRequests = pcrSnap.docs.map((d, i) => {
-          const pd = d.data() as Record<string, any>;
-          const mem = memberMap.get(pd.uid) || {};
-          return {
-            id: d.id,
-            member_name: pd.member_name || mem.name || 'সদস্য',
-            member_code: pd.member_code || mem.member_code || '',
-            ...pd,
-          };
-        });
+        paymentChangeRequests = sortNewestFirst(
+          pcrSnap.docs.map((d) => {
+            const pd = d.data() as Record<string, any>;
+            const mem = memberMap.get(pd.uid) || {};
+            return {
+              id: d.id,
+              member_name: pd.member_name || mem.name || 'সদস্য',
+              member_code: pd.member_code || mem.member_code || '',
+              ...pd,
+              status: String(pd.status || 'pending_admin'),
+            };
+          })
+        );
       }
 
       let subAdmins: any[] = [];
       if (subAdminSnap) {
-        subAdmins = subAdminSnap.docs.map((d, i) => ({
+        subAdmins = subAdminSnap.docs.map((d) => ({
           id: d.id,
           ...d.data(),
         }));
@@ -7205,7 +8287,7 @@ export async function handleFirebaseApiRequest(
 
       let legacyMigrations: any[] = [];
       if (legSnap) {
-        legacyMigrations = legSnap.docs.map((d, i) => ({
+        legacyMigrations = legSnap.docs.map((d) => ({
           id: d.id,
           ...d.data(),
         }));
@@ -7213,7 +8295,7 @@ export async function handleFirebaseApiRequest(
 
       let backups: any[] = [];
       if (bkgSnap) {
-        backups = bkgSnap.docs.map((d, i) => ({
+        backups = bkgSnap.docs.map((d) => ({
           id: d.id,
           ...d.data(),
         }));
@@ -7227,55 +8309,63 @@ export async function handleFirebaseApiRequest(
       }
 
       if (topSnap) {
-        topups = topSnap.docs.map((d, i) => {
-          const data = d.data();
-          const mem = memberMap.get(data.uid) || {};
-          return {
-            id: i + 1,
-            request_number: d.id,
-            member_name: mem.name || 'সদস্য',
-            member_phone: mem.phone || '',
-            member_code: mem.member_code || 'FRV-200001',
-            ...data,
-          };
-        });
+        topups = sortNewestFirst(
+          topSnap.docs.map((d, i) => {
+            const data = d.data();
+            const mem = memberMap.get(data.uid) || {};
+            return {
+              id: i + 1,
+              request_number: d.id,
+              member_name: mem.name || 'সদস্য',
+              member_phone: mem.phone || '',
+              member_code: mem.member_code || 'FRV-200001',
+              ...data,
+            };
+          })
+        );
       }
 
       if (wSnap) {
-        withdrawals = wSnap.docs.map((d, i) => {
-          const data = d.data();
-          const mem = memberMap.get(data.uid) || {};
-          return {
-            id: i + 1,
-            request_number: d.id,
-            member_name: mem.name || 'সদস্য',
-            member_phone: mem.phone || '',
-            member_code: mem.member_code || 'FRV-200001',
-            ...data,
-          };
-        });
+        withdrawals = sortNewestFirst(
+          wSnap.docs.map((d, i) => {
+            const data = d.data();
+            const mem = memberMap.get(data.uid) || {};
+            return {
+              id: i + 1,
+              request_number: d.id,
+              member_name: mem.name || 'সদস্য',
+              member_phone: mem.phone || '',
+              member_code: mem.member_code || 'FRV-200001',
+              ...data,
+            };
+          })
+        );
       }
 
       if (ordSnap) {
-        orders = ordSnap.docs.map((d, i) => {
-          const data = d.data();
-          const mem = memberMap.get(data.uid) || {};
-          return {
-            id: i + 1,
-            order_number: d.id,
-            member_name: mem.name || 'সদস্য',
-            member_phone: mem.phone || '',
-            member_code: mem.member_code || 'FRV-200001',
-            ...data,
-          };
-        });
+        orders = sortNewestFirst(
+          ordSnap.docs.map((d, i) => {
+            const data = d.data();
+            const mem = memberMap.get(data.uid) || {};
+            return {
+              id: i + 1,
+              order_number: d.id,
+              member_name: mem.name || 'সদস্য',
+              member_phone: mem.phone || '',
+              member_code: mem.member_code || 'FRV-200001',
+              ...data,
+            };
+          })
+        );
       }
 
       if (notifSnap) {
-        notifications = notifSnap.docs.map((d, i) => ({
-          id: i + 1,
-          ...d.data(),
-        }));
+        notifications = sortNewestFirst(
+          notifSnap.docs.map((d, i) => ({
+            id: i + 1,
+            ...d.data(),
+          }))
+        );
       }
 
       if (admCodeSnap) {
@@ -7287,7 +8377,7 @@ export async function handleFirebaseApiRequest(
       }
 
       if (tktSnap) {
-        supportTickets = tktSnap.docs.map((d) => d.data());
+        supportTickets = sortNewestFirst(tktSnap.docs.map((d) => d.data()));
       }
 
       if (errSnap) {
@@ -7308,28 +8398,123 @@ export async function handleFirebaseApiRequest(
         // keep authenticated session phone/email
       }
 
+      const totalOrdersAll = allOrdersCntSnap ? Number(allOrdersCntSnap.data().count) : orders.length;
+      const totalTopupsAll = allTopupsCntSnap ? Number(allTopupsCntSnap.data().count) : topups.length;
+      const totalWithdrawsAll = allWithdrawsCntSnap ? Number(allWithdrawsCntSnap.data().count) : withdrawals.length;
+
+      // For totalDailyClaims (days_claimed * daily_payout_amount), if more orders exist than loaded, fetch all orders so total is exact
+      let ordersForDailySum = orders;
+      if (totalOrdersAll > orders.length) {
+        const fullOrdSnap = await getDocs(collection(db, 'orders')).catch(() => null);
+        if (fullOrdSnap) {
+          ordersForDailySum = fullOrdSnap.docs.map((d) => d.data());
+        }
+      }
+
+      // If approvedTopupsAggSnap or approvedWithdrawsAggSnap is unavailable while more docs exist, fallback to full scan
+      let computedTopupApproved = approvedTopupsAggSnap
+        ? Number(approvedTopupsAggSnap.data().totalCount || 0)
+        : topups.filter((t) => t.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0);
+      if (!approvedTopupsAggSnap && totalTopupsAll > topups.length) {
+        const fullTopSnap = await getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'approved'))).catch(() => null);
+        if (fullTopSnap) {
+          computedTopupApproved = fullTopSnap.docs.reduce((a, d) => a + Number(d.data()?.amount || 0), 0);
+        }
+      }
+      let computedWithdrawApproved = approvedWithdrawsAggSnap
+        ? Number(approvedWithdrawsAggSnap.data().totalCount || 0)
+        : withdrawals.filter((w) => w.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0);
+      if (!approvedWithdrawsAggSnap && totalWithdrawsAll > withdrawals.length) {
+        const fullWSnap = await getDocs(query(collection(db, 'withdraw_requests'), where('status', '==', 'approved'))).catch(() => null);
+        if (fullWSnap) {
+          computedWithdrawApproved = fullWSnap.docs.reduce((a, d) => a + Number(d.data()?.amount || 0), 0);
+        }
+      }
+
+      let computedLoginBonusTotal = loginBonusAggSnap ? Number(loginBonusAggSnap.data().total || 0) : 0;
+      if (!loginBonusAggSnap) {
+        const lbSnap = await getDocs(
+          query(collection(db, 'transactions'), where('type', '==', 'login_bonus'))
+        ).catch(() => null);
+        if (lbSnap) {
+          computedLoginBonusTotal = lbSnap.docs.reduce((acc, d) => {
+            const td = d.data();
+            return td.status === 'completed' ? acc + Number(td.amount || 0) : acc;
+          }, 0);
+        }
+      }
+
       const stats = {
         totalMembers: totalMembersCount || members.length,
-        activeMembers: members.filter((m) => m.status === 'active').length,
-        suspendedMembers: members.filter((m) => m.status === 'suspended').length,
-        totalOrders: orders.length,
-        pendingOrders: orders.filter((o) => o.status === 'waiting_24h' || o.status === 'claim_window_open').length,
-        completedOrders: orders.filter((o) => o.status === 'completed').length,
-        totalPayments: topups.length + withdrawals.length,
-        pendingPayments: topups.filter((t) => t.status === 'pending').length + withdrawals.filter((w) => w.status === 'pending').length,
-        verifiedPayments: topups.filter((t) => t.status === 'approved').length + withdrawals.filter((w) => w.status === 'approved').length,
-        totalTopupApproved: topups.filter((t) => t.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
-        totalWithdrawApproved: withdrawals.filter((w) => w.status === 'approved').reduce((a, b) => a + Number(b.amount || 0), 0),
-        totalLoginBonus: (totalMembersCount || members.length) * Number(liveSettings.login_bonus_amount || 200),
-        totalDailyClaims: orders.reduce((a, o) => a + Number(o.days_claimed || 0) * Number(o.daily_payout_amount || 0), 0),
-        totalReferralBonus: members.reduce((a, m) => a + Number(m.referral_bonus_total || 0), 0),
-        totalProductBonus: members.reduce((a, m) => a + Number(m.product_bonus_total || 0), 0),
+        activeMembers: activeMemCntSnap
+          ? Number(activeMemCntSnap.data().count)
+          : members.filter((m) => m.status === 'active').length,
+        suspendedMembers: suspendedMemCntSnap
+          ? Number(suspendedMemCntSnap.data().count)
+          : members.filter((m) => m.status === 'suspended').length,
+        totalOrders: totalOrdersAll,
+        pendingOrders: pendingOrdersCntSnap
+          ? Number(pendingOrdersCntSnap.data().count)
+          : ordersForDailySum.filter((o) => o.status === 'waiting_24h' || o.status === 'claim_window_open').length,
+        completedOrders: completedOrdersCntSnap
+          ? Number(completedOrdersCntSnap.data().count)
+          : ordersForDailySum.filter((o) => o.status === 'completed').length,
+        totalPayments: totalTopupsAll + totalWithdrawsAll,
+        pendingPayments:
+          (pendingTopupsCntSnap
+            ? Number(pendingTopupsCntSnap.data().count)
+            : topups.filter((t) => t.status === 'pending').length) +
+          (pendingWithdrawsCntSnap
+            ? Number(pendingWithdrawsCntSnap.data().count)
+            : withdrawals.filter((w) => w.status === 'pending').length),
+        verifiedPayments:
+          (approvedTopupsCntSnap
+            ? Number(approvedTopupsCntSnap.data().count)
+            : topups.filter((t) => t.status === 'approved').length) +
+          (approvedWithdrawsCntSnap
+            ? Number(approvedWithdrawsCntSnap.data().count)
+            : withdrawals.filter((w) => w.status === 'approved').length),
+        totalTopupApproved: Math.round(computedTopupApproved * 100) / 100,
+        totalWithdrawApproved: Math.round(computedWithdrawApproved * 100) / 100,
+        totalLoginBonus: Math.round(computedLoginBonusTotal * 100) / 100,
+        totalDailyClaims:
+          Math.round(
+            ordersForDailySum.reduce((a, o) => a + Number(o.days_claimed || 0) * Number(o.daily_payout_amount || 0), 0) * 100
+          ) / 100,
+        totalReferralBonus: memBonusAggSnap
+          ? Math.round(Number(memBonusAggSnap.data().totalReferralBonus || 0) * 100) / 100
+          : Math.round(members.reduce((a, m) => a + Number(m.referral_bonus_total || 0), 0) * 100) / 100,
+        totalProductBonus: memBonusAggSnap
+          ? Math.round(Number(memBonusAggSnap.data().totalProductBonus || 0) * 100) / 100
+          : Math.round(members.reduce((a, m) => a + Number(m.product_bonus_total || 0), 0) * 100) / 100,
         newSupportRequests: supportTickets.filter((s) => s.status === 'agent_requested').length,
         pendingAgentChats: supportTickets.filter((s) => s.status === 'agent_active' || s.status === 'agent_requested').length,
         unreadSupportCount: supportTickets.reduce((a, s) => a + Number(s.unread_for_agent || 0), 0),
         lastDailyBackupDate: new Date().toISOString().slice(0, 10),
         lastBackupStatus: 'ok',
       };
+
+      const referrerByCode = new Map<string, any>();
+      for (const m of members) {
+        const rc = String(m.referral_code || '').trim().toUpperCase();
+        if (rc) referrerByCode.set(rc, m);
+      }
+      const referralHistory = members.map((m) => {
+        const refCode = String(m.referred_by_code || '').trim();
+        const refOwner = refCode ? referrerByCode.get(refCode.toUpperCase()) : null;
+        return {
+          id: m.id,
+          member_code: m.member_code || '',
+          name: m.name || 'সদস্য',
+          phone: m.phone || '',
+          referred_by_code: refCode || null,
+          referred_by_admin: m.referred_by_admin ? 1 : 0,
+          referral_bonus_awarded: m.referral_bonus_total > 0 ? 1 : 0,
+          created_at: m.created_at || '',
+          referrer_name: refOwner?.name || (m.referred_by_admin ? 'অ্যাডমিন' : null),
+          referrer_member_code: refOwner?.member_code || null,
+        };
+      });
 
       const overviewPayload = {
         stats,
@@ -7354,7 +8539,7 @@ export async function handleFirebaseApiRequest(
         legacyMigrations,
         backups,
         adminReferralCodes,
-        referralHistory: [],
+        referralHistory,
         multiTierPayouts: [],
         configVersions,
         errorLogs,
@@ -7395,18 +8580,55 @@ export async function handleFirebaseApiRequest(
     }
   }
 
-  // Admin Support Desk Routes (Never permanently deletes any message; supports Archive / Hide)
+  // Admin Support Desk Routes (Strictly transfer-only data gating; NEVER permanently deletes — Archive/Hide only)
   if (cleanPath === '/api/support-desk/tickets') {
     const cur = auth.currentUser;
     if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
-    const tSnap = await getDocs(query(collection(db, 'support_tickets'), limit(80)));
+    const qByStatus = query(
+      collection(db, 'support_tickets'),
+      where('status', 'in', [...TRANSFERRED_TICKET_STATUSES]),
+      limit(80)
+    );
+    const qByStage = query(
+      collection(db, 'support_tickets'),
+      where('agent_handoff_stage', '==', 'transferred'),
+      limit(80)
+    );
+    const [byStatusSnap, byStageSnap] = await Promise.all([
+      getDocsFromServer(qByStatus).catch(() => getDocs(qByStatus)).catch(() => null),
+      getDocsFromServer(qByStage).catch(() => getDocs(qByStage)).catch(() => null),
+    ]);
+    const transferredDocsMap = new Map<string, any>();
+    for (const snap of [byStatusSnap, byStageSnap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        const td = d.data() || {};
+        if (isSupportTicketTransferred(td)) {
+          transferredDocsMap.set(d.id, d);
+        }
+      }
+    }
+    const transferredDocs = Array.from(transferredDocsMap.values()).sort((a, b) => {
+      const aData = a.data() || {};
+      const bData = b.data() || {};
+      const rank = (s: string) => (s === 'agent_requested' ? 0 : s === 'agent_active' ? 1 : 2);
+      const rDiff = rank(String(aData.status || '')) - rank(String(bData.status || ''));
+      if (rDiff !== 0) return rDiff;
+      return String(bData.updated_at || bData.created_at || '').localeCompare(
+        String(aData.updated_at || aData.created_at || '')
+      );
+    });
     const tickets = await Promise.all(
-      tSnap.docs.map(async (d, idx) => {
+      transferredDocs.map(async (d, idx) => {
         const td = d.data();
-        const messages = (await loadSortedSupportMessages(d.id, true).catch(() => ({ messages: [], ok: false }))).messages;
+        const messages = (await loadSortedSupportMessages(d.id, true, true).catch(() => ({ messages: [], ok: false }))).messages;
         const isGuestTicket = Boolean(td.is_guest || !td.uid || String(d.id).startsWith('tkt_guest_') || td.member_code === 'GUEST');
+        const fallbackSummary =
+          !td.ai_transfer_summary && td.agent_handoff_details
+            ? buildStructuredTransferSummaryBn(String(td.agent_handoff_details))
+            : null;
         return {
           id: d.id,
           ticket_number: String(td.ticket_number || d.id),
@@ -7417,7 +8639,10 @@ export async function handleFirebaseApiRequest(
           member_code: isGuestTicket ? 'GUEST' : String(td.member_code || 'FRV'),
           guest_phone: null,
           problem_summary: td.problem_summary || null,
-          status: td.status || 'ai_active',
+          agent_handoff_stage: td.agent_handoff_stage || 'idle',
+          agent_handoff_details: td.agent_handoff_details || '',
+          ai_transfer_summary: td.ai_transfer_summary || fallbackSummary || '',
+          status: td.status || 'agent_requested',
           ai_paused: Number(td.ai_paused || 0),
           unread_for_agent: Number(td.unread_for_agent || 0),
           agent_replied: Number(td.agent_replied || 0),
@@ -7441,20 +8666,25 @@ export async function handleFirebaseApiRequest(
     const subAction = parts[5];
     const tRef = doc(db, 'support_tickets', ticketDocId);
 
+    const existingSnap = await getDoc(tRef);
+    if (!existingSnap.exists()) {
+      throw Object.assign(new Error('সাপোর্ট টিকিটটি পাওয়া যায়নি।'), { status: 404 });
+    }
+    const existingData = existingSnap.data() || {};
+    if (!isSupportTicketTransferred(existingData)) {
+      throw Object.assign(new Error('এই কথোপকথনটি এখনো অ্যাডমিনের কাছে ট্রান্সফার করা হয়নি।'), { status: 403 });
+    }
+
     if (subAction === 'read') {
       await updateDoc(tRef, { unread_for_agent: 0, updatedAt: serverTimestamp() }).catch(() => {});
       return { ok: true };
     }
     if (subAction === 'accept') {
-      const existingSnap = await getDoc(tRef).catch(() => null);
-      const existingData = existingSnap?.exists() ? existingSnap.data() || {} : {};
       const nowIso = new Date().toISOString();
       const needsJoinNotice = existingData.status !== 'agent_active';
       await updateDoc(tRef, {
         status: 'agent_active',
         ai_paused: 1,
-        agent_handoff_stage: 'idle',
-        agent_handoff_details: '',
         assigned_agent_name: 'FRUVELLA অ্যাডমিন',
         ...(needsJoinNotice ? { unread_for_member: increment(1) } : {}),
         updated_at: nowIso,
@@ -7479,12 +8709,34 @@ export async function handleFirebaseApiRequest(
       }
       _supportTicketCache.delete(ticketDocId);
       _supportMessagesCache.delete(ticketDocId);
-      return { ok: true };
+      const [freshSnap, msgRes] = await Promise.all([
+        getDocFromServer(tRef).catch(() => getDoc(tRef)),
+        loadSortedSupportMessages(ticketDocId, true, true).catch(() => ({ messages: [], ok: false })),
+      ]);
+      return {
+        ok: true,
+        ticket: freshSnap.exists() ? { id: ticketDocId, ...freshSnap.data() } : undefined,
+        messages: msgRes.messages,
+      };
     }
     if (subAction === 'propose-resolution') {
       const nowIso = new Date().toISOString();
       const resTs = Date.now();
       const resId = `msg_${resTs}_sys_resolved`;
+      // Write system resolved message BEFORE status becomes 'resolved' so Firestore transfer rule permits the write!
+      await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', resId), {
+        id: resTs,
+        doc_id: resId,
+        ticket_id: 1,
+        sender_type: 'system',
+        sender_name: 'সিস্টেম',
+        content: AGENT_RESOLVED_NOTICE_BN,
+        is_unanswered_by_ai: 0,
+        is_archived: 0,
+        is_hidden: 0,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
       await updateDoc(tRef, {
         status: 'resolved',
         ai_paused: 0,
@@ -7499,22 +8751,9 @@ export async function handleFirebaseApiRequest(
         updated_at: nowIso,
         updatedAt: serverTimestamp(),
       });
-      await setDoc(doc(db, 'support_tickets', ticketDocId, 'messages', resId), {
-        id: resTs,
-        doc_id: resId,
-        ticket_id: 1,
-        sender_type: 'system',
-        sender_name: 'সিস্টেম',
-        content: AGENT_RESOLVED_NOTICE_BN,
-        is_unanswered_by_ai: 0,
-        is_archived: 0,
-        is_hidden: 0,
-        created_at: nowIso,
-        createdAt: serverTimestamp(),
-      });
       _supportTicketCache.delete(ticketDocId);
       _supportMessagesCache.delete(ticketDocId);
-      return { ok: true };
+      return { ok: true, resolvedTicketId: ticketDocId };
     }
     if (subAction === 'typing') {
       const isTyping = Boolean(body?.typing);
@@ -7525,8 +8764,6 @@ export async function handleFirebaseApiRequest(
       return { ok: true };
     }
     if (subAction === 'reply') {
-      const existingSnap = await getDoc(tRef).catch(() => null);
-      const existingData = existingSnap?.exists() ? existingSnap.data() || {} : {};
       const msgTs = Date.now();
       const nowIso = new Date(msgTs).toISOString();
       const needsJoinNotice =
@@ -7569,8 +8806,6 @@ export async function handleFirebaseApiRequest(
         status: 'agent_active',
         ai_paused: 1,
         agent_replied: 1,
-        agent_handoff_stage: 'idle',
-        agent_handoff_details: '',
         assigned_agent_name: 'FRUVELLA অ্যাডমিন',
         admin_typing: false,
         admin_typing_at: null,
@@ -7581,8 +8816,15 @@ export async function handleFirebaseApiRequest(
       }).catch(() => {});
       _supportTicketCache.delete(ticketDocId);
       _supportMessagesCache.delete(ticketDocId);
-      const messages = (await loadSortedSupportMessages(ticketDocId, true).catch(() => ({ messages: [], ok: false }))).messages;
-      return { ok: true, messages };
+      const [freshSnap, msgRes] = await Promise.all([
+        getDocFromServer(tRef).catch(() => getDoc(tRef)),
+        loadSortedSupportMessages(ticketDocId, true, true).catch(() => ({ messages: [], ok: false })),
+      ]);
+      return {
+        ok: true,
+        ticket: freshSnap.exists() ? { id: ticketDocId, ...freshSnap.data() } : undefined,
+        messages: msgRes.messages,
+      };
     }
   }
 
@@ -7592,14 +8834,19 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
     const { ticketId, docId, isArchived, isHidden } = body || {};
-    if (ticketId && docId) {
-      await updateDoc(doc(db, 'support_tickets', String(ticketId), 'messages', String(docId)), {
-        is_archived: isArchived ? 1 : 0,
-        is_hidden: isHidden ? 1 : 0,
-        archived_at: isArchived || isHidden ? new Date().toISOString() : null,
-        archived_by: isArchived || isHidden ? cur.email || 'Admin' : null,
-      });
+    if (!ticketId || !docId) {
+      throw Object.assign(new Error('সঠিক ticketId এবং docId প্রয়োজন।'), { status: 400 });
     }
+    const tSnap = await getDoc(doc(db, 'support_tickets', String(ticketId)));
+    if (!tSnap.exists() || !isSupportTicketTransferred(tSnap.data())) {
+      throw Object.assign(new Error('এই কথোপকথনটি এখনো অ্যাডমিনের কাছে ট্রান্সফার করা হয়নি।'), { status: 403 });
+    }
+    await updateDoc(doc(db, 'support_tickets', String(ticketId), 'messages', String(docId)), {
+      is_archived: isArchived ? 1 : 0,
+      is_hidden: isHidden ? 1 : 0,
+      archived_at: isArchived || isHidden ? new Date().toISOString() : null,
+      archived_by: isArchived || isHidden ? cur.email || 'Admin' : null,
+    });
     return { ok: true };
   }
 
@@ -7609,10 +8856,20 @@ export async function handleFirebaseApiRequest(
       throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
     }
     const { ticketId, docId } = body || {};
-    if (ticketId && docId) {
-      await deleteDoc(doc(db, 'support_tickets', String(ticketId), 'messages', String(docId))).catch(() => {});
+    if (!ticketId || !docId) {
+      throw Object.assign(new Error('বার্তাটি আর্কাইভ করার জন্য সঠিক ticketId এবং docId প্রয়োজন।'), { status: 400 });
     }
-    return { ok: true };
+    const tSnap = await getDoc(doc(db, 'support_tickets', String(ticketId)));
+    if (!tSnap.exists() || !isSupportTicketTransferred(tSnap.data())) {
+      throw Object.assign(new Error('এই কথোপকথনটি এখনো অ্যাডমিনের কাছে ট্রান্সফার করা হয়নি।'), { status: 403 });
+    }
+    await updateDoc(doc(db, 'support_tickets', String(ticketId), 'messages', String(docId)), {
+      is_archived: 1,
+      is_hidden: 1,
+      archived_at: new Date().toISOString(),
+      archived_by: cur.email || 'admin',
+    });
+    return { ok: true, is_archived: 1, is_hidden: 1, archived: true };
   }
 
   // Admin Withdraw Verify (Transactional tx.get lock: single-winner, refunds once on reject)
@@ -7782,6 +9039,18 @@ export async function handleFirebaseApiRequest(
         if (decision === 'approved' && existingTxSnap?.exists()) {
           throw new Error('এই রিচার্জের টাকা ইতিমধ্যে লেনদেনে যুক্ত হয়েছে। দ্বিতীয়বার যোগ করা যাবে না।');
         }
+        const lowerTrx = String(topData.trx_id || '').trim().toLowerCase();
+        const trxProofRef = lowerTrx
+          ? doc(db, 'used_recharge_proofs', `trx_${await sha256Hex(lowerTrx)}`)
+          : null;
+        const rawShot = String(topData.screenshot_url || '').trim();
+        const imgProofRef = rawShot
+          ? doc(db, 'used_recharge_proofs', `img_${await sha256Hex(rawShot)}`)
+          : null;
+        const [trxProofSnap, imgProofSnap] = await Promise.all([
+          trxProofRef ? tx.get(trxProofRef) : Promise.resolve(null),
+          imgProofRef ? tx.get(imgProofRef) : Promise.resolve(null),
+        ]);
 
         const note = decision === 'approved' ? 'Success' : (adminNote || '');
         const nowIso = new Date().toISOString();
@@ -7793,6 +9062,45 @@ export async function handleFirebaseApiRequest(
           processed_at: serverTimestamp(),
           verified_at: nowIso,
         });
+
+        // Release both TrxID and screenshot locks on rejection so member can resubmit with same proof;
+        // permanently lock with status 'approved' on approval so same proof can never be reused.
+        if (trxProofRef) {
+          if (decision === 'rejected') {
+            if (trxProofSnap?.exists()) {
+              tx.delete(trxProofRef);
+            }
+          } else if (trxProofSnap?.exists()) {
+            tx.update(trxProofRef, {
+              status: 'approved',
+              topup_request_number: realReqNum,
+              verifiedAt: serverTimestamp(),
+            });
+          } else {
+            tx.set(trxProofRef, {
+              proofType: 'trx',
+              trx_id: lowerTrx,
+              uid: topData.uid,
+              topup_request_number: realReqNum,
+              status: 'approved',
+              createdAt: serverTimestamp(),
+              verifiedAt: serverTimestamp(),
+            });
+          }
+        }
+        if (imgProofRef) {
+          if (decision === 'rejected') {
+            if (imgProofSnap?.exists()) {
+              tx.delete(imgProofRef);
+            }
+          } else if (imgProofSnap?.exists()) {
+            tx.update(imgProofRef, {
+              status: 'approved',
+              topup_request_number: realReqNum,
+              verifiedAt: serverTimestamp(),
+            });
+          }
+        }
 
         let newTopupBal = Number(mSnap.data()?.topup_wallet_balance || 0);
         if (decision === 'approved' && mSnap.exists()) {
@@ -8055,6 +9363,56 @@ export async function handleFirebaseApiRequest(
       }
       mergedSettings.apk_disable_logo = cleanDisableLogo;
     }
+    for (const moneyKey of [
+      'login_bonus_amount',
+      'referral_bonus_amount',
+      'product_bonus_amount',
+      'referral_min_product_price',
+      'referral_referrer_min_product_price',
+    ]) {
+      if (moneyKey in (body || {})) {
+        const raw = String(mergedSettings[moneyKey] ?? '').trim();
+        const n = Number(raw);
+        if (raw === '' || !Number.isFinite(n) || n < 0 || n > 100000000) {
+          throw Object.assign(new Error('টাকার ঘরে সঠিক অঋণাত্মক সংখ্যা লিখুন।'), { status: 400 });
+        }
+        mergedSettings[moneyKey] = String(Math.round(n * 100) / 100);
+      }
+    }
+    for (const pctKey of ['withdraw_fee_percent', 'referral_tier_b_percent', 'referral_tier_c_percent', 'referral_tier_d_percent']) {
+      if (pctKey in (body || {})) {
+        const raw = String(mergedSettings[pctKey] ?? '').trim();
+        const n = Number(raw);
+        if (raw === '' || !Number.isFinite(n) || n < 0 || n > 100) {
+          throw Object.assign(new Error('শতকরা হার অবশ্যই ০ থেকে ১০০-এর মধ্যে সঠিক সংখ্যা হতে হবে।'), { status: 400 });
+        }
+        mergedSettings[pctKey] = String(Math.round(n * 100) / 100);
+      }
+    }
+    for (const limitKey of ['min_withdraw', 'max_withdraw', 'min_topup']) {
+      if (limitKey in (body || {})) {
+        const raw = String(mergedSettings[limitKey] ?? '').trim();
+        if (raw === '') {
+          mergedSettings[limitKey] = '';
+        } else {
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n <= 0 || n > 100000000) {
+            throw Object.assign(new Error('সর্বনিম্ন/সর্বোচ্চ সীমায় অবশ্যই ০-এর বেশি সঠিক সংখ্যা লিখুন।'), { status: 400 });
+          }
+          mergedSettings[limitKey] = String(Math.round(n * 100) / 100);
+        }
+      }
+    }
+    if (String(mergedSettings.min_withdraw || '').trim() !== '' && String(mergedSettings.max_withdraw || '').trim() !== '') {
+      const minWN = Number(mergedSettings.min_withdraw);
+      const maxWN = Number(mergedSettings.max_withdraw);
+      if (Number.isFinite(minWN) && Number.isFinite(maxWN) && maxWN < minWN) {
+        throw Object.assign(
+          new Error('সর্বোচ্চ উইথড্র সীমা অবশ্যই সর্বনিম্ন উইথড্র সীমার সমান বা বেশি হতে হবে।'),
+          { status: 400 }
+        );
+      }
+    }
     mergedSettings.config_version = String(Date.now());
     const products = await loadSortedProducts();
     const syncRes = await syncAppSettingsToFirestore(mergedSettings);
@@ -8076,15 +9434,22 @@ export async function handleFirebaseApiRequest(
       summaryBn: 'অ্যাডমিন সেটিংস আপডেট',
       createdBy: cur.email || 'Admin',
     });
+    let maintenanceSynced = true;
     if ('maintenance_mode' in (body || {}) || 'maintenance_message' in (body || {})) {
-      await syncMaintenanceModeToFirestore(
+      maintenanceSynced = await syncMaintenanceModeToFirestore(
         mergedSettings.maintenance_mode === 'true',
         mergedSettings.maintenance_message,
         true
       );
+      if (!maintenanceSynced) {
+        throw Object.assign(
+          new Error('রক্ষণাবেক্ষণ মোড Firebase-এ সিঙ্ক করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'),
+          { status: 502 }
+        );
+      }
     }
     invalidateFirebaseReadCaches({ settings: true, overview: true, snapshots: true, uid: 'all' });
-    return { ok: true, settings: mergedSettings };
+    return { ok: true, settings: mergedSettings, maintenanceSynced };
   }
 
   // Admin Brand Logo (Firestore-first parity with Express)
@@ -8928,6 +10293,178 @@ export async function handleFirebaseApiRequest(
     }
   }
 
+  // Admin Forgot-OTP Sync (forwards to Express server so pre-login forgot-password verification works)
+  if (cleanPath === '/api/admin/forgot-otp/sync' && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const bases = await resolveExpressSyncBaseUrls();
+    const idToken = await cur.getIdToken().catch(() => '');
+    for (const base of bases) {
+      try {
+        const resp = await fetch(`${base}/api/admin/forgot-otp/sync`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FRUVELLA',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify(body || {}),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data) return data;
+        if (data?.error) {
+          throw Object.assign(new Error(data.error), { status: resp.status });
+        }
+      } catch (err: any) {
+        if (err?.status && err.status < 500) throw err;
+      }
+    }
+    throw Object.assign(
+      new Error('পাসওয়ার্ড রিসেট OTP মূল সার্ভারে সিঙ্ক করা যায়নি। মূল সার্ভার সংযোগ পরীক্ষা করুন।'),
+      { status: 503 }
+    );
+  }
+
+  // Admin Member Direct Debit (Deduct balance + mandatory member popup notice)
+  if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/debit') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur || !isFirebaseAdminSessionEmail(cur.email)) {
+      throw Object.assign(new Error('অ্যাডমিন অনুমোদন প্রয়োজন।'), { status: 401 });
+    }
+    const rawId = decodeURIComponent(cleanPath.replace('/api/admin/members/', '').replace('/debit', '').trim());
+    const mSnap = await resolveAdminMemberDoc(rawId);
+    if (!mSnap || !mSnap.exists()) {
+      throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+    }
+    const { amount, walletType = 'wallet_balance' } = body || {};
+    const deductAmt = Math.round(Number(amount) * 100) / 100;
+    if (!Number.isFinite(deductAmt) || deductAmt <= 0) {
+      throw Object.assign(new Error('কাটার জন্য শূন্যের চেয়ে বড় সঠিক টাকার পরিমাণ লিখুন।'), { status: 400 });
+    }
+    if (!['wallet_balance', 'topup_wallet_balance'].includes(walletType)) {
+      throw Object.assign(new Error('সঠিক ওয়ালেট নির্বাচন করুন।'), { status: 400 });
+    }
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const txNum = `DBT_${Date.now()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const notifId = `notif_debit_${txNum}`;
+    let beforeBal = 0;
+    let afterBal = 0;
+    let noticeOutput = buildAdminDebitNotice({
+      walletType: walletType as 'wallet_balance' | 'topup_wallet_balance',
+      amount: deductAmt,
+      beforeBalance: 0,
+      afterBalance: 0,
+      now: nowDate,
+    });
+
+    await runTransaction(db, async (tx) => {
+      const freshSnap = await tx.get(mSnap.ref);
+      if (!freshSnap.exists()) {
+        throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
+      }
+      beforeBal = Math.round(Number(freshSnap.data()[walletType] || 0) * 100) / 100;
+      if (deductAmt > beforeBal) {
+        const wLabel = walletType === 'topup_wallet_balance' ? 'টপআপ' : 'ওয়ালেট';
+        throw Object.assign(
+          new Error(`সদস্যের ${wLabel} ব্যালেন্সে পর্যাপ্ত টাকা নেই (বর্তমান ব্যালেন্স: ৳${beforeBal})।`),
+          { status: 400 }
+        );
+      }
+      afterBal = Math.max(0, Math.round((beforeBal - deductAmt) * 100) / 100);
+      noticeOutput = buildAdminDebitNotice({
+        walletType: walletType as 'wallet_balance' | 'topup_wallet_balance',
+        amount: deductAmt,
+        beforeBalance: beforeBal,
+        afterBalance: afterBal,
+        now: nowDate,
+      });
+
+      tx.update(mSnap.ref, { [walletType]: afterBal, updatedAt: serverTimestamp() });
+      tx.set(doc(db, 'transactions', txNum), {
+        tx_number: txNum,
+        uid: mSnap.id,
+        type: 'admin_debit',
+        amount: -deductAmt,
+        balance_after: afterBal,
+        status: 'completed',
+        reference_id: txNum,
+        wallet_type: walletType,
+        description_bn: noticeOutput.bodyBn,
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+      tx.set(doc(db, 'notifications', notifId), {
+        uid: mSnap.id,
+        title_bn: noticeOutput.titleBn,
+        body_bn: noticeOutput.bodyBn,
+        category: 'debit_notice',
+        requires_ack: true,
+        is_read: 0,
+        deduct_meta: {
+          walletType,
+          walletLabel: noticeOutput.walletLabel,
+          amount: deductAmt,
+          beforeBalance: beforeBal,
+          afterBalance: afterBal,
+          dateTimeBn: noticeOutput.dateTimeBn,
+          txNumber: txNum,
+        },
+        created_at: nowIso,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    const verifiedSnap = await getDoc(mSnap.ref);
+    invalidateFirebaseReadCaches({ overview: true, uid: mSnap.id });
+    return {
+      ok: true,
+      balanceBefore: beforeBal,
+      balanceAfter: verifiedSnap.exists() ? Number(verifiedSnap.data()[walletType] || afterBal) : afterBal,
+      walletType,
+      deductedAmount: deductAmt,
+      transaction: {
+        tx_number: txNum,
+        type: 'admin_debit',
+        amount: -deductAmt,
+        balance_after: afterBal,
+        status: 'completed',
+        reference_id: txNum,
+        description_bn: noticeOutput.bodyBn,
+        created_at: nowIso,
+      },
+      notification: {
+        id: notifId,
+        doc_id: notifId,
+        title_bn: noticeOutput.titleBn,
+        body_bn: noticeOutput.bodyBn,
+        category: 'debit_notice',
+        requires_ack: true,
+        is_read: 0,
+        deduct_meta: {
+          walletType,
+          walletLabel: noticeOutput.walletLabel,
+          amount: deductAmt,
+          beforeBalance: beforeBal,
+          afterBalance: afterBal,
+          dateTimeBn: noticeOutput.dateTimeBn,
+          txNumber: txNum,
+        },
+        created_at: nowIso,
+      },
+      member: verifiedSnap.exists()
+        ? {
+            firebase_uid: mSnap.id,
+            wallet_balance: Number(verifiedSnap.data().wallet_balance || 0),
+            topup_wallet_balance: Number(verifiedSnap.data().topup_wallet_balance || 0),
+          }
+        : null,
+      message: `${noticeOutput.walletLabel} ব্যালেন্স থেকে ৳${noticeOutput.amountFormatted} সফলভাবে কাটা হয়েছে এবং সদস্যকে বাধ্যতামূলক নোটিশ পাঠানো হয়েছে।`,
+    };
+  }
+
   // Admin Member Credit / Adjust Balance
   if (cleanPath.startsWith('/api/admin/members/') && cleanPath.endsWith('/credit') && method === 'POST') {
     const cur = auth.currentUser;
@@ -8947,16 +10484,62 @@ export async function handleFirebaseApiRequest(
     if (!['wallet_balance', 'topup_wallet_balance'].includes(walletType)) {
       throw Object.assign(new Error('সঠিক ওয়ালেট নির্বাচন করুন।'), { status: 400 });
     }
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
     const txNum = `ADM_${Date.now()}`;
     let nextVal = 0;
+    let debitNotifObj: any = null;
+    let debitDescBn = '';
     await runTransaction(db, async (tx) => {
       const freshSnap = await tx.get(mSnap.ref);
       if (!freshSnap.exists()) {
         throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
       }
-      const curVal = Number(freshSnap.data()[walletType] || 0);
+      const curVal = Math.round(Number(freshSnap.data()[walletType] || 0) * 100) / 100;
+      if (creditAmt < 0 && Math.abs(creditAmt) > curVal) {
+        const wLabel = walletType === 'topup_wallet_balance' ? 'টপআপ' : 'ওয়ালেট';
+        throw Object.assign(
+          new Error(`সদস্যের ${wLabel} ব্যালেন্সে পর্যাপ্ত টাকা নেই (বর্তমান ব্যালেন্স: ৳${curVal})।`),
+          { status: 400 }
+        );
+      }
       nextVal = Math.max(0, Math.round((curVal + creditAmt) * 100) / 100);
       tx.update(mSnap.ref, { [walletType]: nextVal, updatedAt: serverTimestamp() });
+      if (creditAmt < 0) {
+        const noticeOut = buildAdminDebitNotice({
+          walletType: walletType as 'wallet_balance' | 'topup_wallet_balance',
+          amount: Math.abs(creditAmt),
+          beforeBalance: curVal,
+          afterBalance: nextVal,
+          now: nowDate,
+        });
+        debitDescBn = noticeOut.bodyBn;
+        const notifId = `notif_debit_${txNum}`;
+        debitNotifObj = {
+          id: notifId,
+          doc_id: notifId,
+          title_bn: noticeOut.titleBn,
+          body_bn: noticeOut.bodyBn,
+          category: 'debit_notice',
+          requires_ack: true,
+          is_read: 0,
+          deduct_meta: {
+            walletType,
+            walletLabel: noticeOut.walletLabel,
+            amount: Math.abs(creditAmt),
+            beforeBalance: curVal,
+            afterBalance: nextVal,
+            dateTimeBn: noticeOut.dateTimeBn,
+            txNumber: txNum,
+          },
+          created_at: nowIso,
+        };
+        tx.set(doc(db, 'notifications', notifId), {
+          uid: mSnap.id,
+          ...debitNotifObj,
+          createdAt: serverTimestamp(),
+        });
+      }
       tx.set(doc(db, 'transactions', txNum), {
         tx_number: txNum,
         uid: mSnap.id,
@@ -8965,8 +10548,11 @@ export async function handleFirebaseApiRequest(
         balance_after: nextVal,
         status: 'completed',
         reference_id: txNum,
-        description_bn: String(note || `অ্যাডমিন সমন্বয় (${walletType})`).slice(0, 200),
-        created_at: new Date().toISOString(),
+        description_bn:
+          creditAmt < 0
+            ? debitDescBn
+            : String(note || `অ্যাডমিন সমন্বয় (${walletType === 'topup_wallet_balance' ? 'টপআপ ওয়ালেট' : 'মূল ওয়ালেট'})`).slice(0, 200),
+        created_at: nowIso,
         createdAt: serverTimestamp(),
       });
     });
@@ -8979,6 +10565,7 @@ export async function handleFirebaseApiRequest(
     return {
       ok: true,
       balance: nextVal,
+      ...(debitNotifObj ? { notification: debitNotifObj } : {}),
       member: {
         firebase_uid: mSnap.id,
         wallet_balance: Number(verifiedSnap.data().wallet_balance || 0),
@@ -9072,11 +10659,26 @@ export async function handleFirebaseApiRequest(
       const normP = normalizeBdPhoneClient(body.phone) || String(body.phone).trim();
       updates.phone = normP;
     }
+    const existingMemberData = mSnap.data() as Record<string, any>;
     if (body?.wallet_balance !== undefined && Number.isFinite(Number(body.wallet_balance))) {
-      updates.wallet_balance = Math.max(0, Math.round(Number(body.wallet_balance) * 100) / 100);
+      const nextWallet = Math.round(Number(body.wallet_balance) * 100) / 100;
+      const curWallet = Math.round(Number(existingMemberData.wallet_balance || 0) * 100) / 100;
+      if (Math.abs(nextWallet - curWallet) > 0.001) {
+        throw Object.assign(
+          new Error('হিস্ট্রি ছাড়া সরাসরি ব্যালেন্স পরিবর্তন বন্ধ। অনুগ্রহ করে ক্রেডিট বা ডেবিট বাটন ব্যবহার করুন।'),
+          { status: 400 }
+        );
+      }
     }
     if (body?.topup_wallet_balance !== undefined && Number.isFinite(Number(body.topup_wallet_balance))) {
-      updates.topup_wallet_balance = Math.max(0, Math.round(Number(body.topup_wallet_balance) * 100) / 100);
+      const nextTopup = Math.round(Number(body.topup_wallet_balance) * 100) / 100;
+      const curTopup = Math.round(Number(existingMemberData.topup_wallet_balance || 0) * 100) / 100;
+      if (Math.abs(nextTopup - curTopup) > 0.001) {
+        throw Object.assign(
+          new Error('হিস্ট্রি ছাড়া সরাসরি ব্যালেন্স পরিবর্তন বন্ধ। অনুগ্রহ করে ক্রেডিট বা ডেবিট বাটন ব্যবহার করুন।'),
+          { status: 400 }
+        );
+      }
     }
     await updateDoc(mSnap.ref, updates);
     const verifiedEditSnap = await getDoc(mSnap.ref);
@@ -9218,9 +10820,37 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
     const liveSettings = await loadMergedAppSettings();
-    const targetDays = Math.max(1, Number(liveSettings.target_days || 10));
-    const targetRecharge = Math.max(0, Number(liveSettings.target_recharge_amount || 70000));
-    const targetBonus = Math.max(0, Number(liveSettings.target_bonus_amount || 8000));
+    const rawTargetDays = String(liveSettings.target_days ?? '').trim();
+    const rawTargetRecharge = String(liveSettings.target_recharge_amount ?? '').trim();
+    const rawTargetBonus = String(liveSettings.target_bonus_amount ?? '').trim();
+    const targetDays = Number(rawTargetDays);
+    const targetRecharge = Number(rawTargetRecharge);
+    const targetBonus = Number(rawTargetBonus);
+    if (
+      !rawTargetDays ||
+      !Number.isFinite(targetDays) ||
+      targetDays < 1 ||
+      !rawTargetRecharge ||
+      !Number.isFinite(targetRecharge) ||
+      targetRecharge <= 0 ||
+      !rawTargetBonus ||
+      !Number.isFinite(targetBonus) ||
+      targetBonus <= 0
+    ) {
+      return {
+        ok: true,
+        configured: false,
+        targetDays: Number.isFinite(targetDays) && targetDays > 0 ? Math.floor(targetDays) : 0,
+        targetRecharge: Number.isFinite(targetRecharge) && targetRecharge > 0 ? targetRecharge : 0,
+        targetBonus: Number.isFinite(targetBonus) && targetBonus > 0 ? targetBonus : 0,
+        cycleIndex: 0,
+        daysRemaining: 0,
+        totalRecharge: 0,
+        completed: false,
+        claimed: false,
+        message: 'টার্গেট বোনাস বর্তমানে সেট বা চালু করা নেই।',
+      };
+    }
 
     const mSnap = await getDoc(doc(db, 'members', cur.uid));
     if (!mSnap.exists()) throw Object.assign(new Error('সদস্য পাওয়া যায়নি।'), { status: 404 });
@@ -9317,13 +10947,26 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/target/claim' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
-    const { cycleIndex } = body || {};
-    if (cycleIndex === undefined) throw Object.assign(new Error('সাইকেল সূচক অনুপস্থিত।'), { status: 400 });
+    const rawCycleIndex = Number(body?.cycleIndex);
+    if (!Number.isInteger(rawCycleIndex) || rawCycleIndex < 1) {
+      throw Object.assign(new Error('সঠিক সাইকেল সূচক প্রদান করুন (কমপক্ষে ১ হতে হবে)।'), { status: 400 });
+    }
+    const cycleIndex = rawCycleIndex;
 
-    const liveSettings = await loadMergedAppSettings();
-    const targetBonus = Number(liveSettings.target_bonus_amount || 8000);
-    const targetRecharge = Number(liveSettings.target_recharge_amount || 70000);
-    const targetDays = Number(liveSettings.target_days || 10);
+    const liveSettings = await loadMergedAppSettings(true);
+    const targetBonus = Number(liveSettings.target_bonus_amount);
+    const targetRecharge = Number(liveSettings.target_recharge_amount);
+    const targetDays = Number(liveSettings.target_days);
+    if (
+      !Number.isFinite(targetDays) ||
+      targetDays < 1 ||
+      !Number.isFinite(targetRecharge) ||
+      targetRecharge <= 0 ||
+      !Number.isFinite(targetBonus) ||
+      targetBonus <= 0
+    ) {
+      throw Object.assign(new Error('টার্গেট বোনাস বর্তমানে সক্রিয় নেই।'), { status: 400 });
+    }
 
     const mRef = doc(db, 'members', cur.uid);
     const claimRef = doc(db, 'members', cur.uid, 'target_claims', String(cycleIndex - 1));
@@ -9334,9 +10977,16 @@ export async function handleFirebaseApiRequest(
       ? pm.createdAt.toMillis()
       : pm.created_at
       ? new Date(pm.created_at).getTime()
-      : Date.now();
+      : NaN;
+    if (!Number.isFinite(createdMs) || createdMs <= 0) {
+      throw Object.assign(new Error('অ্যাকাউন্ট তৈরির তারিখ যাচাই করা যায়নি।'), { status: 400 });
+    }
     const cycleMs = Math.max(1, targetDays) * 86400000;
-    const cycleStartMs = createdMs + (Number(cycleIndex) - 1) * cycleMs;
+    const currentCycleIndex = Math.floor(Math.max(0, Date.now() - createdMs) / cycleMs) + 1;
+    if (cycleIndex > currentCycleIndex) {
+      throw Object.assign(new Error('ভবিষ্যতের সাইকেলের টার্গেট বোনাস দাবি করা যাবে না।'), { status: 400 });
+    }
+    const cycleStartMs = createdMs + (cycleIndex - 1) * cycleMs;
     const cycleEndMs = cycleStartMs + cycleMs;
     const parseClaimTopupMs = (tData: Record<string, any>): number => {
       const candidates = [
@@ -9464,7 +11114,7 @@ export async function handleFirebaseApiRequest(
           return {
             ...data,
             activeCode: null,
-            hasActiveCode: Boolean(data.hasActiveCode ?? true),
+            hasActiveCode: Boolean(data.hasActiveCode),
           };
         }
         if (data?.error) {
@@ -9476,21 +11126,23 @@ export async function handleFirebaseApiRequest(
     }
     if (cleanPath === '/api/bonus-codes/status') {
       return {
-        ok: true,
-        hasActiveCode: true,
+        ok: false,
+        hasActiveCode: false,
+        serverUnavailable: true,
         activeCode: null,
-        slotLabel: 'দৈনিক স্লট',
-        slotHourLabel: 'দৈনিক স্লট',
+        slotLabel: 'সার্ভার সংযোগ নেই',
+        slotHourLabel: 'সার্ভার সংযোগ নেই',
         nextSlotLabel: 'সকাল ১০:০০ / বিকাল ৫:০০ / রাত ৯:০০',
         nextDropLabel: 'সকাল ১০:০০ / বিকাল ৫:০০ / রাত ৯:০০',
-        maxClaims: 50000,
+        maxClaims: 0,
         claimedCount: 0,
-        remainingClaims: 50000,
+        remainingClaims: 0,
         claimedByMe: false,
         alreadyClaimed: false,
         claimedAmount: 0,
         claimedReward: 0,
         serverRequired: true,
+        message: 'সার্ভার সংযোগ না থাকায় বোনাস কোডের অবস্থা যাচাই করা যাচ্ছে না।',
         scheduleLabels: ['সকাল ১০:০০', 'বিকাল ৫:০০', 'রাত ৯:০০'],
       };
     }
@@ -9500,7 +11152,84 @@ export async function handleFirebaseApiRequest(
     );
   }
 
-  // Notifications Read-All (Mark member's own notifications is_read: 1 under personal uid rule)
+  // Acknowledge a mandatory notification (e.g. admin balance deduction notice)
+  if (cleanPath.startsWith('/api/notifications/') && cleanPath.endsWith('/ack') && method === 'POST') {
+    const cur = auth.currentUser;
+    if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
+    const rawNotifId = decodeURIComponent(
+      cleanPath.replace('/api/notifications/', '').replace('/ack', '').trim()
+    );
+    const bodyDocId = typeof body?.docId === 'string' ? body.docId.trim() : '';
+    const bodyTxNumber = typeof body?.txNumber === 'string' ? body.txNumber.trim() : '';
+    const candidateDocId = bodyDocId || rawNotifId;
+    if (!candidateDocId) {
+      throw Object.assign(new Error('বিজ্ঞপ্তি আইডি পাওয়া যায়নি।'), { status: 400 });
+    }
+    try {
+      const nowIso = new Date().toISOString();
+      let acked = 0;
+      const directRef = doc(db, 'notifications', candidateDocId);
+      const directSnap = await getDoc(directRef).catch(() => null);
+      if (directSnap && directSnap.exists() && directSnap.data()?.uid === cur.uid) {
+        await updateDoc(directRef, {
+          is_read: 1,
+          acknowledged_at: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+        acked = 1;
+      } else {
+        // Fallback for any older/stuck debit_notice whose doc ID differs from the passed ID
+        const snap = await getDocs(
+          query(collection(db, 'notifications'), where('uid', '==', cur.uid), limit(100))
+        );
+        const matches = snap.docs.filter((d) => {
+          const nd = d.data() || {};
+          if (nd.is_read === 1 || nd.is_read === true) return false;
+          if (d.id === rawNotifId || d.id === candidateDocId) return true;
+          if (nd.doc_id && String(nd.doc_id) === rawNotifId) return true;
+          if (bodyTxNumber && nd.deduct_meta?.txNumber === bodyTxNumber) return true;
+          if (
+            (nd.category === 'debit_notice' || nd.requires_ack === true) &&
+            (rawNotifId.includes(d.id) || d.id.includes(rawNotifId))
+          ) {
+            return true;
+          }
+          if (
+            (nd.category === 'debit_notice' || nd.requires_ack === true) &&
+            typeof body?.bodyBn === 'string' &&
+            body.bodyBn.trim() &&
+            String(nd.body_bn || '').trim() === body.bodyBn.trim()
+          ) {
+            return true;
+          }
+          return false;
+        });
+        for (const mDoc of matches) {
+          await updateDoc(mDoc.ref, {
+            is_read: 1,
+            acknowledged_at: nowIso,
+            updatedAt: serverTimestamp(),
+          });
+          acked += 1;
+        }
+      }
+      if (acked === 0) {
+        throw Object.assign(new Error('বিজ্ঞপ্তিটি পাওয়া যায়নি অথবা আগেই নিশ্চিত করা হয়েছে।'), {
+          status: 404,
+        });
+      }
+      invalidateFirebaseReadCaches({ uid: cur.uid });
+      return { ok: true, id: candidateDocId, updated: acked, acknowledged_at: nowIso };
+    } catch (err: any) {
+      if (err?.status) throw err;
+      throw Object.assign(
+        new Error(err?.message || 'নোটিশ নিশ্চিত করা যায়নি।'),
+        { status: err?.code === 'permission-denied' ? 403 : 500 }
+      );
+    }
+  }
+
+  // Notifications Read-All (Mark member's own NON-mandatory notifications is_read: 1; never dismiss debit_notice)
   if (cleanPath === '/api/notifications/read-all' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('লগইন প্রয়োজন।'), { status: 401 });
@@ -9510,7 +11239,9 @@ export async function handleFirebaseApiRequest(
         query(collection(db, 'notifications'), where('uid', '==', cur.uid), limit(100))
       );
       const unreadDocs = snap.docs.filter((d) => {
-        const val = d.data()?.is_read;
+        const nd = d.data() || {};
+        if (nd.category === 'debit_notice' || nd.requires_ack === true) return false;
+        const val = nd.is_read;
         return val !== 1 && val !== true;
       });
       for (let i = 0; i < unreadDocs.length; i += 400) {

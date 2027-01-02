@@ -35,6 +35,7 @@ export interface LiveAdminPublicInfo {
   // Top-up, withdraw & cycle rules
   minTopupAmount?: string;
   minWithdrawAmount?: string;
+  maxWithdrawAmount?: string;
   withdrawFeePercent?: string;
   withdrawTimeLabel?: string;
   firstWindowHours?: string;
@@ -168,6 +169,7 @@ export function buildLiveAdminInfoFromSettings(
 
     minTopupAmount: String(settings.min_topup ?? '').trim(),
     minWithdrawAmount: String(settings.min_withdraw ?? '').trim(),
+    maxWithdrawAmount: String(settings.max_withdraw ?? '').trim(),
     withdrawFeePercent: String(settings.withdraw_fee_percent ?? '').trim(),
     withdrawTimeLabel: String(settings.withdraw_time_label ?? '').trim(),
     firstWindowHours: String(settings.first_window_hours ?? '').trim(),
@@ -432,12 +434,18 @@ export function formatRichProductSummaryLine(p: {
     `মেয়াদ: ${days} দিন`,
     `মোট রিটার্ন: ৳${total}`,
   ];
-  if (p.stock_qty !== undefined && p.stock_qty !== null && String(p.stock_qty).trim() !== '') {
-    parts.push(`মজুত: ${Number(p.stock_qty)}`);
+  const hasStockNum = p.stock_qty !== undefined && p.stock_qty !== null && String(p.stock_qty).trim() !== '';
+  const stockNum = hasStockNum ? Number(p.stock_qty) : NaN;
+  if (hasStockNum && Number.isFinite(stockNum)) {
+    parts.push(`মজুত: ${stockNum}`);
   }
-  const avail = String(p.availability_status || '').trim();
-  if (avail && avail !== 'available') {
-    parts.push(`অবস্থা: ${avail === 'out_of_stock' ? 'স্টক শেষ' : avail}`);
+  const avail = String(p.availability_status || '').trim().toLowerCase();
+  if (avail === 'out_of_stock' || avail === 'sold_out' || (Number.isFinite(stockNum) && stockNum <= 0)) {
+    parts.push('অবস্থা: স্টক শেষ');
+  } else if (avail && avail !== 'available' && avail !== 'in_stock') {
+    parts.push(`অবস্থা: ${String(p.availability_status || '').trim()}`);
+  } else {
+    parts.push('অবস্থা: স্টক আছে');
   }
   if (p.max_per_user !== undefined && p.max_per_user !== null && Number(p.max_per_user) > 0) {
     parts.push(`সর্বোচ্চ ক্রয়: ${Number(p.max_per_user)}টি`);

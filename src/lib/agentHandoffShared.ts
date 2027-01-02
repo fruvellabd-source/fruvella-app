@@ -204,13 +204,16 @@ export const AGENT_HANDOFF_DECLINED_BN =
   'ঠিক আছে, আমি এখানেই আছি। বলুন, কোন তথ্যটা জানতে চান বা কোথায় সমস্যা হচ্ছে? আমি সাহায্য করার চেষ্টা করছি।';
 
 export const AGENT_HANDOFF_ASK_DETAILS_BN =
-  'অনুগ্রহ করে আপনার সমস্যাটি বিস্তারিত এখানে লিখুন। কী সমস্যা হয়েছে, কখন হয়েছে, টাকার অঙ্ক বা অর্ডারের তথ্য থাকলে সেটাও লিখুন। স্ক্রিনশট থাকলে পাঠাতে পারেন।\nমনে রাখবেন: OTP, পাসওয়ার্ড বা PIN কখনো কাউকে দেবেন না, আমাদের প্রতিনিধিও চাইবেন না।';
+  'অ্যাডমিনের কাছে পাঠানোর আগে অনুগ্রহ করে এই তথ্যগুলো সংক্ষেপে লিখুন:\n• কী সমস্যা হয়েছে\n• টাকার পরিমাণ (যদি থাকে)\n• TrxID / ট্রানজেকশন আইডি (যদি থাকে)\n• কোন অর্ডার বা উইথড্র নম্বর (যদি থাকে)\n• প্রয়োজন হলে স্ক্রিনশট দিন\n\nসতর্কতা: কখনোই পাসওয়ার্ড, OTP বা PIN দেবেন না — AI বা আমাদের প্রতিনিধি কখনোই এগুলো চাইবেন না।';
+
+export const AGENT_HANDOFF_SECRET_WARNING_BN =
+  'নিরাপত্তার জন্য আপনার পাসওয়ার্ড, OTP বা PIN আমি সংরক্ষণ করিনি এবং অ্যাডমিনের কাছেও পাঠাইনি। দয়া করে কখনো পাসওয়ার্ড, OTP বা PIN শেয়ার করবেন না।\n\nশুধু নিরাপদ তথ্যগুলো লিখুন: কী সমস্যা হয়েছে, টাকার পরিমাণ, TrxID, অর্ডার/উইথড্র নম্বর, বা প্রয়োজন হলে স্ক্রিনশট।';
 
 export const AGENT_HANDOFF_CONFIRM_COMPLETE_BN =
-  'আপনার সব তথ্য কি এখানে দেওয়া হয়েছে? দেওয়া হয়ে থাকলে হ্যাঁ চাপ দিন, আরো কিছু যোগ করতে চাইলে না চাপ দিন।';
+  'আপনার সব তথ্য কি দেওয়া হয়েছে? দেওয়া হয়ে থাকলে হ্যাঁ চাপ দিন (আমি সব গুছিয়ে অ্যাডমিনের কাছে পাঠিয়ে দেব), আরো কিছু যোগ করতে চাইলে না চাপ দিন।';
 
 export const AGENT_HANDOFF_MORE_DETAILS_BN =
-  'ঠিক আছে, বাকি তথ্যগুলো এখানে লিখে পাঠান। সব লেখা শেষ হলে আমি আবার জিজ্ঞেস করব। এই ধাপটি বন্ধ করতে চাইলে "বাতিল" লিখুন বা নিচের "বাতিল" বাটনে চাপ দিন।';
+  'ঠিক আছে, বাকি তথ্যগুলো এখানে লিখে পাঠান (কী সমস্যা, টাকার পরিমাণ, TrxID, অর্ডার/উইথড্র নম্বর বা স্ক্রিনশট)। এই ধাপটি বন্ধ করতে চাইলে "বাতিল" লিখুন।';
 
 export const AGENT_HANDOFF_CANCELLED_BN =
   'ঠিক আছে, টিকিটের ধাপটি বাতিল করা হয়েছে। এখন সাধারণ চ্যাটে যেকোনো প্রশ্ন করতে পারেন।';
@@ -276,7 +279,149 @@ const GENERAL_INFO_QUESTION_PATTERN =
   /(?:কীভাবে|কিভাবে|কেমনে|নিয়ম|নিয়ম|কী\s*করে|কি\s*করে|কত\s*(?:টাকা|দিন|ঘণ্টা|সময়|সময়|পারসেন্ট|%|ফি)|সর্বনিম্ন|সর্বোচ্চ|কয়টা|কয়টা|কখন\s*(?:খোলে|বন্ধ|পাওয়া|পাওয়া)|বিকাশে?\s*পেমেন্ট|নগদে?\s*পেমেন্ট|পেমেন্ট\s*কীভাবে|সদস্য\s*(?:হব|হবো|হওয়া|হওয়ার|হতে)|মেম্বার\s*(?:হব|হবো|হতে)|অ্যাকাউন্ট\s*খুল|একাউন্ট\s*খুল|how\s+(?:to|do\s+i|can\s+i)|what\s+is|rules?|minimum|maximum)/i;
 
 export const RECHARGE_BALANCE_COMPLAINT_PATTERN =
-  /(?:(?:রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|বিকাশ|নগদ|bkash|nagad|recharge|top[\s-]*up|deposit|payment|পেমেন্ট|টাকা).{0,55}(?:কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে|\s*গেছে|\s*ফেলেছে)|কাটা\s*(?:হয়েছে|হয়েছে|গেছে)|ব্যালেন্সে?\s*(?:আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|ঢোকে\s*(?:নি|নাই)|যায়\s*(?:নি|নাই)|যায়\s*(?:নি|নাই))|পাই\s*(?:নি|নাই)|আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|not\s+(?:added|received|credited|updated)|deducted|cut\s+but|missing|didn'?t\s+(?:get|receive|arrive))|(?:টাকা\s*কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে)|balance\s*(?:not\s*updated|missing)).{0,40}(?:রিচার্জ|টপআপ|ব্যালেন্স|recharge|balance|আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই)))?)/i;
+  /(?:(?:রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|বিকাশ|নগদ|bkash|nagad|recharge|top[\s-]*up|deposit|payment|পেমেন্ট).{0,55}(?:কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে|\s*গেছে|\s*ফেলেছে)|কাটা\s*(?:হয়েছে|হয়েছে|গেছে)|ব্যালেন্সে?\s*(?:আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|ঢোকে\s*(?:নি|নাই)|যায়\s*(?:নি|নাই)|যায়\s*(?:নি|নাই))|পাই\s*(?:নি|নাই)|আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|not\s+(?:added|received|credited|updated)|deducted|cut\s+but|missing|didn'?t\s+(?:get|receive|arrive))|(?:টাকা\s*কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে)|কাটা\s*গেছে|balance\s*(?:not\s*updated|missing)).{0,40}(?:রিচার্জ|টপআপ|ব্যালেন্স|recharge|balance|আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই)))?)/i;
+
+export const TRANSFERRED_TICKET_STATUSES = [
+  'agent_requested',
+  'agent_active',
+  'resolution_proposed',
+] as const;
+
+export function isSupportTicketTransferred(ticket: Record<string, any> | null | undefined): boolean {
+  if (!ticket || typeof ticket !== 'object') return false;
+  const status = String(ticket.status || '').trim();
+  const stage = String(ticket.agent_handoff_stage || '').trim();
+  return (
+    status === 'agent_requested' ||
+    status === 'agent_active' ||
+    status === 'resolution_proposed' ||
+    stage === 'transferred'
+  );
+}
+
+const MONEY_PAYMENT_ISSUE_PATTERN =
+  /(?:(?:রিচার্জ|রিচারজ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|উইথড্র|উত্তোলন|পেমেন্ট|বিকাশ|নগদ|রকেট|bkash|nagad|rocket|recharge|top[\s-]*up|deposit|withdraw|payment|trx|ট্রানজেকশন).{0,60}(?:সমস্যা|হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই)|আসে\s*(?:নি|নাই)|পাই\s*(?:নি|নাই)|যায়\s*(?:নি|নাই)|যায়\s*(?:নি|নাই)|ঢোকে\s*(?:নি|নাই)|কেটে|কাটা|আটকে|পেন্ডিং|pending|ব্যর্থ|ফেইল|fail|reject|রিজেক্ট|বাতিল|ভুল|কম\s*পেয়ে|কম\s*পেয়ে|বেশি\s*কেটে|ফেরত|refund|দেরি|delay|not\s+(?:received|added|credited|arrived|coming)|stuck|deducted|missing|wrong))|(?:টাকা\s*(?:কেটে(?:ছে|\s*নিয়েছে|\s*নিয়েছে)|কাটা\s*(?:হয়েছে|গেছে)|পেন্ডিং|আটকে|কম\s*পেয়েছি|বেশি\s*কেটে|ফেরত\s*আসেনি))/i;
+
+export function isMoneyPaymentIssueRequiringTransfer(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  if (isGeneralQuestionWithoutComplaint(clean, false)) return false;
+  return RECHARGE_BALANCE_COMPLAINT_PATTERN.test(clean) || MONEY_PAYMENT_ISSUE_PATTERN.test(clean);
+}
+
+const SECRET_VALUE_PATTERN =
+  /(?:(?:পাসওয়ার্ড|পাসওয়ার্ড|password|pass|pwd|otp|ওটিপি|pin|পিন|কোড|code)\s*(?:হলো|হল|হচ্ছে|is|=|:|-)?\s*[^\s,;।]{3,32})/i;
+
+export function detectContainsSecretInput(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  // Ignore negated safety mentions like "পাসওয়ার্ড দেব না"
+  if (/(?:পাসওয়ার্ড|পাসওয়ার্ড|password|otp|ওটিপি|pin|পিন)\s*(?:দেব\s*না|দিব\s*না|চাই\s*না|নেই|নাই|বলব\s*না|don'?t)/i.test(clean)) {
+    return false;
+  }
+  return SECRET_VALUE_PATTERN.test(clean);
+}
+
+export function stripSecretsForSupportSummary(text: string): string {
+  return String(text || '')
+    .replace(
+      /(?:(পাসওয়ার্ড|পাসওয়ার্ড|password|pass|pwd|otp|ওটিপি|pin|পিন)\s*(?:হলো|হল|হচ্ছে|is|=|:|-)?\s*)[^\s,;।]{3,32}/gi,
+      '$1: [নিরাপত্তার জন্য বাদ দেওয়া হয়েছে]'
+    )
+    .replace(/\b(?:otp|ওটিপি|pin|পিন)\b[\s:=-]*\d{4,8}\b/gi, '[নিরাপত্তার জন্য বাদ দেওয়া হয়েছে]')
+    .trim();
+}
+
+export interface StructuredTransferInfo {
+  issue: string;
+  amount: string;
+  trxId: string;
+  orderOrWithdrawRef: string;
+  hasScreenshot: boolean;
+  summaryText: string;
+}
+
+export function extractStructuredTransferInfo(
+  rawDetails: string,
+  options?: { hasMedia?: boolean }
+): StructuredTransferInfo {
+  const safeText = stripSecretsForSupportSummary(String(rawDetails || '').trim());
+  const normalizedDigits = safeText.replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+  const hasScreenshot =
+    Boolean(options?.hasMedia) || /\[স্ক্রিনশট\/মিডিয়া সংযুক্ত\]|স্ক্রিনশট|screenshot/i.test(safeText);
+
+  // Extract TrxID
+  let trxId = '';
+  const trxLabelMatch = normalizedDigits.match(
+    /(?:trx\s*id|trxid|tx\s*id|transaction\s*id|ট্রানজেকশন\s*(?:আইডি|নম্বর|id)|ট্রানজাকশন\s*(?:আইডি|নম্বর|id))\s*[:=\-#]?\s*([A-Za-z0-9]{6,20})/i
+  );
+  if (trxLabelMatch?.[1]) {
+    trxId = trxLabelMatch[1].toUpperCase();
+  } else {
+    const trxCodeMatch = normalizedDigits.match(/\b((?=.*[A-Z])(?=.*\d)[A-Z0-9]{8,14})\b/);
+    if (trxCodeMatch?.[1] && !/^(?:ORD|WD|SUP|FRV|TOP|TX)\d/i.test(trxCodeMatch[1])) {
+      trxId = trxCodeMatch[1];
+    }
+  }
+
+  // Extract Order / Withdraw / Request ref
+  let orderOrWithdrawRef = '';
+  const refMatch = normalizedDigits.match(
+    /\b((?:ORD|WD|TOP|SUP|REQ)[-_]?[A-Z0-9]{4,18})\b/i
+  );
+  if (refMatch?.[1]) {
+    orderOrWithdrawRef = refMatch[1].toUpperCase();
+  } else {
+    const labelRef = normalizedDigits.match(
+      /(?:অর্ডার(?:\s*(?:নম্বর|আইডি|no|id))?|উইথড্র(?:\s*(?:নম্বর|আইডি|no|id))?|উত্তোলন(?:\s*(?:নম্বর|আইডি))?|order\s*(?:id|no|#)|withdraw(?:al)?\s*(?:id|no|#))\s*[:=\-#]?\s*([A-Za-z0-9_-]{3,20})/i
+    );
+    if (labelRef?.[1]) {
+      orderOrWithdrawRef = labelRef[1];
+    }
+  }
+
+  // Extract amount
+  let amount = '';
+  const tkMatch =
+    normalizedDigits.match(/(?:৳|tk\.?|taka|bdt)\s*([0-9]+(?:[.,][0-9]{1,2})?)/i) ||
+    normalizedDigits.match(/([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:টাকা|৳|tk\.?|taka|bdt)/i);
+  if (tkMatch?.[1]) {
+    const amtNum = Number(tkMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(amtNum) && amtNum > 0) {
+      amount = `৳${amtNum.toLocaleString('en-US')}`;
+    }
+  }
+
+  const issueLines = safeText
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter((l) => l && l !== '[স্ক্রিনশট/মিডিয়া সংযুক্ত]');
+  const issue = issueLines.join(' | ').slice(0, 500) || (hasScreenshot ? 'স্ক্রিনশট সংযুক্ত করা হয়েছে' : 'বিস্তারিত উল্লেখ করা হয়নি');
+
+  const lines = [
+    `• সমস্যা: ${issue}`,
+    `• টাকার পরিমাণ: ${amount || 'উল্লেখ করা হয়নি'}`,
+    `• TrxID: ${trxId || 'উল্লেখ করা হয়নি'}`,
+    `• অর্ডার/উইথড্র: ${orderOrWithdrawRef || 'উল্লেখ করা হয়নি'}`,
+    `• স্ক্রিনশট: ${hasScreenshot ? 'সংযুক্ত আছে' : 'দেওয়া হয়নি'}`,
+  ];
+
+  return {
+    issue,
+    amount,
+    trxId,
+    orderOrWithdrawRef,
+    hasScreenshot,
+    summaryText: lines.join('\n'),
+  };
+}
+
+export function buildStructuredTransferSummaryBn(
+  rawDetails: string,
+  options?: { hasMedia?: boolean }
+): string {
+  return extractStructuredTransferInfo(rawDetails, options).summaryText;
+}
 
 export function isRechargeBalanceComplaint(text: string): boolean {
   const clean = String(text || '').trim();
@@ -363,26 +508,35 @@ export interface AdvanceHandoffResult {
   nextStage: AgentHandoffStage;
   replyBn: string;
   nextDetails: string;
+  transferSummary?: string;
   actionType: 'confirm_agent_handoff' | null;
   topicKey: string;
   shouldTransfer: boolean;
+  shouldIncrementAgentUnread?: boolean;
+  secretDetected?: boolean;
   keepAiPaused?: boolean;
 }
 
 /**
- * Handles all state transitions once the user is inside the persistent 2-step Yes/No handoff flow
- * (or after transfer while waiting for a live agent).
+ * Handles all state transitions once the user is inside the persistent intake -> summary -> transfer flow
+ * (or after transfer while waiting for / talking with a live admin/agent).
  */
 export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHandoffResult {
   const raw = String(input.userText || '').trim();
   const hasMedia = Boolean(input.hasMedia);
-  const existingDetails = String(input.existingDetails || '').trim();
+  const existingDetails = stripSecretsForSupportSummary(String(input.existingDetails || '').trim());
   const yes = isHandoffYes(raw);
   const no = isHandoffNo(raw);
   const cancel = isHandoffCancel(raw);
+  const containsSecret = detectContainsSecretInput(raw);
+  const safeRaw = containsSecret ? stripSecretsForSupportSummary(raw) : raw;
 
-  // Direct route for recharge deducted / balance not added complaints (skip AI self-collection & Yes/No)
-  if (input.stage === 'idle' && !input.isGuest && isRechargeBalanceComplaint(raw)) {
+  // Direct intake route for money/payment/recharge complaints (collect details first, never transfer blind!)
+  if (
+    input.stage === 'idle' &&
+    !input.isGuest &&
+    (isRechargeBalanceComplaint(raw) || isMoneyPaymentIssueRequiringTransfer(raw))
+  ) {
     if (input.liveSupportEnabled === false) {
       return {
         handled: true,
@@ -394,14 +548,18 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         shouldTransfer: false,
       };
     }
+    const seedDetails = safeRaw ? safeRaw.slice(-1500) : '';
     return {
       handled: true,
       nextStage: 'awaiting_details',
-      replyBn: AGENT_HANDOFF_ASK_DETAILS_BN,
-      nextDetails: '',
+      replyBn: containsSecret
+        ? AGENT_HANDOFF_SECRET_WARNING_BN
+        : `আপনার পেমেন্ট/টাকার সমস্যাটি বুঝতে পেরেছি। অ্যাডমিনের কাছে পাঠানোর আগে নিচের তথ্যগুলো দিন:\n\n${AGENT_HANDOFF_ASK_DETAILS_BN}`,
+      nextDetails: seedDetails,
       actionType: null,
       topicKey: 'agent_handoff_ask_details',
       shouldTransfer: false,
+      secretDetected: containsSecret,
     };
   }
 
@@ -474,7 +632,19 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         shouldTransfer: false,
       };
     }
-    if (!raw && !hasMedia) {
+    if (containsSecret) {
+      return {
+        handled: true,
+        nextStage: 'awaiting_details',
+        replyBn: AGENT_HANDOFF_SECRET_WARNING_BN,
+        nextDetails: existingDetails,
+        actionType: null,
+        topicKey: 'agent_handoff_secret_blocked',
+        shouldTransfer: false,
+        secretDetected: true,
+      };
+    }
+    if (!safeRaw && !hasMedia) {
       return {
         handled: true,
         nextStage: 'awaiting_details',
@@ -496,16 +666,46 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         shouldTransfer: false,
       };
     }
-    const piece = raw || '[স্ক্রিনশট/মিডিয়া সংযুক্ত]';
-    const nextDetails = existingDetails ? `${existingDetails}\n${piece}` : piece;
+    const piece = hasMedia && safeRaw ? `${safeRaw}\n[স্ক্রিনশট/মিডিয়া সংযুক্ত]` : safeRaw || '[স্ক্রিনশট/মিডিয়া সংযুক্ত]';
+    const nextDetails = (existingDetails ? `${existingDetails}\n${piece}` : piece).slice(-2000);
+    const info = extractStructuredTransferInfo(nextDetails, { hasMedia });
+    const saysNoMoreInfo = /(?:নেই|নাই|জানি\s*না|এটুকুই|আর\s*কিছু\s*নেই|পাঠিয়ে\s*দিন|পাঠিয়ে\s*দিন|send|transfer|no\s*more)/i.test(safeRaw);
+    const isMoneyIssue = isMoneyPaymentIssueRequiringTransfer(nextDetails);
+
+    // Ask once for missing key fields before transferring (never trap the user in an endless loop)
+    if (
+      !saysNoMoreInfo &&
+      !existingDetails &&
+      ((isMoneyIssue && !info.amount && !info.trxId && !info.hasScreenshot) ||
+        (!hasMedia && safeRaw.length < 10 && !info.amount && !info.trxId && !info.orderOrWithdrawRef))
+    ) {
+      const missing: string[] = [];
+      if (!info.amount) missing.push('টাকার পরিমাণ');
+      if (!info.trxId) missing.push('TrxID');
+      if (!info.orderOrWithdrawRef) missing.push('কোন অর্ডার বা উইথড্র নম্বর');
+      if (!info.hasScreenshot) missing.push('প্রয়োজনে স্ক্রিনশট');
+      return {
+        handled: true,
+        nextStage: 'awaiting_confirm_complete',
+        replyBn: `ধন্যবাদ! দ্রুত সমাধানের জন্য সম্ভব হলে আরও এই তথ্যগুলো দিন: ${missing.join(', ')}।\n\n(কখনো পাসওয়ার্ড, OTP বা PIN দেবেন না।)\n\n${AGENT_HANDOFF_CONFIRM_COMPLETE_BN}`,
+        nextDetails,
+        transferSummary: info.summaryText,
+        actionType: 'confirm_agent_handoff',
+        topicKey: 'agent_handoff_confirm_complete',
+        shouldTransfer: false,
+      };
+    }
+
     return {
       handled: true,
       nextStage: 'transferred',
-      replyBn: buildHandoffDoneMessage(input.ticketNumber),
-      nextDetails: nextDetails.slice(-2000),
+      replyBn: `${buildHandoffDoneMessage(input.ticketNumber)}\n\nঅ্যাডমিনের কাছে পাঠানো সারসংক্ষেপ:\n${info.summaryText}`,
+      nextDetails,
+      transferSummary: info.summaryText,
       actionType: null,
       topicKey: 'agent_handoff_transferred',
       shouldTransfer: true,
+      shouldIncrementAgentUnread: true,
       keepAiPaused: true,
     };
   }
@@ -520,6 +720,18 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         actionType: null,
         topicKey: 'cancel_handoff',
         shouldTransfer: false,
+      };
+    }
+    if (containsSecret) {
+      return {
+        handled: true,
+        nextStage: 'awaiting_details',
+        replyBn: AGENT_HANDOFF_SECRET_WARNING_BN,
+        nextDetails: existingDetails,
+        actionType: null,
+        topicKey: 'agent_handoff_secret_blocked',
+        shouldTransfer: false,
+        secretDetected: true,
       };
     }
     if (no) {
@@ -545,18 +757,21 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
           shouldTransfer: false,
         };
       }
+      const info = extractStructuredTransferInfo(existingDetails, { hasMedia });
       return {
         handled: true,
         nextStage: 'transferred',
-        replyBn: buildHandoffDoneMessage(input.ticketNumber),
+        replyBn: `${buildHandoffDoneMessage(input.ticketNumber)}\n\nঅ্যাডমিনের কাছে পাঠানো সারসংক্ষেপ:\n${info.summaryText}`,
         nextDetails: existingDetails,
+        transferSummary: info.summaryText,
         actionType: null,
         topicKey: 'agent_handoff_transferred',
         shouldTransfer: true,
+        shouldIncrementAgentUnread: true,
         keepAiPaused: true,
       };
     }
-    if (isGeneralQuestionWithoutComplaint(raw, hasMedia)) {
+    if (isGeneralQuestionWithoutComplaint(safeRaw, hasMedia)) {
       return {
         handled: false,
         nextStage: 'idle',
@@ -567,14 +782,16 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
         shouldTransfer: false,
       };
     }
-    // User typed additional info directly instead of clicking Yes/No -> append it & re-ask confirmation!
-    const piece = raw || '[স্ক্রিনশট/মিডিয়া সংযুক্ত]';
-    const nextDetails = existingDetails ? `${existingDetails}\n${piece}` : piece;
+    // User typed additional info directly instead of clicking Yes/No -> append it & show collected summary for confirmation!
+    const piece = hasMedia && safeRaw ? `${safeRaw}\n[স্ক্রিনশট/মিডিয়া সংযুক্ত]` : safeRaw || '[স্ক্রিনশট/মিডিয়া সংযুক্ত]';
+    const nextDetails = (existingDetails ? `${existingDetails}\n${piece}` : piece).slice(-2000);
+    const info = extractStructuredTransferInfo(nextDetails, { hasMedia });
     return {
       handled: true,
       nextStage: 'awaiting_confirm_complete',
-      replyBn: AGENT_HANDOFF_CONFIRM_COMPLETE_BN,
-      nextDetails: nextDetails.slice(-2000),
+      replyBn: `তথ্য যোগ হয়েছে। এখন পর্যন্ত সংগৃহীত সারসংক্ষেপ:\n${info.summaryText}\n\n${AGENT_HANDOFF_CONFIRM_COMPLETE_BN}`,
+      nextDetails,
+      transferSummary: info.summaryText,
       actionType: 'confirm_agent_handoff',
       topicKey: 'agent_handoff_confirm_complete',
       shouldTransfer: false,
@@ -582,20 +799,38 @@ export function advanceAgentHandoffFlow(input: AdvanceHandoffInput): AdvanceHand
   }
 
   if (input.stage === 'transferred') {
-    const piece = raw || (hasMedia ? '[স্ক্রিনশট/মিডিয়া সংযুক্ত]' : '');
-    const nextDetails = piece
+    if (containsSecret) {
+      return {
+        handled: true,
+        nextStage: 'transferred',
+        replyBn: AGENT_HANDOFF_SECRET_WARNING_BN,
+        nextDetails: existingDetails,
+        transferSummary: existingDetails ? buildStructuredTransferSummaryBn(existingDetails) : '',
+        actionType: null,
+        topicKey: 'agent_handoff_secret_blocked',
+        shouldTransfer: false,
+        shouldIncrementAgentUnread: false,
+        secretDetected: true,
+        keepAiPaused: true,
+      };
+    }
+    const piece = hasMedia && safeRaw ? `${safeRaw}\n[স্ক্রিনশট/মিডিয়া সংযুক্ত]` : safeRaw || (hasMedia ? '[স্ক্রিনশট/মিডিয়া সংযুক্ত]' : '');
+    const nextDetails = (piece
       ? existingDetails
         ? `${existingDetails}\n${piece}`
         : piece
-      : existingDetails;
+      : existingDetails).slice(-2000);
+    const summary = nextDetails ? buildStructuredTransferSummaryBn(nextDetails, { hasMedia }) : '';
     return {
       handled: true,
       nextStage: 'transferred',
       replyBn: AGENT_HANDOFF_ADDED_BN,
-      nextDetails: nextDetails.slice(-2000),
+      nextDetails,
+      transferSummary: summary,
       actionType: null,
       topicKey: 'agent_handoff_added_info',
       shouldTransfer: false,
+      shouldIncrementAgentUnread: true,
       keepAiPaused: true,
     };
   }
@@ -754,7 +989,7 @@ export type SharedSupportNavTarget =
 export const STANDARD_RESTRICTED_REFUSAL_BN =
   'এই বিষয়ে আমি সাহায্য করতে পারি না, তবে Fruvella বা অন্য সাধারণ বিষয়ে কিছু জানতে চাইলে বলুন।';
 
-export const MISSING_DATA_NOTICE_BN = 'এই তথ্য এখনো দেওয়া হয়নি';
+export const MISSING_DATA_NOTICE_BN = 'এই তথ্যটি এখন নিশ্চিতভাবে পাওয়া যায়নি — যাচাই করে জানানো হবে এবং Admin-কে জানানো হয়েছে';
 
 export const AI_IDENTITY_REPLY_BN =
   'আমি Fruvella অ্যাপের গ্রাহক সেবা সহকারী। রিচার্জ, উত্তোলন, পণ্য, বোনাস কিংবা মোবাইল, হিসাব বা লেখালেখির মতো যেকোনো সাধারণ বিষয়ে সাহায্য করতে পারি — কী জানতে চান বলুন!';
@@ -860,6 +1095,69 @@ export const SUPPORT_NAV_LABELS_BN: Record<SharedSupportNavTarget, string> = {
   my_products: 'আমার পণ্য দেখুন',
   target: 'টার্গেট বোনাস দেখুন',
   invite: 'রেফার ও টিম দেখুন',
-  link_payment: 'পেমেন্ট নম্বর যুক্ত করুন',
+  link_payment: 'পেমেন্ট সেটিংস দেখুন',
   transactions: 'লেনদেন হিস্ট্রি দেখুন',
 };
+
+export type SupportMoneyIntent =
+  | 'recharge'
+  | 'withdraw'
+  | 'balance_missing'
+  | 'ambiguous_money'
+  | 'both'
+  | 'none';
+
+export const CLARIFY_RECHARGE_OR_WITHDRAW_BN =
+  'আপনি কি রিচার্জ করতে চান, নাকি টাকা উত্তোলন করতে চান?';
+
+export const SHARED_RECHARGE_INTENT_PATTERN =
+  /(?:রিচার্জ|রিচারজ|রিসার্জ|টপ[\s-]*আপ|টপআপ|ডিপোজিট|অ্যাড\s*মানি|ব্যালেন্স\s*(?:অ্যাড|লোড|ভর[বত]|ঢুকা[বত])|টাকা\s*(?:পাঠা[বত]|লোড|অ্যাড|ঢুকা[বত]|ভর[বত]|জমা\s*দিব)|(?:বিকাশ|নগদ|bkash|nagad)(?:ে|য়ে|তে|\s*এ|\s*দিয়ে|\s*দিয়ে)?\s*(?:পেমেন্ট|টাকা\s*পাঠা|সেন্ড\s*মানি|পাঠা[বত]|দিব|দেবো)|পেমেন্ট\s*(?:কীভাবে|কিভাবে|কেমনে|কর[বত]|করার\s*নিয়ম|করার\s*নিয়ম)|recharg\w*|rechrge|rchrg|richarg\w*|richarj\w*|top[\s-]*up|topap|topup|deposit|diposit|add\s*money|payment\s*(?:how|kivabe|kibabe|kemne|system|niyom|rule)|tk\s*(?:add|load|pathab\w*|dhuk\w*)|taka\s*(?:add|load|pathab\w*|dhuk\w*))/i;
+
+export const SHARED_WITHDRAW_EXPLICIT_PATTERN =
+  /(?:উইথড্র|উইথদ্র|উইড্র|উইড্রো|উত্তোলন|উত্তলন|প্রত্যাহার|ক্যাশ[\s-]*আউট|withdr[ao]w\w*|widraw\w*|widro\w*|wthdrw\w*|uttol[oa]n|utol[oa]n|cash[\s-]*out|(?:টাকা|ব্যালেন্স|taka|tk|balance)\s*(?:তুল[বতলম]?|তোল[াো]|উঠা[বতলম]?|বের\s*কর[বত]?|tul\w*|tol\w*|tula|uth\w*)|(?:তুল[বতলম]|tulbo)\s*(?:কেমনে|কিভাবে|কীভাবে|কত|kmne|kemne|kivabe|kibabe)|(?:taka|tk)\s*kobe\s*pab\w*|(?:max|min|limt|limit|সর্বোচ্চ|সর্বনিম্ন)\s*(?:.*?(?:উইথড্র|উত্তোলন|widro|widraw|withdraw|uttolon)))/i;
+
+const SHARED_STANDALONE_FEE_TIMING_PATTERN =
+  /(?:(?:^|[\s?!.,।])(?:ফি|fee|চার্জ|charge)(?=$|[\s?!.,।]|ের|টা|টি|কত)|(?:^|[\s?!.,।])(?:কখন\s*পাব|কতক্ষণ\s*লাগে|কতক্ষণ\s*সময়|কতক্ষণ\s*সময়))/i;
+
+const SHARED_BALANCE_MISSING_PATTERN =
+  /(?:ব্যালেন্সে?\s*(?:টাকা\s*)?(?:আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|ঢোকে\s*(?:নি|নাই)|আটকে|পাই\s*(?:নি|নাই))|টাকা\s*(?:ব্যালেন্সে\s*)?(?:আসে\s*(?:নি|নাই)|যোগ\s*(?:হয়\s*(?:নি|নাই)|হয়\s*(?:নি|নাই))|ঢোকে\s*(?:নি|নাই)|পাই\s*(?:নি|নাই))|(?:balance|tk|taka)\s*(?:aseni|ase\s*ni|ase\s*nai|paini|pai\s*ni|not\s+(?:added|received|credited|arrived)))/i;
+
+const SHARED_AMBIGUOUS_MONEY_PATTERN =
+  /^(?:আমার\s*)?(?:টাকা|টাকাটা|টাকা\s*পয়সা|টাকা\s*পয়সা|taka|tk|money|পেমেন্ট|payment)(?:\s*(?:করব|করবো|করতে\s*চাই|দরকার|লাগবে|নিয়ে|নিয়ে|ব্যাপারে|কীভাবে|কিভাবে|কেমনে|বলুন|জানান|সাহায্য|হেল্প|korbo|kivabe|kemne|lagbe|dorkar|help))?[\s?!.,।]*$/i;
+
+export function classifySupportMoneyIntent(rawText: string): SupportMoneyIntent {
+  const clean = String(rawText || '').trim();
+  if (!clean) return 'none';
+  const hasRecharge = SHARED_RECHARGE_INTENT_PATTERN.test(clean);
+  const hasExplicitWithdraw = SHARED_WITHDRAW_EXPLICIT_PATTERN.test(clean);
+  const hasStandaloneFee = !hasRecharge && SHARED_STANDALONE_FEE_TIMING_PATTERN.test(clean);
+  const hasWithdraw = hasExplicitWithdraw || hasStandaloneFee;
+  const hasBalanceMissing = SHARED_BALANCE_MISSING_PATTERN.test(clean);
+
+  if (hasBalanceMissing && !hasExplicitWithdraw && !hasRecharge) {
+    return 'balance_missing';
+  }
+  if (hasRecharge && hasWithdraw) {
+    if (/(?:নাকি|বা\b|অথবা|\bor\b|\bvs\b|কোনটা|কীভাবে\s*কোনটা)/i.test(clean)) {
+      return 'ambiguous_money';
+    }
+    return 'both';
+  }
+  if (hasExplicitWithdraw) return 'withdraw';
+  if (hasRecharge) return 'recharge';
+  if (hasWithdraw) return 'withdraw';
+  if (hasBalanceMissing) return 'balance_missing';
+  if (SHARED_AMBIGUOUS_MONEY_PATTERN.test(clean)) return 'ambiguous_money';
+  return 'none';
+}
+
+export function buildBalanceMissingClarificationBn(opts?: { isGuest?: boolean; hasPendingTopup?: boolean }): string {
+  if (opts?.isGuest) {
+    return 'ব্যালেন্স সংক্রান্ত ব্যক্তিগত তথ্য দেখতে অনুগ্রহ করে আগে লগইন করুন। লগইন করার পর "রিচার্জ" পেজে আপনার রিচার্জের অবস্থা অথবা "আমার পণ্য" পেজে দৈনিক লাভ দেখতে পারবেন; প্রয়োজনে "সাপোর্ট" অপশনে TrxID সহ লিখুন।';
+  }
+  const pendingNote = opts?.hasPendingTopup
+    ? '\n\n📌 আপনার অ্যাকাউন্টে পেন্ডিং রিচার্জ অনুরোধ রয়েছে — অ্যাডমিন যাচাই করে অনুমোদন করলেই টাকা ব্যালেন্সে যোগ হবে।'
+    : '';
+  return `আপনার কোন টাকা ব্যালেন্সে আসেনি তা একটু পরিষ্কার করে বলুন:\n১. রিচার্জ করে থাকলে "রিচার্জ" পেজে গিয়ে অনুরোধের অবস্থা দেখুন (অ্যাডমিন অনুমোদন করলে টাকা ব্যালেন্সে যোগ হয়)।\n২. পণ্যের দৈনিক লাভ হলে "আমার পণ্য" পেজে গিয়ে ২৪ ঘণ্টা পর সংগ্রহ করতে হবে।\n৩. রিচার্জের টাকা কেটে থাকলে টাকার পরিমাণ ও TrxID লিখে পাঠান — আমি যাচাই করে প্রয়োজনে "সাপোর্ট" প্রতিনিধির কাছে পাঠিয়ে দেব।${pendingNote}`;
+}
+

@@ -77,14 +77,33 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
         if (cfg.settings) setBrandLogoUrl(cfg.settings.custom_logo_url || '');
       })
       .catch(() => {});
-    apiFetch<{ user?: UserProfile }>('/api/agent/session', {}, getAgentToken() || undefined)
-      .then((res) => {
+
+    (async () => {
+      try {
+        const existingToken = getAgentToken();
+        if (!existingToken) {
+          const probeRes = await fetch(resolveApiUrl('/api/agent/session-status'), {
+            credentials: 'include',
+          }).catch(() => null);
+          const ct = (probeRes?.headers.get('content-type') || '').toLowerCase();
+          if (!probeRes || !probeRes.ok || !ct.includes('application/json')) return;
+          const probe = (await probeRes.json().catch(() => null)) as { authenticated?: boolean } | null;
+          if (!probe?.authenticated) return;
+        }
+        const res = await apiFetch<{ user?: UserProfile }>(
+          '/api/agent/session',
+          {},
+          existingToken || undefined
+        );
         if (res.user && (res.user.role === 'agent' || res.user.role === 'admin')) {
           setAgent(res.user);
         }
-      })
-      .catch(() => {})
-      .finally(() => setCheckingSession(false));
+      } catch {
+        // ignore unauthenticated probe error
+      } finally {
+        setCheckingSession(false);
+      }
+    })();
   }, []);
 
   const loadTickets = useCallback(async () => {
@@ -575,16 +594,27 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F7FAF7] max-h-[430px]">
+                {(selectedTicket.ai_transfer_summary ||
+                  selectedTicket.agent_handoff_details ||
+                  selectedTicket.problem_summary) && (
+                  <div className="w-full rounded-xl border border-indigo-200 bg-indigo-50/80 p-3.5 space-y-1">
+                    <p className="text-xs font-extrabold text-indigo-900">
+                      AI সংগৃহীত সমস্যার সারসংক্ষেপ
+                    </p>
+                    <p className="text-xs text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                      {selectedTicket.ai_transfer_summary ||
+                        selectedTicket.agent_handoff_details ||
+                        selectedTicket.problem_summary}
+                    </p>
+                  </div>
+                )}
                 {(selectedTicket.messages || []).map((m) => {
-                  const mediaSrc = m.media_url ? resolveApiUrl(m.media_url) : '';
                   const isAgentSender =
                     m.sender_type === 'agent' || (m as any).migrated_sender_type === 'agent';
                   return (
                     <div
                       key={m.id}
-                      className={`flex flex-col ${
-                        isAgentSender ? 'items-end' : 'items-start'
-                      }`}
+                      className="flex flex-col w-full min-w-0"
                     >
                       <span className="text-[11px] text-slate-500 mb-0.5">
                         <span className="font-bold mr-1">
@@ -593,7 +623,7 @@ export function AgentPortal({ onBackToCustomer }: AgentPortalProps) {
                         {m.sender_name} · {formatDateTimeBn(m.created_at)}
                       </span>
                       <div
-                        className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm whitespace-pre-wrap space-y-2 ${
+                        className={`w-full max-w-full min-w-0 px-4 py-2.5 rounded-2xl text-sm whitespace-pre-wrap break-words space-y-2 ${
                           isAgentSender
                             ? 'bg-orange-500 text-white'
                             : (m.sender_type === 'member' || m.sender_type === 'user')

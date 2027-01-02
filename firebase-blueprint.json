@@ -30,6 +30,8 @@
         "last_withdraw_req_num": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_weekly_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "last_target_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "last_multi_tier_claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "max_product_price": { "type": "number" },
         "daily_claim_slot_ms": { "type": "integer", "description": "Member-level unified daily claim anchor timestamp (Bangladesh UTC+6 time-of-day). Immutable once set by member." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -497,7 +499,7 @@
         "member_code": { "type": "string" },
         "guest_session_id": { "type": "string" },
         "guest_phone": { "type": "string" },
-        "status": { "type": "string", "enum": ["ai_active", "agent_requested", "agent_active", "resolved"] },
+        "status": { "type": "string", "enum": ["ai_active", "agent_requested", "agent_active", "resolution_proposed", "resolved"] },
         "problem_summary": { "type": "string" },
         "ai_paused": { "type": "boolean" },
         "unread_for_agent": { "type": "number" },
@@ -535,7 +537,7 @@
       "type": "object",
       "properties": {
         "doc_id": { "type": "string" },
-        "sender_type": { "type": "string", "enum": ["member", "ai", "agent", "system"] },
+        "sender_type": { "type": "string", "enum": ["user", "member", "ai", "agent", "system"] },
         "sender_name": { "type": "string" },
         "content": { "type": "string" },
         "is_archived": { "type": "number" },
@@ -620,6 +622,26 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "upline_uid", "tier", "name", "member_code", "phone", "referred_by_code", "createdAt"]
+    },
+    "MultiTierReferralClaim": {
+      "title": "MultiTierReferralClaim",
+      "description": "Write-once Level B/C/D multi-tier referral commission claim sentinel.",
+      "type": "object",
+      "properties": {
+        "claim_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyer_uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "upline_uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tier": { "type": "string", "enum": ["B", "C", "D"] },
+        "order_number": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "product_slug": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "day_number": { "type": "integer" },
+        "basis": { "type": "string", "enum": ["daily_return", "total_return", "product_price"] },
+        "base_amount": { "type": "number" },
+        "amount": { "type": "number" },
+        "tx_number": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["claim_id", "buyer_uid", "upline_uid", "tier", "order_number", "product_slug", "day_number", "basis", "base_amount", "amount", "tx_number", "createdAt"]
     }
   },
   "firestore": {
@@ -741,6 +763,10 @@
     },
     "/transactions/{txNumber}": {
       "description": "Transaction ledger entries for deposits, withdrawals, returns, and bonuses."
+    },
+    "/multi_tier_referral_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/MultiTierReferralClaim" },
+      "description": "Write-once Level B/C/D multi-tier referral commission claims."
     },
     "/weekly_salary_claims/{claimId}": {
       "description": "Weekly invite reward salary claims."

@@ -18,8 +18,68 @@ import {
 } from '../api.ts';
 import { sha256Hex } from './scryptVerifier.ts';
 
+const MAX_BLOB_CACHE_ENTRIES = 30;
 const blobUrlCache = new Map<string, string>();
 const mediaHashCache = new Map<string, string>();
+
+function setBlobUrlCacheEntry(key: string, value: string): void {
+  const existing = blobUrlCache.get(key);
+  if (existing && existing !== value && existing.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(existing);
+    } catch {
+      // ignore revoke errors
+    }
+  }
+  if (blobUrlCache.has(key)) {
+    blobUrlCache.delete(key);
+  }
+  blobUrlCache.set(key, value);
+  while (blobUrlCache.size > MAX_BLOB_CACHE_ENTRIES) {
+    const oldestKey = blobUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = blobUrlCache.get(oldestKey);
+    blobUrlCache.delete(oldestKey);
+    if (oldestVal && oldestVal.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(oldestVal);
+      } catch {
+        // ignore revoke errors
+      }
+    }
+  }
+}
+
+export function revokeMediaBlobUrl(rawUrl?: string | null): void {
+  const key = String(rawUrl || '').trim();
+  if (!key) return;
+  const val = blobUrlCache.get(key);
+  blobUrlCache.delete(key);
+  if (val && val.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(val);
+    } catch {
+      // ignore revoke errors
+    }
+  }
+}
+
+export function clearMediaBlobCache(): void {
+  for (const val of blobUrlCache.values()) {
+    if (val && val.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(val);
+      } catch {
+        // ignore revoke errors
+      }
+    }
+  }
+  blobUrlCache.clear();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', clearMediaBlobCache);
+}
 
 function resolveUploadIdentity(ticketIdOverride?: string): { uid: string; ticketId: string } {
   const currentUid = auth.currentUser?.uid || null;
@@ -305,7 +365,7 @@ export async function resolveMediaUrl(rawUrl?: string | null): Promise<string> {
       if (!resp.ok) return '';
       const blob = await resp.blob();
       const objectUrl = URL.createObjectURL(blob);
-      blobUrlCache.set(trimmed, objectUrl);
+      setBlobUrlCacheEntry(trimmed, objectUrl);
       return objectUrl;
     } catch {
       return '';
@@ -326,7 +386,7 @@ export async function resolveMediaUrl(rawUrl?: string | null): Promise<string> {
 
     const data = snap.data();
     if (data.mediaType === 'image' && data.dataUrl) {
-      blobUrlCache.set(trimmed, data.dataUrl);
+      setBlobUrlCacheEntry(trimmed, data.dataUrl);
       return data.dataUrl;
     }
 
@@ -352,7 +412,7 @@ export async function resolveMediaUrl(rawUrl?: string | null): Promise<string> {
 
       const blob = new Blob(byteArrays as BlobPart[], { type: data.mimeType || 'video/mp4' });
       const objectUrl = URL.createObjectURL(blob);
-      blobUrlCache.set(trimmed, objectUrl);
+      setBlobUrlCacheEntry(trimmed, objectUrl);
       return objectUrl;
     }
   } catch (err) {

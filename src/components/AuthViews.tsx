@@ -51,6 +51,7 @@ import { FruvellaLogo, setBrandLogoUrl } from './FruitVisual.tsx';
 import { SupportCenter } from './SupportCenter.tsx';
 import {
   DEFAULT_MAINTENANCE_MESSAGE,
+  fetchMaintenanceStateOnce,
   subscribeMaintenanceState,
   type MaintenanceState,
 } from '../lib/firebaseMaintenance.ts';
@@ -58,6 +59,7 @@ import { OfflineBanner } from './OfflineBanner.tsx';
 import { localizeMessage, useLang } from '../lib/i18n.tsx';
 import { subscribeAppSettingsFromFirestore } from '../lib/firebaseCatalogSync.ts';
 import { resolveEffectiveTelegramUrl } from '../lib/agentHandoffShared.ts';
+import { CURRENT_APP_VERSION } from '../lib/forceUpdate.ts';
 
 export const SAVED_MEMBER_CREDS_KEY = 'fruvella_saved_member_creds';
 
@@ -236,6 +238,7 @@ export function AuthViews({
     hasRemoteDoc: false,
     loaded: false,
   });
+  const [maintChecking, setMaintChecking] = useState(false);
 
   useEffect(() => {
     if (initialError) {
@@ -378,6 +381,23 @@ export function AuthViews({
           `পরপর ৫ বার ভুল পাসওয়ার্ড দেওয়ার কারণে এই নম্বরের লগইন বন্ধ আছে। ${formatAuthCooldownBn(cooldownMs)} পর আবার চেষ্টা করুন।`
         );
       }
+      const serverLock = await apiFetch<{ blocked?: boolean; error?: string }>(
+        '/api/auth/login-guard/status',
+        { method: 'POST', body: JSON.stringify({ phone: normPhone }) },
+        null
+      ).catch((lockErr: any) => {
+        if (Number(lockErr?.status || 0) === 429) {
+          return { blocked: true, error: lockErr?.message };
+        }
+        return null;
+      });
+      if (serverLock?.blocked) {
+        refreshLoginCaptcha();
+        throw new Error(
+          serverLock.error ||
+            'পরপর ৫ বার ভুল পাসওয়ার্ড দেওয়ার কারণে এই নম্বরের লগইন সাময়িকভাবে বন্ধ আছে। অনুগ্রহ করে ১০ মিনিট পর আবার চেষ্টা করুন।'
+        );
+      }
       recordLoginTimingStep(timingId, 'precheck_validation', 'ফোন ও ক্যাপচা যাচাই', nowPerfMs() - tPre0);
 
       authGuardActive = true;
@@ -495,6 +515,11 @@ export function AuthViews({
         }
 
         clearPhoneAuthFailures('login', normPhone);
+        void apiFetch(
+          '/api/auth/login-guard/clear',
+          { method: 'POST', body: JSON.stringify({ phone: normPhone }) },
+          null
+        ).catch(() => {});
         if (rememberPassword) {
           saveMemberCreds(fastUser.phone || rawPhoneValue, true);
           setHasSavedCreds(true);
@@ -750,7 +775,22 @@ export function AuthViews({
         errCode === 'auth/user-not-found';
       if (attemptPhone && errStatus !== 429 && !err?.rateLimited && isWrongCredential) {
         const rec = recordPhoneAuthFailure('login', attemptPhone);
-        if (rec.blockedMs > 0) {
+        const srvFail = await apiFetch<{ blocked?: boolean; error?: string }>(
+          '/api/auth/login-guard/failure',
+          { method: 'POST', body: JSON.stringify({ phone: attemptPhone }) },
+          null
+        ).catch((failErr: any) => {
+          if (Number(failErr?.status || 0) === 429) {
+            return { blocked: true, error: failErr?.message };
+          }
+          return null;
+        });
+        if (srvFail?.blocked) {
+          setError(
+            srvFail.error ||
+              'পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ১০ মিনিট পর্যন্ত বন্ধ রাখা হয়েছে।'
+          );
+        } else if (rec.blockedMs > 0) {
           setError(
             `পরপর ৫ বার ভুল পাসওয়ার্ড দিয়েছেন। নিরাপত্তার জন্য এই নম্বরের লগইন ${formatAuthCooldownBn(rec.blockedMs)} পর্যন্ত বন্ধ রাখা হয়েছে।`
           );
@@ -970,6 +1010,12 @@ export function AuthViews({
   const maintenanceModeOn = fbMaint.hasRemoteDoc
     ? fbMaint.maintenance_mode
     : liveSettings.maintenance_mode === 'true';
+  const maintenanceCheckFailed = Boolean(
+    fbMaint.readFailed &&
+      !fbMaint.hasRemoteDoc &&
+      liveSettings.maintenance_mode !== 'true' &&
+      liveSettings.maintenance_mode !== 'false'
+  );
   const maintenanceMessage = fbMaint.hasRemoteDoc
     ? fbMaint.maintenance_message
     : liveSettings.maintenance_message || fbMaint.maintenance_message;
@@ -1060,6 +1106,41 @@ export function AuthViews({
               noValidate
               className="w-full space-y-3.5"
             >
+              {maintenanceCheckFailed && (
+                <div className="p-3 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2">
+                  <p className="font-bold">
+                    {isBn
+                      ? 'রক্ষণাবেক্ষণ অবস্থা যাচাই করা যায়নি। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+                      : 'Unable to verify system maintenance status. Please check your connection and retry.'}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={maintChecking}
+                    onClick={async () => {
+                      setMaintChecking(true);
+                      try {
+                        const st = await fetchMaintenanceStateOnce();
+                        setFbMaint(st);
+                        const cfg = await apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null).catch(() => null);
+                        if (cfg?.settings) {
+                          setLiveSettings((prev) => ({ ...prev, ...cfg.settings }));
+                        }
+                      } finally {
+                        setMaintChecking(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-amber-700 hover:bg-amber-800 disabled:opacity-60 text-white font-bold text-[11px]"
+                  >
+                    {maintChecking
+                      ? isBn
+                        ? 'যাচাই হচ্ছে...'
+                        : 'Checking...'
+                      : isBn
+                        ? 'পুনরায় যাচাই করুন'
+                        : 'Retry Check'}
+                  </button>
+                </div>
+              )}
               {error && (
                 <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">
                   {localizeMessage(error, isBn)}
@@ -1253,13 +1334,47 @@ export function AuthViews({
                   : 'Enter a valid referral code to create your new account.'}
               </div>
 
-              {(maintenanceModeOn || liveSettings.registration_enabled === 'false') && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-bold">
-                  {maintenanceModeOn
-                    ? localizeMessage(maintenanceMessage, isBn)
-                    : isBn
-                    ? 'অ্যাডমিনের নির্দেশনায় নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'
-                    : 'New member registration is temporarily paused by Admin.'}
+              {(maintenanceModeOn || maintenanceCheckFailed || liveSettings.registration_enabled === 'false') && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-bold space-y-2">
+                  <p>
+                    {maintenanceModeOn
+                      ? localizeMessage(maintenanceMessage, isBn)
+                      : maintenanceCheckFailed
+                      ? isBn
+                        ? 'রক্ষণাবেক্ষণ অবস্থা যাচাই করা যায়নি। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+                        : 'Unable to verify system maintenance status. Please retry.'
+                      : isBn
+                      ? 'অ্যাডমিনের নির্দেশনায় নতুন সদস্য নিবন্ধন সাময়িকভাবে বন্ধ রয়েছে।'
+                      : 'New member registration is temporarily paused by Admin.'}
+                  </p>
+                  {maintenanceCheckFailed && (
+                    <button
+                      type="button"
+                      disabled={maintChecking}
+                      onClick={async () => {
+                        setMaintChecking(true);
+                        try {
+                          const st = await fetchMaintenanceStateOnce();
+                          setFbMaint(st);
+                          const cfg = await apiFetch<{ settings?: Record<string, string> }>('/api/config/live', {}, null).catch(() => null);
+                          if (cfg?.settings) {
+                            setLiveSettings((prev) => ({ ...prev, ...cfg.settings }));
+                          }
+                        } finally {
+                          setMaintChecking(false);
+                        }
+                      }}
+                      className="px-3 py-1 rounded-full bg-red-700 hover:bg-red-800 disabled:opacity-60 text-white font-bold text-[11px]"
+                    >
+                      {maintChecking
+                        ? isBn
+                          ? 'যাচাই হচ্ছে...'
+                          : 'Checking...'
+                        : isBn
+                          ? 'পুনরায় যাচাই করুন'
+                          : 'Retry Check'}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1424,7 +1539,7 @@ export function AuthViews({
 
         <footer className="relative z-10 w-full max-w-md px-4 py-4 flex items-center justify-between text-xs text-emerald-100/80">
           <span>{isBn ? '© ২০২৬ FRUVELLA' : '© 2026 FRUVELLA'}</span>
-          <span className="text-[10px] text-emerald-200/60 font-mono">Version Test 14</span>
+          <span className="text-[10px] text-emerald-200/60 font-mono">v{CURRENT_APP_VERSION}</span>
           <button
             type="button"
             dir="rtl"

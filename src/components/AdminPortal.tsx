@@ -56,7 +56,7 @@ import {
   resolveApiUrl,
   setAdminToken,
 } from '../api.ts';
-import { normalizeTelegramUrl } from '../lib/agentHandoffShared.ts';
+import { isSupportTicketTransferred, normalizeTelegramUrl, TRANSFERRED_TICKET_STATUSES } from '../lib/agentHandoffShared.ts';
 import {
   AdminReferralCode,
   MerchantAccountType,
@@ -66,6 +66,7 @@ import {
   PaymentChangeRequest,
   Product,
   ReferralHistoryItem,
+  SupportMessage,
   SupportTicket,
   TopupRequest,
   UserProfile,
@@ -79,8 +80,8 @@ import {
   setBrandLogoUrl,
 } from './FruitVisual.tsx';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, limit, onSnapshot, query } from 'firebase/firestore';
-import { auth, db } from '../firebase.ts';
+import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
+import { auth, authPersistenceReady, db } from '../firebase.ts';
 import { handleFirebaseApiRequest } from '../lib/firebaseBackend.ts';
 import { normalizeProductActiveFlag } from '../lib/firebaseCatalogSync.ts';
 import {
@@ -154,6 +155,74 @@ type AdminTab =
   | 'support_agents'
   | 'settings_notices'
   | 'audit_backups';
+
+function getSupportMsgIdentityKey(m: Partial<SupportMessage>, idx: number): string {
+  const did = m.doc_id ? String(m.doc_id).trim() : '';
+  if (did) return `doc:${did}`;
+  const cid = m.client_id ? String(m.client_id).trim() : '';
+  if (cid) return `cli:${cid}`;
+  const num = Number(m.id || 0);
+  if (num > 0) return `id:${num}`;
+  return `ts:${String(m.created_at || '')}:${String(m.sender_type || '')}:${idx}`;
+}
+
+function mergeAdminSupportMessages(
+  existing: SupportMessage[] = [],
+  incoming: SupportMessage[] = []
+): SupportMessage[] {
+  const byKey = new Map<string, SupportMessage>();
+  existing.forEach((m, idx) => {
+    if (!m) return;
+    byKey.set(getSupportMsgIdentityKey(m, idx), m);
+  });
+  incoming.forEach((m, idx) => {
+    if (!m) return;
+    const key = getSupportMsgIdentityKey(m, idx);
+    const prev = byKey.get(key);
+    byKey.set(key, prev ? { ...prev, ...m } : m);
+  });
+  const merged = Array.from(byKey.values());
+  merged.sort((a, b) => {
+    const ta = Date.parse(String(a.created_at || '')) || 0;
+    const tb = Date.parse(String(b.created_at || '')) || 0;
+    if (ta !== tb) return ta - tb;
+    return Number(a.id || 0) - Number(b.id || 0);
+  });
+  return merged;
+}
+
+function mergeAdminSupportTickets(
+  prevList: SupportTicket[] = [],
+  nextList: SupportTicket[] = [],
+  pruneMissing = false
+): SupportTicket[] {
+  const prevById = new Map<string, SupportTicket>();
+  for (const t of prevList) {
+    prevById.set(String(t.id), t);
+  }
+  const filteredIncoming = nextList.filter((tk) => isSupportTicketTransferred(tk));
+  if (pruneMissing) {
+    return filteredIncoming.map((tk) => {
+      const prev = prevById.get(String(tk.id));
+      return {
+        ...prev,
+        ...tk,
+        messages: mergeAdminSupportMessages(prev?.messages || [], tk.messages || []),
+      };
+    });
+  }
+  const outMap = new Map<string, SupportTicket>(prevById);
+  for (const tk of filteredIncoming) {
+    const idKey = String(tk.id);
+    const prev = outMap.get(idKey);
+    outMap.set(idKey, {
+      ...prev,
+      ...tk,
+      messages: mergeAdminSupportMessages(prev?.messages || [], tk.messages || []),
+    });
+  }
+  return Array.from(outMap.values());
+}
 
 export function AdminPortal({
   initialTab = 'dashboard',
@@ -279,6 +348,10 @@ export function AdminPortal({
     walletType: 'wallet_balance' as 'wallet_balance' | 'topup_wallet_balance',
     amount: '',
     note: '',
+  });
+  const [debitForm, setDebitForm] = useState({
+    walletType: 'topup_wallet_balance' as 'wallet_balance' | 'topup_wallet_balance',
+    amount: '',
   });
   const [adminPayForm, setAdminPayForm] = useState({
     method: 'bkash' as 'bkash' | 'nagad',
@@ -484,8 +557,21 @@ export function AdminPortal({
     newRecoverySecretCode: '',
   });
 
-  // Backup restore upload JSON
+  // Backup restore upload JSON & explicit confirmation state
   const [restoreJsonInput, setRestoreJsonInput] = useState('');
+  const [pendingRestoreConfirm, setPendingRestoreConfirm] = useState<
+    | { mode: 'id'; backupId: number; backupName: string }
+    | { mode: 'json'; snapshotJson: string }
+    | null
+  >(null);
+  const [restoreConfirmError, setRestoreConfirmError] = useState('');
+  const [pendingArchiveMessage, setPendingArchiveMessage] = useState<{
+    id: number | string;
+    ticketId: number | string;
+    docId?: string;
+    senderName?: string;
+    content?: string;
+  } | null>(null);
 
   // Admin Referral Code Management & Tracking state
   const [newRefCode, setNewRefCode] = useState({
@@ -565,18 +651,30 @@ export function AdminPortal({
       })
       .catch(() => {});
 
-    Promise.all([
-      apiFetch<{ needsClaim: boolean; hasAdminPhone?: boolean }>('/api/admin/bootstrap-status', {}, null).catch(
-        () => ({
+    (async () => {
+      const [boot, fsLock] = await Promise.all([
+        apiFetch<{ needsClaim: boolean; hasAdminPhone?: boolean; sessionActive?: boolean }>(
+          '/api/admin/bootstrap-status',
+          {},
+          null
+        ).catch(() => ({
           needsClaim: false,
           hasAdminPhone: true,
-        })
-      ),
-      checkAdminLockInFirestore().catch(() => ({ locked: false })),
-      apiFetch<{ ok: boolean }>('/api/admin/session', {}, getAdminToken() || undefined)
-        .then(() => ({ ok: true, unauthorized: false }))
-        .catch((err: any) => ({ ok: false, unauthorized: err?.status === 401 })),
-    ]).then(([boot, fsLock, sess]) => {
+          sessionActive: false,
+        })),
+        checkAdminLockInFirestore().catch(() => ({ locked: false })),
+      ]);
+
+      await authPersistenceReady.catch(() => undefined);
+      const shouldVerifySession = Boolean(
+        boot.sessionActive || getAdminToken() || auth.currentUser
+      );
+      const sess = shouldVerifySession
+        ? await apiFetch<{ ok: boolean }>('/api/admin/session', {}, getAdminToken() || undefined)
+            .then(() => ({ ok: true, unauthorized: false }))
+            .catch((err: any) => ({ ok: false, unauthorized: err?.status === 401 }))
+        : { ok: false, unauthorized: true };
+
       const permanentlyLocked = !boot.needsClaim || Boolean(fsLock?.locked);
       setNeedsClaim(!permanentlyLocked);
       setHasAdminPhone(boot.hasAdminPhone !== false || Boolean(fsLock?.locked));
@@ -587,7 +685,7 @@ export function AdminPortal({
         setAuthed(false);
       }
       setCheckingSession(false);
-    });
+    })();
   }, []);
 
   const formatBackfillStatus = (res: Awaited<ReturnType<typeof backfillTeamTargetRechargesByAdmin>>): string => {
@@ -727,6 +825,7 @@ export function AdminPortal({
   const loadData = useCallback(async (forceRefresh = false) => {
     const token = getAdminToken();
     try {
+      await authPersistenceReady;
       const ovUrl = forceRefresh ? '/api/admin/overview?fresh=1' : '/api/admin/overview';
       const [ov, tks] = await Promise.all([
         apiFetch<any>(ovUrl, {}, token || undefined),
@@ -846,7 +945,7 @@ export function AdminPortal({
         logoInitializedRef.current = true;
         setLogoUrlInput(ov.settings.custom_logo_url || '');
       }
-      setTickets(tks.tickets || []);
+      setTickets((prev) => mergeAdminSupportTickets(prev, tks.tickets || [], true));
       setSelectedTicketId((prev) => prev ?? (tks.tickets?.[0]?.id || null));
       return ov;
     } catch {
@@ -957,10 +1056,62 @@ export function AdminPortal({
     handleLoadMoreMembers,
   ]);
 
-  function handleExportMembersCsv() {
-    const list = overview?.members || [];
+  async function copyTextSafe(text: string, okMsg: string) {
+    if (!navigator.clipboard?.writeText) {
+      notify('কপি করা যায়নি। অনুগ্রহ করে ম্যানুয়ালি কপি করুন।', 'err');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(okMsg);
+    } catch {
+      notify('কপি করা যায়নি। অনুগ্রহ করে ম্যানুয়ালি কপি করুন।', 'err');
+    }
+  }
+
+  async function handleExportMembersCsv() {
+    const token = getAdminToken();
+    const seen = new Set<string>();
+    const list: any[] = [];
+    const pushMember = (m: any) => {
+      if (!m) return;
+      const key = String(m.firebase_uid || m.phone || m.member_code || m.id || '');
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      list.push(m);
+    };
+
+    (overview?.members || []).forEach(pushMember);
+
+    let cursor: string | number | null = overview?.nextMemberCursor ?? null;
+    let hasMore = Boolean(overview?.hasMoreMembers);
+    let partialWarning = false;
+    let pageCount = 0;
+
+    if (hasMore && cursor !== null && cursor !== '') {
+      notify('সকল সদস্যের তথ্য সংগ্রহ করা হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন...');
+      while (hasMore && cursor !== null && cursor !== '' && pageCount < 50) {
+        pageCount += 1;
+        try {
+          const pageRes: any = await apiFetch(
+            `/api/admin/members/page?limit=100&cursor=${encodeURIComponent(String(cursor))}`,
+            {},
+            token || undefined
+          );
+          const rows = Array.isArray(pageRes?.members) ? pageRes.members : [];
+          if (rows.length === 0) break;
+          rows.forEach(pushMember);
+          cursor = pageRes?.nextMemberCursor ?? null;
+          hasMore = Boolean(pageRes?.hasMoreMembers) && cursor !== null && cursor !== '';
+        } catch {
+          partialWarning = true;
+          break;
+        }
+      }
+    }
+
     if (list.length === 0) {
-      notify('এক্সপোর্ট করার মতো কোনো সদস্য পাওয়া যায়নি।');
+      notify('এক্সপোর্ট করার মতো কোনো সদস্য পাওয়া যায়নি।', 'err');
       return;
     }
     const headers = [
@@ -1003,7 +1154,11 @@ export function AdminPortal({
     a.download = `fruvella_members_export_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    notify('সকল সদস্যের বিস্তারিত তথ্য CSV ফাইলে সফলভাবে ডাউনলোড হয়েছে!');
+    if (partialWarning) {
+      notify(`মোট ${list.length} জন সদস্য ডাউনলোড হয়েছে (নেটওয়ার্ক ত্রুটির কারণে বাকি পাতা লোড হয়নি)।`, 'err');
+    } else {
+      notify(`মোট ${list.length} জন সদস্যের বিস্তারিত তথ্য CSV ফাইলে সফলভাবে ডাউনলোড হয়েছে!`);
+    }
   }
 
   useEffect(() => {
@@ -1066,6 +1221,27 @@ export function AdminPortal({
           // ignore listener attach error
         }
       }
+      try {
+        unsubData.push(
+          onSnapshot(
+            query(
+              collection(db, 'support_tickets'),
+              where('status', 'in', [...TRANSFERRED_TICKET_STATUSES]),
+              limit(80)
+            ),
+            () => {
+              if (!seenFirst['support_tickets']) {
+                seenFirst['support_tickets'] = true;
+                return;
+              }
+              scheduleAdminRefresh();
+            },
+            () => {}
+          )
+        );
+      } catch {
+        // ignore support listener attach error
+      }
       unsubData.push(() => {
         if (liveDebounce) clearTimeout(liveDebounce);
       });
@@ -1084,6 +1260,59 @@ export function AdminPortal({
       }
     };
   }, [authed, fbAdminConnected, loadData]);
+
+  useEffect(() => {
+    if (
+      !authed ||
+      tab !== 'support_agents' ||
+      !fbAdminConnected ||
+      !selectedTicketId ||
+      !auth.currentUser ||
+      !isFirebaseAdminSessionEmail(auth.currentUser.email)
+    ) {
+      return;
+    }
+    const ticketIdStr = String(selectedTicketId);
+    const msgsQuery = query(
+      collection(db, 'support_tickets', ticketIdStr, 'messages'),
+      orderBy('created_at', 'desc'),
+      limit(150)
+    );
+    const unsubMsgs = onSnapshot(
+      msgsQuery,
+      (snap) => {
+        if (snap.empty) return;
+        const incoming: SupportMessage[] = snap.docs.map((d, idx) => {
+          const raw = d.data() as Record<string, any>;
+          const iso =
+            typeof raw.created_at === 'string' && raw.created_at
+              ? raw.created_at
+              : raw.createdAt && typeof raw.createdAt.toDate === 'function'
+              ? raw.createdAt.toDate().toISOString()
+              : new Date().toISOString();
+          return {
+            ...raw,
+            id: Number(raw.id || idx + 1),
+            doc_id: raw.doc_id || d.id,
+            created_at: iso,
+          } as unknown as SupportMessage;
+        });
+        setTickets((prev) =>
+          prev.map((tk) =>
+            String(tk.id) === ticketIdStr
+              ? { ...tk, messages: mergeAdminSupportMessages(tk.messages || [], incoming) }
+              : tk
+          )
+        );
+      },
+      () => {
+        // Ignore transient subcollection listener error; loadData refresh handles recovery
+      }
+    );
+    return () => {
+      unsubMsgs();
+    };
+  }, [authed, tab, fbAdminConnected, selectedTicketId]);
 
   async function handleAdminAuth(e: React.FormEvent) {
     e.preventDefault();
@@ -1413,7 +1642,7 @@ export function AdminPortal({
           }
           applySavedSettings(res.settings);
         } else {
-          const [appSyncRes, paySyncRes, , prodSyncRes] = await Promise.all([
+          const [appSyncRes, paySyncRes, maintSyncRes, prodSyncRes] = await Promise.all([
             syncAppSettingsToFirestore(res.settings),
             url === '/api/admin/payment-channels' ||
             url === '/api/admin/settings' ||
@@ -1425,14 +1654,17 @@ export function AdminPortal({
                   res.settings.maintenance_mode === 'true',
                   res.settings.maintenance_message || '',
                   true
-                ).catch(() => {})
-              : Promise.resolve(),
+                ).catch(() => false)
+              : Promise.resolve(true),
             url.startsWith('/api/admin/config-versions/') && Array.isArray(res?.products) && res.products.length > 0
               ? syncAllProductsToFirestore(res.products, true)
               : Promise.resolve<FirestoreSyncResult>({ ok: true }),
           ]);
           if (!appSyncRes.ok && appSyncRes.error) syncErrors.push(appSyncRes.error);
           if (!paySyncRes.ok && paySyncRes.error) syncErrors.push(paySyncRes.error);
+          if (maintSyncRes === false) {
+            syncErrors.push('মেইনটেন্যান্স মোড Firebase-এ সিঙ্ক হয়নি।');
+          }
           if (!prodSyncRes.ok && prodSyncRes.error) syncErrors.push(prodSyncRes.error);
           if (syncErrors.length === 0) {
             applySavedSettings(res.settings);
@@ -1495,6 +1727,15 @@ export function AdminPortal({
             notification: res.notification,
           });
           if (!crSync.ok && crSync.error) syncErrors.push(crSync.error);
+        } else if (url.startsWith('/api/admin/members/') && url.endsWith('/debit') && res?.member) {
+          const dbSync = await creditMemberInFirestoreByAdmin({
+            firebaseUid: res.member.firebase_uid,
+            walletType: body?.walletType === 'topup_wallet_balance' ? 'topup_wallet_balance' : 'wallet_balance',
+            amount: -Math.abs(Number(body?.amount || 0)),
+            transaction: res.transaction,
+            notification: res.notification,
+          });
+          if (!dbSync.ok && dbSync.error) syncErrors.push(dbSync.error);
         } else if (
           url.startsWith('/api/admin/members/') &&
           (url.endsWith('/status') || url.endsWith('/unlock-login')) &&
@@ -1556,6 +1797,27 @@ export function AdminPortal({
       notify(okMsg, 'ok');
       if (options?.feedbackScope) {
         setAdminFeedback({ scope: options.feedbackScope, type: 'ok', text: okMsg });
+      }
+
+      if (url.startsWith('/api/support-desk/tickets/') && res?.ok) {
+        if (res.ticket || Array.isArray(res.messages)) {
+          setTickets((prev) => {
+            const targetId = String(res.ticket?.id ?? url.split('/')[4] ?? '');
+            if (!targetId) return prev;
+            const prevTicket = prev.find((t) => String(t.id) === targetId);
+            if (!prevTicket && !res.ticket) return prev;
+            const updatedTicket: SupportTicket = {
+              ...(prevTicket || {}),
+              ...(res.ticket || {}),
+              id: (res.ticket?.id ?? prevTicket?.id ?? targetId) as any,
+              messages: mergeAdminSupportMessages(
+                prevTicket?.messages || [],
+                Array.isArray(res.messages) ? res.messages : []
+              ),
+            } as SupportTicket;
+            return mergeAdminSupportTickets(prev, [updatedTicket], false);
+          });
+        }
       }
 
       await loadData(true);
@@ -1688,23 +1950,30 @@ export function AdminPortal({
         },
         token || undefined
       );
+      let forgotSyncWarning = '';
       if ((res?.purpose || otpPurpose) === 'admin_password_reset' && res?.otpCode && res?.memberPhone) {
-        await apiFetch(
-          '/api/admin/forgot-otp/sync',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              uid: res.uid || undefined,
-              phone: res.memberPhone,
-              memberName: res.memberName,
-              memberCode: res.memberCode,
-              otpCode: res.otpCode,
-              expiresAt: res.expiresAt,
-              purpose: res.purpose || otpPurpose,
-            }),
-          },
-          token || undefined
-        ).catch(() => {});
+        try {
+          await apiFetch(
+            '/api/admin/forgot-otp/sync',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                uid: res.uid || undefined,
+                phone: res.memberPhone,
+                memberName: res.memberName,
+                memberCode: res.memberCode,
+                otpCode: res.otpCode,
+                expiresAt: res.expiresAt,
+                purpose: res.purpose || otpPurpose,
+              }),
+            },
+            token || undefined
+          );
+        } catch (syncErr: any) {
+          forgotSyncWarning =
+            syncErr?.message ||
+            'মূল পাসওয়ার্ড রিসেট সার্ভারে OTP সিঙ্ক করা যায়নি।';
+        }
       }
       setGeneratedOtpOnce({
         otpId: res.otpId,
@@ -1715,7 +1984,11 @@ export function AdminPortal({
         memberPhone: res.memberPhone,
         memberCode: res.memberCode,
       });
-      notify(res.message, 'ok');
+      if (forgotSyncWarning) {
+        notify(`OTP তৈরি হয়েছে, তবে সতর্কতা: ${forgotSyncWarning}`, 'err');
+      } else {
+        notify(res.message, 'ok');
+      }
       await loadData();
     } catch (err: any) {
       notify(err.message || 'ব্যর্থ হয়েছে, আবার চেষ্টা করুন।', 'err');
@@ -2555,10 +2828,10 @@ export function AdminPortal({
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard
-                        ?.writeText(overview?.settings?.admin_referral_code || '')
-                        .catch(() => {});
-                      notify('অ্যাডমিন রেফার কোড কপি করা হয়েছে!');
+                      void copyTextSafe(
+                        overview?.settings?.admin_referral_code || '',
+                        'অ্যাডমিন রেফার কোড কপি করা হয়েছে!'
+                      );
                     }}
                     className="px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold inline-flex items-center gap-1.5"
                   >
@@ -2569,10 +2842,10 @@ export function AdminPortal({
                     type="button"
                     onClick={() => {
                       const base = (overview?.settings?.site_base_url || 'https://fruvella.xyz').replace(/\/+$/, '');
-                      navigator.clipboard
-                        ?.writeText(`${base}/?ref=${overview?.settings?.admin_referral_code || ''}`)
-                        .catch(() => {});
-                      notify('অ্যাডমিন রেফার লিংক কপি করা হয়েছে!');
+                      void copyTextSafe(
+                        `${base}/?ref=${overview?.settings?.admin_referral_code || ''}`,
+                        'অ্যাডমিন রেফার লিংক কপি করা হয়েছে!'
+                      );
                     }}
                     className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-xs font-bold inline-flex items-center gap-1.5"
                   >
@@ -2643,8 +2916,7 @@ export function AdminPortal({
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard?.writeText(generatedOtpOnce.otpCode).catch(() => {});
-                        notify('এককালীন OTP কপি হয়েছে!');
+                        void copyTextSafe(generatedOtpOnce.otpCode, 'এককালীন OTP কপি হয়েছে!');
                       }}
                       className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
                     >
@@ -4094,6 +4366,115 @@ export function AdminPortal({
                       );
                     })()}
 
+                    {/* Dedicated Admin Balance Deduction Card (No manual reason required; auto-generates mandatory member notice) */}
+                    {(() => {
+                      const targetMemberKey =
+                        memberDetails.member.firebase_uid ||
+                        memberDetails.member.phone ||
+                        memberDetails.member.id;
+                      const debitActionKey = `member-debit-${targetMemberKey}`;
+                      const isDebiting = busyActionKey === debitActionKey;
+                      return (
+                        <form
+                          noValidate
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const parsedAmt = Number(debitForm.amount);
+                            if (!debitForm.amount.trim() || !Number.isFinite(parsedAmt) || parsedAmt <= 0) {
+                              const errMsg =
+                                'ব্যর্থ হয়েছে, আবার চেষ্টা করুন: কাটার জন্য শূন্যের চেয়ে বড় সঠিক টাকার পরিমাণ লিখুন।';
+                              setAdminFeedback({ scope: 'debit', type: 'err', text: errMsg });
+                              notify(errMsg, 'err');
+                              return;
+                            }
+                            const clientRequestId = `adm_db_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                            const res = await adminAction(
+                              `/api/admin/members/${encodeURIComponent(String(targetMemberKey))}/debit`,
+                              'POST',
+                              {
+                                walletType: debitForm.walletType,
+                                amount: parsedAmt,
+                                clientRequestId,
+                              },
+                              'ব্যালেন্স থেকে টাকা সফলভাবে কাটা হয়েছে এবং সদস্যকে বাধ্যতামূলক নোটিশ পাঠানো হয়েছে!',
+                              { actionKey: debitActionKey, feedbackScope: 'debit' }
+                            );
+                            if (res) {
+                              setDebitForm((prev) => ({ ...prev, amount: '' }));
+                              await openMemberDetails(targetMemberKey);
+                              setAdminFeedback({
+                                scope: 'debit',
+                                type: 'ok',
+                                text:
+                                  res.message ||
+                                  'সফল হয়েছে — ব্যালেন্স থেকে টাকা কাটা হয়েছে এবং সদস্যের জন্য বাধ্যতামূলক নোটিশ সেট করা হয়েছে!',
+                              });
+                            }
+                          }}
+                          className="p-4 rounded-2xl bg-rose-950 text-white space-y-3 border border-rose-700"
+                        >
+                          <p className="text-xs font-bold text-rose-200">
+                            ব্যালেন্স থেকে টাকা কাটা (কারণ লিখতে হবে না — সদস্যের অ্যাপে বাধ্যতামূলক নোটিশ দেখাবে):
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-slate-900">
+                            <select
+                              value={debitForm.walletType}
+                              onChange={(e) =>
+                                setDebitForm({
+                                  ...debitForm,
+                                  walletType: e.target.value as 'wallet_balance' | 'topup_wallet_balance',
+                                })
+                              }
+                              className="px-3 py-2 rounded-xl text-xs font-bold bg-white"
+                            >
+                              <option value="topup_wallet_balance">টপআপ ব্যালেন্স থেকে কাটুন</option>
+                              <option value="wallet_balance">মূল ওয়ালেট ব্যালেন্স থেকে কাটুন</option>
+                            </select>
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="any"
+                              value={debitForm.amount}
+                              onChange={(e) => setDebitForm({ ...debitForm, amount: e.target.value })}
+                              placeholder="কাটার পরিমাণ (৳)"
+                              className="px-3 py-2 rounded-xl text-xs font-mono-num bg-white"
+                            />
+                          </div>
+                          {adminFeedback?.scope === 'debit' && (
+                            <div
+                              role="status"
+                              className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                                adminFeedback.type === 'ok'
+                                  ? 'bg-emerald-900/90 border-emerald-400 text-emerald-100'
+                                  : 'bg-red-950 border-red-400 text-red-100'
+                              }`}
+                            >
+                              {adminFeedback.type === 'ok' ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+                              ) : (
+                                <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
+                              )}
+                              <span>{adminFeedback.text}</span>
+                            </div>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={busy}
+                            className="px-4 py-2 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            {isDebiting ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>অপেক্ষা করুন...</span>
+                              </>
+                            ) : (
+                              'ব্যালেন্স থেকে টাকা কাটুন'
+                            )}
+                          </button>
+                        </form>
+                      );
+                    })()}
+
                     {/* Payment Accounts, Orders, Topups & Withdrawals */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                       <div className="p-3.5 rounded-2xl border border-slate-200 space-y-2.5">
@@ -5048,9 +5429,9 @@ export function AdminPortal({
                   const d = Number(newProd.daily_return || 0);
                   const days = Math.max(1, Number(newProd.cycle_days || 1));
                   const tot = Number(newProd.total_return || 0) > 0 ? Number(newProd.total_return) : d * days;
-                  const bPct = Number(overview?.settings?.referral_tier_b_percent ?? 15);
-                  const cPct = Number(overview?.settings?.referral_tier_c_percent ?? 7);
-                  const dPct = Number(overview?.settings?.referral_tier_d_percent ?? 4);
+                  const bPct = Number(overview?.settings?.referral_tier_b_percent ?? 9);
+                  const cPct = Number(overview?.settings?.referral_tier_c_percent ?? 6);
+                  const dPct = Number(overview?.settings?.referral_tier_d_percent ?? 3);
                   const parseFix = (v: unknown): number | null => {
                     const s = String(v ?? '').trim();
                     if (s === '') return null;
@@ -6391,7 +6772,9 @@ export function AdminPortal({
                             {pc.account_holder} · {pc.account_number}
                           </p>
                         </div>
-                        {pc.status === 'pending_admin' ? (
+                        {(() => {
+                          const pcStatus = String(pc.status || 'pending_admin');
+                          return pcStatus === 'pending_admin' || pcStatus === 'pending' ? (
                           <div className="flex gap-2">
                             <button
                               type="button"
@@ -6427,8 +6810,15 @@ export function AdminPortal({
                             </button>
                           </div>
                         ) : (
-                          <span className="text-xs font-bold text-emerald-700">{pc.status}</span>
-                        )}
+                          <span
+                            className={`text-xs font-bold ${
+                              pcStatus === 'rejected' ? 'text-red-600' : 'text-emerald-700'
+                            }`}
+                          >
+                            {pcStatus}
+                          </span>
+                        );
+                        })()}
                       </div>
                     ))}
                   </div>
@@ -6518,8 +6908,10 @@ export function AdminPortal({
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard?.writeText(`${window.location.origin}/?portal=agent`).catch(() => {});
-                    notify('এজেন্ট লগইন লিংক কপি হয়েছে!');
+                    void copyTextSafe(
+                      `${window.location.origin}/?portal=agent`,
+                      'এজেন্ট লগইন লিংক কপি হয়েছে!'
+                    );
                   }}
                   className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-xs font-bold inline-flex items-center gap-1.5"
                 >
@@ -6793,6 +7185,11 @@ export function AdminPortal({
                             <p className="text-slate-500 font-mono-num">
                               {t.ticket_number} {t.agent_replied === 1 ? '· উত্তর দেওয়া হয়েছে' : ''}
                             </p>
+                            {(t.ai_transfer_summary || t.problem_summary) && (
+                              <p className="text-[11px] text-slate-700 bg-slate-50 border border-slate-100 rounded-lg px-2.5 py-1.5 whitespace-pre-wrap break-words">
+                                {t.ai_transfer_summary || t.problem_summary}
+                              </p>
+                            )}
                             {agents.length > 0 && (
                               <select
                                 value={t.assigned_agent_id || ''}
@@ -6896,121 +7293,118 @@ export function AdminPortal({
                         )}
                       </div>
                     </div>
-                    <div className="flex-1 overflow-y-auto py-3 space-y-2 pr-1">
-                      {selectedTicket && (selectedTicket.messages || [])
-                        .filter((m) => showArchivedMessages || (Number(m.is_archived || 0) !== 1 && Number(m.is_hidden || 0) !== 1))
-                        .map((m) => {
-                          const isArchived = Number(m.is_archived || 0) === 1;
-                          const isHidden = Number(m.is_hidden || 0) === 1;
-                          return (
-                            <div
-                              key={m.id}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                if (window.confirm('এই বার্তাটি কি স্থায়ীভাবে ডিলিট করতে চান?')) {
-                                  adminAction(
-                                    `/api/support-desk/messages/${m.id}/delete`,
-                                    'POST',
-                                    {
-                                      ticketId: selectedTicket.id,
-                                      docId: (m as any).doc_id,
-                                    },
-                                    'বার্তাটি সফলভাবে ডিলিট করা হয়েছে।'
-                                  );
-                                }
-                              }}
-                              className={`text-xs p-3 rounded-xl border space-y-1.5 ${
-                                isHidden || isArchived
-                                  ? 'bg-amber-50/70 border-amber-200'
-                                  : 'bg-slate-50 border-slate-100'
-                              }`}
-                            >
-                              <div className="flex items-start justify-between gap-2">
-                                <div>
-                                  <span className="font-bold text-emerald-800">{m.sender_name}: </span>
-                                  {m.content && <span>{m.content}</span>}
-                                  {isArchived && (
-                                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
-                                      আর্কাইভ
-                                    </span>
-                                  )}
-                                  {isHidden && (
-                                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-300 text-slate-800 text-[10px] font-bold">
-                                      সদস্য থেকে লুকানো
+                    <div className="flex-1 overflow-y-auto py-3 space-y-2.5">
+                      {selectedTicket &&
+                        (selectedTicket.ai_transfer_summary ||
+                          selectedTicket.agent_handoff_details ||
+                          selectedTicket.problem_summary) && (
+                          <div className="w-full rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 space-y-1.5">
+                            <p className="text-xs font-extrabold text-indigo-900">
+                              AI সংগৃহীত সমস্যার সারসংক্ষেপ
+                            </p>
+                            <p className="text-xs text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                              {selectedTicket.ai_transfer_summary ||
+                                selectedTicket.agent_handoff_details ||
+                                selectedTicket.problem_summary}
+                            </p>
+                          </div>
+                        )}
+                      {selectedTicket &&
+                        (selectedTicket.messages || [])
+                          .filter(
+                            (m) =>
+                              showArchivedMessages ||
+                              (Number(m.is_archived || 0) !== 1 && Number(m.is_hidden || 0) !== 1)
+                          )
+                          .map((m) => {
+                            const isArchived = Number(m.is_archived || 0) === 1;
+                            const isHidden = Number(m.is_hidden || 0) === 1;
+                            const isAgentMsg =
+                              m.sender_type === 'agent' || (m as any).migrated_sender_type === 'agent';
+                            const isAiMsg = m.sender_type === 'ai';
+                            const isSystemMsg = m.sender_type === 'system';
+                            const roleLabel = isAgentMsg
+                              ? 'অ্যাডমিন / এজেন্ট'
+                              : isAiMsg
+                              ? 'AI সহায়ক'
+                              : isSystemMsg
+                              ? 'সিস্টেম'
+                              : 'সদস্য';
+                            const cardTone =
+                              isHidden || isArchived
+                                ? 'bg-amber-50/70 border-amber-200'
+                                : isAgentMsg
+                                ? 'bg-orange-50/90 border-orange-200'
+                                : isAiMsg
+                                ? 'bg-emerald-50/80 border-emerald-200'
+                                : isSystemMsg
+                                ? 'bg-slate-100 border-slate-200'
+                                : 'bg-white border-slate-200';
+                            const roleTone = isAgentMsg
+                              ? 'text-orange-800'
+                              : isAiMsg
+                              ? 'text-emerald-800'
+                              : isSystemMsg
+                              ? 'text-slate-600'
+                              : 'text-slate-900';
+                            return (
+                              <div
+                                key={m.id}
+                                className={`w-full max-w-full min-w-0 text-xs sm:text-sm p-3.5 rounded-xl border space-y-2 ${cardTone}`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                    <span className={`font-extrabold ${roleTone}`}>{roleLabel}</span>
+                                    {m.sender_name && m.sender_name !== roleLabel && (
+                                      <span className="text-[11px] font-medium text-slate-600 break-words">
+                                        · {m.sender_name}
+                                      </span>
+                                    )}
+                                    {(isArchived || isHidden) && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
+                                        আর্কাইভ / লুকানো
+                                      </span>
+                                    )}
+                                  </div>
+                                  {m.created_at && (
+                                    <span className="text-[11px] text-slate-500 font-mono-num shrink-0">
+                                      {formatDateTimeBn(m.created_at)}
                                     </span>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => {
-                                      if (window.confirm('এই বার্তাটি কি স্থায়ীভাবে ডিলিট করতে চান?')) {
-                                        adminAction(
-                                          `/api/support-desk/messages/${m.id}/delete`,
-                                          'POST',
-                                          {
-                                            ticketId: selectedTicket.id,
-                                            docId: (m as any).doc_id,
-                                          },
-                                          'বার্তাটি সফলভাবে ডিলিট করা হয়েছে।'
-                                        );
+                                {m.content && (
+                                  <p className="w-full text-slate-900 whitespace-pre-wrap break-words leading-relaxed">
+                                    {m.content}
+                                  </p>
+                                )}
+                                <ChatMediaItem
+                                  mediaUrl={m.media_url || undefined}
+                                  mediaType={m.media_type as any}
+                                  mediaName={m.media_name || undefined}
+                                />
+                                {!(isArchived && isHidden) && (
+                                  <div className="pt-1 border-t border-black/5 flex items-center justify-start">
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        setPendingArchiveMessage({
+                                          id: m.id,
+                                          ticketId: selectedTicket.id,
+                                          docId: (m as any).doc_id,
+                                          senderName: m.sender_name,
+                                          content: String(m.content || '').slice(0, 200),
+                                        })
                                       }
-                                    }}
-                                    className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-semibold text-red-700 hover:bg-red-100 inline-flex items-center gap-0.5"
-                                  >
-                                    <Trash2 className="w-3 h-3" /> ডিলিট
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      adminAction(
-                                        `/api/support-desk/messages/${m.id}/archive`,
-                                        'POST',
-                                        {
-                                          ticketId: selectedTicket.id,
-                                          docId: (m as any).doc_id,
-                                          isArchived: !isArchived,
-                                          isHidden,
-                                        },
-                                        !isArchived ? 'বার্তাটি আর্কাইভে সংরক্ষিত হয়েছে।' : 'বার্তাটি আর্কাইভ থেকে ফেরত আনা হয়েছে।'
-                                      )
-                                    }
-                                    className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
-                                  >
-                                    {isArchived ? 'আন-আর্কাইভ' : 'আর্কাইভ'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      adminAction(
-                                        `/api/support-desk/messages/${m.id}/archive`,
-                                        'POST',
-                                        {
-                                          ticketId: selectedTicket.id,
-                                          docId: (m as any).doc_id,
-                                          isArchived,
-                                          isHidden: !isHidden,
-                                        },
-                                        !isHidden ? 'বার্তাটি প্রদর্শন থেকে লুকানো হয়েছে।' : 'বার্তাটি পুনরায় দেখানো হচ্ছে।'
-                                      )
-                                    }
-                                    className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
-                                  >
-                                    {isHidden ? 'দেখান' : 'লুকান'}
-                                  </button>
-                                </div>
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors"
+                                    >
+                                      <Trash2 className="w-3 h-3" /> ডিলিট
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                              <ChatMediaItem
-                                mediaUrl={m.media_url || undefined}
-                                mediaType={m.media_type as any}
-                                mediaName={m.media_name || undefined}
-                              />
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
                     </div>
                     {adminChatMedia && (
                       <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-xs mb-2">
@@ -7390,8 +7784,7 @@ export function AdminPortal({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    navigator.clipboard?.writeText(c.code).catch(() => {});
-                                    notify(`কোড ${c.code} কপি হয়েছে!`);
+                                    void copyTextSafe(c.code, `কোড ${c.code} কপি হয়েছে!`);
                                   }}
                                   className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-bold inline-flex items-center gap-1"
                                 >
@@ -7400,8 +7793,7 @@ export function AdminPortal({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    navigator.clipboard?.writeText(shareLink).catch(() => {});
-                                    notify(`রেফার লিংক কপি হয়েছে!`);
+                                    void copyTextSafe(shareLink, 'রেফার লিংক কপি হয়েছে!');
                                   }}
                                   className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-bold inline-flex items-center gap-1"
                                 >
@@ -7632,11 +8024,11 @@ export function AdminPortal({
                   </div>
                 </div>
 
-                {/* Multi-Tier Referral Bonus Controls (B = 15%, C = 7%, D = 4%) + Payout Audit Ledger */}
+                {/* Multi-Tier Referral Bonus Controls (B = 9%, C = 6%, D = 3%) + Payout Audit Ledger */}
                 {(() => {
-                  const tierB = settingsForm.referral_tier_b_percent ?? overview?.settings?.referral_tier_b_percent ?? '15';
-                  const tierC = settingsForm.referral_tier_c_percent ?? overview?.settings?.referral_tier_c_percent ?? '7';
-                  const tierD = settingsForm.referral_tier_d_percent ?? overview?.settings?.referral_tier_d_percent ?? '4';
+                  const tierB = settingsForm.referral_tier_b_percent ?? overview?.settings?.referral_tier_b_percent ?? '9';
+                  const tierC = settingsForm.referral_tier_c_percent ?? overview?.settings?.referral_tier_c_percent ?? '6';
+                  const tierD = settingsForm.referral_tier_d_percent ?? overview?.settings?.referral_tier_d_percent ?? '3';
                   const tierBAmt = settingsForm.referral_tier_b_amount ?? overview?.settings?.referral_tier_b_amount ?? '';
                   const tierCAmt = settingsForm.referral_tier_c_amount ?? overview?.settings?.referral_tier_c_amount ?? '';
                   const tierDAmt = settingsForm.referral_tier_d_amount ?? overview?.settings?.referral_tier_d_amount ?? '';
@@ -7892,34 +8284,43 @@ export function AdminPortal({
                         {/* Interactive Calculation Preview */}
                         <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
                           <p className="font-bold text-slate-800">
-                            হিসাব পরীক্ষক (উদাহরণ: ৳২,৫০০ পণ্য · ৳৪৫/দিন · ৩৬ দিন = মোট ৳১,৬২০)
+                            হিসাব পরীক্ষক (উদাহরণ: ৳২,৫০০ পণ্য · দৈনিক লাভ ৳৪৫ · ৩৬ দিন = মোট লাভ ৳১,৬২০)
                           </p>
                           <div className="grid grid-cols-3 gap-2">
-                            <input
-                              type="number"
-                              value={simCalc.price}
-                              onChange={(e) => setSimCalc({ ...simCalc, price: e.target.value })}
-                              placeholder="দাম ৳"
-                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono-num"
-                            />
-                            <input
-                              type="number"
-                              value={simCalc.daily}
-                              onChange={(e) => setSimCalc({ ...simCalc, daily: e.target.value })}
-                              placeholder="দৈনিক ৳"
-                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono-num"
-                            />
-                            <input
-                              type="number"
-                              value={simCalc.days}
-                              onChange={(e) => setSimCalc({ ...simCalc, days: e.target.value })}
-                              placeholder="দিন"
-                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono-num"
-                            />
+                            <label className="space-y-1">
+                              <span className="block text-[10px] font-bold text-slate-600">পণ্যের দাম (৳)</span>
+                              <input
+                                type="number"
+                                value={simCalc.price}
+                                onChange={(e) => setSimCalc({ ...simCalc, price: e.target.value })}
+                                placeholder="দাম ৳"
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono-num"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="block text-[10px] font-bold text-slate-600">দৈনিক লাভ (৳)</span>
+                              <input
+                                type="number"
+                                value={simCalc.daily}
+                                onChange={(e) => setSimCalc({ ...simCalc, daily: e.target.value })}
+                                placeholder="দৈনিক লাভ ৳"
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono-num"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="block text-[10px] font-bold text-slate-600">মেয়াদ (দিন)</span>
+                              <input
+                                type="number"
+                                value={simCalc.days}
+                                onChange={(e) => setSimCalc({ ...simCalc, days: e.target.value })}
+                                placeholder="দিন"
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono-num"
+                              />
+                            </label>
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono-num">
                             <span className="font-bold text-slate-700">
-                              মোট রিটার্ন: {formatBdt(simTotalReturn)} ({simDaysNum} দিন)
+                              দৈনিক লাভ: {formatBdt(simDailyNum)} · মোট লাভ ({simDaysNum} দিন): {formatBdt(simTotalReturn)}
                             </span>
                             <span className="font-bold text-emerald-800">
                               B ({tierBFix !== null ? 'নির্ধারিত' : `${tierB}%`}): {formatBdt(simB)} · C ({tierCFix !== null ? 'নির্ধারিত' : `${tierC}%`}): {formatBdt(simC)} · D ({tierDFix !== null ? 'নির্ধারিত' : `${tierD}%`}):{' '}
@@ -8117,6 +8518,7 @@ export function AdminPortal({
                       'withdraw_fee_percent',
                       'withdraw_time_label',
                       'min_withdraw',
+                      'max_withdraw',
                       'min_topup',
                       'target_days',
                       'target_recharge_amount',
@@ -8293,13 +8695,26 @@ export function AdminPortal({
                     ['withdraw_fee_percent', 'উইথড্র ফি (%) — ডিফল্ট ৯%'],
                     ['withdraw_time_label', 'উইথড্র টাইম (যেমন: ২৪ থেকে ৪৮ ঘণ্টা)'],
                     ['min_withdraw', 'সর্বনিম্ন প্রত্যাহার (৳)'],
+                    ['max_withdraw', 'সর্বোচ্চ প্রত্যাহার (৳)'],
                     ['min_topup', 'সর্বনিম্ন টপ-আপ (৳)'],
                     ['app_announcement', 'হোম পেজ ঘোষণা'],
-                  ].map(([key, label]) => (
+                  ].map(([key, label]) => {
+                    const isNumericSetting = [
+                      'support_agent_wait_seconds',
+                      'login_bonus_amount',
+                      'referral_bonus_amount',
+                      'product_bonus_amount',
+                      'withdraw_fee_percent',
+                      'min_withdraw',
+                      'max_withdraw',
+                      'min_topup',
+                    ].includes(key);
+                    return (
                     <div key={key} className="space-y-1">
                       <label className="block text-xs font-semibold text-slate-600">{label}</label>
                       <div className="flex gap-2">
                         <input
+                          inputMode={isNumericSetting ? 'decimal' : undefined}
                           value={settingsForm[key] ?? overview?.settings?.[key] ?? ''}
                           onChange={(e) => setSettingsForm({ ...settingsForm, [key]: e.target.value })}
                           className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
@@ -8308,11 +8723,42 @@ export function AdminPortal({
                           type="button"
                           disabled={busy}
                           onClick={() => {
-                            const val = settingsForm[key] ?? overview?.settings?.[key] ?? '';
+                            const rawVal = String(settingsForm[key] ?? overview?.settings?.[key] ?? '').trim();
+                            if (isNumericSetting) {
+                              if (rawVal === '') {
+                                if (['min_withdraw', 'max_withdraw', 'min_topup'].includes(key)) {
+                                  // blank allowed to clear explicitly
+                                } else {
+                                  notify('অনুগ্রহ করে একটি বৈধ সংখ্যা লিখুন।', 'err');
+                                  return;
+                                }
+                              } else {
+                                const parsed = Number(rawVal);
+                                if (!Number.isFinite(parsed)) {
+                                  notify('শুধুমাত্র বৈধ সংখ্যা গ্রহণযোগ্য।', 'err');
+                                  return;
+                                }
+                                if (key === 'withdraw_fee_percent' && (parsed < 0 || parsed > 100)) {
+                                  notify('উইথড্র ফি ০ থেকে ১০০% এর মধ্যে হতে হবে।', 'err');
+                                  return;
+                                }
+                                if (['min_withdraw', 'max_withdraw', 'min_topup'].includes(key) && parsed <= 0) {
+                                  notify('টাকার সীমা ০-এর বেশি হতে হবে।', 'err');
+                                  return;
+                                }
+                                if (
+                                  ['login_bonus_amount', 'referral_bonus_amount', 'product_bonus_amount', 'support_agent_wait_seconds'].includes(key) &&
+                                  parsed < 0
+                                ) {
+                                  notify('মান ০ বা তার বেশি হতে হবে।', 'err');
+                                  return;
+                                }
+                              }
+                            }
                             adminAction(
                               '/api/admin/settings',
                               'POST',
-                              { [key]: val },
+                              { [key]: rawVal },
                               'সফলভাবে সেট হয়েছে',
                               { savedKeys: [key] }
                             );
@@ -8323,7 +8769,8 @@ export function AdminPortal({
                         </button>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
 
                 <div className="space-y-1">
                   <label className="block text-xs font-semibold text-slate-600">
@@ -9430,20 +9877,27 @@ export function AdminPortal({
                               disabled={busy}
                               onClick={async () => {
                                 const nextVal = draftMaintOn ? 'true' : 'false';
-                                await syncMaintenanceModeToFirestore(
+                                const syncOk = await syncMaintenanceModeToFirestore(
                                   draftMaintOn,
-                                  savedMaintMsg,
+                                  draftMaintMsg,
                                   true
                                 ).catch(() => false);
-                                adminAction(
+                                if (!syncOk) {
+                                  notify(
+                                    'রক্ষণাবেক্ষণ মোড Firebase-এ সিঙ্ক হয়নি। সংযোগ ও অ্যাডমিন সেশন যাচাই করে আবার চেষ্টা করুন।',
+                                    'err'
+                                  );
+                                  return;
+                                }
+                                await adminAction(
                                   '/api/admin/settings',
                                   'POST',
                                   {
                                     maintenance_mode: nextVal,
-                                    maintenance_message: savedMaintMsg,
+                                    maintenance_message: draftMaintMsg,
                                   },
                                   `রক্ষণাবেক্ষণ মোড ${draftMaintOn ? 'চালু' : 'বন্ধ'} করা হয়েছে (Firebase ও সব ডিভাইসে সিঙ্ক হয়েছে)।`,
-                                  { savedKeys: ['maintenance_mode'] }
+                                  { savedKeys: ['maintenance_mode', 'maintenance_message'] }
                                 );
                               }}
                               className={`px-3.5 py-1.5 rounded-lg font-bold text-white disabled:opacity-50 ${
@@ -9470,10 +9924,19 @@ export function AdminPortal({
                             type="button"
                             disabled={busy}
                             onClick={async () => {
-                              await syncMaintenanceModeToFirestore(savedMaintOn, draftMaintMsg, true).catch(
-                                () => false
-                              );
-                              adminAction(
+                              const syncOk = await syncMaintenanceModeToFirestore(
+                                savedMaintOn,
+                                draftMaintMsg,
+                                true
+                              ).catch(() => false);
+                              if (!syncOk) {
+                                notify(
+                                  'রক্ষণাবেক্ষণ বার্তা Firebase-এ সিঙ্ক হয়নি। সংযোগ ও অ্যাডমিন সেশন যাচাই করে আবার চেষ্টা করুন।',
+                                  'err'
+                                );
+                                return;
+                              }
+                              await adminAction(
                                 '/api/admin/settings',
                                 'POST',
                                 { maintenance_message: draftMaintMsg },
@@ -9934,15 +10397,14 @@ export function AdminPortal({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() =>
-                            adminAction(
-                              '/api/admin/backups/restore',
-                              'POST',
-                              { backupId: b.id },
-                              'তথ্যভান্ডার সফলভাবে পুনরুদ্ধার করা হয়েছে!',
-                              { actionKey: `backup-restore-${b.id}` }
-                            )
-                          }
+                          onClick={() => {
+                            setRestoreConfirmError('');
+                            setPendingRestoreConfirm({
+                              mode: 'id',
+                              backupId: b.id,
+                              backupName: String(b.backup_name || `Backup #${b.id}`),
+                            });
+                          }}
                           className="px-3 py-1.5 rounded-lg bg-amber-100 disabled:opacity-60 text-amber-900 text-xs font-bold"
                         >
                           {busyActionKey === `backup-restore-${b.id}` ? 'পুনরুদ্ধার হচ্ছে...' : 'পুনরুদ্ধার করুন'}
@@ -9957,26 +10419,95 @@ export function AdminPortal({
                   <textarea
                     rows={3}
                     value={restoreJsonInput}
-                    onChange={(e) => setRestoreJsonInput(e.target.value)}
+                    onChange={(e) => {
+                      setRestoreJsonInput(e.target.value);
+                      if (restoreConfirmError) setRestoreConfirmError('');
+                    }}
                     placeholder='{"version":"1.0","tables":{...}}'
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono-num text-xs"
                   />
+                  {restoreConfirmError && !pendingRestoreConfirm && (
+                    <p className="text-xs font-semibold text-red-600">{restoreConfirmError}</p>
+                  )}
                   <button
                     type="button"
                     disabled={!restoreJsonInput.trim() || busy}
-                    onClick={() =>
-                      adminAction(
-                        '/api/admin/backups/restore',
-                        'POST',
-                        { snapshotJson: restoreJsonInput.trim() },
-                        'JSON ব্যাকআপ থেকে তথ্য পুনরুদ্ধার সম্পন্ন!'
-                      )
-                    }
+                    onClick={() => {
+                      const raw = restoreJsonInput.trim();
+                      try {
+                        const parsed = JSON.parse(raw);
+                        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.tables || typeof parsed.tables !== 'object') {
+                          setRestoreConfirmError('অবৈধ ব্যাকআপ ফরম্যাট: JSON ফাইলের ভেতরে সঠিক "tables" অংশ থাকতে হবে।');
+                          return;
+                        }
+                        setRestoreConfirmError('');
+                        setPendingRestoreConfirm({ mode: 'json', snapshotJson: raw });
+                      } catch {
+                        setRestoreConfirmError('JSON ফরম্যাটটি সঠিক নয় বা ক্ষতিগ্রস্ত। দয়া করে সঠিক ব্যাকআপ JSON পেস্ট করুন।');
+                      }
+                    }}
                     className="px-4 py-2 rounded-xl bg-orange-500 text-white text-xs font-bold inline-flex items-center gap-1.5"
                   >
                     <Upload className="w-3.5 h-3.5" /> JSON থেকে পুনরুদ্ধার
                   </button>
                 </div>
+
+                {pendingRestoreConfirm && (
+                  <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+                    <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-amber-200 p-5 space-y-4">
+                      <div className="space-y-1.5">
+                        <h3 className="text-base font-extrabold text-red-700">
+                          সতর্কবার্তা: ডাটাবেস রিস্টোর নিশ্চিত করুন
+                        </h3>
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          {pendingRestoreConfirm.mode === 'id'
+                            ? `"${pendingRestoreConfirm.backupName}" ব্যাকআপ থেকে রিস্টোর করলে বর্তমান SQLite ডাটাবেসের সংশ্লিষ্ট টেবিলগুলোর সব তথ্য প্রতিস্থাপিত হবে।`
+                            : 'পেস্ট করা JSON ব্যাকআপ থেকে রিস্টোর করলে বর্তমান SQLite ডাটাবেসের সংশ্লিষ্ট টেবিলগুলোর সব তথ্য প্রতিস্থাপিত হবে।'}
+                        </p>
+                        <p className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                          আগে একটি নতুন ব্যাকআপ নিয়ে রাখুন। নিশ্চিত না হলে বাতিল করুন।
+                        </p>
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setPendingRestoreConfirm(null)}
+                          className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold"
+                        >
+                          বাতিল
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            const target = pendingRestoreConfirm;
+                            setPendingRestoreConfirm(null);
+                            if (target.mode === 'id') {
+                              await adminAction(
+                                '/api/admin/backups/restore',
+                                'POST',
+                                { backupId: target.backupId },
+                                'তথ্যভান্ডার সফলভাবে পুনরুদ্ধার করা হয়েছে!',
+                                { actionKey: `backup-restore-${target.backupId}` }
+                              );
+                            } else {
+                              await adminAction(
+                                '/api/admin/backups/restore',
+                                'POST',
+                                { snapshotJson: target.snapshotJson },
+                                'JSON ব্যাকআপ থেকে তথ্য পুনরুদ্ধার সম্পন্ন!'
+                              );
+                            }
+                          }}
+                          className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold"
+                        >
+                          হ্যাঁ, রিস্টোর করুন
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
@@ -10082,6 +10613,59 @@ export function AdminPortal({
           )}
         </main>
       </div>
+
+      {pendingArchiveMessage && (
+        <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-red-200 p-5 space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="text-base font-extrabold text-red-800">
+                বার্তাটি ডিলিট নিশ্চিত করুন
+              </h3>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                ডিলিট করলে এই বার্তাটি আর্কাইভ ও লুকানো হবে — ডাটাবেস থেকে স্থায়ীভাবে মুছে যাবে না।
+              </p>
+              {pendingArchiveMessage.content && (
+                <div className="text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-800 break-words whitespace-pre-wrap">
+                  {pendingArchiveMessage.senderName ? (
+                    <span className="font-bold">{pendingArchiveMessage.senderName}: </span>
+                  ) : null}
+                  {pendingArchiveMessage.content}
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setPendingArchiveMessage(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold"
+              >
+                বাতিল
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  const target = pendingArchiveMessage;
+                  setPendingArchiveMessage(null);
+                  await adminAction(
+                    `/api/support-desk/messages/${target.id}/delete`,
+                    'POST',
+                    {
+                      ticketId: target.ticketId,
+                      docId: target.docId,
+                    },
+                    'বার্তাটি আর্কাইভ ও লুকানো হয়েছে (ডাটাবেস থেকে স্থায়ীভাবে মুছে যায়নি)।'
+                  );
+                }}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold"
+              >
+                হ্যাঁ, ডিলিট করুন
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

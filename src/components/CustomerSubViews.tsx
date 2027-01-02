@@ -208,7 +208,7 @@ export function AppDownloadView({
         }
       : {
           available: true,
-          url: 'https://github.com/fruvellabd-source/fruvella-app/releases/latest/download/fruvella-client.apk',
+          url: 'https://fruvella.xyz/download/client/fruvella-client.apk',
           versionLabel: displayVersion,
           versionCode: displayVersionCode,
           sizeBytes: 0,
@@ -434,9 +434,9 @@ export function TeamAndInviteView({
 }) {
   const { isBn } = useLang();
   const [tierTab, setTierTab] = useState<'B' | 'C' | 'D'>('B');
-  const pctB = teamTiers?.percents?.B ?? 15;
-  const pctC = teamTiers?.percents?.C ?? 7;
-  const pctD = teamTiers?.percents?.D ?? 4;
+  const pctB = teamTiers?.percents?.B ?? 9;
+  const pctC = teamTiers?.percents?.C ?? 6;
+  const pctD = teamTiers?.percents?.D ?? 3;
   const fixB = teamTiers?.fixedAmounts?.B ?? null;
   const fixC = teamTiers?.fixedAmounts?.C ?? null;
   const fixD = teamTiers?.fixedAmounts?.D ?? null;
@@ -620,11 +620,18 @@ export function TeamAndInviteView({
 export function NewsFeedView({
   notifications,
   announcement,
+  feePercent,
 }: {
   notifications: NotificationItem[];
   announcement?: string;
+  feePercent?: number;
 }) {
   const { isBn } = useLang();
+  const effectiveFee =
+    typeof feePercent === 'number' && Number.isFinite(feePercent) && feePercent >= 0
+      ? feePercent
+      : 9;
+  const effectiveFeeBn = String(effectiveFee).replace(/\d/g, (d) => '০১২৩৪৫৬৭৮৯'[Number(d)]);
   const [selectedArticle, setSelectedArticle] = useState<{
     title: string;
     date: string;
@@ -650,8 +657,8 @@ export function NewsFeedView({
       title: isBn ? 'কেন FRUVELLA-কে বেছে নেবেন?' : 'Why Choose FRUVELLA?',
       date: isBn ? '০৮/১২/২০২৬ ১০:০০' : '12/08/2026 10:00',
       body: isBn
-        ? 'প্রতিটি সদস্যের স্থায়ী আইডি, ব্যালেন্স ও পণ্যের তথ্য নিরাপদ সার্ভারে সংরক্ষিত থাকে। ২৪ থেকে ৪৮ ঘণ্টার মধ্যে দ্রুত উইথড্র নিষ্পত্তি, স্বচ্ছ ৯% হ্যান্ডলিং ফি ও সরাসরি লাইভ চ্যাট সহায়তার মাধ্যমে FRUVELLA সর্বোচ্চ আস্থা নিশ্চিত করে।'
-        : 'Every member ID, balance, and product portfolio is secured on cloud servers. With 24–48 hour withdrawal processing, transparent 9% handling fee, and live chat support, FRUVELLA ensures complete reliability.',
+        ? `প্রতিটি সদস্যের স্থায়ী আইডি, ব্যালেন্স ও পণ্যের তথ্য নিরাপদ সার্ভারে সংরক্ষিত থাকে। ২৪ থেকে ৪৮ ঘণ্টার মধ্যে দ্রুত উইথড্র নিষ্পত্তি, স্বচ্ছ ${effectiveFeeBn}% হ্যান্ডলিং ফি ও সরাসরি লাইভ চ্যাট সহায়তার মাধ্যমে FRUVELLA সর্বোচ্চ আস্থা নিশ্চিত করে।`
+        : `Every member ID, balance, and product portfolio is secured on cloud servers. With 24–48 hour withdrawal processing, transparent ${effectiveFee}% handling fee, and live chat support, FRUVELLA ensures complete reliability.`,
       img: '/src/assets/images/fruit_shine_muscat_1796899497916.jpg',
     },
     {
@@ -2445,6 +2452,7 @@ export function WithdrawFlowView({
   feePercent,
   withdrawTimeLabel,
   minWithdraw,
+  maxWithdraw = 50000,
   withdrawals,
   busy,
   feedback,
@@ -2464,6 +2472,7 @@ export function WithdrawFlowView({
   feePercent: number;
   withdrawTimeLabel: string;
   minWithdraw: number;
+  maxWithdraw?: number;
   withdrawals: WithdrawRequest[];
   busy: boolean;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
@@ -2734,7 +2743,12 @@ export function WithdrawFlowView({
               </span>
               <button
                 type="button"
-                onClick={() => setWithdrawAmount(String(user.wallet_balance))}
+                onClick={() => {
+                  const bal = Math.max(0, Number(user.wallet_balance || 0));
+                  const limit = Number(maxWithdraw || 0);
+                  const cap = limit > 0 ? Math.min(bal, limit) : bal;
+                  setWithdrawAmount(String(Math.round(cap * 100) / 100));
+                }}
                 className="px-2.5 py-0.5 rounded bg-[#C8102E] text-white text-xs font-bold"
               >
                 {isBn ? 'সব' : 'All'}
@@ -2759,7 +2773,7 @@ export function WithdrawFlowView({
         >
           <div>
             <label className="block text-sm font-bold text-slate-900 mb-2">
-              {minWithdraw} - 50000
+              {minWithdraw} - {maxWithdraw}
             </label>
             <div className="flex items-center border border-slate-300 rounded-xl px-4 py-2.5 bg-white">
               <input
@@ -2769,7 +2783,7 @@ export function WithdrawFlowView({
                   setWithdrawAmount(e.target.value);
                   if (purchaseBlockMsg) setPurchaseBlockMsg('');
                 }}
-                placeholder={`${minWithdraw} - 50000`}
+                placeholder={`${minWithdraw} - ${maxWithdraw}`}
                 className="w-full font-mono-num text-sm focus:outline-none"
               />
               <span className="text-slate-600 font-bold ml-2">৳</span>
@@ -3399,14 +3413,34 @@ export function ChangePasswordView({
 export type ShortTransactionLabel =
   | 'টপআপ'
   | 'উত্তোলন'
+  | 'পণ্য ক্রয়'
+  | 'দৈনিক লভ্যাংশ'
+  | 'পণ্য বোনাস'
+  | 'লগইন বোনাস'
+  | 'রেফারেল বোনাস'
+  | 'সাপ্তাহিক বেতন'
+  | 'টার্গেট বোনাস'
+  | 'ডেইলি বোনাস কোড'
+  | 'অ্যাডমিন কর্তন'
+  | 'অ্যাডমিন সমন্বয়'
   | 'বোনাস'
   | 'অর্ডার'
-  | 'টার্গেট বোনাস'
+  | 'অন্যান্য লেনদেন'
   | 'Top-up'
   | 'Withdraw'
+  | 'Product Purchase'
+  | 'Daily Profit'
+  | 'Product Bonus'
+  | 'Login Bonus'
+  | 'Referral Bonus'
+  | 'Weekly Salary'
+  | 'Target Bonus'
+  | 'Daily Bonus Code'
+  | 'Admin Deduction'
+  | 'Admin Adjustment'
   | 'Bonus'
   | 'Order'
-  | 'Target Bonus';
+  | 'Other Transaction';
 
 export function formatShortTransactionTitle(
   tx: Pick<TransactionRecord, 'type' | 'description_bn'>,
@@ -3415,45 +3449,89 @@ export function formatShortTransactionTitle(
   const type = String(tx.type || '').trim().toLowerCase();
   const desc = String(tx.description_bn || '').trim().toLowerCase();
 
+  // Explicit admin deduction & credit first
+  if (type === 'admin_debit' || desc.includes('ব্যালেন্স থেকে') && desc.includes('কেটে')) {
+    return isBn ? 'অ্যাডমিন কর্তন' : 'Admin Deduction';
+  }
+  if (type === 'admin_credit' || type === 'admin_adjustment') {
+    if (desc.includes('কেটে') || desc.includes('কর্তন') || desc.includes('হ্রাস')) {
+      return isBn ? 'অ্যাডমিন কর্তন' : 'Admin Deduction';
+    }
+    return isBn ? 'অ্যাডমিন সমন্বয়' : 'Admin Adjustment';
+  }
+
+  // Exact bonus types (never show টপআপ!)
   if (
     type === 'target_bonus' ||
+    type === 'team_target_bonus' ||
     desc.includes('টার্গেট') ||
     desc.includes('target_bonus') ||
     desc.includes('target bonus')
   ) {
     return isBn ? 'টার্গেট বোনাস' : 'Target Bonus';
   }
+  if (
+    type === 'timed_bonus' ||
+    type === 'bonus_code' ||
+    desc.includes('বোনাস কোড') ||
+    desc.includes('bonus code')
+  ) {
+    return isBn ? 'ডেইলি বোনাস কোড' : 'Daily Bonus Code';
+  }
+  if (type === 'login_bonus' || desc.includes('লগইন বোনাস') || desc.includes('সাইন-আপ বোনাস')) {
+    return isBn ? 'লগইন বোনাস' : 'Login Bonus';
+  }
+  if (
+    type === 'referral_bonus' ||
+    desc.includes('রেফারেল') ||
+    desc.includes('referral') ||
+    desc.includes('আমন্ত্রণ') ||
+    desc.includes('কমিশন')
+  ) {
+    return isBn ? 'রেফারেল বোনাস' : 'Referral Bonus';
+  }
+  if (type === 'product_bonus' || desc.includes('পণ্য বোনাস') || desc.includes('আপগ্রেড বোনাস')) {
+    return isBn ? 'পণ্য বোনাস' : 'Product Bonus';
+  }
+  if (type === 'weekly_salary' || desc.includes('সাপ্তাহিক বেতন')) {
+    return isBn ? 'সাপ্তাহিক বেতন' : 'Weekly Salary';
+  }
+
+  // Withdrawals
   if (type === 'withdraw' || type === 'withdraw_refund') {
     return isBn ? 'উত্তোলন' : 'Withdraw';
   }
-  if (type === 'order_purchase' || type === 'daily_payout' || type === 'order' || type === 'purchase') {
-    return isBn ? 'অর্ডার' : 'Order';
+
+  // Product purchase & daily payouts
+  if (type === 'order_purchase' || type === 'order' || type === 'purchase') {
+    return isBn ? 'পণ্য ক্রয়' : 'Product Purchase';
   }
-  if (type === 'topup') {
-    return isBn ? 'টপআপ' : 'Top-up';
-  }
-  if (
-    type === 'login_bonus' ||
-    type === 'referral_bonus' ||
-    type === 'product_bonus' ||
-    type === 'weekly_salary' ||
-    type === 'timed_bonus' ||
-    type === 'bonus_code'
-  ) {
-    return isBn ? 'বোনাস' : 'Bonus';
+  if (type === 'daily_payout' || desc.includes('দৈনিক') || desc.includes('লভ্যাংশ')) {
+    return isBn ? 'দৈনিক লভ্যাংশ' : 'Daily Profit';
   }
 
-  // Fallback keyword classification (never leaks English parenthetical codes)
+  // Explicit top-up ONLY when type or description truly indicates top-up/recharge
+  if (type === 'topup' || type === 'recharge') {
+    return isBn ? 'টপআপ' : 'Top-up';
+  }
+
+  // Safe keyword fallbacks (NEVER default unrelated entries to টপআপ!)
   if (desc.includes('উত্তোলন') || desc.includes('প্রত্যাহার') || desc.includes('withdraw')) {
     return isBn ? 'উত্তোলন' : 'Withdraw';
   }
-  if (desc.includes('অর্ডার') || desc.includes('পণ্য সংগ্রহ') || desc.includes('order')) {
-    return isBn ? 'অর্ডার' : 'Order';
+  if (desc.includes('অর্ডার') || desc.includes('পণ্য ক্রয়') || desc.includes('পণ্য সংগ্রহ') || desc.includes('order')) {
+    return isBn ? 'পণ্য ক্রয়' : 'Product Purchase';
   }
-  if (desc.includes('বোনাস') || desc.includes('bonus') || desc.includes('referral') || desc.includes('আমন্ত্রণ')) {
+  if (desc.includes('বোনাস') || desc.includes('bonus')) {
     return isBn ? 'বোনাস' : 'Bonus';
   }
-  return isBn ? 'টপআপ' : 'Top-up';
+  if (desc.includes('টপআপ') || desc.includes('টপ-আপ') || desc.includes('রিচার্জ') || desc.includes('topup')) {
+    return isBn ? 'টপআপ' : 'Top-up';
+  }
+  if (desc.includes('কর্তন') || desc.includes('কাটা হয়েছে')) {
+    return isBn ? 'অ্যাডমিন কর্তন' : 'Admin Deduction';
+  }
+  return isBn ? 'অন্যান্য লেনদেন' : 'Other Transaction';
 }
 
 export function FundLedgerView({
@@ -3473,32 +3551,48 @@ export function FundLedgerView({
             {isBn ? 'এখনো কোনো লেনদেন হয়নি।' : 'No transactions yet.'}
           </p>
         ) : (
-          transactions.map((tx) => (
-            <div key={tx.id} className="py-3.5 flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <p className="font-semibold text-sm text-slate-900 truncate whitespace-nowrap">
-                  {formatShortTransactionTitle(tx, isBn)}
-                </p>
-                <p className="text-xs text-slate-500 font-mono-num mt-0.5">
-                  {formatDateTimeBn(tx.created_at, isBn)}
-                </p>
+          transactions.map((tx) => {
+            const isAdminDebit =
+              String(tx.type || '').toLowerCase() === 'admin_debit' ||
+              (tx.amount < 0 && String(tx.description_bn || '').includes('ব্যালেন্স থেকে'));
+            return (
+              <div key={tx.id} className="py-3.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={`font-semibold text-sm truncate whitespace-nowrap ${
+                        isAdminDebit ? 'text-[#C8102E]' : 'text-slate-900'
+                      }`}
+                    >
+                      {formatShortTransactionTitle(tx, isBn)}
+                    </p>
+                    <p className="text-xs text-slate-500 font-mono-num mt-0.5">
+                      {formatDateTimeBn(tx.created_at, isBn)}
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <p
+                      className={`font-bold font-mono-num text-sm ${
+                        tx.amount >= 0 ? 'text-slate-900' : 'text-[#C8102E]'
+                      }`}
+                    >
+                      {tx.amount >= 0 ? `+${formatBdt(tx.amount)}` : formatBdt(tx.amount)}
+                    </p>
+                    <p className="text-xs text-slate-500 font-mono-num">
+                      {tx.balance_after !== null && tx.balance_after !== undefined && Number.isFinite(Number(tx.balance_after))
+                        ? Number(tx.balance_after).toFixed(2)
+                        : '—'}
+                    </p>
+                  </div>
+                </div>
+                {isAdminDebit && tx.description_bn && (
+                  <p className="text-xs text-slate-700 bg-rose-50 border border-rose-200 rounded-xl p-2.5 whitespace-pre-wrap leading-relaxed">
+                    {tx.description_bn}
+                  </p>
+                )}
               </div>
-              <div className="text-right shrink-0">
-                <p
-                  className={`font-bold font-mono-num text-sm ${
-                    tx.amount >= 0 ? 'text-slate-900' : 'text-[#C8102E]'
-                  }`}
-                >
-                  {tx.amount >= 0 ? `+${formatBdt(tx.amount)}` : formatBdt(tx.amount)}
-                </p>
-                <p className="text-xs text-slate-500 font-mono-num">
-                  {tx.balance_after !== null && tx.balance_after !== undefined && Number.isFinite(Number(tx.balance_after))
-                    ? Number(tx.balance_after).toFixed(2)
-                    : '—'}
-                </p>
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>

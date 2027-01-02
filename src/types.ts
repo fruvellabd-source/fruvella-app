@@ -226,11 +226,23 @@ export interface WithdrawRequest {
 
 export interface NotificationItem {
   id: number;
+  doc_id?: string;
   user_id?: number | null;
   title_bn: string;
   body_bn: string;
   category: string;
   is_read: number;
+  requires_ack?: boolean;
+  acknowledged_at?: string | null;
+  deduct_meta?: {
+    walletType?: string;
+    walletLabel?: string;
+    amount?: number;
+    beforeBalance?: number;
+    afterBalance?: number;
+    dateTimeBn?: string;
+    txNumber?: string;
+  } | null;
   created_at: string;
 }
 
@@ -255,6 +267,7 @@ export interface SupportTicket {
   wait_notice_sent?: number;
   agent_handoff_stage?: 'idle' | 'awaiting_confirm_connect' | 'awaiting_details' | 'awaiting_confirm_complete' | 'transferred';
   agent_handoff_details?: string | null;
+  ai_transfer_summary?: string | null;
   queue_position?: number | null;
   admin_typing?: boolean;
   admin_typing_at?: string | null;

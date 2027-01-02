@@ -170,7 +170,7 @@ jobs:
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
-                  android:allowBackup="true"
+                  android:allowBackup="false"
                   android:icon="@mipmap/ic_launcher"
                   android:label="Fruvella"
                   android:roundIcon="@mipmap/ic_launcher_round"
@@ -535,7 +535,7 @@ jobs:
                   webView.settings.apply {
                       javaScriptEnabled = true
                       domStorageEnabled = true
-                      allowFileAccess = true
+                      allowFileAccess = false
                       allowContentAccess = true
                       databaseEnabled = true
                       loadWithOverviewMode = true
@@ -560,7 +560,7 @@ jobs:
                           val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
                           return try { fileChooserLauncher.launch(intent); true } catch (_: Exception) { filePathCallback?.onReceiveValue(null); filePathCallback = null; false }
                       }
-                      override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) { callback?.invoke(origin, true, false) }
+                      override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) { callback?.invoke(origin, false, false) }
                   }
                   webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                       if (url.isNullOrBlank()) return@setDownloadListener
@@ -788,7 +788,8 @@ jobs:
           name: Fruvella v${{ env.VERSION_NAME }} (Code ${{ env.VERSION_CODE }})
           body: |
             Fruvella Android APK v${{ env.VERSION_NAME }} (versionCode ${{ env.VERSION_CODE }})
-            Permanent latest download link: https://github.com/${{ github.repository }}/releases/latest/download/fruvella-client.apk
+            Permanent app download link: https://fruvella.xyz/download/client/fruvella-client.apk
+            GitHub Releases asset link: https://github.com/${{ github.repository }}/releases/latest/download/fruvella-client.apk
           draft: false
           prerelease: false
           make_latest: "true"
@@ -797,27 +798,13 @@ jobs:
 
       - name: Write permanent download link to summary
         run: |
+          PUBLIC_URL="https://fruvella.xyz/download/client/fruvella-client.apk"
           LATEST_URL="https://github.com/${{ github.repository }}/releases/latest/download/fruvella-client.apk"
           echo "### Fruvella Latest Release APK" >> "$GITHUB_STEP_SUMMARY"
           echo "- Version: \`${VERSION_NAME}\` (Code: \`${VERSION_CODE}\`)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Permanent Download URL (TinyURL target): ${LATEST_URL}" >> "$GITHUB_STEP_SUMMARY"
-          echo "PERMANENT_DOWNLOAD_URL=${LATEST_URL}"
-
-      - name: Upload to Cloudflare R2 (skip if no secret)
-        env:
-          APK_UPLOAD_SECRET: ${{ secrets.APK_UPLOAD_SECRET }}
-          R2_APK_WORKER_URL: ${{ secrets.R2_APK_WORKER_URL }}
-        run: |
-          set -euo pipefail
-          APK_PATH="$(find app/build/outputs/apk/release -name '*.apk' -print -quit || true)"
-          if [ -z "$APK_PATH" ]; then APK_PATH="$(find app/build/outputs/apk -name '*.apk' -print -quit || true)"; fi
-          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then echo "ERROR: APK not found"; exit 1; fi
-          if [ -z "${APK_UPLOAD_SECRET:-}" ]; then echo "No APK_UPLOAD_SECRET, skipping R2 upload"; exit 0; fi
-          WORKER_BASE="${R2_APK_WORKER_URL:-https://fruvella.xyz}"
-          WORKER_BASE="${WORKER_BASE%/}"
-          HTTP_CODE="$(curl -sS -o /tmp/resp.txt -w "%{http_code}" -X PUT -H "Authorization: Bearer ${APK_UPLOAD_SECRET}" -H "Content-Type: application/vnd.android.package-archive" --data-binary "@${APK_PATH}" "${WORKER_BASE}/api/apk/r2/upload?version=${VERSION_NAME}&versionCode=${VERSION_CODE}")"
-          echo "R2 Upload: $HTTP_CODE"
-          cat /tmp/resp.txt
+          echo "- Permanent Public Download URL: ${PUBLIC_URL}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- GitHub Release Asset URL: ${LATEST_URL}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PERMANENT_DOWNLOAD_URL=${PUBLIC_URL}"
 
       - name: Cleanup temporary keystore
         if: always()

@@ -185,7 +185,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     D: any[];
     percents: { B: number; C: number; D: number };
     fixedAmounts?: { B: number | null; C: number | null; D: number | null };
-  }>({ B: [], C: [], D: [], percents: { B: 15, C: 7, D: 4 } });
+  }>({ B: [], C: [], D: [], percents: { B: 9, C: 6, D: 3 } });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const isTelegramEnabled =
     String(settings.telegram_enabled ?? 'false').trim().toLowerCase() === 'true';
@@ -224,8 +224,48 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   // Modals
   const [noticesModalOpen, setNoticesModalOpen] = useState(false);
   const [bonusModalOpen, setBonusModalOpen] = useState(false);
+  const [debitAckBusy, setDebitAckBusy] = useState(false);
+  const [debitAckError, setDebitAckError] = useState<string | null>(null);
+  const pendingDebitNotice = useMemo(
+    () =>
+      notifications.find(
+        (n) => (n.category === 'debit_notice' || n.requires_ack === true) && Number(n.is_read || 0) === 0
+      ) || null,
+    [notifications]
+  );
+
+  const handleAckDebitNotice = useCallback(async () => {
+    if (!pendingDebitNotice || debitAckBusy) return;
+    setDebitAckBusy(true);
+    setDebitAckError(null);
+    const ackKey = String(pendingDebitNotice.doc_id || pendingDebitNotice.id);
+    try {
+      await apiFetch(`/api/notifications/${encodeURIComponent(ackKey)}/ack`, {
+        method: 'POST',
+        body: JSON.stringify({
+          docId: pendingDebitNotice.doc_id || undefined,
+          txNumber: pendingDebitNotice.deduct_meta?.txNumber || undefined,
+          bodyBn: pendingDebitNotice.body_bn || undefined,
+        }),
+      });
+      setNotifications((prev) =>
+        prev.map((n) =>
+          String(n.doc_id || n.id) === ackKey ? { ...n, is_read: 1 } : n
+        )
+      );
+    } catch (err: any) {
+      setDebitAckError(
+        err?.message || 'নোটিশ নিশ্চিত করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+      );
+    } finally {
+      setDebitAckBusy(false);
+    }
+  }, [pendingDebitNotice, debitAckBusy]);
+
   const [timedBonusStatus, setTimedBonusStatus] = useState<{
     hasActiveCode?: boolean;
+    serverUnavailable?: boolean;
+    message?: string;
     activeCode: string | null;
     slotHourLabel: string;
     remainingClaims: number;
@@ -886,6 +926,9 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       const bonusToken =
         getCustomerToken() || (await auth.currentUser?.getIdToken().catch(() => null)) || undefined;
       const data = await apiFetch<{
+        hasActiveCode?: boolean;
+        serverUnavailable?: boolean;
+        message?: string;
         activeCode: string | null;
         slotHourLabel: string;
         remainingClaims: number;
@@ -896,8 +939,20 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
         scheduleLabels: string[];
       }>('/api/bonus-codes/status', {}, bonusToken);
       setTimedBonusStatus(data);
-    } catch {
-      // ignore transient status load errors
+    } catch (err: any) {
+      setTimedBonusStatus({
+        hasActiveCode: false,
+        serverUnavailable: true,
+        activeCode: null,
+        slotHourLabel: 'সার্ভার সংযোগ নেই',
+        remainingClaims: 0,
+        maxClaims: 0,
+        alreadyClaimed: false,
+        claimedReward: 0,
+        nextDropLabel: 'সকাল ১০:০০ / বিকাল ৫:০০ / রাত ৯:০০',
+        scheduleLabels: ['সকাল ১০:০০', 'বিকাল ৫:০০', 'রাত ৯:০০'],
+        message: err?.message || 'সার্ভার সংযোগ না থাকায় বোনাস কোডের অবস্থা যাচাই করা যাচ্ছে না।',
+      });
     } finally {
       setTimedBonusLoading(false);
     }
@@ -943,11 +998,29 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
     return () => clearInterval(tick);
   }, [subPage, orders.length]);
 
-  function copyValue(val: string) {
-    navigator.clipboard?.writeText(val).catch(() => {});
-    setCopiedText(val);
-    showToast('ok', isBn ? 'অনুলিপি (Copy) করা হয়েছে!' : 'Copied to clipboard!');
-    setTimeout(() => setCopiedText(''), 2000);
+  async function copyValue(val: string) {
+    if (!navigator.clipboard?.writeText) {
+      showToast(
+        'err',
+        isBn
+          ? 'কপি করা যায়নি। অনুগ্রহ করে ম্যানুয়ালি কপি করুন।'
+          : 'Could not copy. Please copy manually.'
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedText(val);
+      showToast('ok', isBn ? 'অনুলিপি (Copy) করা হয়েছে!' : 'Copied to clipboard!');
+      setTimeout(() => setCopiedText(''), 2000);
+    } catch {
+      showToast(
+        'err',
+        isBn
+          ? 'কপি করা যায়নি। অনুগ্রহ করে ম্যানুয়ালি কপি করুন।'
+          : 'Could not copy. Please copy manually.'
+      );
+    }
   }
 
   async function handleConfirmOrder(qtyOverride?: number) {
@@ -1383,13 +1456,19 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (res.user) {
         setUser((prev) => ({
           ...prev,
-          wallet_balance: Math.round((Number(prev.wallet_balance || 0) + rewardNum) * 100) / 100,
-          product_bonus_total: Math.round((Number(prev.product_bonus_total || 0) + rewardNum) * 100) / 100,
+          wallet_balance:
+            typeof res.user?.wallet_balance === 'number'
+              ? res.user.wallet_balance
+              : Math.round((Number(prev.wallet_balance || 0) + rewardNum) * 100) / 100,
+          product_bonus_total:
+            typeof res.user?.product_bonus_total === 'number'
+              ? res.user.product_bonus_total
+              : Math.round((Number(prev.product_bonus_total || 0) + rewardNum) * 100) / 100,
         }));
       } else if (typeof res.walletBalance === 'number') {
         setUser((prev) => ({
           ...prev,
-          wallet_balance: Math.round((Number(prev.wallet_balance || 0) + rewardNum) * 100) / 100,
+          wallet_balance: res.walletBalance!,
         }));
       }
       if (res.tx) {
@@ -1548,10 +1627,10 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       return;
     }
     const numAmt = Number(withdrawAmount);
-    if (!Number.isFinite(numAmt) || numAmt < minWithdraw || numAmt > 50000) {
+    if (!Number.isFinite(numAmt) || numAmt < minWithdraw || numAmt > maxWithdraw) {
       const msg = isBn
-        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন — উত্তোলনের পরিমাণ ৳${minWithdraw} থেকে ৳50,000-এর মধ্যে হতে হবে।`
-        : `Failed, please try again — Withdrawal amount must be between ৳${minWithdraw} and ৳50,000.`;
+        ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন — উত্তোলনের পরিমাণ ৳${minWithdraw} থেকে ৳${maxWithdraw.toLocaleString('en-US')}-এর মধ্যে হতে হবে।`
+        : `Failed, please try again — Withdrawal amount must be between ৳${minWithdraw} and ৳${maxWithdraw.toLocaleString('en-US')}.`;
       setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
       showToast('err', msg);
       return;
@@ -1702,19 +1781,32 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       if (!isFirebaseDirectMode() && auth.currentUser && res.paymentAccount) {
         await withActionTimeout(syncMemberPaymentAccountToFirestore(auth.currentUser.uid, res.paymentAccount));
       }
+      const rawStatus = String(res.paymentAccount?.approval_status || 'pending_admin');
+      const realApprovalStatus: PaymentAccount['approval_status'] =
+        rawStatus === 'approved'
+          ? 'approved'
+          : rawStatus === 'rejected'
+          ? 'rejected'
+          : 'pending_admin';
       const savedAccount: PaymentAccount = {
         id: 1,
         user_id: user.id,
         method: (res.paymentAccount?.method === 'nagad' ? 'nagad' : payMethod) as 'bkash' | 'nagad',
         account_holder: res.paymentAccount?.account_holder || cleanHolder,
         account_number: res.paymentAccount?.account_number || cleanNumber,
-        approval_status: 'approved',
-        is_primary: 1,
+        approval_status: realApprovalStatus,
+        is_primary: realApprovalStatus === 'approved' ? 1 : 0,
         updated_at: res.paymentAccount?.updated_at || new Date().toISOString(),
       };
       setPaymentAccounts([savedAccount]);
       setPaymentChangeRequests([]);
-      const localized = localizeMessage(res.message || 'বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে এবং লক করা হয়েছে।', isBn);
+      const fallbackMsg =
+        realApprovalStatus === 'approved'
+          ? 'বিকাশ/নগদ অ্যাকাউন্ট সাথে সাথে সক্রিয় হয়েছে এবং লক করা হয়েছে।'
+          : realApprovalStatus === 'rejected'
+          ? 'বিকাশ/নগদ অ্যাকাউন্টটি বাতিল করা হয়েছে। আপনি আবার নতুন অ্যাকাউন্ট যোগ করতে পারেন।'
+          : 'বিকাশ/নগদ অ্যাকাউন্ট সংরক্ষিত হয়েছে এবং অ্যাডমিন অনুমোদনের অপেক্ষায় আছে।';
+      const localized = localizeMessage(res.message || fallbackMsg, isBn);
       setActionFeedback({ scope: 'payment_account', type: 'ok', text: localized });
       showToast('ok', localized);
       setPayOtpCode('');
@@ -1794,14 +1886,16 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const feePercent = Number(settings.withdraw_fee_percent || 9);
   const withdrawTimeLabel = localizeMessage(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা', isBn);
   const minWithdraw = Number(settings.min_withdraw || 200);
+  const rawMaxWithdraw = Number(settings.max_withdraw || 50000);
+  const maxWithdraw = Math.max(minWithdraw, Number.isFinite(rawMaxWithdraw) && rawMaxWithdraw > 0 ? rawMaxWithdraw : 50000);
   const configuredBaseUrl = String(settings.site_base_url || '').trim().replace(/\/+$/, '');
   const isCleanProdBase = /^https:\/\/([a-z0-9-]+\.)?fruvella\.xyz$/i.test(configuredBaseUrl);
   const inviteBaseUrl = isCleanProdBase ? configuredBaseUrl : 'https://fruvella.xyz';
   const inviteLink = `${inviteBaseUrl}/?ref=${encodeURIComponent(user?.referral_code || '')}`;
 
-  const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 15);
-  const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 7);
-  const tierDPct = Number(settings.referral_tier_d_percent ?? teamTiers.percents?.D ?? 4);
+  const tierBPct = Number(settings.referral_tier_b_percent ?? teamTiers.percents?.B ?? 9);
+  const tierCPct = Number(settings.referral_tier_c_percent ?? teamTiers.percents?.C ?? 6);
+  const tierDPct = Number(settings.referral_tier_d_percent ?? teamTiers.percents?.D ?? 3);
   const parseTierFixed = (val: unknown): number | null => {
     const s = String(val ?? '').trim();
     if (s === '') return null;
@@ -1907,11 +2001,17 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const isMaintenanceActive = fbMaint.hasRemoteDoc
     ? fbMaint.maintenance_mode
     : settings.maintenance_mode === 'true';
+  const isMaintenanceCheckFailed = Boolean(
+    fbMaint.readFailed &&
+      !fbMaint.hasRemoteDoc &&
+      settings.maintenance_mode !== 'true' &&
+      settings.maintenance_mode !== 'false'
+  );
   const activeMaintenanceMessage = fbMaint.hasRemoteDoc
     ? fbMaint.maintenance_message
     : settings.maintenance_message || fbMaint.maintenance_message;
 
-  if (isMaintenanceActive) {
+  if (isMaintenanceActive || isMaintenanceCheckFailed) {
     return (
       <div className="min-h-screen bg-slate-200/80 flex justify-center">
         <div className="w-full max-w-[460px] min-h-screen bg-white text-slate-900 shadow-2xl flex flex-col items-center justify-center p-6 text-center space-y-5">
@@ -1921,14 +2021,24 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
           </div>
           <div className="space-y-2">
             <h1 className="text-xl font-extrabold text-[#C8102E]">
-              {isBn ? 'সিস্টেম রক্ষণাবেক্ষণ চলছে' : 'System Maintenance'}
+              {isMaintenanceActive
+                ? isBn
+                  ? 'সিস্টেম রক্ষণাবেক্ষণ চলছে'
+                  : 'System Maintenance'
+                : isBn
+                  ? 'রক্ষণাবেক্ষণ অবস্থা যাচাই করা যায়নি'
+                  : 'Unable to Verify Service Status'}
             </h1>
             <p className="text-sm text-slate-700 leading-relaxed">
-              {activeMaintenanceMessage
-                ? localizeMessage(activeMaintenanceMessage, isBn)
+              {isMaintenanceActive
+                ? activeMaintenanceMessage
+                  ? localizeMessage(activeMaintenanceMessage, isBn)
+                  : isBn
+                    ? 'FRUVELLA অ্যাপের মানোন্নয়ন কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'
+                    : 'FRUVELLA system upgrades are underway. Please try again shortly.'
                 : isBn
-                  ? 'FRUVELLA অ্যাপের মানোন্নয়ন কাজ চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।'
-                  : 'FRUVELLA system upgrades are underway. Please try again shortly.'}
+                  ? 'সার্ভার থেকে রক্ষণাবেক্ষণ অবস্থা পড়া যায়নি। অনুগ্রহ করে আপনার ইন্টারনেট সংযোগ পরীক্ষা করে পুনরায় যাচাই করুন।'
+                  : 'Could not read maintenance status from the server. Please check your internet connection and retry.'}
             </p>
           </div>
           <div className="w-full space-y-2.5 pt-2">
@@ -2300,6 +2410,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
             feePercent={feePercent}
             withdrawTimeLabel={withdrawTimeLabel}
             minWithdraw={minWithdraw}
+            maxWithdraw={maxWithdraw}
             withdrawals={withdrawals}
             busy={busy}
             feedback={actionFeedback?.scope === 'withdraw' ? actionFeedback : null}
@@ -2645,13 +2756,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                       p.total_return || p.daily_return * (p.cycle_days || 1)
                     );
                     const displayName = isBn ? p.name_bn : (p.name_en || p.name_bn);
+                    const isSoldOut =
+                      Number(p.stock_qty ?? 0) <= 0 || p.availability_status === 'out_of_stock';
 
                     return (
                       <div
                         key={p.id}
                         role="button"
                         tabIndex={0}
+                        aria-disabled={isSoldOut}
                         onClick={() => {
+                          if (isSoldOut) {
+                            showToast(
+                              'err',
+                              isBn
+                                ? 'দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।'
+                                : 'Sorry, this product is sold out.'
+                            );
+                            return;
+                          }
                           setActionFeedback(null);
                           setOrderModalProduct(p);
                           setOrderQty(1);
@@ -2659,12 +2782,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
+                            if (isSoldOut) {
+                              showToast(
+                                'err',
+                                isBn
+                                  ? 'দুঃখিত, এই পণ্যটির স্টক শেষ (Sold Out)।'
+                                  : 'Sorry, this product is sold out.'
+                              );
+                              return;
+                            }
                             setActionFeedback(null);
                             setOrderModalProduct(p);
                             setOrderQty(1);
                           }
                         }}
-                        className="rounded-2xl bg-white border border-slate-200 shadow-sm hover:border-[#C8102E]/50 transition-all overflow-hidden cursor-pointer flex flex-col justify-between"
+                        className={`rounded-2xl bg-white border border-slate-200 shadow-sm transition-all overflow-hidden flex flex-col justify-between ${
+                          isSoldOut
+                            ? 'opacity-80 cursor-not-allowed'
+                            : 'hover:border-[#C8102E]/50 cursor-pointer'
+                        }`}
                       >
                         <div className="p-2.5 sm:p-3 space-y-2">
                           <div className="flex items-start gap-2.5 sm:gap-3">
@@ -2678,6 +2814,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                               <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold">
                                 {p.logo_badge || 'FRUVELLA'}
                               </span>
+                              {isSoldOut && (
+                                <span className="absolute inset-x-1 bottom-1 px-1.5 py-0.5 rounded bg-red-700/95 text-white text-[9px] font-extrabold text-center">
+                                  {isBn ? 'স্টক শেষ' : 'Sold Out'}
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex-1 min-w-0 space-y-0.5 text-[11px] sm:text-xs leading-tight">
@@ -2719,15 +2860,27 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
                           <button
                             type="button"
+                            disabled={isSoldOut}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (isSoldOut) return;
                               setActionFeedback(null);
                               setOrderModalProduct(p);
                               setOrderQty(1);
                             }}
-                            className="w-full py-2 rounded-full bg-[#C8102E] hover:bg-[#A50D26] text-white font-bold text-xs sm:text-sm transition-colors"
+                            className={`w-full py-2 rounded-full font-bold text-xs sm:text-sm transition-colors ${
+                              isSoldOut
+                                ? 'bg-slate-300 text-slate-600 cursor-not-allowed'
+                                : 'bg-[#C8102E] hover:bg-[#A50D26] text-white'
+                            }`}
                           >
-                            {isBn ? 'এখনই কিনুন' : 'Buy Now'}
+                            {isSoldOut
+                              ? isBn
+                                ? 'স্টক শেষ'
+                                : 'Sold Out'
+                              : isBn
+                                ? 'এখনই কিনুন'
+                                : 'Buy Now'}
                           </button>
                         </div>
                       </div>
@@ -2763,6 +2916,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
               <NewsFeedView
                 notifications={sanitizedNotifications}
                 announcement={sanitizedAnnouncement}
+                feePercent={feePercent}
               />
             )}
 
@@ -3201,7 +3355,7 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
 
               {timedBonusLoading && !timedBonusStatus ? (
                 <p className="text-xs text-slate-500">{isBn ? 'লোড হচ্ছে...' : 'Loading...'}</p>
-              ) : (timedBonusStatus?.hasActiveCode ?? true) ? (
+              ) : Boolean(timedBonusStatus?.hasActiveCode) ? (
                 <div className="space-y-2.5">
                   {timedBonusStatus?.slotHourLabel && (
                     <p className="text-[11px] font-semibold text-slate-600">
@@ -3249,11 +3403,25 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   )}
                 </div>
               ) : (
-                <p className="text-xs font-semibold text-slate-700">
-                  {isBn
-                    ? `পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}`
-                    : `Next code drop: ${timedBonusStatus?.nextDropLabel || '10:00 AM'}`}
-                </p>
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-[#C8102E] bg-red-50 border border-red-200 rounded-xl p-2.5 text-center">
+                    {timedBonusStatus?.serverUnavailable
+                      ? timedBonusStatus.message ||
+                        (isBn
+                          ? 'সার্ভার সংযোগ না থাকায় বোনাস কোডের অবস্থা যাচাই করা যাচ্ছে না।'
+                          : 'Cannot verify bonus code status while server is unavailable.')
+                      : isBn
+                      ? `এখন কোনো সক্রিয় কোড নেই। পরবর্তী কোড: ${timedBonusStatus?.nextDropLabel || 'সকাল ১০:০০'}`
+                      : `No active code right now. Next drop: ${timedBonusStatus?.nextDropLabel || '10:00 AM'}`}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => loadTimedBonusStatus()}
+                    className="w-full py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    {isBn ? 'পুনরায় যাচাই করুন' : 'Retry'}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -3423,6 +3591,42 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
                   {isBn ? 'বন্ধ করুন' : 'Close'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mandatory Blocking Admin Balance Deduction Notice Modal (Only dismissible via বুঝেছি button) */}
+      {pendingDebitNotice && (
+        <div
+          className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="admin-debit-notice-title"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-white border-2 border-[#C8102E] shadow-2xl overflow-hidden">
+            <div className="bg-[#C8102E] px-5 py-4 text-white text-center">
+              <h3 id="admin-debit-notice-title" className="text-lg font-extrabold">
+                {pendingDebitNotice.title_bn || 'ব্যালেন্স থেকে টাকা কাটা হয়েছে'}
+              </h3>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-sm text-slate-800 leading-relaxed whitespace-pre-wrap break-words max-h-[60vh] overflow-y-auto">
+                {pendingDebitNotice.body_bn}
+              </div>
+              {debitAckError && (
+                <p className="text-xs font-bold text-[#C8102E] bg-red-50 border border-red-200 rounded-xl px-3 py-2 text-center">
+                  {debitAckError}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={debitAckBusy}
+                onClick={() => void handleAckDebitNotice()}
+                className="w-full py-3 rounded-xl bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-60 text-white font-extrabold text-sm transition-colors shadow-sm cursor-pointer disabled:cursor-not-allowed"
+              >
+                {debitAckBusy ? 'সংরক্ষণ হচ্ছে...' : 'বুঝেছি'}
+              </button>
             </div>
           </div>
         </div>

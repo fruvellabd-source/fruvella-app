@@ -22,6 +22,7 @@ import {
   apiStreamFetch,
   formatDateTimeBn,
   getGuestSupportId,
+  getGuestSupportToken,
   isFirebaseDirectMode,
   isFirestoreAuthoritativePath,
   isMemberSupportUsingServer,
@@ -31,7 +32,7 @@ import {
 } from '../api.ts';
 import { SupportMessage, SupportNavTarget, SupportTicket } from '../types.ts';
 import { onAuthStateChanged } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { collection, doc, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { auth, authPersistenceReady, db } from '../firebase.ts';
 import { invalidateFirebaseReadCaches, warmSupportAiCaches } from '../lib/firebaseBackend.ts';
 import {
@@ -158,7 +159,7 @@ export function SupportCenter({
   function writeLocalMessages(key: string | null, list: SupportMessage[]) {
     if (!key) return;
     try {
-      window.localStorage.setItem(key, JSON.stringify(list.slice(-150)));
+      window.localStorage.setItem(key, JSON.stringify(list.slice(-200)));
     } catch {
       // ignore storage errors
     }
@@ -168,7 +169,13 @@ export function SupportCenter({
     const seenDocIds = new Set<string>();
     const seenClientIds = new Set<string>();
     const seenPositiveIds = new Set<number>();
-    const seenRecentContent: { sender: string; content: string; ts: number }[] = [];
+    const seenRecentContent: {
+      sender: string;
+      content: string;
+      ts: number;
+      docId: string;
+      clientId: string;
+    }[] = [];
     const out: SupportMessage[] = [];
 
     for (const item of list) {
@@ -186,12 +193,15 @@ export function SupportCenter({
         !item.media_url &&
         item.id !== -999999 &&
         item.id !== -999998 &&
-        seenRecentContent.some(
-          (prev) =>
+        seenRecentContent.some((prev) => {
+          if (docId && prev.docId && docId !== prev.docId) return false;
+          if (clientId && prev.clientId && clientId !== prev.clientId) return false;
+          return (
             prev.sender === item.sender_type &&
             prev.content === cleanContent &&
             Math.abs(ts - prev.ts) < 15000
-        )
+          );
+        })
       ) {
         continue;
       }
@@ -200,7 +210,13 @@ export function SupportCenter({
       if (clientId) seenClientIds.add(clientId);
       if (numId > 0) seenPositiveIds.add(numId);
       if (cleanContent && !item.media_url && item.id !== -999999 && item.id !== -999998) {
-        seenRecentContent.push({ sender: item.sender_type, content: cleanContent, ts });
+        seenRecentContent.push({
+          sender: item.sender_type,
+          content: cleanContent,
+          ts,
+          docId,
+          clientId,
+        });
       }
       out.push(item);
     }
@@ -227,6 +243,40 @@ export function SupportCenter({
       return Number(a.id || 0) - Number(b.id || 0);
     });
     return dedupeSupportMessages(merged);
+  }
+
+  function mergeConfirmedAndRemoteMessages(
+    existingList: SupportMessage[],
+    remoteList: SupportMessage[],
+    hiddenDocIds?: string[]
+  ): SupportMessage[] {
+    const hiddenSet = new Set((hiddenDocIds || []).map((id) => String(id || '').trim()).filter(Boolean));
+    const cleanFilter = (m: SupportMessage) => {
+      if (!m || m.id === -999999 || m.id === -999998) return false;
+      if (m.delivery_status === 'queued') return false;
+      if (Number(m.is_hidden) === 1 || (m.is_hidden as unknown) === true) return false;
+      const did = m.doc_id ? String(m.doc_id).trim() : '';
+      if (did && hiddenSet.has(did)) return false;
+      return true;
+    };
+    const isSyntheticWelcomeMsg = (m: SupportMessage) => !m.doc_id && m.sender_type === 'ai';
+    const cleanRemote = remoteList.filter(cleanFilter);
+    const cleanExisting = existingList.filter(cleanFilter);
+    const realRemote = cleanRemote.filter((m) => !isSyntheticWelcomeMsg(m));
+    const realExisting = cleanExisting.filter((m) => !isSyntheticWelcomeMsg(m));
+    const hasAnyReal = realRemote.length > 0 || realExisting.length > 0;
+
+    const combinedRaw: SupportMessage[] = hasAnyReal
+      ? [...realRemote, ...realExisting]
+      : [...cleanRemote, ...cleanExisting];
+    const deduped = dedupeSupportMessages(combinedRaw);
+    deduped.sort((a, b) => {
+      const ta = Date.parse(a.created_at) || 0;
+      const tb = Date.parse(b.created_at) || 0;
+      if (ta !== tb) return ta - tb;
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+    return deduped.slice(-200);
   }
 
   // Unified Live Chat state (Single private thread per member/guest across AI & Agent)
@@ -266,11 +316,17 @@ export function SupportCenter({
   const flushingOutboxRef = useRef(false);
   const adminTypingExpiryRef = useRef<number | null>(null);
   const lastTicketUpdatedAtRef = useRef<string>('');
+  const pendingRemoteSyncRef = useRef<boolean>(false);
   const supportSnapshotActiveRef = useRef<boolean>(false);
   const loadSeqRef = useRef<number>(0);
   const prevThreadKeyRef = useRef<string>(threadKey);
+  const prevAuthUidRef = useRef<string | null>(auth.currentUser?.uid || null);
   const activeThreadKeyRef = useRef<string>(threadKey);
   activeThreadKeyRef.current = threadKey;
+  const latestCacheKeyRef = useRef<string>(cacheStorageKey);
+  latestCacheKeyRef.current = cacheStorageKey;
+  const latestMessagesRef = useRef<SupportMessage[]>(messages);
+  latestMessagesRef.current = messages;
 
   // Admin-Issued OTP Password Reset Wizard State (ZERO SMS OTP — Admin-only 3 min, never AI)
   const [resetStep, setResetStep] = useState<number>(2);
@@ -308,6 +364,7 @@ export function SupportCenter({
       const data = await apiFetch<{
         ticket: SupportTicket;
         messages: SupportMessage[];
+        hiddenDocIds?: string[];
       }>(endpoint, {}, isGuest ? null : undefined);
       if (
         streamingRef.current ||
@@ -352,25 +409,22 @@ export function SupportCenter({
           sameThread &&
           latestCachedTs > 0 &&
           latestRemoteTs < latestCachedTs;
+        const existingConfirmed = sameThread
+          ? mergeConfirmedAndRemoteMessages(latestMessagesRef.current, cachedReal, data.hiddenDocIds)
+          : [];
         prevThreadKeyRef.current = reqThreadKey;
         if (isStaleUnhydratedFallback) {
-          setMessages((prev) => {
-            const prevNonTemp = prev.filter((p) => p.id !== -999999);
-            const source = prevNonTemp.length > 0 ? prevNonTemp : cachedReal;
-            return mergeWithQueued(source.filter((p) => p.delivery_status !== 'queued'));
-          });
+          setMessages(mergeWithQueued(existingConfirmed));
         } else {
+          const nextConfirmed = mergeConfirmedAndRemoteMessages(
+            existingConfirmed,
+            data.messages,
+            data.hiddenDocIds
+          );
           if (!(sameThread && isSyntheticWelcomeOnly && cachedReal.length > 1)) {
-            writeLocalMessages(reqCacheKey, data.messages);
+            writeLocalMessages(reqCacheKey, nextConfirmed);
           }
-          setMessages((prev) => {
-            const prevNonTemp = prev.filter((p) => p.id !== -999999);
-            // Never clobber an already confirmed conversation of the SAME thread with a lone synthetic welcome greeting on sync race
-            if (sameThread && isSyntheticWelcomeOnly && merged.length <= 1 && prevNonTemp.length > 1) {
-              return mergeWithQueued(prevNonTemp.filter((p) => p.delivery_status !== 'queued'));
-            }
-            return merged;
-          });
+          setMessages(mergeWithQueued(nextConfirmed));
         }
       }
 
@@ -440,7 +494,11 @@ export function SupportCenter({
                 }
               : {}),
           };
-          const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
+          const data = await apiFetch<{
+            ticket?: SupportTicket;
+            messages?: SupportMessage[];
+            hiddenDocIds?: string[];
+          }>(
             fallbackEndpoint,
             { method: 'POST', body: JSON.stringify(payload) },
             isGuest ? null : undefined
@@ -451,8 +509,13 @@ export function SupportCenter({
           writeLocalMessages(outboxStorageKey, remaining);
           if (data.ticket) setTicket(data.ticket);
           if (Array.isArray(data.messages) && data.messages.length > 0) {
-            writeLocalMessages(cacheStorageKey, data.messages);
-            setMessages(mergeWithQueued(data.messages, remaining));
+            const nextConfirmed = mergeConfirmedAndRemoteMessages(
+              latestMessagesRef.current,
+              data.messages,
+              data.hiddenDocIds
+            );
+            writeLocalMessages(cacheStorageKey, nextConfirmed);
+            setMessages(mergeWithQueued(nextConfirmed, remaining));
           }
         } catch {
           break;
@@ -460,6 +523,10 @@ export function SupportCenter({
       }
     } finally {
       flushingOutboxRef.current = false;
+      if (pendingRemoteSyncRef.current && !streamingRef.current) {
+        pendingRemoteSyncRef.current = false;
+        void loadTicket();
+      }
     }
   }
 
@@ -472,8 +539,10 @@ export function SupportCenter({
     }
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       const nextUid = fbUser?.uid || null;
+      const hadRealUid = Boolean(prevAuthUidRef.current);
+      prevAuthUidRef.current = nextUid;
       setAuthUid((prev) => (prev === nextUid ? prev : nextUid));
-      if (!isGuest && !nextUid && !isMemberSupportUsingServer() && isFirebaseDirectMode()) {
+      if (!isGuest && hadRealUid && !nextUid && !isMemberSupportUsingServer() && isFirebaseDirectMode()) {
         setTicket(null);
         setMessages([]);
         lastTicketUpdatedAtRef.current = '';
@@ -486,13 +555,20 @@ export function SupportCenter({
 
   useEffect(() => {
     if (prevThreadKeyRef.current !== threadKey) {
+      const wasPendingMember = prevThreadKeyRef.current === 'member_pending';
       loadSeqRef.current += 1;
       prevThreadKeyRef.current = threadKey;
       lastTicketUpdatedAtRef.current = '';
       setTicket(null);
       setAdminTyping(false);
       setError('');
-      setMessages(cacheStorageKey ? mergeWithQueued(readLocalMessages(cacheStorageKey)) : []);
+      const cached = cacheStorageKey ? readLocalMessages(cacheStorageKey) : [];
+      if (wasPendingMember && cached.length === 0) {
+        // Retain current view momentarily until loadTicket() resolves the authoritative member thread
+        setMessages((prev) => (prev.length > 0 ? prev : []));
+      } else {
+        setMessages(cacheStorageKey ? mergeWithQueued(cached) : []);
+      }
     }
     warmSupportAiCaches(isGuest);
     loadTicket();
@@ -556,9 +632,10 @@ export function SupportCenter({
     }
     const curUid = authUid || auth.currentUser?.uid || null;
     const guestId = isGuest ? getGuestSupportId() : null;
+    const guestToken = isGuest ? getGuestSupportToken() : null;
     const liveTicketDocId = isGuest
-      ? guestId
-        ? `tkt_guest_${guestId}`
+      ? guestId && guestToken
+        ? `tkt_guest_${guestId}_${guestToken}`
         : null
       : curUid
       ? `tkt_mem_${curUid}`
@@ -595,22 +672,66 @@ export function SupportCenter({
         }
 
         const nextUpdatedAt = String(td.updated_at || '');
-        if (
-          nextUpdatedAt &&
-          lastTicketUpdatedAtRef.current &&
-          nextUpdatedAt !== lastTicketUpdatedAtRef.current &&
-          !streamingRef.current &&
-          !flushingOutboxRef.current
-        ) {
-          loadTicket();
-        }
-        if (nextUpdatedAt) {
-          lastTicketUpdatedAtRef.current = nextUpdatedAt;
+        if (nextUpdatedAt && nextUpdatedAt !== lastTicketUpdatedAtRef.current) {
+          if (streamingRef.current || flushingOutboxRef.current) {
+            pendingRemoteSyncRef.current = true;
+          } else {
+            lastTicketUpdatedAtRef.current = nextUpdatedAt;
+            void loadTicket();
+          }
         }
       },
       () => {
         // Ignore transient listener errors; polling fallback resumes cleanly
         supportSnapshotActiveRef.current = false;
+      }
+    );
+
+    const unsubscribeMsgs = onSnapshot(
+      query(
+        collection(db, 'support_tickets', liveTicketDocId, 'messages'),
+        orderBy('created_at', 'desc'),
+        limit(isGuest ? 60 : 150)
+      ),
+      (snap) => {
+        supportSnapshotActiveRef.current = true;
+        if (snap.empty) return;
+        const rows: SupportMessage[] = snap.docs.map((d, idx) => {
+          const raw = d.data() as Record<string, any>;
+          const iso =
+            typeof raw.created_at === 'string' && raw.created_at
+              ? raw.created_at
+              : raw.createdAt && typeof raw.createdAt.toDate === 'function'
+              ? raw.createdAt.toDate().toISOString()
+              : new Date().toISOString();
+          return {
+            ...raw,
+            id: Number(raw.id || idx + 1),
+            doc_id: raw.doc_id || d.id,
+            created_at: iso,
+          } as unknown as SupportMessage;
+        });
+        const hiddenIds = rows
+          .filter((m: any) => m.is_hidden === 1 || m.is_hidden === true)
+          .map((m: any) => String(m.doc_id || '').trim())
+          .filter(Boolean);
+        const visibleRemote = rows.filter((m: any) => m.is_hidden !== 1 && m.is_hidden !== true);
+        if (streamingRef.current) {
+          pendingRemoteSyncRef.current = true;
+          return;
+        }
+        const nextConfirmed = mergeConfirmedAndRemoteMessages(
+          latestMessagesRef.current,
+          visibleRemote,
+          hiddenIds
+        );
+        if (nextConfirmed.length > 0) {
+          writeLocalMessages(latestCacheKeyRef.current, nextConfirmed);
+          setMessages(mergeWithQueued(nextConfirmed));
+        }
+      },
+      () => {
+        // Ignore transient subcollection listener errors; ticket listener + poll handle fallback
       }
     );
 
@@ -621,6 +742,7 @@ export function SupportCenter({
         adminTypingExpiryRef.current = null;
       }
       unsubscribe();
+      unsubscribeMsgs();
     };
   }, [isGuest, viewMode, ticket?.ticket_number, authUid, threadKey]);
 
@@ -994,11 +1116,13 @@ export function SupportCenter({
                   writeLocalMessages(outboxStorageKey, [...existingOutbox, queuedUserMsg]);
                 }
                 if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-                  const safeToCache = parsed.messages.filter(
-                    (m: SupportMessage) => m.delivery_status !== 'queued'
+                  const nextConfirmed = mergeConfirmedAndRemoteMessages(
+                    latestMessagesRef.current,
+                    parsed.messages,
+                    parsed.hiddenDocIds
                   );
-                  writeLocalMessages(cacheStorageKey, safeToCache);
-                  setMessages(mergeWithQueued(parsed.messages));
+                  writeLocalMessages(cacheStorageKey, nextConfirmed);
+                  setMessages(mergeWithQueued(nextConfirmed));
                 } else {
                   setMessages((prev) => {
                     const extraAi =
@@ -1043,6 +1167,7 @@ export function SupportCenter({
         const data = await apiFetch<{
           ticket: SupportTicket;
           messages: SupportMessage[];
+          hiddenDocIds?: string[];
           persisted?: boolean;
           userMessage?: SupportMessage;
         }>(
@@ -1071,11 +1196,13 @@ export function SupportCenter({
           writeLocalMessages(outboxStorageKey, [...existingOutbox, queuedUserMsg]);
         }
         if (Array.isArray(data.messages) && data.messages.length > 0) {
-          const safeToCache = data.messages.filter(
-            (m: SupportMessage) => m.delivery_status !== 'queued'
+          const nextConfirmed = mergeConfirmedAndRemoteMessages(
+            latestMessagesRef.current,
+            data.messages,
+            data.hiddenDocIds
           );
-          writeLocalMessages(cacheStorageKey, safeToCache);
-          setMessages(mergeWithQueued(data.messages));
+          writeLocalMessages(cacheStorageKey, nextConfirmed);
+          setMessages(mergeWithQueued(nextConfirmed));
         }
       }
     } catch (err: any) {
@@ -1113,6 +1240,10 @@ export function SupportCenter({
     } finally {
       streamingRef.current = false;
       setSending(false);
+      if (pendingRemoteSyncRef.current && !flushingOutboxRef.current) {
+        pendingRemoteSyncRef.current = false;
+        void loadTicket();
+      }
     }
   }
 
@@ -1171,12 +1302,18 @@ export function SupportCenter({
           skipped?: boolean;
           ticket?: SupportTicket;
           messages?: SupportMessage[];
+          hiddenDocIds?: string[];
         }>(busyEndpoint, { method: 'POST' }, isGuest ? null : undefined);
         if (!busyRes?.skipped) {
           if (busyRes?.ticket) setTicket(busyRes.ticket);
           if (Array.isArray(busyRes?.messages) && busyRes.messages.length > 0) {
-            writeLocalMessages(cacheStorageKey, busyRes.messages);
-            setMessages(mergeWithQueued(busyRes.messages));
+            const nextConfirmed = mergeConfirmedAndRemoteMessages(
+              latestMessagesRef.current,
+              busyRes.messages,
+              busyRes.hiddenDocIds
+            );
+            writeLocalMessages(cacheStorageKey, nextConfirmed);
+            setMessages(mergeWithQueued(nextConfirmed));
           }
         }
       } catch {
@@ -1242,12 +1379,18 @@ export function SupportCenter({
           skipped?: boolean;
           ticket?: SupportTicket;
           messages?: SupportMessage[];
+          hiddenDocIds?: string[];
         }>(promoEndpoint, { method: 'POST' }, isGuest ? null : undefined);
         if (!promoRes?.skipped) {
           if (promoRes?.ticket) setTicket(promoRes.ticket);
           if (Array.isArray(promoRes?.messages) && promoRes.messages.length > 0) {
-            writeLocalMessages(cacheStorageKey, promoRes.messages);
-            setMessages(mergeWithQueued(promoRes.messages));
+            const nextConfirmed = mergeConfirmedAndRemoteMessages(
+              latestMessagesRef.current,
+              promoRes.messages,
+              promoRes.hiddenDocIds
+            );
+            writeLocalMessages(cacheStorageKey, nextConfirmed);
+            setMessages(mergeWithQueued(nextConfirmed));
           }
         }
       } catch {
@@ -1264,7 +1407,11 @@ export function SupportCenter({
     try {
       const endpoint = isGuest ? '/api/support/guest/request-agent' : '/api/support/request-agent';
       const payload = { problemSummary: customNote };
-      const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
+      const data = await apiFetch<{
+        ticket?: SupportTicket;
+        messages?: SupportMessage[];
+        hiddenDocIds?: string[];
+      }>(
         endpoint,
         {
           method: 'POST',
@@ -1274,8 +1421,13 @@ export function SupportCenter({
       );
       if (data.ticket) setTicket(data.ticket);
       if (Array.isArray(data.messages) && data.messages.length > 0) {
-        writeLocalMessages(cacheStorageKey, data.messages);
-        setMessages(mergeWithQueued(data.messages));
+        const nextConfirmed = mergeConfirmedAndRemoteMessages(
+          latestMessagesRef.current,
+          data.messages,
+          data.hiddenDocIds
+        );
+        writeLocalMessages(cacheStorageKey, nextConfirmed);
+        setMessages(mergeWithQueued(nextConfirmed));
       } else {
         await loadTicket();
       }
@@ -1293,15 +1445,24 @@ export function SupportCenter({
       const endpoint = isGuest
         ? '/api/support/guest/confirm-resolution'
         : '/api/support/confirm-resolution';
-      const data = await apiFetch<{ ticket?: SupportTicket; messages?: SupportMessage[] }>(
+      const data = await apiFetch<{
+        ticket?: SupportTicket;
+        messages?: SupportMessage[];
+        hiddenDocIds?: string[];
+      }>(
         endpoint,
         { method: 'POST' },
         isGuest ? null : undefined
       );
       if (data.ticket) setTicket(data.ticket);
       if (Array.isArray(data.messages) && data.messages.length > 0) {
-        writeLocalMessages(cacheStorageKey, data.messages);
-        setMessages(mergeWithQueued(data.messages));
+        const nextConfirmed = mergeConfirmedAndRemoteMessages(
+          latestMessagesRef.current,
+          data.messages,
+          data.hiddenDocIds
+        );
+        writeLocalMessages(cacheStorageKey, nextConfirmed);
+        setMessages(mergeWithQueued(nextConfirmed));
       } else {
         await loadTicket();
       }
