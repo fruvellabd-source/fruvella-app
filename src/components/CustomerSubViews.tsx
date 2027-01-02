@@ -2294,7 +2294,7 @@ export function TopupFlowView({
               <input
                 type="number"
                 required
-                min={Number(settings.min_topup || 200)}
+                min={settings.min_topup ? Number(settings.min_topup) : 500}
                 value={topupAmount}
                 onChange={(e) => setTopupAmount(e.target.value)}
                 placeholder={isBn ? 'অনুগ্রহ করে টাকার পরিমাণ লিখুন।' : 'Enter amount'}
@@ -2379,30 +2379,45 @@ export function TopupFlowView({
             })}
           </div>
 
-          {topupAmount && Number(topupAmount) < Number(settings.min_topup || 200) && (
-            <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-[#C8102E]">
-              {isBn
-                ? `সর্বনিম্ন রিচার্জের পরিমাণ ৳${Number(settings.min_topup || 200)}।`
-                : `Minimum top-up amount is ৳${Number(settings.min_topup || 200)}.`}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              onRotateNumbers();
-              setSubView('cashier');
-            }}
-            disabled={
-              !topupEnabled ||
-              !isChannelAvailable(topupChannel) ||
-              !topupAmount ||
-              Number(topupAmount) < Number(settings.min_topup || 200)
+          {(() => {
+            const rawMinTopup = String(settings.min_topup || '').trim();
+            const minTopupNum = rawMinTopup ? Number(rawMinTopup) : null;
+            if (minTopupNum === null) {
+              return (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-900">
+                  {isBn ? 'রিচার্জ সীমা লোড হচ্ছে, একটু অপেক্ষা করুন...' : 'Loading top-up limits, please wait...'}
+                </div>
+              );
             }
-            className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
-          >
-            {isBn ? 'জমা দিন' : 'Proceed to Pay'}
-          </button>
+            return (
+              <>
+                {topupAmount && Number(topupAmount) < minTopupNum && (
+                  <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-[#C8102E]">
+                    {isBn
+                      ? `সর্বনিম্ন রিচার্জের পরিমাণ ৳${minTopupNum}।`
+                      : `Minimum top-up amount is ৳${minTopupNum}.`}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRotateNumbers();
+                    setSubView('cashier');
+                  }}
+                  disabled={
+                    !topupEnabled ||
+                    !isChannelAvailable(topupChannel) ||
+                    !topupAmount ||
+                    Number(topupAmount) < minTopupNum
+                  }
+                  className="w-full py-3.5 rounded-full bg-[#C8102E] hover:bg-[#A50D26] disabled:opacity-50 text-white font-bold text-sm"
+                >
+                  {isBn ? 'জমা দিন' : 'Proceed to Pay'}
+                </button>
+              </>
+            );
+          })()}
         </div>
 
         {/* Important Recharge Reminder matching screenshot 09-07-09 (FRUVELLA branded) */}
@@ -2471,8 +2486,8 @@ export function WithdrawFlowView({
   setWithdrawAmount: (v: string) => void;
   feePercent: number;
   withdrawTimeLabel: string;
-  minWithdraw: number;
-  maxWithdraw?: number;
+  minWithdraw: number | null;
+  maxWithdraw?: number | null;
   withdrawals: WithdrawRequest[];
   busy: boolean;
   feedback?: { type: 'ok' | 'err'; text: string } | null;
@@ -2486,6 +2501,20 @@ export function WithdrawFlowView({
   const { isBn } = useLang();
   const [selectedDetail, setSelectedDetail] = useState<WithdrawRequest | null>(null);
   const [purchaseBlockMsg, setPurchaseBlockMsg] = useState<string>('');
+
+  if (minWithdraw === null || maxWithdraw === null) {
+    return (
+      <div className="min-h-[82vh] bg-[#F4F5F7]">
+        <SubPageHeader title={isBn ? 'উত্তোলন' : 'Withdraw'} onBack={onBackToAccount} />
+        <div className="max-w-lg mx-auto p-8 text-center space-y-3">
+          <Loader2 className="w-8 h-8 animate-spin text-[#C8102E] mx-auto" />
+          <p className="text-sm font-bold text-slate-800">
+            {isBn ? 'উত্তোলনের লাইভ সীমা লোড হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন...' : 'Loading withdrawal limits, please wait...'}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (selectedDetail) {
     return (

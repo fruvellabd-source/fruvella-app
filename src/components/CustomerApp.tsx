@@ -1627,6 +1627,14 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
       return;
     }
     const numAmt = Number(withdrawAmount);
+    if (minWithdraw === null || maxWithdraw === null) {
+      const msg = isBn
+        ? 'উত্তোলনের লাইভ সীমা লোড হচ্ছে, অনুগ্রহ করে একটু অপেক্ষা করুন।'
+        : 'Loading live withdrawal limits, please wait.';
+      setActionFeedback({ scope: 'withdraw', type: 'err', text: msg });
+      showToast('err', msg);
+      return;
+    }
     if (!Number.isFinite(numAmt) || numAmt < minWithdraw || numAmt > maxWithdraw) {
       const msg = isBn
         ? `ব্যর্থ হয়েছে, আবার চেষ্টা করুন — উত্তোলনের পরিমাণ ৳${minWithdraw} থেকে ৳${maxWithdraw.toLocaleString('en-US')}-এর মধ্যে হতে হবে।`
@@ -1885,9 +1893,11 @@ export function CustomerApp({ initialUser, onLogout }: CustomerAppProps) {
   const referralBonusAmt = Number(settings.referral_bonus_amount || 120);
   const feePercent = Number(settings.withdraw_fee_percent || 9);
   const withdrawTimeLabel = localizeMessage(settings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা', isBn);
-  const minWithdraw = Number(settings.min_withdraw || 200);
-  const rawMaxWithdraw = Number(settings.max_withdraw || 50000);
-  const maxWithdraw = Math.max(minWithdraw, Number.isFinite(rawMaxWithdraw) && rawMaxWithdraw > 0 ? rawMaxWithdraw : 50000);
+  const rawMinWdr = String(settings.min_withdraw || '').trim();
+  const rawMaxWdr = String(settings.max_withdraw || '').trim();
+  const minWithdraw = rawMinWdr ? Number(rawMinWdr) : null;
+  const parsedMaxWdr = rawMaxWdr ? Number(rawMaxWdr) : null;
+  const maxWithdraw = minWithdraw !== null && parsedMaxWdr !== null && Number.isFinite(parsedMaxWdr) && parsedMaxWdr >= minWithdraw ? parsedMaxWdr : null;
   const configuredBaseUrl = String(settings.site_base_url || '').trim().replace(/\/+$/, '');
   const isCleanProdBase = /^https:\/\/([a-z0-9-]+\.)?fruvella\.xyz$/i.test(configuredBaseUrl);
   const inviteBaseUrl = isCleanProdBase ? configuredBaseUrl : 'https://fruvella.xyz';

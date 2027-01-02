@@ -4490,11 +4490,16 @@ export async function handleFirebaseApiRequest(
   if (cleanPath === '/api/topups' && method === 'POST') {
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
-    const liveSettings = await loadMergedAppSettings();
-    const rawMinTopup = String(liveSettings.min_topup ?? '').trim();
-    const minTopup = Number(rawMinTopup);
+    let liveSettings = await loadMergedAppSettings();
+    let rawMinTopup = String(liveSettings.min_topup ?? '').trim();
+    let minTopup = Number(rawMinTopup);
     if (!rawMinTopup || !Number.isFinite(minTopup) || minTopup <= 0) {
-      throw Object.assign(new Error('সর্বনিম্ন টপ-আপ সীমা বর্তমানে সেট করা নেই। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 400 });
+      liveSettings = await loadMergedAppSettings(true);
+      rawMinTopup = String(liveSettings.min_topup ?? '').trim();
+      minTopup = Number(rawMinTopup);
+    }
+    if (!rawMinTopup || !Number.isFinite(minTopup) || minTopup <= 0) {
+      throw Object.assign(new Error('সর্বনিম্ন টপ-আপ সীমা বর্তমানে লোড করা যাচ্ছে না। অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।'), { status: 503 });
     }
     const { amount, method: payMethod, channel, targetNumber, submittedWalletNumber, trxId, senderNumber, clientRequestId, screenshotUrl } = body;
     const numAmt = Number(amount);
@@ -4768,7 +4773,7 @@ export async function handleFirebaseApiRequest(
     const cur = auth.currentUser;
     if (!cur) throw Object.assign(new Error('অনুগ্রহ করে লগইন করুন।'), { status: 401 });
 
-    const liveSettings = await loadMergedAppSettings();
+    let liveSettings = await loadMergedAppSettings();
     if (liveSettings.maintenance_mode === 'true') {
       throw Object.assign(
         new Error(liveSettings.maintenance_message || 'সিস্টেম রক্ষণাবেক্ষণ চলছে। কিছুক্ষণ পর চেষ্টা করুন।'),
@@ -4781,10 +4786,10 @@ export async function handleFirebaseApiRequest(
 
     const { amount, paymentAccountId, clientRequestId } = body;
     const numAmt = Number(amount);
-    const rawMinWdr = String(liveSettings.min_withdraw ?? '').trim();
-    const rawMaxWdr = String(liveSettings.max_withdraw ?? '').trim();
-    const minWithdraw = Number(rawMinWdr);
-    const maxWithdraw = Number(rawMaxWdr);
+    let rawMinWdr = String(liveSettings.min_withdraw ?? '').trim();
+    let rawMaxWdr = String(liveSettings.max_withdraw ?? '').trim();
+    let minWithdraw = Number(rawMinWdr);
+    let maxWithdraw = Number(rawMaxWdr);
     if (
       !rawMinWdr ||
       !Number.isFinite(minWithdraw) ||
@@ -4793,7 +4798,21 @@ export async function handleFirebaseApiRequest(
       !Number.isFinite(maxWithdraw) ||
       maxWithdraw < minWithdraw
     ) {
-      throw Object.assign(new Error('উত্তোলন সীমা (সর্বনিম্ন/সর্বোচ্চ) বর্তমানে সঠিকভাবে সেট করা নেই। অ্যাডমিনের সাথে যোগাযোগ করুন।'), { status: 400 });
+      liveSettings = await loadMergedAppSettings(true);
+      rawMinWdr = String(liveSettings.min_withdraw ?? '').trim();
+      rawMaxWdr = String(liveSettings.max_withdraw ?? '').trim();
+      minWithdraw = Number(rawMinWdr);
+      maxWithdraw = Number(rawMaxWdr);
+    }
+    if (
+      !rawMinWdr ||
+      !Number.isFinite(minWithdraw) ||
+      minWithdraw <= 0 ||
+      !rawMaxWdr ||
+      !Number.isFinite(maxWithdraw) ||
+      maxWithdraw < minWithdraw
+    ) {
+      throw Object.assign(new Error('উত্তোলন সীমা (সর্বনিম্ন/সর্বোচ্চ) বর্তমানে লোড করা যাচ্ছে না। অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।'), { status: 503 });
     }
     const feePercent = Math.max(0, Math.min(100, Number(liveSettings.withdraw_fee_percent ?? 9)));
     const withdrawTimeLabel = String(liveSettings.withdraw_time_label || '২৪ থেকে ৪৮ ঘণ্টা');
